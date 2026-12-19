@@ -63,8 +63,10 @@ impl Case {
     /// New directories for the case `name`, the archives of `C1` and `C2`,
     /// and the variables of the environment with only the cache set.
     fn new(name: &str) -> Case {
+        // The space in the path tests the file URL and the arguments of
+        // `tar` and `curl`.
         let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join("rcl-spec")
+            .join("rcl spec")
             .join(name);
         let _ = fs::remove_dir_all(&base);
         let case = Case {
@@ -81,8 +83,18 @@ impl Case {
         case
     }
 
+    /// The `file://` address of the repository, with every byte of the path
+    /// that is not a letter, a digit or one of `-._~/` percent-encoded.
     fn url(&self) -> String {
-        format!("file://{}", self.repo.display())
+        let mut url = "file://".to_owned();
+        for b in self.repo.to_str().unwrap().bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                url.push(char::from(b));
+            } else {
+                url += &format!("%{b:02X}");
+            }
+        }
+        url
     }
 
     /// Writes the archive of `commit`, with a top directory as a forge
@@ -226,12 +238,15 @@ fn inode(dir: &Path) -> u64 {
 }
 
 /// A second call finds the directory that the first one made complete, pin
-/// and all, and needs neither the cache nor the network.
+/// and all, and needs neither the cache nor the network. It writes nothing:
+/// the build script tells cargo to watch `rnclang/`, and a write would run
+/// the script at every build.
 fn second_call() {
     let case = Case::new("second-call");
     case.write_lock(&case.lock(C1, FILES_1));
     rcl_spec::ensure(&case.root).unwrap();
     let before = inode(&case.dir());
+    let times = mtimes(&case.dir());
     fs::remove_file(case.cached(C1)).unwrap();
     fs::remove_dir_all(&case.repo).unwrap();
     set(&[
@@ -240,7 +255,29 @@ fn second_call() {
     ]);
     rcl_spec::ensure(&case.root).unwrap();
     assert_eq!(inode(&case.dir()), before);
+    assert_eq!(mtimes(&case.dir()), times);
     assert_eq!(tree(&case.dir()), expected(C1, FILES_1));
+}
+
+/// The time of the last change of every file and directory under `dir`.
+fn mtimes(dir: &Path) -> BTreeMap<PathBuf, std::time::SystemTime> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        out.insert(d.clone(), fs::metadata(&d).unwrap().modified().unwrap());
+        for entry in fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                out.insert(
+                    path.clone(),
+                    fs::metadata(&path).unwrap().modified().unwrap(),
+                );
+            }
+        }
+    }
+    out
 }
 
 /// A filled directory with a wrong file is replaced, and nothing is left
@@ -257,8 +294,10 @@ fn replace_filled() {
     assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
 }
 
-/// A process that died leaves `rnclang.new/` or `rnclang.old/`, or no
-/// `rnclang/` between the two renames. The next call cleans up.
+/// A process that died leaves `rnclang.new/` or `rnclang.old/`. The next
+/// call removes them. If it died between the two renames, `rnclang/` is
+/// missing, and the next call puts `rnclang.old/` back and verifies it, with
+/// no archive and no network.
 fn leftovers() {
     let case = Case::new("leftovers");
     case.write_lock(&case.lock(C1, FILES_1));
@@ -273,7 +312,14 @@ fn leftovers() {
     assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
 
     fs::rename(case.dir(), case.root.join("rnclang.old")).unwrap();
+    fs::create_dir_all(case.root.join("rnclang.new/spec")).unwrap();
+    fs::remove_file(case.cached(C1)).unwrap();
+    set(&[
+        ("RUNCIL_SPEC_CACHE", case.cache.to_str().unwrap()),
+        ("RUNCIL_OFFLINE", "1"),
+    ]);
     rcl_spec::ensure(&case.root).unwrap();
+    assert_eq!(inode(&case.dir()), before);
     assert_eq!(tree(&case.dir()), expected(C1, FILES_1));
     assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
 }
@@ -410,6 +456,9 @@ fn check() {
     case.write_lock(&edited);
     let err = rcl_spec::check(&case.root).unwrap_err().to_string();
     assert!(err.contains("std/README.md"), "{err}");
+    // A difference removes the archive from the cache, which may be the
+    // wrong part.
+    assert!(!case.cached(C1).exists());
 
     let text = lock.to_string().replace("take spec", "take  spec");
     fs::write(case.root.join("spec.lock"), &text).unwrap();
@@ -420,15 +469,25 @@ fn check() {
     assert!(rcl_spec::check(&case.root).is_err());
 }
 
-/// `update` to a full commit id writes the lock and fills the directory.
+/// `update` to a full commit id writes the lock and fills the directory. It
+/// downloads the archive again and does not use the copy in the cache, and a
+/// lock file that a dead process left does not stop it.
 fn update_commit() {
     let case = Case::new("update-commit");
     case.write_lock(&case.lock(C1, FILES_1));
     rcl_spec::ensure(&case.root).unwrap();
+    fs::create_dir_all(&case.cache).unwrap();
+    fs::copy(
+        case.repo.join(format!("archive/{C1}.tar.gz")),
+        case.cached(C2),
+    )
+    .unwrap();
+    fs::write(case.root.join("spec.lock.new"), "half").unwrap();
     rcl_spec::update(&case.root, C2).unwrap();
     let text = fs::read_to_string(case.root.join("spec.lock")).unwrap();
     assert_eq!(text, case.lock(C2, FILES_2).to_string());
     assert_eq!(tree(&case.dir()), expected(C2, FILES_2));
+    assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
     rcl_spec::check(&case.root).unwrap();
 }
 

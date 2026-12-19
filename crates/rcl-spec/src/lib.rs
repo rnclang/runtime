@@ -312,7 +312,7 @@ fn prune(dir: &Path, prefix: &str, keep: &BTreeMap<String, String>) -> Result<()
 /// The files are unpacked into `rnclang.new/`, and a swap puts that
 /// directory in the place of `rnclang/`: one rename cannot replace a
 /// directory that has files. A process that dies leaves at most
-/// `rnclang.new/` or `rnclang.old/`, and the next one removes them first.
+/// `rnclang.new/` or `rnclang.old/`, and the next one cleans up first.
 struct Work {
     dir: PathBuf,
     new: PathBuf,
@@ -342,8 +342,14 @@ impl Work {
         Ok(work)
     }
 
-    /// Removes `rnclang.new/` and `rnclang.old/`.
+    /// Cleans up after a process that died or a swap that failed. Without
+    /// `rnclang/`, the swap stopped between its two renames, and
+    /// `rnclang.old/` goes back in its place, to be verified as usual. Then
+    /// `rnclang.new/` and `rnclang.old/` are removed.
     fn clean(&self) -> Result<()> {
+        if fs::symlink_metadata(&self.dir).is_err() && fs::symlink_metadata(&self.old).is_ok() {
+            fs::rename(&self.old, &self.dir).map_err(|e| io_error(&self.old, &e))?;
+        }
         remove(&self.new)?;
         remove(&self.old)
     }
@@ -402,7 +408,7 @@ impl Work {
 
 impl Drop for Work {
     fn drop(&mut self) {
-        // After a failure the next call removes what is left.
+        // What cannot be cleaned up now, the next call cleans up.
         let _ = self.clean();
     }
 }
@@ -494,10 +500,33 @@ fn archive(lock: &Lock) -> Result<PathBuf> {
             lock.commit
         )));
     }
-    fs::create_dir_all(&cache).map_err(|e| io_error(&cache, &e))?;
+    download(lock, &cache, &path)?;
+    Ok(path)
+}
+
+/// The archive of the pinned commit, downloaded again into the cache. The
+/// copy in the cache is not used: nothing verifies the archive of a commit
+/// before a lock lists its files.
+fn fresh_archive(lock: &Lock) -> Result<PathBuf> {
+    let cache = cache_dir()?;
+    let path = cache.join(format!("{}.tar.gz", lock.commit));
+    if offline() {
+        return Err(Error(format!(
+            "{LOCK} is written from a new download of {}, and downloads are off (RUNCIL_OFFLINE or CARGO_NET_OFFLINE)",
+            lock.archive_url()
+        )));
+    }
+    download(lock, &cache, &path)?;
+    Ok(path)
+}
+
+/// Downloads the archive of the pinned commit into `path` in the cache.
+fn download(lock: &Lock, cache: &Path, path: &Path) -> Result<()> {
+    let url = lock.archive_url();
+    fs::create_dir_all(cache).map_err(|e| io_error(cache, &e))?;
     // Each download goes to a file of its own, and a rename puts it in
     // place, so two processes never see half an archive.
-    let part = create_new(&cache, &format!("{}.tar.gz.", lock.commit), ".part", |p| {
+    let part = create_new(cache, &format!("{}.tar.gz.", lock.commit), ".part", |p| {
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -513,8 +542,30 @@ fn archive(lock: &Lock) -> Result<PathBuf> {
         let _ = fs::remove_file(&part);
         return Err(Error(format!("cannot download {url}: {e}")));
     }
-    fs::rename(&part, &path).map_err(|e| io_error(&path, &e))?;
-    Ok(path)
+    fs::rename(&part, path).map_err(|e| io_error(path, &e))
+}
+
+/// Writes `spec.lock` into a new file next to it, which then takes its place
+/// with a rename, so that a failed write leaves the old lock as it was. The
+/// caller holds the lock of [`Work`].
+fn write_lock(root: &Path, lock: &Lock) -> Result<()> {
+    let path = root.join(LOCK);
+    let new = root.join(format!("{LOCK}.new"));
+    // A file left by a process that died.
+    remove(&new)?;
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new)
+        .and_then(|mut file| {
+            io::Write::write_all(&mut file, lock.to_string().as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&new, &path));
+    result.map_err(|e| {
+        let _ = fs::remove_file(&new);
+        io_error(&path, &e)
+    })
 }
 
 /// Returns the directory with the files of the specification for the
@@ -529,8 +580,9 @@ fn archive(lock: &Lock) -> Result<PathBuf> {
 /// another digest, is an error that names the file, and the archive is
 /// removed from the cache.
 ///
-/// The work holds an exclusive lock on `rnclang.lock`, so a second process
-/// waits and then finds the files complete.
+/// The work, from the reading of `spec.lock` on, holds an exclusive lock on
+/// `rnclang.lock`, so a second process waits and then finds the files
+/// complete. A complete directory is never written.
 pub fn ensure(root: &Path) -> Result<PathBuf> {
     if let Some(dir) = override_dir() {
         eprintln!(
@@ -539,8 +591,8 @@ pub fn ensure(root: &Path) -> Result<PathBuf> {
         );
         return Ok(dir);
     }
-    let lock = Lock::read(root)?;
     let work = Work::lock(root)?;
+    let lock = Lock::read(root)?;
     if complete(&work.dir, &lock) {
         return Ok(work.dir.clone());
     }
@@ -573,8 +625,8 @@ fn find_root() -> Result<PathBuf> {
 /// script.
 ///
 /// It finds the root of the repository from `CARGO_MANIFEST_DIR`, tells
-/// cargo to run the script again when `spec.lock`, `rnclang/.pin` or
-/// `RUNCIL_SPEC_DIR` changes, or with `RUNCIL_SPEC_DIR` a file below its
+/// cargo to run the script again when `spec.lock`, `RUNCIL_SPEC_DIR` or a
+/// file below `rnclang/` changes, or with `RUNCIL_SPEC_DIR` a file below its
 /// directory, and calls [`ensure`].
 ///
 /// # Panics
@@ -587,6 +639,10 @@ pub fn for_build() -> PathBuf {
         "cargo:rerun-if-changed={}",
         root.join(DIR).join(PIN).display()
     );
+    // Cargo runs the script again after a file below `rnclang/` is edited
+    // or deleted, and `ensure` restores it. A complete directory is never
+    // written, so the script does not run again and again.
+    println!("cargo:rerun-if-changed={}", root.join(DIR).display());
     println!("cargo:rerun-if-env-changed=RUNCIL_SPEC_DIR");
     if let Some(dir) = override_dir() {
         // Cargo then also notices a file edited below the directory.
@@ -693,8 +749,10 @@ fn resolve(repository: &str, name: &str) -> Result<String> {
 /// directories that the lock takes, and fills `rnclang/`. It prints the old
 /// and the new commit, the address that compares them, and the files that
 /// were added, changed and removed. Without `spec.lock` it writes a new one
-/// for the repository of the specification.
+/// for the repository of the specification. The archive is always
+/// downloaded again: the copy in the cache is not used for a new lock.
 pub fn update(root: &Path, name: &str) -> Result<()> {
+    let work = Work::lock(root)?;
     let old = if root.join(LOCK).exists() {
         Some(Lock::read(root)?)
     } else {
@@ -711,14 +769,14 @@ pub fn update(root: &Path, name: &str) -> Result<()> {
         take,
         files: BTreeMap::new(),
     };
-    let archive = archive(&lock)?;
-    let work = Work::lock(root)?;
+    let archive = fresh_archive(&lock)?;
     work.unpack(&archive)?;
     lock.files = files_of(&work.new, &lock)?;
     work.keep(&lock)?;
+    // The lock first: if the swap fails, the next `ensure` fills the
+    // directory from the archive in the cache.
+    write_lock(root, &lock)?;
     work.swap()?;
-    let path = root.join(LOCK);
-    fs::write(&path, lock.to_string()).map_err(|e| io_error(&path, &e))?;
     drop(work);
 
     let empty = BTreeMap::new();
@@ -740,13 +798,14 @@ pub fn update(root: &Path, name: &str) -> Result<()> {
 }
 
 /// Builds the lock again from the archive of the pinned commit and fails if
-/// it differs from `spec.lock`. The error names the files that differ.
+/// it differs from `spec.lock`. The error names the files that differ, and
+/// the archive is removed from the cache.
 pub fn check(root: &Path) -> Result<()> {
+    let work = Work::lock(root)?;
     let path = root.join(LOCK);
     let text = fs::read_to_string(&path).map_err(|e| io_error(&path, &e))?;
     let lock = Lock::parse(&text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
     let archive = archive(&lock)?;
-    let work = Work::lock(root)?;
     work.unpack(&archive)?;
     let fresh = Lock {
         files: files_of(&work.new, &lock)?,
@@ -756,6 +815,9 @@ pub fn check(root: &Path) -> Result<()> {
     if fresh.to_string() == text {
         return Ok(());
     }
+    // The archive in the cache can be the wrong part. Without it the next
+    // command downloads it again.
+    let _ = fs::remove_file(&archive);
     let mut lines = changes(&lock.files, &fresh.files);
     if lines.is_empty() {
         lines.push(
@@ -763,7 +825,7 @@ pub fn check(root: &Path) -> Result<()> {
         );
     }
     Err(Error(format!(
-        "{LOCK} differs from the archive of commit {}; run `cargo xtask spec update {}` to write it again:\n{}",
+        "{LOCK} differs from the archive of commit {}, which is removed from the cache; run `cargo xtask spec update {}` to write the lock again:\n{}",
         lock.commit,
         lock.commit,
         lines.join("\n")

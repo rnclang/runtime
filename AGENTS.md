@@ -33,7 +33,9 @@ several changes are in progress. Do not touch changes that are not yours.
   restores them.
 - A change of the pin is a pull request that changes `spec.lock`, written by
   `cargo xtask spec update <tag, branch or commit>`, together with the code
-  that the new files need. `cargo xtask spec check` verifies the lock.
+  that the new files need. `spec update` downloads the archive again and
+  does not trust the cache. `cargo xtask spec check` verifies the lock and
+  removes the cached archive if it differs.
 - `RUNCIL_SPEC_DIR` points the build at another directory, such as a checkout
   of the specification, without verification. `RUNCIL_OFFLINE=1` turns
   downloads off. The archives are cached in `~/.cache/rnclang/spec/`.
