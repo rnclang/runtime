@@ -10,12 +10,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-# A table from contract names to operations, for the build of the runtime
-# that runcil links for `runcil run`. A pack never has it: the table would
-# keep every operation in every program.
-registry = []
-
 [dependencies]
 libc = { version = "0.2.191", default-features = false }
 saphyr-parser = "0.4.1"

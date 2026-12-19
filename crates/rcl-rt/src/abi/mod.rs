@@ -70,12 +70,11 @@ pub unsafe extern "C" fn rcl_run(
         let arg = unsafe { CStr::from_ptr(*argv.add(i)) };
         args.push(OsString::from_vec(arg.to_bytes().to_vec()));
     }
+    // The program is named by its first argument as it is, so that
+    // `runcil run` can pass `runcil run <path>` there.
     let name = args
         .first()
-        .map(|a| {
-            let s = a.to_string_lossy();
-            s.rsplit('/').next().unwrap_or_default().to_owned()
-        })
+        .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_else(|| "program".to_owned());
     // SAFETY: the caller passes a valid program table.
     let (program, params) = unsafe { tables::load(&*program) };

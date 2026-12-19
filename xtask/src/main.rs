@@ -3,6 +3,7 @@
 //! Run them with `cargo xtask <task>`. The tasks that build packs arrive with
 //! rnclang/runtime#10.
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -209,7 +210,9 @@ fn abi_test() -> Result<()> {
 
     let mut failed = Vec::new();
     for (args, status, stdout, stderr) in CASES {
+        // The program names itself by its first argument as it is.
         let out = Command::new(&program)
+            .arg0("abi-test")
             .args(args)
             .output()
             .map_err(|e| e.to_string())?;

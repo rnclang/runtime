@@ -237,15 +237,3 @@ fn the_value_functions() {
         rcl_abi_1();
     }
 }
-
-#[cfg(feature = "registry")]
-#[test]
-fn the_registry_finds_operations_by_contract_name() {
-    use rcl_rt::registry::operation;
-    assert_eq!(operation("exec").map(|op| op.info().name), Some("exec"));
-    assert_eq!(
-        operation("message").map(|op| op.info().name),
-        Some("message")
-    );
-    assert!(operation("sh").is_none(), "sh is exec, not an operation");
-}

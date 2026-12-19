@@ -15,8 +15,6 @@ pub mod func;
 pub mod host;
 pub mod op;
 pub mod ops;
-#[cfg(feature = "registry")]
-pub mod registry;
 pub mod value;
 
 pub use diag::{Code, EvalError, Pos};
