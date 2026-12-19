@@ -7,6 +7,7 @@ use crate::engine::mode::{Action, Mode};
 use crate::engine::op::{self, Args, OpCx, OpInfo, Outcome, Progress};
 use crate::engine::{Cx, Expr, Frame, Invocation, Program, Step, Stop};
 use crate::event::{Event, Position, RunError, RunStatus, Sink, StepInfo};
+use crate::host::Machine;
 use crate::ops;
 use crate::value::Value;
 
@@ -18,6 +19,9 @@ pub struct Env<'a> {
     pub sink: &'a mut dyn Sink,
     /// The mode of the run.
     pub mode: &'a dyn Mode,
+    /// The target of the entry scenario: the machine that an operation of
+    /// `host` works on when it names no session.
+    pub target: &'a dyn Machine,
 }
 
 /// The end of a run.
@@ -257,6 +261,7 @@ impl Engine<'_, '_> {
         let info = inv.op.info();
         let time = self.env.clock.now();
         let at = self.position(inv.pos).clone();
+        let machine = info.host.then(|| self.env.target.name().to_owned());
         self.env.sink.event(&Event::Finished {
             time,
             step: StepInfo {
@@ -264,7 +269,7 @@ impl Engine<'_, '_> {
                 operation: info.name,
                 depth,
                 description,
-                machine: None,
+                machine: machine.as_deref(),
             },
             attempt,
             result,
@@ -364,12 +369,13 @@ impl Engine<'_, '_> {
         }
         let time = self.env.clock.now();
         let at = self.position(inv.pos).clone();
+        let machine = info.host.then(|| self.env.target.name().to_owned());
         let step = StepInfo {
             at: &at,
             operation: info.name,
             depth: frame.depth(),
             description,
-            machine: None,
+            machine: machine.as_deref(),
         };
         self.env.sink.event(&Event::Started {
             time,
@@ -379,6 +385,7 @@ impl Engine<'_, '_> {
         });
         let mut cx = OpCx {
             clock: self.env.clock,
+            machine: self.env.target,
         };
         let outcome = inv.op.perform(&mut cx, &args);
         let duration = self.env.clock.elapsed() - started;
