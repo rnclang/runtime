@@ -1,0 +1,11 @@
+# A crate with a license that deny.toml does not allow. CI runs cargo-deny on
+# it and expects the check to fail, so that the list of licenses is known to
+# be enforced.
+[package]
+name = "deny-fixture"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/rcl-rt", "crates/rcl-rt-pack", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/rnclang/runtime"
+publish = false
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"

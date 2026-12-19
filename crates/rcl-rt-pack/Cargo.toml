@@ -1,0 +1,17 @@
+[package]
+name = "rcl-rt-pack"
+description = "The static library that exports the C interface of the Runcil runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+rcl-rt = { path = "../rcl-rt" }
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+# cargo-deny checks the dependencies of the workspace. The runtime is linked
+# into every program that runcil builds, so the license of every crate must
+# allow redistribution in a binary (design/architecture.md, section 6.4).
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# The list is a policy for future crates, so an entry that no crate uses yet
+# is fine.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[advisories]
+yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
