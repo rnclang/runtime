@@ -1,0 +1,69 @@
+name: Bug report
+description: Something behaves differently from what the specification or the documentation says.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Give this issue a short title in
+        plain English that names the problem.
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Problem and expected result
+      description: >-
+        In a short paragraph, explain what you were trying to do, what went
+        wrong, what you expected, and why the difference matters. Put commands
+        and logs in the fields below.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Which part
+      options:
+        - Processes and files
+        - Sessions: ssh and sudo
+        - Network and streams
+        - Progress and events
+        - Size of the built program
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `runcil version`, or the commit of this repository.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Smallest scenario that reproduces it
+      description: >-
+        The scenario, cut down as far as it still reproduces. Remove passwords
+        and other secrets.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The command you ran and its output, or the error message, word for word.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: Operating system, the target of the build, the remote system, or anything else that you suspect matters.
+    validations:
+      required: false

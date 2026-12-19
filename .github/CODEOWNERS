@@ -1,0 +1,4 @@
+# Requests a review from the owner. GitHub enforces nothing here unless
+# the branch rules require a review of code owners.
+
+/.github/ @denisvmedia
