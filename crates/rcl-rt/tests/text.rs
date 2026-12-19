@@ -1,0 +1,241 @@
+//! The sink for a person, compared with golden files. A run has one step of
+//! each status and a fixed clock. Set `UPDATE_GOLDEN=1` to write the files
+//! again after a deliberate change.
+
+use std::path::Path;
+
+use rcl_rt::clock::{ManualClock, Timestamp};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::{
+    Args, Env, Expr, Invocation, OpCx, OpInfo, Operation, Outcome, Program, Scenario, Step, Stop,
+    run,
+};
+use rcl_rt::event::text::{Style, Text};
+use rcl_rt::event::{Event, Position, RunStatus, Sink, StepInfo};
+use rcl_rt::host::scripted::{ExecEntry, Scripted};
+use rcl_rt::op::{EXEC, MESSAGE};
+use rcl_rt::value::Value;
+use rcl_rt::{Code, EvalError, Pos};
+
+rcl_rt::result_types!(WORK_RESULT, WORK_RESULT_OUTPUT, "work", []);
+
+static WORK_INFO: OpInfo = OpInfo {
+    name: "work",
+    args: &["changed"],
+    host: false,
+    result: &WORK_RESULT,
+    result_with_output: &WORK_RESULT_OUTPUT,
+};
+
+/// Takes a while, and changes something if its argument says so.
+struct Work {
+    clock: &'static ManualClock,
+    nanos: i64,
+}
+
+impl Operation for Work {
+    fn info(&self) -> &'static OpInfo {
+        &WORK_INFO
+    }
+
+    fn perform(&self, _: &mut OpCx<'_>, args: &Args) -> Outcome {
+        self.clock.advance(self.nanos);
+        Outcome::success(args.get(0).as_bool(), vec![])
+    }
+}
+
+fn lit(pos: u32, v: Value) -> Expr {
+    Expr::new(Pos(pos), move |_, _| Ok(v.clone()))
+}
+
+fn text(v: &str) -> Expr {
+    lit(0, Value::str(v))
+}
+
+fn positions() -> Vec<Position> {
+    (1..=10)
+        .map(|l| Position::new("deploy.rcl", l, 1))
+        .collect()
+}
+
+/// A run with a message and one step of each status: the last one fails.
+fn every_status(clock: &'static ManualClock) -> Program {
+    let work = |nanos| -> &'static Work { Box::leak(Box::new(Work { clock, nanos })) };
+    let steps = vec![
+        Invocation::new(&MESSAGE, Pos(0))
+            .arg("text", text("Deploying version 1.2\nto the web servers"))
+            .unwrap(),
+        Invocation::new(work(2_500_000_000), Pos(1))
+            .arg("changed", lit(1, Value::TRUE))
+            .unwrap()
+            .description(text("Install the package")),
+        Invocation::new(work(300_000_000), Pos(2))
+            .arg("changed", lit(2, Value::FALSE))
+            .unwrap()
+            .description(text("Check the configuration")),
+        Invocation::new(work(0), Pos(3)),
+        Invocation::new(work(0), Pos(4))
+            .guard(lit(4, Value::FALSE))
+            .description(text("Restart the service")),
+        Invocation::new(&EXEC, Pos(5))
+            .arg(
+                "cmd",
+                lit(
+                    5,
+                    Value::list(vec![Value::str("migrate"), Value::str("--all")]),
+                ),
+            )
+            .unwrap()
+            .description(text("Run the migrations")),
+    ];
+    Program {
+        positions: positions(),
+        scenario: Scenario {
+            params: vec![],
+            slots: 0,
+            steps: steps.into_iter().map(Step::Invoke).collect(),
+            output: None,
+        },
+    }
+}
+
+/// A run that fails outside a step, in an entry of `values`.
+fn failing_value() -> Program {
+    let bad = Expr::new(Pos(6), |_, _| {
+        Err(Stop::Error(EvalError::new(
+            Code::INTEGER_OVERFLOW,
+            Pos(6),
+            "the sum is outside the range of int",
+        )))
+    });
+    Program {
+        positions: positions(),
+        scenario: Scenario {
+            params: vec![],
+            slots: 1,
+            steps: vec![
+                Step::Invoke(
+                    Invocation::new(&MESSAGE, Pos(0))
+                        .arg("text", text("Starting"))
+                        .unwrap(),
+                ),
+                Step::Value { slot: 0, expr: bad },
+            ],
+            output: None,
+        },
+    }
+}
+
+fn render(program: impl FnOnce(&'static ManualClock) -> Program, style: Style) -> String {
+    let clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(Timestamp::default())));
+    let program = program(clock);
+    let stderr: String = (1..=12).map(|i| format!("error line {i}\n")).collect();
+    let machine = Scripted::new(
+        "local",
+        vec![ExecEntry::exit(&["migrate", "--all"], 2, "", &stderr)],
+    );
+    let mut sink = Text::new(Vec::new(), style);
+    let mut env = Env {
+        clock,
+        sink: &mut sink as &mut dyn Sink,
+        mode: &Run,
+        target: &machine,
+    };
+    run(&program, &mut env, vec![]);
+    String::from_utf8(sink.into_inner()).unwrap()
+}
+
+fn golden(name: &str, got: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, got).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(got, want, "{}", path.display());
+}
+
+#[test]
+fn every_status_without_a_terminal() {
+    let got = render(every_status, Style::default());
+    assert!(
+        !got.contains('\x1b'),
+        "an escape sequence without a terminal"
+    );
+    golden("every-status.txt", &got);
+}
+
+#[test]
+fn every_status_on_a_terminal() {
+    let style = Style {
+        terminal: true,
+        color: true,
+    };
+    golden("every-status-terminal.txt", &render(every_status, style));
+}
+
+#[test]
+fn no_color_on_a_terminal() {
+    let style = Style {
+        terminal: true,
+        color: false,
+    };
+    let got = render(every_status, style);
+    let colors = got.replace("\r\x1b[2K", "");
+    assert!(!colors.contains('\x1b'), "a color: {colors:?}");
+    assert!(
+        got.contains("running Install the package\r\x1b[2Kchanged Install the package (2.5s)\n"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn an_error_outside_a_step() {
+    let got = render(|_| failing_value(), Style::default());
+    golden("error-outside-a-step.txt", &got);
+}
+
+#[test]
+fn a_skipped_step_with_a_description() {
+    // An operation can skip itself after its description was evaluated, as
+    // exec does with `creates`.
+    let mut fields = vec![
+        Value::from_static("skipped"),
+        Value::from_static("notStarted"),
+        Value::FALSE,
+        Value::FALSE,
+        Value::TRUE,
+        Value::FALSE,
+        Value::int(0),
+        Value::duration(0),
+        Value::NULL,
+    ];
+    fields.extend([Value::MISSING; 4]);
+    let result = Value::record(&rcl_rt::op::exec::EXEC_RESULT, fields);
+    let at = Position::new("deploy.rcl", 3, 5);
+    let step = StepInfo {
+        description: Some("Unpack the archive"),
+        ..StepInfo::new(&at, "exec", 1)
+    };
+    let mut sink = Text::new(Vec::new(), Style::default());
+    let time = Timestamp::default();
+    sink.event(&Event::Finished {
+        time,
+        step,
+        attempt: 0,
+        result: &result,
+    });
+    sink.event(&Event::End {
+        time,
+        status: RunStatus::Success,
+        duration: 1_000_000,
+        error: None,
+    });
+    let got = String::from_utf8(sink.into_inner()).unwrap();
+    assert_eq!(
+        got,
+        "  skipped Unpack the archive\nSuccess: 0 ok, 0 changed, 1 skipped, 0 failed in 0.0s\n"
+    );
+}

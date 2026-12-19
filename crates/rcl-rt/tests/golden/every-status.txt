@@ -1,0 +1,20 @@
+Deploying version 1.2
+to the web servers
+changed Install the package (2.5s)
+ok      Check the configuration
+failed  Run the migrations
+  RCL5101 UnacceptedExitCode at deploy.rcl:6:1
+  migrate ended with the exit code 2
+  stderr:
+    ... 2 lines before
+    error line 3
+    error line 4
+    error line 5
+    error line 6
+    error line 7
+    error line 8
+    error line 9
+    error line 10
+    error line 11
+    error line 12
+Failed: 3 ok, 1 changed, 1 skipped, 1 failed in 2.8s

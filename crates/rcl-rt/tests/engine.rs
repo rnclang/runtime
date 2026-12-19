@@ -125,6 +125,7 @@ impl Sink for Recorder {
                 ),
                 None => format!("end {}", status.as_str()),
             },
+            _ => return,
         };
         self.lines.push(line);
     }
