@@ -25,7 +25,7 @@ use std::os::unix::ffi::OsStringExt;
 
 use crate::cli;
 use crate::diag::Pos;
-use crate::engine::{Cx, Frame, Operation};
+use crate::engine::{Cx, Frame, OpInfo, Operation};
 use crate::ops;
 use crate::value::Value;
 
@@ -44,6 +44,16 @@ pub static rcl_op_message: OpRef = &crate::op::MESSAGE;
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_exec: OpRef = &crate::op::EXEC;
+
+/// The symbols of the operations with their facts, for `abi.json` of a
+/// pack. `cargo xtask pack` checks that the bitcode defines these symbols
+/// and no other.
+pub fn operations() -> [(&'static str, &'static OpInfo); 2] {
+    [
+        ("rcl_op_message", rcl_op_message.info()),
+        ("rcl_op_exec", rcl_op_exec.info()),
+    ]
+}
 
 /// The number of the interface. A generated module calls it, so a module
 /// for another number does not link.
@@ -165,9 +175,9 @@ pub unsafe extern "C" fn rcl_list_new(items: *const Value, count: i64, out: *mut
     unsafe { *out = Value::list(items.to_vec()) };
 }
 
-/// Gives a pointer to the variable at `depth` and `slot`. Depth 0 is the
-/// frame of the entry scenario. The engine owns the variable: the caller
-/// reads it and never writes it.
+/// Gives a pointer to the variable at `depth` and `slot`. The depth counts
+/// outward from `frame`: 0 is that frame, 1 is the frame around it. The
+/// engine owns the variable: the caller reads it and never writes it.
 ///
 /// # Safety
 ///

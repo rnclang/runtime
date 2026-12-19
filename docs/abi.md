@@ -52,7 +52,7 @@ stored in `ctx`, or 2 for Unknown in a dry run. It reads variables with
 | `void rcl_v_copy(ptr src, ptr out)` | Writes a copy of a value |
 | `void rcl_v_drop(ptr v)` | Drops a value and leaves Missing |
 | `void rcl_list_new(ptr items, i64 count, ptr out)` | Writes a list of copies of `count` values |
-| `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | The variable at a depth and a slot. Depth 0 is the frame of the entry scenario. The pointer is only read |
+| `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | The variable at a depth and a slot. The depth counts outward from `frame`: 0 is that frame, 1 is the frame around it. The pointer is only read |
 | `i32 rcl_v_truth(ptr v)` | 1 for `true`, 0 otherwise, for the branches of `and`, `or` and `if` |
 | `void rcl_eq(ptr a, ptr b, ptr out)` | `a == b` |
 | `void rcl_ne(ptr a, ptr b, ptr out)` | `a != b` |
@@ -64,50 +64,103 @@ stored in `ctx`, or 2 for Unknown in a dry run. It reads variables with
 
 ## Symbols of operations
 
-A step names its operation by the address of a symbol. The link keeps only
-the operations that a program uses.
+A step names its operation by the address of a symbol. Generated code takes
+the address and never reads the symbol. The link keeps only the operations
+that a program uses. `abi.ll` of a pack declares every symbol with the type
+that it has in the bitcode.
 
-| Symbol | Operation |
-|---|---|
-| `rcl_op_message` | `message` |
-| `rcl_op_exec` | `exec` |
+An argument is named by the name of the contract. A result has the common
+fields `status`, `outcome`, `succeeded`, `failed`, `skipped`, `changed`,
+`attempts`, `duration` and `error`, in this order; with an output, `output`
+follows them; then come the result fields below.
+
+| Symbol | Operation | Arguments | Result fields |
+|---|---|---|---|
+| `rcl_op_message` | `message` | `text` | |
+| `rcl_op_exec` | `exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes` | `stdout`, `stderr`, `exitCode`, `text` |
 
 ## Tables
 
-All fields are words: a pointer or an unsigned integer of pointer size.
-`str` below stands for two words, the pointer and the length. A pointer to a
-function may be null where the table says so.
+All fields are words: a pointer or an unsigned integer of pointer size. A
+string is two fields, the pointer and the length, such as `file` and
+`file_len`.
 
-`rcl_position`, 4 words: `str file`, `line`, `column`.
+The generator finds a field by its name: `abi.json` of a pack gives the
+fields of every table in their order. An optional field may be all bits
+zero, which means none or absent, so a generator that does not know it
+leaves it zero. A required field that the generator does not know is an
+error of the build. The macro `table!` of `crates/rcl-rt/src/abi/tables.rs`
+declares the tables and marks the optional fields.
 
-`rcl_arg`, 4 words: `str name` (the name of the argument in the contract),
-`pos` (the index of the position of the value), `thunk`.
+The loader turns the tables of a sequence into the structures of the engine
+once, by the address of the table, when the program starts. It evaluates
+nothing while it loads.
 
-`rcl_step`, 9 words:
+### `rcl_position`
 
-| Word | Field | An entry of `values` | An invocation |
+| Word | Field | Optional | Meaning |
 |---|---|---|---|
-| 0 | `kind` | 0 | 1 |
-| 1 | `op` | null | The address of `rcl_op_…` |
-| 2 | `pos` | The position of the entry | The position of the head |
-| 3 | `slot` | The slot of the value | The slot of the result plus 1, or 0 |
-| 4 | `guard` | null | The guard, or null |
-| 5 | `description` | null | The description, or null |
-| 6 | `args` | null | The arguments, in the order of the source |
-| 7 | `arg_count` | 0 | Their number |
-| 8 | `expr` | The expression | The output, or null |
+| 0 | `file` | | The file name, from the root of the project |
+| 1 | `file_len` | | |
+| 2 | `line` | | From 1 |
+| 3 | `column` | | In code points, from 1 |
 
-`rcl_param`, 13 words: `str name`, `str option` (without `--`), `str type`
-(as the source writes it, such as `list[string]`), `str default` (as the
-source writes it; null for a required parameter), `str doc` (null for none),
-`primary` (0 or 1), `slot`, `default` (the function of the default; null for
-a required parameter).
+### `rcl_arg`
 
-`rcl_program`, 8 words: `positions`, `position_count`, `params`,
-`param_count`, `slots` (of the frame of the entry scenario), `steps`,
-`step_count`, `output` (null for none).
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `name` | | The name of the argument in the contract |
+| 1 | `name_len` | | |
+| 2 | `pos` | | The index of the position of the value |
+| 3 | `thunk` | | The function of the value |
 
-A position index is an index into `positions`.
+### `rcl_step`
+
+`kind` is 0 for an entry of `values` and 1 for an invocation. `abi.json`
+gives these numbers in `kinds`, as `value` and `invocation`.
+
+| Word | Field | Optional | An entry of `values` | An invocation |
+|---|---|---|---|---|
+| 0 | `kind` | | 0 | 1 |
+| 1 | `op` | yes | null | The address of `rcl_op_…` |
+| 2 | `pos` | | The position of the entry | The position of the head |
+| 3 | `slot` | | The slot of the value | The slot of the result plus 1, or 0 |
+| 4 | `guard` | yes | null | The guard, or null |
+| 5 | `description` | yes | null | The description, or null |
+| 6 | `args` | yes | null | The arguments, in the order of the source |
+| 7 | `arg_count` | yes | 0 | Their number |
+| 8 | `expr` | yes | The expression | The output, or null |
+
+### `rcl_param`
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `name` | | |
+| 1 | `name_len` | | |
+| 2 | `option` | | Without `--` |
+| 3 | `option_len` | | |
+| 4 | `ty` | | The type as the source writes it, such as `list[string]` |
+| 5 | `ty_len` | | |
+| 6 | `default_text` | yes | The default as the source writes it; null for a required parameter |
+| 7 | `default_len` | yes | |
+| 8 | `doc` | yes | The documentation comment; null for none |
+| 9 | `doc_len` | yes | |
+| 10 | `primary` | | 0 or 1 |
+| 11 | `slot` | | The slot in the frame of the scenario |
+| 12 | `default` | yes | The function of the default; null for a required parameter |
+
+### `rcl_program`
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `positions` | | The table of positions. A position index is an index into it |
+| 1 | `position_count` | | |
+| 2 | `params` | yes | The parameters, in the order in which their defaults are evaluated |
+| 3 | `param_count` | yes | |
+| 4 | `slots` | | The number of slots of the frame of the entry scenario |
+| 5 | `steps` | yes | |
+| 6 | `step_count` | yes | |
+| 7 | `output` | yes | The function of the output; null for none |
 
 ## Tests
 
@@ -115,7 +168,9 @@ A position index is an index into `positions`.
 engine through a table with functions of C linkage. `cargo xtask abi-test
 [--target <triple>]` builds the pack of the target (docs/pack.md) and checks
 that its `abi.json` lists the functions of the table "Exported functions"
-with the same types, and no other. Then it links
+with the same types, the operations of "Symbols of operations" with the same
+arguments and result fields, and the tables above with the same fields in
+the same order and the same marks, and nothing else. Then it links
 `crates/rcl-rt-pack/tests/abi.ll`, a module written by hand that calls every
 function above, against the pack, as `runcil build` will: the triple and
 the data layout of the pack and its `abi.ll` come first. If the machine can

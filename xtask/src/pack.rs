@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::{Result, llvm_bin, root, run, rustc_value, sha256, sysroot};
+use crate::{Result, describe, llvm_bin, root, run, rustc_value, sha256, sysroot};
 
 /// A target that has a pack, and the name of its pack.
 pub struct Target {
@@ -127,6 +127,7 @@ pub fn build(target: &Target) -> Result<PathBuf> {
         .args(["-o", "-"]))?;
     let module = Module::read(&ir)?;
     let abi = module.abi()?;
+    module.check_operations()?;
     write(&dir.join("abi.ll"), &module.declarations(abi))?;
     write(&dir.join("abi.json"), &json_text(&module.abi_json(abi)))?;
     if target.darwin() {
@@ -245,11 +246,21 @@ pub struct Function {
     pub params: Vec<String>,
 }
 
+/// A data symbol of the runtime, such as `rcl_op_exec`, with its type in
+/// the bitcode.
+struct Data {
+    name: String,
+    /// `constant` or `global`.
+    keyword: String,
+    ty: String,
+}
+
 /// What the task reads from the text of `rt.bc`.
 struct Module {
     triple: String,
     datalayout: String,
     functions: Vec<Function>,
+    data: Vec<Data>,
 }
 
 /// The types that the C interface allows (docs/abi.md).
@@ -267,17 +278,41 @@ impl Module {
                 .ok_or_else(|| format!("the bitcode has no line {key}"))
         };
         let mut functions = Vec::new();
+        let mut data = Vec::new();
         for line in ir.lines() {
             if let Some(f) = function(line)? {
                 functions.push(f);
             }
+            if let Some(d) = data_symbol(line)? {
+                data.push(d);
+            }
         }
         functions.sort_by(|a, b| a.name.cmp(&b.name));
+        data.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Module {
             triple: quoted("target triple")?,
             datalayout: quoted("target datalayout")?,
             functions,
+            data,
         })
+    }
+
+    /// Fails unless the data symbols of the bitcode are the symbols of the
+    /// operations that `abi.json` lists.
+    fn check_operations(&self) -> Result<()> {
+        let mut want: Vec<&str> = rcl_rt::abi::operations()
+            .iter()
+            .map(|(symbol, _)| *symbol)
+            .collect();
+        want.sort_unstable();
+        let got: Vec<&str> = self.data.iter().map(|d| d.name.as_str()).collect();
+        if got == want {
+            Ok(())
+        } else {
+            Err(format!(
+                "the bitcode defines the operations {got:?}, and rcl_rt::abi::operations() lists {want:?}"
+            ))
+        }
     }
 
     /// The number of the interface, from the function `rcl_abi_N`.
@@ -299,7 +334,7 @@ impl Module {
     /// The text of `abi.ll`.
     fn declarations(&self, abi: u32) -> String {
         let mut text = format!(
-            "; The functions of the runtime, interface {abi}. Written by `cargo xtask pack`\n; from rt.bc.\n"
+            "; The functions and the operations of the runtime, interface {abi}. Written by\n; `cargo xtask pack` from rt.bc.\n"
         );
         for f in &self.functions {
             text += &format!(
@@ -308,6 +343,9 @@ impl Module {
                 f.name,
                 f.params.join(", ")
             );
+        }
+        for d in &self.data {
+            text += &format!("@{} = external {} {}\n", d.name, d.keyword, d.ty);
         }
         text
     }
@@ -319,7 +357,13 @@ impl Module {
             .iter()
             .map(|f| json!({"name": f.name, "result": f.result, "params": f.params}))
             .collect();
-        json!({"abi": abi, "functions": functions})
+        json!({
+            "abi": abi,
+            "functions": functions,
+            "tables": describe::tables(&rcl_rt::abi::tables::TABLES),
+            "kinds": describe::kinds(&rcl_rt::abi::tables::KINDS),
+            "operations": describe::operations(&rcl_rt::abi::operations()),
+        })
     }
 }
 
@@ -364,6 +408,41 @@ fn function(line: &str) -> Result<Option<Function>> {
         name,
         result: (*result).to_owned(),
         params,
+    }))
+}
+
+/// The data symbol of a line `@rcl_op_... = ... constant <type> ...` of IR
+/// text, if the line defines one.
+fn data_symbol(line: &str) -> Result<Option<Data>> {
+    let Some(rest) = line.strip_prefix("@rcl_op_") else {
+        return Ok(None);
+    };
+    let (name, rest) = rest
+        .split_once(" = ")
+        .ok_or_else(|| format!("no definition in {line:?}"))?;
+    let mut words = rest.split(' ');
+    let keyword = words
+        .find(|w| matches!(*w, "constant" | "global"))
+        .ok_or_else(|| format!("rcl_op_{name} is neither a constant nor a global"))?;
+    let after = &rest[rest.find(&format!(" {keyword} ")).unwrap_or(0) + keyword.len() + 2..];
+    // The type ends at the first space outside brackets: `<{ ptr, ptr }>`.
+    let mut depth = 0usize;
+    let mut end = after.len();
+    for (i, c) in after.char_indices() {
+        match c {
+            '<' | '{' | '[' | '(' => depth += 1,
+            '>' | '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            ' ' if depth == 0 => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(Data {
+        name: format!("rcl_op_{name}"),
+        keyword: keyword.to_owned(),
+        ty: after[..end].to_owned(),
     }))
 }
 

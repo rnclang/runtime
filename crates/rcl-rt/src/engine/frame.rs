@@ -3,8 +3,9 @@
 use crate::value::Value;
 
 /// The variables of one sequence: parameters, values, results. The checker
-/// gives every variable a depth and a slot. The depth counts the frames from
-/// the frame of the entry scenario, which has depth 0.
+/// gives every variable a depth and a slot. A frame knows its own depth from
+/// the frame of the entry scenario, for the events; a variable is found by
+/// the depth outward from the frame of the expression that reads it.
 #[derive(Debug)]
 pub struct Frame<'p> {
     parent: Option<&'p Frame<'p>>,
@@ -33,24 +34,27 @@ impl<'p> Frame<'p> {
         }
     }
 
-    /// The depth of this frame.
+    /// The depth of this frame from the frame of the entry scenario, which
+    /// has depth 0.
     pub fn depth(&self) -> usize {
         self.depth
     }
 
-    /// The variable at `depth` and `slot`. A slot that holds nothing yet is
-    /// Missing.
+    /// The variable at `slot` of the frame `depth` levels outward from this
+    /// one: 0 is this frame, 1 is the frame around it. A slot that holds
+    /// nothing yet is Missing.
     ///
     /// # Panics
     ///
-    /// If `depth` is deeper than this frame or `slot` is outside its frame.
-    /// The checker gives only places that exist.
+    /// If fewer than `depth` frames are around this one, or `slot` is
+    /// outside its frame. The checker gives only places that exist.
     pub fn get(&self, depth: usize, slot: usize) -> &Value {
         let mut frame = self;
-        while frame.depth > depth {
-            frame = frame.parent.expect("a frame above depth 0 has a parent");
+        for _ in 0..depth {
+            frame = frame
+                .parent
+                .unwrap_or_else(|| panic!("no frame is {depth} levels outward"));
         }
-        assert_eq!(frame.depth, depth, "no frame has the depth {depth}");
         &frame.slots[slot]
     }
 
