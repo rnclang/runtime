@@ -265,11 +265,9 @@ impl Engine<'_, '_> {
         self.env.sink.event(&Event::Finished {
             time,
             step: StepInfo {
-                at: &at,
-                operation: info.name,
-                depth,
                 description,
                 machine: machine.as_deref(),
+                ..StepInfo::new(&at, info.name, depth)
             },
             attempt,
             result,
@@ -371,11 +369,9 @@ impl Engine<'_, '_> {
         let at = self.position(inv.pos).clone();
         let machine = info.host.then(|| self.env.target.name().to_owned());
         let step = StepInfo {
-            at: &at,
-            operation: info.name,
-            depth: frame.depth(),
             description,
             machine: machine.as_deref(),
+            ..StepInfo::new(&at, info.name, frame.depth())
         };
         self.env.sink.event(&Event::Started {
             time,

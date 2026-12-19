@@ -1,8 +1,10 @@
 //! Events of a run (events.md) and the sinks that receive them.
 //!
 //! The engine reports what happens to a sink. A sink for a person writes
-//! progress; a sink of JSON lines writes the event stream; a test records the
-//! events. The engine knows none of them.
+//! progress ([`text`]); a sink of JSON lines writes the event stream; a test
+//! records the events. The engine knows none of them.
+
+pub mod text;
 
 use std::fmt;
 use std::sync::Arc;
@@ -40,18 +42,48 @@ impl fmt::Display for Position {
 }
 
 /// What the events of one step have in common (events.md, section 3).
+///
+/// A step is an operation, a module invocation, a group, or an iteration of
+/// a repeated step.
 #[derive(Clone, Copy, Debug)]
 pub struct StepInfo<'a> {
     /// The position of the head of the step.
     pub at: &'a Position,
-    /// The name of the operation, by its contract.
+    /// The name of the operation, the head of a module invocation, or
+    /// `"group"`.
     pub operation: &'a str,
+    /// The file that a module invocation runs.
+    pub module: Option<&'a str>,
+    /// Whether the step is a group.
+    pub group: bool,
     /// The number of groups, module invocations and hooks around the step.
     pub depth: usize,
     /// The description of the step, if it has one.
     pub description: Option<&'a str>,
+    /// For an iteration: its place in the collection, from 0.
+    pub index: Option<usize>,
+    /// For an iteration over a map: its key.
+    pub key: Option<&'a str>,
     /// The machine of an operation of `host`.
     pub machine: Option<&'a str>,
+}
+
+impl<'a> StepInfo<'a> {
+    /// The step of the operation `operation` at `at`, at `depth`, without
+    /// description and machine.
+    pub fn new(at: &'a Position, operation: &'a str, depth: usize) -> StepInfo<'a> {
+        StepInfo {
+            at,
+            operation,
+            module: None,
+            group: false,
+            depth,
+            description: None,
+            index: None,
+            key: None,
+            machine: None,
+        }
+    }
 }
 
 /// The status of a finished run.
@@ -95,7 +127,11 @@ impl fmt::Display for RunError {
 }
 
 /// An event of a run.
+///
+/// Later versions add events, so a sink outside this crate handles the
+/// events it does not know.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Event<'a> {
     /// A try of an operation starts.
     Started {
@@ -109,6 +145,20 @@ pub enum Event<'a> {
         /// source. For `message`, the argument `text` is the text to show.
         args: &'a [(&'a str, Value)],
     },
+    /// The engine waits before the next try of an operation, or before it
+    /// opens a session again.
+    Waiting {
+        /// When it happened.
+        time: Timestamp,
+        /// The step.
+        step: StepInfo<'a>,
+        /// The number of the try that failed.
+        attempt: u32,
+        /// The time it waits, in nanoseconds.
+        wait: i64,
+        /// The session that failed to open, if it was a session.
+        session: Option<&'a str>,
+    },
     /// A step ended, or was skipped. A skipped step has no `Started`.
     Finished {
         /// When it happened.
@@ -119,6 +169,26 @@ pub enum Event<'a> {
         attempt: u32,
         /// The result record of the operation.
         result: &'a Value,
+    },
+    /// A session is being opened.
+    Opening {
+        /// When it happened.
+        time: Timestamp,
+        /// The position of the step that needs the session.
+        at: &'a Position,
+        /// The name of the session.
+        session: &'a str,
+    },
+    /// A session was closed.
+    Closed {
+        /// When it happened.
+        time: Timestamp,
+        /// The name of the session.
+        session: &'a str,
+        /// Its machine.
+        machine: &'a str,
+        /// The message, if the session could not be closed.
+        error: Option<&'a str>,
     },
     /// The run ended. This is the last event.
     End {

@@ -1,0 +1,20 @@
+Deploying version 1.2
+to the web servers
+[2mrunning[0m Install the package[2K[33mchanged[0m Install the package (2.5s)
+[2mrunning[0m Check the configuration[2K[32mok[0m      Check the configuration
+[2mrunning[0m Run the migrations[2K[1;31mfailed[0m  Run the migrations
+  [1;31mRCL5101[0m UnacceptedExitCode at deploy.rcl:6:1
+  migrate ended with the exit code 2
+  stderr:
+    ... 2 lines before
+    error line 3
+    error line 4
+    error line 5
+    error line 6
+    error line 7
+    error line 8
+    error line 9
+    error line 10
+    error line 11
+    error line 12
+[1;31mFailed:[0m 3 ok, 1 changed, 1 skipped, 1 failed in 2.8s

@@ -37,6 +37,7 @@ impl Sink for Recorder {
                 format!("finished {} {}", step.operation, notation::write(&status))
             }
             Event::End { status, .. } => format!("end {}", status.as_str()),
+            _ => return,
         };
         self.lines.push(line);
     }
