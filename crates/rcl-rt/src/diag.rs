@@ -1,0 +1,156 @@
+//! Codes of diagnostics, positions in the source, and the error of an
+//! evaluation.
+//!
+//! The codes are those of `spec/diagnostics.yaml`. The runtime knows the
+//! codes that it can report: errors of evaluation (`RCL4xxx`), failures of
+//! operations (`RCL5xxx`) and errors of external data (`RCL6xxx`).
+
+use std::fmt;
+
+/// A code of the language, such as `RCL4001`.
+///
+/// The number is stored without the prefix. `Display` writes the prefix.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct Code(pub u16);
+
+impl Code {
+    /// `RCL4001`: a result is outside the range of `int` or of `duration`.
+    pub const INTEGER_OVERFLOW: Code = Code(4001);
+    /// `RCL4002`: a division by zero.
+    pub const DIVISION_BY_ZERO: Code = Code(4002);
+    /// `RCL4005`: a value is outside the limits of its argument.
+    pub const INVALID_ARGUMENT: Code = Code(4005);
+    /// `RCL4006`: a value cannot be parsed or converted.
+    pub const CONVERSION_FAILED: Code = Code(4006);
+    /// `RCL4012`: a value or a computation exceeds a limit of the runtime.
+    pub const LIMIT_EXCEEDED: Code = Code(4012);
+    /// `RCL5001`: the operation `fail` ran.
+    pub const EXPLICIT_FAILURE: Code = Code(5001);
+    /// `RCL5003`: an operation did not end before its deadline.
+    pub const TIMEOUT: Code = Code(5003);
+    /// `RCL5004`: the run was canceled while an operation ran.
+    pub const CANCELED: Code = Code(5004);
+    /// `RCL5006`: an operation failed in a way that has no code of its own.
+    pub const OPERATION_FAILED: Code = Code(5006);
+    /// `RCL5101`: a process ended with an exit code that is not accepted.
+    pub const UNACCEPTED_EXIT_CODE: Code = Code(5101);
+    /// `RCL5102`: no program has the name or the path that the operation gives.
+    pub const PROGRAM_NOT_FOUND: Code = Code(5102);
+    /// `RCL5103`: a program or its working directory cannot be used.
+    pub const START_FAILED: Code = Code(5103);
+    /// `RCL5104`: a process was ended by a signal.
+    pub const ENDED_BY_SIGNAL: Code = Code(5104);
+    /// `RCL6101`: a document is not valid JSON or YAML.
+    pub const MALFORMED_DOCUMENT: Code = Code(6101);
+    /// `RCL6102`: a mapping in a document has the same key twice.
+    pub const DUPLICATE_DOCUMENT_KEY: Code = Code(6102);
+    /// `RCL6103`: a value of a document does not fit its type.
+    pub const INVALID_EXTERNAL_DATA: Code = Code(6103);
+    /// `RCL6105`: a document uses a feature that is not supported.
+    pub const UNSUPPORTED_DOCUMENT: Code = Code(6105);
+
+    /// The name of the code in `spec/diagnostics.yaml`, such as
+    /// `IntegerOverflow`. The field `name` of the type `Error` holds it.
+    /// An unknown code has the name `""`.
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            4001 => "IntegerOverflow",
+            4002 => "DivisionByZero",
+            4003 => "NotFinite",
+            4004 => "IndexOutOfRange",
+            4005 => "InvalidArgument",
+            4006 => "ConversionFailed",
+            4007 => "DuplicateKey",
+            4009 => "DynamicTypeMismatch",
+            4010 => "NoMatchingCase",
+            4011 => "InvalidComputedPattern",
+            4012 => "LimitExceeded",
+            4013 => "ValueNotKept",
+            5001 => "ExplicitFailure",
+            5002 => "NoPrivateDelivery",
+            5003 => "Timeout",
+            5004 => "Canceled",
+            5005 => "ConditionFailed",
+            5006 => "OperationFailed",
+            5007 => "UnsupportedSystem",
+            5008 => "DataTooLarge",
+            5101 => "UnacceptedExitCode",
+            5102 => "ProgramNotFound",
+            5103 => "StartFailed",
+            5104 => "EndedBySignal",
+            5201 => "FileNotFound",
+            5202 => "PermissionDenied",
+            5203 => "WrongFileKind",
+            5204 => "FileError",
+            5205 => "NotText",
+            5301 => "HostUnreachable",
+            5302 => "HostKeyRejected",
+            5303 => "AuthenticationFailed",
+            5304 => "ConnectionLost",
+            5305 => "ElevationFailed",
+            5401 => "UnknownOutcome",
+            5501 => "ServerUnreachable",
+            5502 => "ServerNotTrusted",
+            5503 => "UnacceptedStatus",
+            5504 => "RequestRefused",
+            5505 => "TransferInterrupted",
+            5506 => "DigestMismatch",
+            6101 => "MalformedDocument",
+            6102 => "DuplicateDocumentKey",
+            6103 => "InvalidExternalData",
+            6104 => "PathNotFound",
+            6105 => "UnsupportedDocument",
+            _ => "",
+        }
+    }
+}
+
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RCL{:04}", self.0)
+    }
+}
+
+/// A position in the source of a scenario.
+///
+/// It is an index into the table of positions of the program, which holds
+/// the file, the line and the column. Generated code and the interpreter pass
+/// the index; the engine resolves it when it reports an error.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Pos(pub u32);
+
+impl Pos {
+    /// No position. A runtime function that has none to give uses it.
+    pub const NONE: Pos = Pos(u32::MAX);
+}
+
+/// An error of an evaluation: a code, the position of the source that failed,
+/// and a message for people. The message is not normative.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct EvalError {
+    /// The code.
+    pub code: Code,
+    /// The position that `spec/diagnostics.yaml` gives for the code.
+    pub pos: Pos,
+    /// A text for people.
+    pub message: String,
+}
+
+impl EvalError {
+    /// Makes an error.
+    pub fn new(code: Code, pos: Pos, message: impl Into<String>) -> EvalError {
+        EvalError {
+            code,
+            pos,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for EvalError {}
