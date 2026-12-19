@@ -4,3 +4,4 @@
 .vscode/
 /tests/deny-fixture/Cargo.lock
 /tests/deny-fixture/target/
+/rnclang/

@@ -27,14 +27,18 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          submodules: true
 
       - name: Install the pinned toolchain
         run: rustup toolchain install
 
       - name: Cache
         uses: Swatinem/rust-cache@v2
+
+      - name: Fetch the pinned files of the specification
+        run: cargo xtask spec
+
+      - name: Verify spec.lock against the archive of its commit
+        run: cargo xtask spec check
 
       - name: Format
         run: cargo fmt --all --check
@@ -55,8 +59,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          submodules: true
 
       - name: Install the pinned toolchain
         run: rustup toolchain install

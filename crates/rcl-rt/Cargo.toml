@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 libc = { version = "0.2.191", default-features = false }
 saphyr-parser = "0.4.1"
+
+[build-dependencies]
+rcl-spec = { path = "../rcl-spec" }
