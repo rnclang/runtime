@@ -1,0 +1,465 @@
+//! The engine, driven by step tables that the tests build by hand. Closures
+//! stand in the place of generated functions.
+
+use rcl_rt::clock::{ManualClock, Timestamp};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::op::ArgError;
+use rcl_rt::engine::{
+    Args, Env, Expr, Failure, Invocation, OpCx, OpInfo, Operation, Outcome, Param, Program,
+    Progress, Scenario, Step, Stop, run,
+};
+use rcl_rt::event::{Event, Position, RunStatus, Sink};
+use rcl_rt::value::{Value, notation};
+use rcl_rt::{Code, EvalError, Pos, ops};
+
+rcl_rt::result_types!(ECHO_RESULT, ECHO_RESULT_OUT, "echo", ["text", "n"]);
+
+/// Gives its arguments back as result fields.
+struct Echo;
+
+static ECHO_INFO: OpInfo = OpInfo {
+    name: "echo",
+    args: &["text", "n"],
+    host: false,
+    result: &ECHO_RESULT,
+    result_with_output: &ECHO_RESULT_OUT,
+};
+
+impl Operation for Echo {
+    fn info(&self) -> &'static OpInfo {
+        &ECHO_INFO
+    }
+
+    fn check(&self, args: &Args) -> Result<(), ArgError> {
+        match args.get(1).as_int() {
+            Some(n) if n < 0 => Err(ArgError {
+                index: 1,
+                message: "n is negative".into(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn perform(&self, _: &mut OpCx<'_>, args: &Args) -> Outcome {
+        Outcome::success(Some(false), vec![args.get(0).clone(), args.get(1).clone()])
+    }
+}
+
+rcl_rt::result_types!(BREAK_RESULT, BREAK_RESULT_OUT, "break", []);
+
+/// Always fails with RCL5101.
+struct Break;
+
+static BREAK_INFO: OpInfo = OpInfo {
+    name: "break",
+    args: &[],
+    host: false,
+    result: &BREAK_RESULT,
+    result_with_output: &BREAK_RESULT_OUT,
+};
+
+impl Operation for Break {
+    fn info(&self) -> &'static OpInfo {
+        &BREAK_INFO
+    }
+
+    fn perform(&self, _: &mut OpCx<'_>, _: &Args) -> Outcome {
+        Outcome::failure(
+            Failure::new(
+                Code::UNACCEPTED_EXIT_CODE,
+                Progress::Completed,
+                "exit code 3",
+            ),
+            None,
+        )
+    }
+}
+
+static ECHO: Echo = Echo;
+static BREAK: Break = Break;
+
+#[derive(Default)]
+struct Recorder {
+    lines: Vec<String>,
+}
+
+impl Sink for Recorder {
+    fn event(&mut self, event: &Event<'_>) {
+        let line = match event {
+            Event::Started {
+                step,
+                attempt,
+                args,
+                ..
+            } => {
+                let args: Vec<String> = args
+                    .iter()
+                    .map(|(n, v)| format!("{n}={}", notation::write(v)))
+                    .collect();
+                format!(
+                    "started {} at {} attempt {attempt} [{}] {:?}",
+                    step.operation,
+                    step.at,
+                    args.join(" "),
+                    step.description
+                )
+            }
+            Event::Finished {
+                step,
+                attempt,
+                result,
+                ..
+            } => format!(
+                "finished {} at {} attempt {attempt} {}",
+                step.operation,
+                step.at,
+                notation::write(result)
+            ),
+            Event::End { status, error, .. } => match error {
+                Some(e) => format!(
+                    "end {} {} {}",
+                    status.as_str(),
+                    e.code,
+                    e.at.as_ref().unwrap()
+                ),
+                None => format!("end {}", status.as_str()),
+            },
+        };
+        self.lines.push(line);
+    }
+}
+
+fn lit(v: Value) -> Expr {
+    Expr::new(Pos(0), move |_, _| Ok(v.clone()))
+}
+
+fn lit_at(pos: u32, v: Value) -> Expr {
+    Expr::new(Pos(pos), move |_, _| Ok(v.clone()))
+}
+
+fn var(slot: usize) -> Expr {
+    Expr::new(Pos(0), move |_, f| Ok(f.get(0, slot).clone()))
+}
+
+fn positions() -> Vec<Position> {
+    (1..=20)
+        .map(|line| Position::new("main.rcl", line, 1))
+        .collect()
+}
+
+fn program(params: Vec<Param>, slots: usize, steps: Vec<Step>, output: Option<Expr>) -> Program {
+    Program {
+        positions: positions(),
+        scenario: Scenario {
+            params,
+            slots,
+            steps,
+            output,
+        },
+    }
+}
+
+fn execute(
+    program: &Program,
+    args: Vec<Option<Value>>,
+) -> (rcl_rt::engine::RunResult, Vec<String>) {
+    let clock = ManualClock::new(Timestamp::default());
+    let mut sink = Recorder::default();
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &Run,
+    };
+    let result = run(program, &mut env, args);
+    (result, sink.lines)
+}
+
+#[test]
+fn publishes_values_and_results() {
+    // param name: string
+    // values: greeting = "Hello, " + name
+    // echo greeting as r: n: 2
+    // output [greeting, r]
+    let greeting = Expr::new(Pos(2), |_, f| {
+        Ok(ops::str_concat(&Value::from_static("Hello, "), f.get(0, 0)))
+    });
+    let echo = Invocation::new(&ECHO, Pos(3))
+        .arg("text", var(1))
+        .unwrap()
+        .arg("n", lit(Value::int(2)))
+        .unwrap()
+        .description(lit(Value::from_static("Echo the greeting")))
+        .slot(2);
+    let output = Expr::new(Pos(4), |_, f| {
+        Ok(Value::list(vec![f.get(0, 1).clone(), f.get(0, 2).clone()]))
+    });
+    let p = program(
+        vec![Param {
+            name: "name".into(),
+            slot: 0,
+            default: None,
+        }],
+        3,
+        vec![
+            Step::Value {
+                slot: 1,
+                expr: greeting,
+            },
+            Step::Invoke(echo),
+        ],
+        Some(output),
+    );
+    let (result, events) = execute(&p, vec![Some(Value::str("World"))]);
+    assert_eq!(result.status, RunStatus::Success);
+    assert_eq!(result.error, None);
+    let want = r#"["Hello, World",{"status":"success","outcome":"completed","succeeded":true,"failed":false,"skipped":false,"changed":false,"attempts":1,"duration":{"$duration":"0s"},"error":null,"text":"Hello, World","n":2}]"#;
+    assert_eq!(notation::write(result.output.as_ref().unwrap()), want);
+    assert_eq!(
+        events,
+        [
+            r#"started echo at main.rcl:4:1 attempt 1 [text="Hello, World" n=2] Some("Echo the greeting")"#,
+            r#"finished echo at main.rcl:4:1 attempt 1 {"status":"success","outcome":"completed","succeeded":true,"failed":false,"skipped":false,"changed":false,"attempts":1,"duration":{"$duration":"0s"},"error":null,"text":"Hello, World","n":2}"#,
+            "end success",
+        ]
+    );
+}
+
+#[test]
+fn a_false_guard_publishes_the_skipped_result() {
+    let echo = Invocation::new(&ECHO, Pos(1))
+        .arg("text", lit(Value::str("x")))
+        .unwrap()
+        .guard(lit(Value::FALSE))
+        .slot(0);
+    let p = program(vec![], 1, vec![Step::Invoke(echo)], Some(var(0)));
+    let (result, events) = execute(&p, vec![]);
+    assert_eq!(result.status, RunStatus::Success);
+    let skipped = r#"{"status":"skipped","outcome":"notStarted","succeeded":false,"failed":false,"skipped":true,"changed":false,"attempts":0,"duration":{"$duration":"0s"},"error":null}"#;
+    assert_eq!(notation::write(result.output.as_ref().unwrap()), skipped);
+    assert_eq!(
+        events,
+        [
+            format!("finished echo at main.rcl:2:1 attempt 0 {skipped}"),
+            "end success".into()
+        ],
+        "a skipped step has no started event"
+    );
+}
+
+#[test]
+fn a_skipped_step_with_an_output_has_no_output() {
+    let echo = Invocation::new(&ECHO, Pos(1))
+        .guard(lit(Value::FALSE))
+        .output(lit(Value::int(1)))
+        .slot(0);
+    let p = program(vec![], 1, vec![Step::Invoke(echo)], Some(var(0)));
+    let (result, _) = execute(&p, vec![]);
+    let out = result.output.unwrap();
+    let rec = out.as_record().unwrap();
+    assert_eq!(rec.field("output"), Some(&Value::MISSING));
+    assert_eq!(rec.field("skipped"), Some(&Value::TRUE));
+}
+
+#[test]
+fn the_first_failure_ends_the_run() {
+    let p = program(
+        vec![],
+        1,
+        vec![
+            Step::Invoke(Invocation::new(&BREAK, Pos(4)).slot(0)),
+            Step::Invoke(Invocation::new(&ECHO, Pos(5))),
+        ],
+        Some(lit(Value::int(1))),
+    );
+    let (result, events) = execute(&p, vec![]);
+    assert_eq!(result.status, RunStatus::Failed);
+    assert_eq!(result.output, None);
+    let error = result.error.unwrap();
+    assert_eq!(error.code, Code::UNACCEPTED_EXIT_CODE);
+    assert_eq!(error.at, Some(Position::new("main.rcl", 5, 1)));
+    assert_eq!(error.message, "exit code 3");
+    assert_eq!(
+        events,
+        [
+            "started break at main.rcl:5:1 attempt 1 [] None",
+            r#"finished break at main.rcl:5:1 attempt 1 {"status":"failed","outcome":"completed","succeeded":false,"failed":true,"skipped":false,"changed":null,"attempts":1,"duration":{"$duration":"0s"},"error":{"code":"RCL5101","name":"UnacceptedExitCode","message":"exit code 3"}}"#,
+            "end failed RCL5101 main.rcl:5:1",
+        ]
+    );
+}
+
+#[test]
+fn errors_before_the_try_leave_the_operation_not_started() {
+    let overflow = |pos: u32| {
+        Expr::new(Pos(pos), move |_, _| {
+            ops::int_add(Pos(pos), &Value::int(i64::MAX), &Value::int(1)).map_err(Stop::from)
+        })
+    };
+    let rows: Vec<(&str, Invocation, Code, u32)> = vec![
+        (
+            "guard",
+            Invocation::new(&ECHO, Pos(1)).guard(Expr::new(Pos(7), |_, _| {
+                Err(Stop::Error(EvalError::new(
+                    Code::INTEGER_OVERFLOW,
+                    Pos(7),
+                    "x",
+                )))
+            })),
+            Code::INTEGER_OVERFLOW,
+            8,
+        ),
+        (
+            "description",
+            Invocation::new(&ECHO, Pos(1)).description(overflow(9)),
+            Code::INTEGER_OVERFLOW,
+            10,
+        ),
+        (
+            "argument",
+            Invocation::new(&ECHO, Pos(1))
+                .arg("n", overflow(11))
+                .unwrap(),
+            Code::INTEGER_OVERFLOW,
+            12,
+        ),
+        (
+            "argument outside its limits",
+            Invocation::new(&ECHO, Pos(1))
+                .arg("text", lit_at(13, Value::str("t")))
+                .unwrap()
+                .arg("n", lit_at(14, Value::int(-1)))
+                .unwrap(),
+            Code::INVALID_ARGUMENT,
+            15,
+        ),
+    ];
+    for (name, inv, code, line) in rows {
+        let p = program(vec![], 1, vec![Step::Invoke(inv.slot(0))], None);
+        let (result, events) = execute(&p, vec![]);
+        assert_eq!(result.status, RunStatus::Failed, "{name}");
+        let error = result.error.unwrap();
+        assert_eq!(error.code, code, "{name}");
+        assert_eq!(error.at, Some(Position::new("main.rcl", line, 1)), "{name}");
+        assert_eq!(events.len(), 2, "{name}: no started event: {events:?}");
+        assert!(
+            events[0].contains(r#""outcome":"notStarted""#)
+                && events[0].contains(r#""attempts":0"#),
+            "{name}: {}",
+            events[0]
+        );
+    }
+}
+
+#[test]
+fn the_output_sees_the_result() {
+    let echo = Invocation::new(&ECHO, Pos(1))
+        .arg("text", lit(Value::str("out")))
+        .unwrap()
+        .output(Expr::new(Pos(2), |_, f| {
+            // result.text, with the output field after error at index 9.
+            Ok(ops::field(f.get(0, 0), 10))
+        }))
+        .slot(0);
+    let read = Expr::new(Pos(3), |_, f| Ok(ops::field(f.get(0, 0), 9)));
+    let p = program(vec![], 1, vec![Step::Invoke(echo)], Some(read));
+    let (result, _) = execute(&p, vec![]);
+    assert_eq!(result.output, Some(Value::str("out")));
+}
+
+#[test]
+fn an_output_that_fails_fails_the_operation() {
+    let echo = Invocation::new(&ECHO, Pos(1))
+        .arg("text", lit(Value::str("out")))
+        .unwrap()
+        .output(Expr::new(Pos(6), |_, _| {
+            Err(Stop::Error(EvalError::new(
+                Code::INTEGER_OVERFLOW,
+                Pos(6),
+                "too big",
+            )))
+        }))
+        .slot(0);
+    let p = program(vec![], 1, vec![Step::Invoke(echo)], None);
+    let (result, events) = execute(&p, vec![]);
+    let error = result.error.unwrap();
+    assert_eq!(error.at, Some(Position::new("main.rcl", 7, 1)));
+    assert!(
+        events[1].contains(r#""status":"failed","outcome":"completed""#),
+        "{}",
+        events[1]
+    );
+    assert!(
+        events[1].contains(r#""text":"out""#),
+        "fields stay present: {}",
+        events[1]
+    );
+    assert!(
+        !events[1].contains(r#""output""#),
+        "no output: {}",
+        events[1]
+    );
+}
+
+#[test]
+fn defaults_are_evaluated_for_omitted_parameters() {
+    // param root: string = "/opt"
+    // param dir: string = root + "/app"
+    let p = program(
+        vec![
+            Param {
+                name: "root".into(),
+                slot: 0,
+                default: Some(lit(Value::str("/opt"))),
+            },
+            Param {
+                name: "dir".into(),
+                slot: 1,
+                default: Some(Expr::new(Pos(0), |_, f| {
+                    Ok(ops::str_concat(f.get(0, 0), &Value::from_static("/app")))
+                })),
+            },
+        ],
+        2,
+        vec![],
+        Some(var(1)),
+    );
+    let (result, _) = execute(&p, vec![None, None]);
+    assert_eq!(result.output, Some(Value::str("/opt/app")));
+    let (result, _) = execute(&p, vec![Some(Value::str("/srv")), None]);
+    assert_eq!(result.output, Some(Value::str("/srv/app")));
+    let (result, _) = execute(&p, vec![None, Some(Value::str("/x"))]);
+    assert_eq!(result.output, Some(Value::str("/x")));
+}
+
+#[test]
+fn an_error_in_a_value_ends_the_run() {
+    let bad = Expr::new(Pos(2), |_, _| {
+        ops::int_add(Pos(2), &Value::int(i64::MAX), &Value::int(1)).map_err(Stop::from)
+    });
+    let p = program(
+        vec![],
+        1,
+        vec![
+            Step::Value { slot: 0, expr: bad },
+            Step::Invoke(Invocation::new(&ECHO, Pos(5))),
+        ],
+        None,
+    );
+    let (result, events) = execute(&p, vec![]);
+    let error = result.error.unwrap();
+    assert_eq!(error.code, Code::INTEGER_OVERFLOW);
+    assert_eq!(error.at, Some(Position::new("main.rcl", 3, 1)));
+    assert_eq!(events, ["end failed RCL4001 main.rcl:3:1"]);
+}
+
+#[test]
+fn an_unknown_argument_name_is_refused() {
+    let err = Invocation::new(&ECHO, Pos(0))
+        .arg("nope", lit(Value::NULL))
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.to_string(),
+        r#"the operation echo has no argument "nope""#
+    );
+}

@@ -5,7 +5,10 @@
 //! crate `rcl-rt-pack`. design/runtime.md in the specification repository
 //! describes its modules.
 
+pub mod clock;
 pub mod diag;
+pub mod engine;
+pub mod event;
 pub mod ops;
 pub mod value;
 
