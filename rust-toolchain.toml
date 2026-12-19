@@ -1,0 +1,11 @@
+# The one place that pins the Rust release. The packs record this version,
+# and runcil takes its kit from the same release.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]

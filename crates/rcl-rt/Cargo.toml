@@ -1,0 +1,11 @@
+[package]
+name = "rcl-rt"
+description = "The runtime of Runcil: the engine, values, machines and events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

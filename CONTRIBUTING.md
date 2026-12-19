@@ -33,7 +33,11 @@ the first `cargo` command.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check
 ```
+
+`cargo deny` is not part of the toolchain. Install it with
+`cargo install cargo-deny --locked`.
 
 ## Commit messages
 

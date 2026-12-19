@@ -22,17 +22,47 @@ several changes are in progress. Do not touch changes that are not yours.
 
 - The specification decides. If the code has to differ, propose the change in
   rnclang/rnclang first and link it from the pull request.
-- The conformance cases of the specification are the shared tests of every
-  implementation.
+- The specification is a git submodule at `rnclang/`. A file that an issue
+  calls `spec/contracts/core.yaml` or `conformance/run/...` is
+  `rnclang/spec/contracts/core.yaml` or `rnclang/conformance/run/...` here.
+  Build scripts read the contract files from `rnclang/spec/contracts/`.
+  A change that follows a newer revision of the specification moves the
+  submodule in the same pull request.
+
+## Conformance cases
+
+The conformance cases of the specification are the shared tests of every
+implementation. A case starts from source text, and this repository has no
+parser and no checker. So the runtime tests itself in two ways:
+
+- unit tests of each module;
+- step tables that a test builds by hand, run by the engine against a
+  scripted machine.
+
+Where an acceptance criterion of a runtime issue names conformance cases, run
+the harness of [rnclang/runcil](https://github.com/rnclang/runcil) with
+`rcl-rt` patched to the branch of the pull request. If that harness cannot run
+the cases yet, say so in the pull request. The issue of rnclang/runcil that
+depends on the runtime issue then closes the criterion.
 
 ## Rust code
 
 - The toolchain is pinned once, in `rust-toolchain.toml`.
+- The workspace has three crates. `crates/rcl-rt` is the runtime.
+  `crates/rcl-rt-pack` is the static library that exports the C interface.
+  `xtask` holds the tasks that need more than `cargo`, such as building packs
+  (rnclang/runtime#10); run it with `cargo xtask`.
+- Every module has a module comment (`//!`) that says what the module is for.
+- No global state: no `static mut`, no lazy or mutable global, no
+  thread-local state. A module gets its clock, its sink of events and its
+  machines as parameters, so that a test can replace them.
 - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` pass. An
   `#[allow(...)]` names the lint and says why in a comment.
 - Every crate and every public item has a doc comment.
-- `unsafe` stays in the modules that need it, and every `unsafe` block has a
-  `// SAFETY:` comment.
+- `unsafe` belongs in the module `abi`. Anywhere else it needs a comment that
+  says why it is sound, and every `unsafe` block has a `// SAFETY:` comment.
+- Every dependency has a license that `deny.toml` allows, because the runtime
+  is linked into every program that runcil builds.
 - Change dependencies with `cargo add` or `cargo update`, and commit
   `Cargo.lock`.
 

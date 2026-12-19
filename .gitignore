@@ -5,3 +5,5 @@
 .DS_Store
 .idea/
 .vscode/
+/tests/deny-fixture/Cargo.lock
+/tests/deny-fixture/target/
