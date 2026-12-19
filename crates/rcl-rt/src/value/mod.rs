@@ -29,20 +29,31 @@
 //! a pointer points to an immutable object with a reference count, so values
 //! can be shared between threads without a lock.
 //!
-//! This module covers Missing, Null, `bool`, `int`, `duration`, `string`,
-//! lists and records, and the markers Unknown and Not kept. The other kinds
-//! have their tags reserved.
+//! A `float` is finite and never negative zero. A `datetime` holds the
+//! nanoseconds of its second, 0 to 999,999,999, in bits 32 to 63 of the tag
+//! word; its instant is in the range of values.md, section 6. A map is an
+//! array of keys and values, sorted by key (module `map`).
+//!
+//! This module covers every kind except Stream, whose tag is reserved.
 
+pub mod base64;
+mod datetime;
 mod duration;
 pub mod json;
+mod map;
 pub mod notation;
+mod number;
 mod record;
 mod types;
 
 use std::fmt;
 use std::sync::Arc;
 
+use datetime::datetime_in_range;
+pub use datetime::{MAX_DATETIME_SECS, MIN_DATETIME_SECS, format_datetime, parse_datetime};
 pub use duration::{format_duration, parse_duration};
+pub use map::Map;
+pub use number::{format_float, parse_float, parse_int};
 pub use record::{Record, RecordType, StrRef};
 pub use types::Type;
 
@@ -110,6 +121,7 @@ const KIND_MASK: u64 = 0xff;
 const STATIC: u64 = 1 << 8;
 const LEN_SHIFT: u32 = 16;
 const MAX_STATIC_LEN: usize = (1 << 48) - 1;
+const NANOS_SHIFT: u32 = 32;
 
 /// The object behind a record value.
 struct RecordObj {
@@ -171,6 +183,26 @@ impl Value {
         Value::immediate(Kind::Duration, nanos as u64)
     }
 
+    /// A `float`. Negative zero becomes zero. Returns `None` for NaN and
+    /// for an infinity, which are not floats of the language.
+    pub fn float(x: f64) -> Option<Value> {
+        if !x.is_finite() {
+            return None;
+        }
+        let x = if x == 0.0 { 0.0 } else { x };
+        Some(Value::immediate(Kind::Float, x.to_bits()))
+    }
+
+    /// A `datetime`: `secs` seconds since 1970-01-01T00:00:00Z and `nanos`
+    /// nanoseconds. Returns `None` if the instant is outside the range of
+    /// `datetime` or `nanos` is not below 1,000,000,000.
+    pub fn datetime(secs: i64, nanos: u32) -> Option<Value> {
+        datetime_in_range(secs, nanos).then_some(Value {
+            tag: Kind::Datetime as u64 | (u64::from(nanos) << NANOS_SHIFT),
+            payload: secs as u64,
+        })
+    }
+
     /// A string whose bytes stay where they are. It allocates nothing and is
     /// not counted.
     pub fn from_static(s: &'static str) -> Value {
@@ -209,9 +241,35 @@ impl Value {
         Value::heap(Kind::String, Arc::into_raw(Arc::new(s)))
     }
 
+    /// A `bytes` value that takes `bytes`.
+    pub fn bytes(bytes: Vec<u8>) -> Value {
+        Value::heap(Kind::Bytes, Arc::into_raw(Arc::new(bytes)))
+    }
+
     /// A list of `items`.
     pub fn list(items: Vec<Value>) -> Value {
         Value::heap(Kind::List, Arc::into_raw(Arc::new(items)))
+    }
+
+    /// A map of `entries`, each a key and a value. The entries can come in
+    /// any order; the map sorts them by key. If a key occurs twice, the
+    /// result is that key as the error.
+    ///
+    /// # Panics
+    ///
+    /// If a key is not a string.
+    pub fn map(mut entries: Vec<(Value, Value)>) -> Result<Value, Value> {
+        for (k, _) in &entries {
+            assert_eq!(k.kind(), Kind::String, "a key of a map is a string");
+        }
+        entries.sort_by(|(a, _), (b, _)| map::key(a).cmp(map::key(b)));
+        if let Some(pair) = entries
+            .windows(2)
+            .find(|pair| map::key(&pair[0].0) == map::key(&pair[1].0))
+        {
+            return Err(pair[0].0.clone());
+        }
+        Ok(Value::heap(Kind::Map, Arc::into_raw(Arc::new(entries))))
     }
 
     /// A record of the type `ty`. `fields` holds one value for each field of
@@ -283,6 +341,18 @@ impl Value {
         (self.kind() == Kind::Duration).then_some(self.payload as i64)
     }
 
+    /// The number of a `float`.
+    pub fn as_float(&self) -> Option<f64> {
+        (self.kind() == Kind::Float).then(|| f64::from_bits(self.payload))
+    }
+
+    /// The seconds since 1970-01-01T00:00:00Z and the nanoseconds of a
+    /// `datetime`.
+    pub fn as_datetime(&self) -> Option<(i64, u32)> {
+        (self.kind() == Kind::Datetime)
+            .then_some((self.payload as i64, (self.tag >> NANOS_SHIFT) as u32))
+    }
+
     /// The text of a `string`.
     pub fn as_str(&self) -> Option<&str> {
         if self.kind() != Kind::String {
@@ -302,6 +372,16 @@ impl Value {
         Some(unsafe { &*self.ptr::<String>() })
     }
 
+    /// The octets of a `bytes` value.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        if self.kind() != Kind::Bytes {
+            return None;
+        }
+        // SAFETY: a `bytes` value points to a `Vec<u8>` made by
+        // `Value::bytes`, and this value holds a count of it.
+        Some(unsafe { &*self.ptr::<Vec<u8>>() })
+    }
+
     /// The elements of a list.
     pub fn as_list(&self) -> Option<&[Value]> {
         if self.kind() != Kind::List {
@@ -310,6 +390,16 @@ impl Value {
         // SAFETY: a list points to a `Vec<Value>` made by `Value::list`, and
         // this value holds a count of it.
         Some(unsafe { &*self.ptr::<Vec<Value>>() })
+    }
+
+    /// The entries of a map.
+    pub fn as_map(&self) -> Option<Map<'_>> {
+        if self.kind() != Kind::Map {
+            return None;
+        }
+        // SAFETY: a map points to a `Vec<(Value, Value)>` made by
+        // `Value::map`, and this value holds a count of it.
+        Some(Map::new(unsafe { &*self.ptr::<Vec<(Value, Value)>>() }))
     }
 
     /// The fields of a record.
@@ -331,7 +421,7 @@ impl Value {
     fn counted(&self) -> bool {
         match self.kind() {
             Kind::String => self.tag & STATIC == 0,
-            Kind::List | Kind::Record => true,
+            Kind::Bytes | Kind::List | Kind::Map | Kind::Record => true,
             _ => false,
         }
     }
@@ -346,7 +436,9 @@ impl Clone for Value {
             unsafe {
                 match self.kind() {
                     Kind::String => Arc::increment_strong_count(self.ptr::<String>()),
+                    Kind::Bytes => Arc::increment_strong_count(self.ptr::<Vec<u8>>()),
                     Kind::List => Arc::increment_strong_count(self.ptr::<Vec<Value>>()),
+                    Kind::Map => Arc::increment_strong_count(self.ptr::<Vec<(Value, Value)>>()),
                     Kind::Record => Arc::increment_strong_count(self.ptr::<RecordObj>()),
                     _ => unreachable!(),
                 }
@@ -366,7 +458,9 @@ impl Drop for Value {
             unsafe {
                 match self.kind() {
                     Kind::String => Arc::decrement_strong_count(self.ptr::<String>()),
+                    Kind::Bytes => Arc::decrement_strong_count(self.ptr::<Vec<u8>>()),
                     Kind::List => Arc::decrement_strong_count(self.ptr::<Vec<Value>>()),
+                    Kind::Map => Arc::decrement_strong_count(self.ptr::<Vec<(Value, Value)>>()),
                     Kind::Record => Arc::decrement_strong_count(self.ptr::<RecordObj>()),
                     _ => unreachable!(),
                 }
@@ -382,9 +476,11 @@ impl Default for Value {
 }
 
 /// Equality of the language (spec/language.md): two values of the same kind
-/// with the same content. Strings compare their code points, lists their
-/// elements, records their fields by name. A missing field equals a missing
-/// field and nothing else.
+/// with the same content. Strings compare their code points, bytes their
+/// octets, lists their elements, maps their entries, records their fields by
+/// name. A missing field equals a missing field and nothing else. Floats
+/// have no NaN and no negative zero, so equal floats have equal bits; a
+/// `datetime` keeps its nanoseconds in the tag word, which is compared too.
 impl PartialEq for Value {
     fn eq(&self, other: &Value) -> bool {
         if self.kind() != other.kind() {
@@ -392,7 +488,9 @@ impl PartialEq for Value {
         }
         match self.kind() {
             Kind::String => self.as_str() == other.as_str(),
+            Kind::Bytes => self.as_bytes() == other.as_bytes(),
             Kind::List => self.as_list() == other.as_list(),
+            Kind::Map => self.as_map().map(|m| m.entries()) == other.as_map().map(|m| m.entries()),
             Kind::Record => {
                 let (Some(a), Some(b)) = (self.as_record(), other.as_record()) else {
                     return false;
@@ -453,10 +551,14 @@ mod tests {
             (Value::NULL, 1),
             (Value::TRUE, 2),
             (Value::int(-1), 3),
+            (Value::float(1.5).unwrap(), 4),
             (Value::duration(5), 5),
+            (Value::datetime(0, 5).unwrap(), 6),
             (Value::str("x"), 7),
             (Value::from_static("x"), 7),
+            (Value::bytes(vec![1]), 8),
             (Value::list(vec![]), 9),
+            (Value::map(vec![]).unwrap(), 10),
             (Value::UNKNOWN, 13),
             (Value::NOT_KEPT, 14),
         ];
@@ -465,6 +567,15 @@ mod tests {
         }
         assert_eq!(Value::int(-1).payload, u64::MAX);
         assert_eq!(Value::TRUE.payload, 1);
+        assert_eq!(Value::float(1.5).unwrap().payload, 1.5f64.to_bits());
+    }
+
+    #[test]
+    fn a_datetime_keeps_seconds_in_the_payload_and_nanoseconds_in_the_tag() {
+        let v = Value::datetime(-1, 999_999_999).unwrap();
+        assert_eq!(v.payload, u64::MAX);
+        assert_eq!(v.tag, 6 | (999_999_999 << 32));
+        assert!(!v.counted());
     }
 
     #[test]
