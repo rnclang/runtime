@@ -48,19 +48,37 @@ impl From<EvalError> for Stop {
 }
 
 /// What an expression function gets from the engine besides the frame.
+///
+/// A generated function receives it as `ptr ctx`. A runtime function that
+/// fails stores its error here and returns the status 1; the engine then
+/// takes the error (design/architecture.md, section 5.4).
 #[derive(Debug)]
 pub struct Cx {
     dry_run: bool,
+    error: Option<EvalError>,
 }
 
 impl Cx {
     pub(crate) fn new(dry_run: bool) -> Cx {
-        Cx { dry_run }
+        Cx {
+            dry_run,
+            error: None,
+        }
     }
 
     /// Whether the run is a dry run.
     pub fn dry_run(&self) -> bool {
         self.dry_run
+    }
+
+    /// Stores the error of a runtime function that failed.
+    pub fn fail(&mut self, error: EvalError) {
+        self.error = Some(error);
+    }
+
+    /// Takes the stored error.
+    pub fn take_error(&mut self) -> Option<EvalError> {
+        self.error.take()
     }
 }
 

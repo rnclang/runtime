@@ -2,9 +2,9 @@
 //!
 //! A scenario declares its parameters with a name, a type, an optional
 //! default and a documentation comment. This module derives the options from
-//! that table, so that `runcil run` and a built program accept the same
-//! arguments and print the same help. Both call it with the arguments after
-//! the path of the scenario.
+//! that table. A built program calls it with its arguments after the first
+//! one. `runcil run` builds a program and executes it, so it has the same
+//! command line and help.
 //!
 //! | Form | Meaning |
 //! |---|---|
@@ -538,7 +538,7 @@ pub fn arguments(
 /// arguments, runs with progress for a person on standard error, and writes
 /// the output as JSON on standard output. Gives the exit status.
 ///
-/// `runcil run` and a built program both end here.
+/// Every built program ends here.
 pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &[OsString]) -> i32 {
     let mut stderr = std::io::stderr();
     run_with(

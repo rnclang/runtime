@@ -40,10 +40,13 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --all-features
+
+      - name: Link a module written in IR with the bitcode of the runtime
+        run: cargo xtask abi-test
 
   deny:
     name: Licenses and advisories
