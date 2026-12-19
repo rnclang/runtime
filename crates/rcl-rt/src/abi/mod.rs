@@ -1,0 +1,342 @@
+//! The C interface of the runtime, version 1 (design/architecture.md,
+//! section 5). docs/abi.md lists every function.
+//!
+//! Rules:
+//!
+//! - Every function has C linkage and a name that starts with `rcl_`.
+//! - A parameter is a pointer, an `i32`, an `i64` or a `double`. No
+//!   structure is passed by value.
+//! - A function that gives a value writes it to its last parameter, `out`.
+//!   `out` points to a value that is valid, Missing at least; the old value
+//!   is dropped.
+//! - A function that can fail takes the context and the index of a position
+//!   first, and returns 0 for a value or 1 for an error, which it stored in
+//!   the context.
+//! - Tables have fields of pointer size only ([`tables`]).
+//!
+//! The functions trust their caller, generated code that a checked plan
+//! produced: pointers are valid, strings are UTF-8, indexes are in range.
+//! That is why most of them are `unsafe`.
+
+pub mod tables;
+
+use std::ffi::{CStr, OsString, c_char};
+use std::os::unix::ffi::OsStringExt;
+
+use crate::cli;
+use crate::diag::Pos;
+use crate::engine::{Cx, Frame, Operation};
+use crate::ops;
+use crate::value::Value;
+
+pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, Thunk};
+
+/// An operation as a symbol of the runtime. A step table holds the address
+/// of such a symbol.
+pub type OpRef = &'static dyn Operation;
+
+/// The operation `message`.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_message: OpRef = &crate::op::MESSAGE;
+
+/// The operation `exec`.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_exec: OpRef = &crate::op::EXEC;
+
+/// The number of the interface. A generated module calls it, so a module
+/// for another number does not link.
+#[unsafe(no_mangle)]
+pub extern "C" fn rcl_abi_1() {}
+
+/// Runs a program: binds its command line, runs its entry scenario, and
+/// gives the exit status. `main` of a generated module calls it.
+///
+/// # Safety
+///
+/// `argv` holds `argc` C strings, as `main` receives them. `program` points
+/// to a program table whose constants live for the whole run.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_run(
+    argc: i32,
+    argv: *const *const c_char,
+    program: *const RclProgram,
+) -> i32 {
+    let count = usize::try_from(argc).unwrap_or(0);
+    let mut args = Vec::with_capacity(count);
+    for i in 0..count {
+        // SAFETY: the caller passes `argc` valid C strings.
+        let arg = unsafe { CStr::from_ptr(*argv.add(i)) };
+        args.push(OsString::from_vec(arg.to_bytes().to_vec()));
+    }
+    let name = args
+        .first()
+        .map(|a| {
+            let s = a.to_string_lossy();
+            s.rsplit('/').next().unwrap_or_default().to_owned()
+        })
+        .unwrap_or_else(|| "program".to_owned());
+    // SAFETY: the caller passes a valid program table.
+    let (program, params) = unsafe { tables::load(&*program) };
+    let rest = args.get(1..).unwrap_or_default();
+    cli::main(&name, &program, &params, rest)
+}
+
+/// Writes null.
+///
+/// # Safety
+///
+/// `out` points to a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_v_null(out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = Value::NULL };
+}
+
+/// Writes a bool: false for 0, true for anything else.
+///
+/// # Safety
+///
+/// `out` points to a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_v_bool(b: i32, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = Value::bool(b != 0) };
+}
+
+/// Writes an int.
+///
+/// # Safety
+///
+/// `out` points to a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_v_int(n: i64, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = Value::int(n) };
+}
+
+/// Writes a string that points to `len` bytes at `bytes` and copies
+/// nothing.
+///
+/// # Safety
+///
+/// The bytes are UTF-8, a constant of the module that lives for the whole
+/// program. `out` points to a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_v_str(bytes: *const u8, len: i64, out: *mut Value) {
+    let len = usize::try_from(len).expect("a length is not negative");
+    // SAFETY: by the contract of the function.
+    unsafe { *out = Value::from_static_bytes(bytes, len) };
+}
+
+/// Writes a copy of `src`.
+///
+/// # Safety
+///
+/// `src` and `out` point to valid values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_v_copy(src: *const Value, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = (*src).clone() };
+}
+
+/// Drops a value and leaves Missing in its place.
+///
+/// # Safety
+///
+/// `v` points to a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_v_drop(v: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *v = Value::MISSING };
+}
+
+/// Writes a list of copies of `count` values at `items`.
+///
+/// # Safety
+///
+/// `items` points to `count` valid values, or `count` is 0. `out` points to
+/// a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_list_new(items: *const Value, count: i64, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    let items = unsafe { slice(items, count) };
+    // SAFETY: by the contract of the function.
+    unsafe { *out = Value::list(items.to_vec()) };
+}
+
+/// Gives a pointer to the variable at `depth` and `slot`. Depth 0 is the
+/// frame of the entry scenario. The engine owns the variable: the caller
+/// reads it and never writes it.
+///
+/// # Safety
+///
+/// `frame` is the frame that the engine passed to the function. The checker
+/// gave the depth and the slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_frame_get(
+    frame: *const Frame<'_>,
+    depth: i64,
+    slot: i64,
+) -> *const Value {
+    let depth = usize::try_from(depth).expect("a depth is not negative");
+    let slot = usize::try_from(slot).expect("a slot is not negative");
+    // SAFETY: by the contract of the function.
+    unsafe { (*frame).get(depth, slot) }
+}
+
+/// The truth of a value for `and`, `or`, `when` and `if`: 1 for `true`, 0
+/// otherwise.
+///
+/// # Safety
+///
+/// `v` points to a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_v_truth(v: *const Value) -> i32 {
+    // SAFETY: by the contract of the function.
+    i32::from(ops::truth(unsafe { &*v }))
+}
+
+/// `a == b`.
+///
+/// # Safety
+///
+/// `a`, `b` and `out` point to valid values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_eq(a: *const Value, b: *const Value, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = ops::eq(&*a, &*b) };
+}
+
+/// `a != b`.
+///
+/// # Safety
+///
+/// `a`, `b` and `out` point to valid values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_ne(a: *const Value, b: *const Value, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = ops::ne(&*a, &*b) };
+}
+
+/// `not a`.
+///
+/// # Safety
+///
+/// `a` and `out` point to valid values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_not(a: *const Value, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = ops::not(&*a) };
+}
+
+/// `a + b` for two ints. An overflow is `RCL4001` at `pos`.
+///
+/// # Safety
+///
+/// `ctx` is the context that the engine passed. `a`, `b` and `out` point
+/// to valid values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_int_add(
+    ctx: *mut Cx,
+    pos: i32,
+    a: *const Value,
+    b: *const Value,
+    out: *mut Value,
+) -> i32 {
+    // SAFETY: by the contract of the function.
+    let result = ops::int_add(position(pos), unsafe { &*a }, unsafe { &*b });
+    // SAFETY: by the contract of the function.
+    unsafe { store(ctx, result, out) }
+}
+
+/// `a + b` for two strings.
+///
+/// # Safety
+///
+/// `a`, `b` and `out` point to valid values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_str_concat(a: *const Value, b: *const Value, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = ops::str_concat(&*a, &*b) };
+}
+
+/// A string with insertions: the text forms of `count` parts, joined.
+///
+/// # Safety
+///
+/// `ctx` is the context that the engine passed. `parts` points to `count`
+/// valid values, or `count` is 0. `out` points to a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_str_build(
+    ctx: *mut Cx,
+    pos: i32,
+    parts: *const Value,
+    count: i64,
+    out: *mut Value,
+) -> i32 {
+    let _ = (ctx, pos);
+    // SAFETY: by the contract of the function.
+    let parts = unsafe { slice(parts, count) };
+    // SAFETY: by the contract of the function.
+    unsafe { *out = ops::str_build(parts) };
+    0
+}
+
+/// The field at `index` of a record, such as the result of a step. A field
+/// that is absent is Missing.
+///
+/// # Safety
+///
+/// `rec` and `out` point to valid values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_rec_get(rec: *const Value, index: i64, out: *mut Value) {
+    let index = usize::try_from(index).expect("an index is not negative");
+    // SAFETY: by the contract of the function.
+    unsafe { *out = ops::field(&*rec, index) };
+}
+
+fn position(pos: i32) -> Pos {
+    u32::try_from(pos).map_or(Pos::NONE, Pos)
+}
+
+/// Stores the result of a function that can fail: the value in `out`, or
+/// the error in the context. Gives the status.
+///
+/// # Safety
+///
+/// `ctx` and `out` are valid.
+unsafe fn store(
+    ctx: *mut Cx,
+    result: Result<Value, crate::diag::EvalError>,
+    out: *mut Value,
+) -> i32 {
+    match result {
+        Ok(v) => {
+            // SAFETY: by the contract of the function.
+            unsafe { *out = v };
+            0
+        }
+        Err(e) => {
+            // SAFETY: by the contract of the function.
+            unsafe { (*ctx).fail(e) };
+            1
+        }
+    }
+}
+
+/// The slice of `count` items at `ptr`; empty for a count of 0, whatever
+/// the pointer.
+///
+/// # Safety
+///
+/// `ptr` points to `count` valid items, or `count` is 0.
+unsafe fn slice<'a, T>(ptr: *const T, count: i64) -> &'a [T] {
+    let count = usize::try_from(count).expect("a count is not negative");
+    if count == 0 {
+        return &[];
+    }
+    // SAFETY: by the contract of the function.
+    unsafe { std::slice::from_raw_parts(ptr, count) }
+}

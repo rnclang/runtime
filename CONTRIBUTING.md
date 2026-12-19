@@ -31,10 +31,16 @@ the first `cargo` command.
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+cargo xtask abi-test
 cargo deny check
 ```
+
+`cargo xtask abi-test` links a module written in LLVM IR with the bitcode of
+the runtime and runs it ([docs/abi.md](docs/abi.md)). It needs the component
+`llvm-tools` of the toolchain, which rustup installs, and a C compiler as
+`cc` for the last link.
 
 `cargo deny` is not part of the toolchain. Install it with
 `cargo install cargo-deny --locked`.

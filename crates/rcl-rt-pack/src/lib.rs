@@ -7,4 +7,7 @@
 //! (design/architecture.md, section 7.1). The task `xtask pack` that does
 //! this arrives with rnclang/runtime#10.
 
+//! The exported functions are those of the module `abi` of `rcl-rt`
+//! (docs/abi.md). They have C linkage, so linking this crate keeps them.
+
 pub use rcl_rt;

@@ -1,7 +1,4 @@
 /target/
-*.bc
-*.ll
-*.o
 .DS_Store
 .idea/
 .vscode/
