@@ -1,12 +1,14 @@
 //! Tests of `rcl-spec` with archives at `file://` addresses. No case uses
 //! the network.
 //!
-//! The functions read environment variables, so this test is a program with
-//! one thread (`harness = false`): it sets the variables for each case and
-//! runs the cases one after the other.
+//! The functions read environment variables, so this test is a program
+//! without the test harness (`harness = false`): it sets the variables for
+//! each case and runs the cases one after the other. Only the case
+//! `concurrent` starts threads, and they do not change the environment.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -135,8 +137,9 @@ impl Case {
 fn set(vars: &[(&str, &str)]) {
     for name in VARS {
         match vars.iter().find(|(n, _)| *n == name) {
-            // SAFETY: this test is a program with one thread
-            // (`harness = false`), so no other thread reads the environment.
+            // SAFETY: this test is a program without the test harness
+            // (`harness = false`), and no other thread runs while a case
+            // sets the environment.
             Some((_, value)) => unsafe { std::env::set_var(name, value) },
             // SAFETY: as above.
             None => unsafe { std::env::remove_var(name) },
@@ -204,12 +207,93 @@ fn new_clone() {
     assert_eq!(dir, case.dir());
     assert_eq!(tree(&dir), expected(C1, FILES_1));
     assert!(case.cached(C1).is_file());
-    // Only the directory of the files is left in the root.
-    let names: Vec<_> = fs::read_dir(&case.root)
+    assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
+}
+
+/// The names in a directory, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    names.sort();
+    names
+}
+
+/// The inode of a directory: it changes when the directory is replaced.
+fn inode(dir: &Path) -> u64 {
+    fs::metadata(dir).unwrap().ino()
+}
+
+/// A second call finds the directory that the first one made complete, pin
+/// and all, and needs neither the cache nor the network.
+fn second_call() {
+    let case = Case::new("second-call");
+    case.write_lock(&case.lock(C1, FILES_1));
+    rcl_spec::ensure(&case.root).unwrap();
+    let before = inode(&case.dir());
+    fs::remove_file(case.cached(C1)).unwrap();
+    fs::remove_dir_all(&case.repo).unwrap();
+    set(&[
+        ("RUNCIL_SPEC_CACHE", case.cache.to_str().unwrap()),
+        ("RUNCIL_OFFLINE", "1"),
+    ]);
+    rcl_spec::ensure(&case.root).unwrap();
+    assert_eq!(inode(&case.dir()), before);
+    assert_eq!(tree(&case.dir()), expected(C1, FILES_1));
+}
+
+/// A filled directory with a wrong file is replaced, and nothing is left
+/// next to it.
+fn replace_filled() {
+    let case = Case::new("replace-filled");
+    case.write_lock(&case.lock(C1, FILES_1));
+    rcl_spec::ensure(&case.root).unwrap();
+    let before = inode(&case.dir());
+    fs::write(case.dir().join("conformance/run/a.yaml"), "cases: [1]\n").unwrap();
+    rcl_spec::ensure(&case.root).unwrap();
+    assert_ne!(inode(&case.dir()), before);
+    assert_eq!(tree(&case.dir()), expected(C1, FILES_1));
+    assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
+}
+
+/// A process that died leaves `rnclang.new/` or `rnclang.old/`, or no
+/// `rnclang/` between the two renames. The next call cleans up.
+fn leftovers() {
+    let case = Case::new("leftovers");
+    case.write_lock(&case.lock(C1, FILES_1));
+    rcl_spec::ensure(&case.root).unwrap();
+    let before = inode(&case.dir());
+    for dir in ["rnclang.new/spec", "rnclang.old/std"] {
+        fs::create_dir_all(case.root.join(dir)).unwrap();
+        fs::write(case.root.join(dir).join("half.md"), "\n").unwrap();
+    }
+    rcl_spec::ensure(&case.root).unwrap();
+    assert_eq!(inode(&case.dir()), before);
+    assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
+
+    fs::rename(case.dir(), case.root.join("rnclang.old")).unwrap();
+    rcl_spec::ensure(&case.root).unwrap();
+    assert_eq!(tree(&case.dir()), expected(C1, FILES_1));
+    assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
+}
+
+/// Threads that call `ensure` at the same time all end with the complete
+/// directory: the lock makes the others wait.
+fn concurrent() {
+    let case = Case::new("concurrent");
+    case.write_lock(&case.lock(C1, FILES_1));
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let root = case.root.clone();
+            std::thread::spawn(move || rcl_spec::ensure(&root))
+        })
+        .collect();
+    for t in threads {
+        assert_eq!(t.join().unwrap().unwrap(), case.dir());
+    }
+    assert_eq!(tree(&case.dir()), expected(C1, FILES_1));
+    assert_eq!(names(&case.root), ["rnclang", "rnclang.lock", "spec.lock"]);
 }
 
 /// Without a network: a complete directory needs nothing, and an empty or
@@ -437,6 +521,10 @@ fn parse_refuses() {
 fn main() {
     let cases: &[(&str, fn())] = &[
         ("new_clone", new_clone),
+        ("second_call", second_call),
+        ("replace_filled", replace_filled),
+        ("leftovers", leftovers),
+        ("concurrent", concurrent),
         ("offline_from_cache", offline_from_cache),
         ("restore", restore),
         ("wrong_digest", wrong_digest),

@@ -6,7 +6,9 @@
 //! (design/architecture.md, section 2.3). This crate is the only code that
 //! reads the lock and fills the directory. It runs `curl` to download an
 //! archive of the commit, `tar` to unpack it, and `git ls-remote` to resolve
-//! a tag or a branch.
+//! a tag or a branch. While it works it holds a lock on the file
+//! `rnclang.lock` and uses the directories `rnclang.new/` and `rnclang.old/`
+//! next to `rnclang/`.
 //!
 //! Environment variables:
 //!
@@ -262,23 +264,146 @@ fn complete(dir: &Path, lock: &Lock) -> bool {
     files == lock.files
 }
 
-/// A directory that is removed with what it holds when it is dropped.
-struct Scratch(PathBuf);
+/// Removes a directory with what it holds, or a file. A path that does not
+/// exist is no error.
+fn remove(path: &Path) -> Result<()> {
+    let result = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| io_error(path, &e))
+}
 
-impl Scratch {
-    /// Creates a new directory with a name of its own next to [`DIR`] in
-    /// `root`, so that a rename from it into [`DIR`] stays on one file
-    /// system.
-    fn new(root: &Path) -> Result<Scratch> {
-        create_new(root, &format!(".{DIR}-"), ".tmp", |p| fs::create_dir(p)).map(Scratch)
+/// Removes every entry under `dir` whose path is not in `keep`, and the
+/// directories that are empty after that.
+fn prune(dir: &Path, prefix: &str, keep: &BTreeMap<String, String>) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(|e| io_error(dir, &e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(dir, &e))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let kind = entry.file_type().map_err(|e| io_error(&path, &e))?;
+        if kind.is_dir() {
+            prune(&path, &rel, keep)?;
+            let empty = fs::read_dir(&path)
+                .map_err(|e| io_error(&path, &e))?
+                .next()
+                .is_none();
+            if empty {
+                fs::remove_dir(&path).map_err(|e| io_error(&path, &e))?;
+            }
+        } else if !keep.contains_key(&rel) {
+            fs::remove_file(&path).map_err(|e| io_error(&path, &e))?;
+        }
+    }
+    Ok(())
+}
+
+/// The directory of the files in a root, while this process holds the
+/// exclusive lock on `rnclang.lock` next to it.
+///
+/// The files are unpacked into `rnclang.new/`, and a swap puts that
+/// directory in the place of `rnclang/`: one rename cannot replace a
+/// directory that has files. A process that dies leaves at most
+/// `rnclang.new/` or `rnclang.old/`, and the next one removes them first.
+struct Work {
+    dir: PathBuf,
+    new: PathBuf,
+    old: PathBuf,
+    /// The open lock file. Closing it releases the lock.
+    _lock: fs::File,
+}
+
+impl Work {
+    /// Takes the lock in `root`, and waits while another process holds it.
+    fn lock(root: &Path) -> Result<Work> {
+        let path = root.join(format!("{DIR}.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| io_error(&path, &e))?;
+        file.lock().map_err(|e| io_error(&path, &e))?;
+        let work = Work {
+            dir: root.join(DIR),
+            new: root.join(format!("{DIR}.new")),
+            old: root.join(format!("{DIR}.old")),
+            _lock: file,
+        };
+        work.clean()?;
+        Ok(work)
+    }
+
+    /// Removes `rnclang.new/` and `rnclang.old/`.
+    fn clean(&self) -> Result<()> {
+        remove(&self.new)?;
+        remove(&self.old)
+    }
+
+    /// Unpacks the archive into `rnclang.new/`, without its top directory.
+    /// An archive that `tar` cannot read is removed from the cache.
+    fn unpack(&self, archive: &Path) -> Result<()> {
+        fs::create_dir(&self.new).map_err(|e| io_error(&self.new, &e))?;
+        run(Command::new("tar")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&self.new)
+            .arg("--strip-components=1"))
+        .map_err(|e| {
+            let _ = fs::remove_file(archive);
+            Error(format!("{}: {e}", archive.display()))
+        })
+        .map(drop)
+    }
+
+    /// Keeps only the files of the lock in `rnclang.new/`, verifies each, and
+    /// writes the pin.
+    fn keep(&self, lock: &Lock) -> Result<()> {
+        prune(&self.new, "", &lock.files)?;
+        for (path, want) in &lock.files {
+            let file = self.new.join(path);
+            let is_file = fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
+            if !is_file {
+                return Err(Error(format!(
+                    "{path}: the archive of commit {} has no such file",
+                    lock.commit
+                )));
+            }
+            let got = hash_file(&file).map_err(|e| io_error(&file, &e))?;
+            if got != *want {
+                return Err(Error(format!(
+                    "{path}: the archive of commit {} has the SHA-256 {got}, {LOCK} has {want}",
+                    lock.commit
+                )));
+            }
+        }
+        let pin = self.new.join(PIN);
+        fs::write(&pin, format!("{}\n", lock.commit)).map_err(|e| io_error(&pin, &e))
+    }
+
+    /// Puts `rnclang.new/` in the place of `rnclang/`.
+    fn swap(&self) -> Result<()> {
+        if fs::symlink_metadata(&self.dir).is_ok() {
+            fs::rename(&self.dir, &self.old).map_err(|e| io_error(&self.dir, &e))?;
+        }
+        fs::rename(&self.new, &self.dir).map_err(|e| io_error(&self.dir, &e))?;
+        remove(&self.old)
     }
 }
 
-impl Drop for Scratch {
+impl Drop for Work {
     fn drop(&mut self) {
-        // A directory that cannot be removed stays behind; the work is
-        // already done or already failed.
-        let _ = fs::remove_dir_all(&self.0);
+        // After a failure the next call removes what is left.
+        let _ = self.clean();
     }
 }
 
@@ -392,91 +517,20 @@ fn archive(lock: &Lock) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Unpacks the archive into `into`, without its top directory. An archive
-/// that `tar` cannot read is removed from the cache.
-fn unpack(archive: &Path, into: &Path) -> Result<()> {
-    fs::create_dir(into).map_err(|e| io_error(into, &e))?;
-    run(Command::new("tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(into)
-        .arg("--strip-components=1"))
-    .map_err(|e| {
-        let _ = fs::remove_file(archive);
-        Error(format!("{}: {e}", archive.display()))
-    })
-    .map(drop)
-}
-
-/// Moves the files of the lock from the unpacked `tree` into `out` and
-/// verifies each, then writes the pin.
-fn keep(tree: &Path, out: &Path, lock: &Lock) -> Result<()> {
-    fs::create_dir(out).map_err(|e| io_error(out, &e))?;
-    for (path, want) in &lock.files {
-        let from = tree.join(path);
-        let is_file = fs::symlink_metadata(&from).is_ok_and(|m| m.is_file());
-        if !is_file {
-            return Err(Error(format!(
-                "{path}: the archive of commit {} has no such file",
-                lock.commit
-            )));
-        }
-        let got = hash_file(&from).map_err(|e| io_error(&from, &e))?;
-        if got != *want {
-            return Err(Error(format!(
-                "{path}: the archive of commit {} has the SHA-256 {got}, {LOCK} has {want}",
-                lock.commit
-            )));
-        }
-        let to = out.join(path);
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
-        }
-        fs::rename(&from, &to).map_err(|e| io_error(&to, &e))?;
-    }
-    let pin = out.join(PIN);
-    fs::write(&pin, format!("{}\n", lock.commit)).map_err(|e| io_error(&pin, &e))
-}
-
-/// Puts the directory `new` in the place of `dir`. If `dir` is there with
-/// the files of the lock, another process has put it there, and `new` is not
-/// needed. Any other content of `dir` is moved into `scratch` first.
-fn place(new: &Path, dir: &Path, lock: &Lock, scratch: &Path) -> Result<()> {
-    for n in 0..3 {
-        let Err(e) = fs::rename(new, dir) else {
-            return Ok(());
-        };
-        if fs::symlink_metadata(dir).is_err() {
-            return Err(io_error(dir, &e));
-        }
-        if complete(dir, lock) {
-            return Ok(());
-        }
-        let old = scratch.join(format!("old-{n}"));
-        if let Err(e) = fs::rename(dir, &old)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(io_error(dir, &e));
-        }
-    }
-    Err(Error(format!(
-        "{}: another process keeps writing it",
-        dir.display()
-    )))
-}
-
 /// Returns the directory with the files of the specification for the
 /// repository at `root`, and fetches them if they are not complete.
 ///
 /// If `RUNCIL_SPEC_DIR` is set, that directory is returned as it is, with a
 /// warning on the standard error. Otherwise the files of `rnclang/` are
 /// hashed. If every file of the lock is there with its digest and no other
-/// file is, nothing else happens. If not, the archive of the commit is taken
-/// from the cache, or downloaded into it, and the directory is made again
-/// from it. A file that the archive does not have, or has with another
-/// digest, is an error that names the file, and the archive is removed from
-/// the cache.
+/// file is (`.pin` aside), nothing else happens. If not, the archive of the
+/// commit is taken from the cache, or downloaded into it, and the directory
+/// is made again from it. A file that the archive does not have, or has with
+/// another digest, is an error that names the file, and the archive is
+/// removed from the cache.
+///
+/// The work holds an exclusive lock on `rnclang.lock`, so a second process
+/// waits and then finds the files complete.
 pub fn ensure(root: &Path) -> Result<PathBuf> {
     if let Some(dir) = override_dir() {
         eprintln!(
@@ -486,20 +540,17 @@ pub fn ensure(root: &Path) -> Result<PathBuf> {
         return Ok(dir);
     }
     let lock = Lock::read(root)?;
-    let dir = root.join(DIR);
-    if complete(&dir, &lock) {
-        return Ok(dir);
+    let work = Work::lock(root)?;
+    if complete(&work.dir, &lock) {
+        return Ok(work.dir.clone());
     }
     let archive = archive(&lock)?;
-    let scratch = Scratch::new(root)?;
-    let tree = scratch.0.join("tree");
-    let out = scratch.0.join("out");
-    unpack(&archive, &tree)?;
-    keep(&tree, &out, &lock).inspect_err(|_| {
+    work.unpack(&archive)?;
+    work.keep(&lock).inspect_err(|_| {
         let _ = fs::remove_file(&archive);
     })?;
-    place(&out, &dir, &lock, &scratch.0)?;
-    Ok(dir)
+    work.swap()?;
+    Ok(work.dir.clone())
 }
 
 /// The root of the repository: the first directory with `spec.lock` from
@@ -523,7 +574,8 @@ fn find_root() -> Result<PathBuf> {
 ///
 /// It finds the root of the repository from `CARGO_MANIFEST_DIR`, tells
 /// cargo to run the script again when `spec.lock`, `rnclang/.pin` or
-/// `RUNCIL_SPEC_DIR` changes, and calls [`ensure`].
+/// `RUNCIL_SPEC_DIR` changes, or with `RUNCIL_SPEC_DIR` a file below its
+/// directory, and calls [`ensure`].
 ///
 /// # Panics
 ///
@@ -537,6 +589,8 @@ pub fn for_build() -> PathBuf {
     );
     println!("cargo:rerun-if-env-changed=RUNCIL_SPEC_DIR");
     if let Some(dir) = override_dir() {
+        // Cargo then also notices a file edited below the directory.
+        println!("cargo:rerun-if-changed={}", dir.display());
         println!(
             "cargo:warning=RUNCIL_SPEC_DIR is set: {} is used as it is, and its files are not verified against {LOCK}",
             dir.display()
@@ -658,15 +712,14 @@ pub fn update(root: &Path, name: &str) -> Result<()> {
         files: BTreeMap::new(),
     };
     let archive = archive(&lock)?;
-    let scratch = Scratch::new(root)?;
-    let tree = scratch.0.join("tree");
-    let out = scratch.0.join("out");
-    unpack(&archive, &tree)?;
-    lock.files = files_of(&tree, &lock)?;
-    keep(&tree, &out, &lock)?;
-    place(&out, &root.join(DIR), &lock, &scratch.0)?;
+    let work = Work::lock(root)?;
+    work.unpack(&archive)?;
+    lock.files = files_of(&work.new, &lock)?;
+    work.keep(&lock)?;
+    work.swap()?;
     let path = root.join(LOCK);
     fs::write(&path, lock.to_string()).map_err(|e| io_error(&path, &e))?;
+    drop(work);
 
     let empty = BTreeMap::new();
     match &old {
@@ -693,13 +746,13 @@ pub fn check(root: &Path) -> Result<()> {
     let text = fs::read_to_string(&path).map_err(|e| io_error(&path, &e))?;
     let lock = Lock::parse(&text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
     let archive = archive(&lock)?;
-    let scratch = Scratch::new(root)?;
-    let tree = scratch.0.join("tree");
-    unpack(&archive, &tree)?;
+    let work = Work::lock(root)?;
+    work.unpack(&archive)?;
     let fresh = Lock {
-        files: files_of(&tree, &lock)?,
+        files: files_of(&work.new, &lock)?,
         ..lock.clone()
     };
+    drop(work);
     if fresh.to_string() == text {
         return Ok(());
     }
