@@ -6,6 +6,7 @@
 //! describes its modules.
 
 pub mod diag;
+pub mod ops;
 pub mod value;
 
 pub use diag::{Code, EvalError, Pos};
