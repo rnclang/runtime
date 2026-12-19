@@ -1,0 +1,592 @@
+//! The command line of a scenario (tool.md).
+//!
+//! A scenario declares its parameters with a name, a type, an optional
+//! default and a documentation comment. This module derives the options from
+//! that table, so that `runcil run` and a built program accept the same
+//! arguments and print the same help. Both call it with the arguments after
+//! the path of the scenario.
+//!
+//! | Form | Meaning |
+//! |---|---|
+//! | `--name=value` | The value |
+//! | `--name value` | The same. Not for a `bool` parameter |
+//! | `--name` | `true`, for a `bool` parameter |
+//! | `--` | Ends the options. What follows is positional |
+//!
+//! The option of a parameter is its name in lower case with hyphens
+//! ([`option_name`]). The primary parameter can also be the positional
+//! argument. All errors of the arguments are reported together, and nothing
+//! runs.
+
+mod help;
+
+use std::ffi::OsString;
+use std::fmt;
+
+use std::io::Write;
+
+use crate::clock::SystemClock;
+use crate::engine::mode::Run;
+use crate::engine::{self, Env, Program};
+use crate::event::RunStatus;
+use crate::event::text::{Style, Text};
+use crate::func::document::{DecodeError, Node, pointer, to_value};
+use crate::func::{json, yaml};
+use crate::host::Machine;
+use crate::host::local::Local;
+use crate::value::{Type, Value, parse_duration};
+
+pub use help::help;
+
+/// The exit statuses of a tool and of a built program.
+pub mod exit {
+    /// The run succeeded, or help was printed.
+    pub const SUCCESS: i32 = 0;
+    /// The scenario ran and failed, or the run was canceled.
+    pub const FAILED: i32 = 1;
+    /// The command line or the arguments are not valid. Nothing ran.
+    pub const USAGE: i32 = 2;
+    /// The scenario has errors of syntax or of the check. Nothing ran. A
+    /// built program never ends with it.
+    pub const CHECK: i32 = 3;
+    /// A dry run with `--exit-code` came to its end, and work is left.
+    pub const WORK_LEFT: i32 = 4;
+}
+
+/// The options of a tool after the path of the scenario. A parameter whose
+/// option is one of these is the error `RCL2210` of the check.
+pub const TOOL_OPTIONS: [&str; 11] = [
+    "help",
+    "version",
+    "args-file",
+    "secret-env",
+    "secret-file",
+    "dry-run",
+    "exit-code",
+    "events",
+    "verbose",
+    "inventory",
+    "limit",
+];
+
+/// A row of the table of parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parameter {
+    /// The name, as it is declared.
+    pub name: String,
+    /// The option, without `--`: [`option_name`] of the name.
+    pub option: String,
+    /// The type.
+    pub ty: Type,
+    /// The default as the source writes it, or `None` for a required
+    /// parameter.
+    pub default: Option<String>,
+    /// The documentation comment.
+    pub doc: Option<String>,
+    /// Whether this is the primary parameter.
+    pub primary: bool,
+}
+
+impl Parameter {
+    /// A required parameter that is not primary, with the option of its
+    /// name.
+    pub fn new(name: &str, ty: Type) -> Parameter {
+        Parameter {
+            name: name.to_owned(),
+            option: option_name(name),
+            ty,
+            default: None,
+            doc: None,
+            primary: false,
+        }
+    }
+
+    /// Whether the parameter has no default.
+    pub fn required(&self) -> bool {
+        self.default.is_none()
+    }
+}
+
+/// The option of a parameter: its name in lower case with hyphens. A
+/// hyphen goes before every upper-case letter that follows a lower-case
+/// letter or a digit; an underscore becomes a hyphen.
+///
+/// `configDir` is `config-dir`, `max_retries` is `max-retries`, `HTTPPort`
+/// is `httpport`.
+pub fn option_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut previous: Option<char> = None;
+    for c in name.chars() {
+        if c == '_' {
+            out.push('-');
+        } else {
+            if c.is_ascii_uppercase()
+                && previous.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+            {
+                out.push('-');
+            }
+            out.push(c.to_ascii_lowercase());
+        }
+        previous = Some(c);
+    }
+    out
+}
+
+/// An error of the arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArgError {
+    /// A text for people.
+    pub message: String,
+}
+
+impl ArgError {
+    fn new(message: impl Into<String>) -> ArgError {
+        ArgError {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ArgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// What the arguments ask for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bound {
+    /// A run, with one entry for each parameter: its value, or `None` for
+    /// its default.
+    Run(Vec<Option<Value>>),
+    /// The help text.
+    Help,
+}
+
+/// Whether a value of the type can be written on the command line.
+fn on_command_line(ty: &Type) -> bool {
+    match ty {
+        Type::Bool | Type::Int | Type::String | Type::Duration => true,
+        Type::Nullable(inner) => on_command_line(inner),
+        Type::List(element) => !matches!(**element, Type::List(_)) && scalar(element),
+        Type::Any | Type::Record(..) => false,
+    }
+}
+
+fn scalar(ty: &Type) -> bool {
+    match ty {
+        Type::Bool | Type::Int | Type::String | Type::Duration => true,
+        Type::Nullable(inner) => scalar(inner),
+        _ => false,
+    }
+}
+
+fn base(ty: &Type) -> &Type {
+    match ty {
+        Type::Nullable(inner) => base(inner),
+        other => other,
+    }
+}
+
+fn element(ty: &Type) -> Option<&Type> {
+    match base(ty) {
+        Type::List(e) => Some(e),
+        _ => None,
+    }
+}
+
+/// Reads the text of a value by the rules of `parse[T]` (values.md,
+/// section 10.1).
+pub fn parse_text(ty: &Type, text: &str) -> Option<Value> {
+    match base(ty) {
+        Type::String => Some(Value::str(text)),
+        Type::Bool => match text {
+            "true" => Some(Value::TRUE),
+            "false" => Some(Value::FALSE),
+            _ => None,
+        },
+        Type::Int => {
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            text.parse().ok().map(Value::int)
+        }
+        Type::Duration => parse_duration(text).map(Value::duration),
+        _ => None,
+    }
+}
+
+/// The values that the command line gives a parameter, in their order, with
+/// how they were given.
+#[derive(Default)]
+struct Given {
+    values: Vec<String>,
+    by_option: bool,
+    positional: bool,
+}
+
+/// Binds the arguments of the command line to the parameters.
+///
+/// `read` reads the file of `--args-file`. Every error is collected; with an
+/// error, nothing runs.
+pub fn bind(
+    params: &[Parameter],
+    argv: &[OsString],
+    read: &dyn Fn(&str) -> std::io::Result<String>,
+) -> Result<Bound, Vec<ArgError>> {
+    let mut errors = Vec::new();
+    let mut given: Vec<Given> = params.iter().map(|_| Given::default()).collect();
+    let mut positional = Vec::new();
+    let mut args_file: Option<String> = None;
+    let mut help = false;
+    let primary = params.iter().position(|p| p.primary);
+
+    let args: Vec<String> = argv
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| match a.to_str() {
+            Some(s) => Some(s.to_owned()),
+            None => {
+                errors.push(ArgError::new(format!(
+                    "the argument {} is not valid UTF-8",
+                    i + 1
+                )));
+                None
+            }
+        })
+        .collect();
+
+    let mut i = 0;
+    let mut options_ended = false;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if options_ended || arg == "-" || !arg.starts_with('-') {
+            positional.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            options_ended = true;
+            continue;
+        }
+        if arg == "-h" {
+            help = true;
+            continue;
+        }
+        let Some(body) = arg.strip_prefix("--") else {
+            errors.push(ArgError::new(format!("unknown option {arg}")));
+            continue;
+        };
+        let (name, inline) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_owned())),
+            None => (body, None),
+        };
+        let param = params.iter().position(|p| p.option == name);
+        let Some(index) = param else {
+            match name {
+                "help" if inline.is_none() => help = true,
+                "help" => errors.push(ArgError::new("the option --help takes no value")),
+                "args-file" => {
+                    let value = match inline {
+                        Some(v) => Some(v),
+                        None if i < args.len() => {
+                            i += 1;
+                            Some(args[i - 1].clone())
+                        }
+                        None => None,
+                    };
+                    match value {
+                        None => errors.push(ArgError::new("the option --args-file needs a path")),
+                        Some(_) if args_file.is_some() => {
+                            errors.push(ArgError::new("the option --args-file is given twice"));
+                        }
+                        Some(path) => args_file = Some(path),
+                    }
+                }
+                _ if TOOL_OPTIONS.contains(&name) => errors.push(ArgError::new(format!(
+                    "the option --{name} is not supported yet"
+                ))),
+                _ => errors.push(ArgError::new(format!("unknown option --{name}"))),
+            }
+            continue;
+        };
+        let p = &params[index];
+        let is_bool = matches!(base(&p.ty), Type::Bool);
+        let value = match inline {
+            Some(v) => v,
+            None if is_bool => "true".to_owned(),
+            None if i < args.len() => {
+                i += 1;
+                args[i - 1].clone()
+            }
+            None => {
+                errors.push(ArgError::new(format!("the option --{name} needs a value")));
+                continue;
+            }
+        };
+        let g = &mut given[index];
+        if g.by_option && element(&p.ty).is_none() {
+            errors.push(ArgError::new(format!("the option --{name} is given twice")));
+            continue;
+        }
+        g.by_option = true;
+        g.values.push(value);
+    }
+
+    if help {
+        return Ok(Bound::Help);
+    }
+
+    if !positional.is_empty() {
+        match primary {
+            None => errors.push(ArgError::new(format!(
+                "unexpected argument {:?}: the scenario has no primary parameter",
+                positional[0]
+            ))),
+            Some(index) => {
+                let p = &params[index];
+                let g = &mut given[index];
+                if g.by_option {
+                    errors.push(ArgError::new(format!(
+                        "{} is given both as --{} and as a positional argument",
+                        p.name, p.option
+                    )));
+                } else if element(&p.ty).is_none() && positional.len() > 1 {
+                    errors.push(ArgError::new(format!(
+                        "unexpected argument {:?}: {} takes one value",
+                        positional[1], p.name
+                    )));
+                    g.positional = true;
+                } else {
+                    g.positional = true;
+                    g.values = positional;
+                }
+            }
+        }
+    }
+
+    let mut values: Vec<Option<Value>> = vec![None; params.len()];
+    if let Some(path) = &args_file {
+        match read_args_file(params, path, read) {
+            Ok(file) => {
+                for (index, value) in file {
+                    values[index] = Some(value);
+                }
+            }
+            Err(e) => errors.extend(e),
+        }
+    }
+
+    for (index, (p, g)) in params.iter().zip(&given).enumerate() {
+        if g.values.is_empty() {
+            continue;
+        }
+        let how = if g.positional {
+            format!("the argument of {}", p.name)
+        } else {
+            format!("--{}", p.option)
+        };
+        if !on_command_line(&p.ty) {
+            errors.push(ArgError::new(format!(
+                "{how}: a value of the type {} is given through the argument file",
+                p.ty
+            )));
+            continue;
+        }
+        let value = match element(&p.ty) {
+            Some(e) => {
+                let mut items = Vec::with_capacity(g.values.len());
+                for text in &g.values {
+                    match parse_text(e, text) {
+                        Some(v) => items.push(v),
+                        None => errors.push(ArgError::new(format!(
+                            "{how}: {text:?} is not a value of the type {e}"
+                        ))),
+                    }
+                }
+                Value::list(items)
+            }
+            None => match parse_text(&p.ty, &g.values[0]) {
+                Some(v) => v,
+                None => {
+                    errors.push(ArgError::new(format!(
+                        "{how}: {:?} is not a value of the type {}",
+                        g.values[0], p.ty
+                    )));
+                    continue;
+                }
+            },
+        };
+        // An option or a positional argument wins over the file, as a whole.
+        values[index] = Some(value);
+    }
+
+    // A parameter that the command line gave, with an error or not, is not
+    // reported again as missing.
+    for ((p, v), g) in params.iter().zip(&values).zip(&given) {
+        if v.is_none() && p.required() && !g.by_option && !g.positional {
+            let how = if p.primary {
+                format!("--{} or the positional argument", p.option)
+            } else {
+                format!("--{}", p.option)
+            };
+            errors.push(ArgError::new(format!(
+                "the parameter {} is required: give it with {how}",
+                p.name
+            )));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(Bound::Run(values))
+    } else {
+        Err(errors)
+    }
+}
+
+/// Reads the argument file: YAML, or JSON if the name ends in `.json`. Gives
+/// the values by the index of their parameter.
+fn read_args_file(
+    params: &[Parameter],
+    path: &str,
+    read: &dyn Fn(&str) -> std::io::Result<String>,
+) -> Result<Vec<(usize, Value)>, Vec<ArgError>> {
+    let fail = |e: DecodeError| {
+        vec![ArgError::new(format!(
+            "the argument file {path}: {} {e}",
+            e.code
+        ))]
+    };
+    let text = read(path).map_err(|e| {
+        vec![ArgError::new(format!(
+            "the argument file {path} cannot be read: {e}"
+        ))]
+    })?;
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc = if path.ends_with(".json") {
+        json::parse(&text)
+    } else {
+        yaml::parse(&text)
+    }
+    .map_err(fail)?;
+    let members = match doc {
+        Node::Object(members) => members,
+        Node::Null => return Ok(Vec::new()),
+        Node::Plain(ref text) if text.is_empty() => return Ok(Vec::new()),
+        _ => {
+            return Err(vec![ArgError::new(format!(
+                "the argument file {path}: the document is not an object of arguments"
+            ))]);
+        }
+    };
+    let mut errors = Vec::new();
+    let mut out = Vec::new();
+    // A key appears once: both readers reject a key that appears twice.
+    for (key, node) in members {
+        let at = pointer("", &key);
+        let Some(index) = params.iter().position(|p| p.name == key) else {
+            errors.push(ArgError::new(format!(
+                "the argument file {path}: {at}: the scenario has no parameter {key:?}"
+            )));
+            continue;
+        };
+        match to_value(&node, &params[index].ty, &at) {
+            Ok(v) => out.push((index, v)),
+            Err(e) => errors.push(ArgError::new(format!(
+                "the argument file {path}: {} {e}",
+                e.code
+            ))),
+        }
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Binds the command line, and prints help or errors. Gives the arguments
+/// for a run, or the exit status if nothing runs.
+pub fn arguments(
+    program: &str,
+    params: &[Parameter],
+    argv: &[OsString],
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> Result<Vec<Option<Value>>, i32> {
+    let read = |path: &str| std::fs::read_to_string(path);
+    match bind(params, argv, &read) {
+        Ok(Bound::Run(values)) => Ok(values),
+        Ok(Bound::Help) => {
+            let _ = stdout.write_all(help(program, params).as_bytes());
+            Err(exit::SUCCESS)
+        }
+        Err(errors) => {
+            for e in &errors {
+                let _ = writeln!(stderr, "{program}: {e}");
+            }
+            let _ = writeln!(stderr, "Run {program} --help for the options.");
+            Err(exit::USAGE)
+        }
+    }
+}
+
+/// Runs the entry scenario of a program from its command line: binds the
+/// arguments, runs with progress for a person on standard error, and writes
+/// the output as JSON on standard output. Gives the exit status.
+///
+/// `runcil run` and a built program both end here.
+pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &[OsString]) -> i32 {
+    let mut stderr = std::io::stderr();
+    run_with(
+        program_name,
+        program,
+        params,
+        argv,
+        &Local,
+        &mut std::io::stdout(),
+        &mut stderr,
+        Style::for_stderr(),
+    )
+}
+
+/// [`main`] with the machine, the outputs and the style of the progress
+/// given, for tests and for hosts that embed a program.
+#[allow(clippy::too_many_arguments)] // One parameter for each thing a host replaces.
+pub fn run_with(
+    program_name: &str,
+    program: &Program,
+    params: &[Parameter],
+    argv: &[OsString],
+    target: &dyn Machine,
+    stdout: &mut dyn Write,
+    stderr: &mut (dyn Write + Send),
+    style: Style,
+) -> i32 {
+    let args = match arguments(program_name, params, argv, stdout, stderr) {
+        Ok(args) => args,
+        Err(status) => return status,
+    };
+    let clock = SystemClock::new();
+    let mut sink = Text::new(stderr, style);
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &Run,
+        target,
+    };
+    let result = engine::run(program, &mut env, args);
+    match result.status {
+        RunStatus::Success => {
+            if let Some(output) = &result.output {
+                let _ = writeln!(stdout, "{}", json::encode(output));
+                let _ = stdout.flush();
+            }
+            exit::SUCCESS
+        }
+        RunStatus::Failed => exit::FAILED,
+    }
+}

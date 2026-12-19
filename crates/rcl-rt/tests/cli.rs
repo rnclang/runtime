@@ -1,0 +1,595 @@
+//! The command line of a scenario: the rows of the tables "Options" and
+//! "Values" of tool.md that slice 1 has, the argument file, help, and the
+//! exit statuses.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+
+use rcl_rt::cli::{self, ArgError, Bound, Parameter, bind, exit, option_name};
+use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Step};
+use rcl_rt::event::Position;
+use rcl_rt::event::text::Style;
+use rcl_rt::host::scripted::{ExecEntry, Scripted};
+use rcl_rt::op::EXEC;
+use rcl_rt::value::{Type, notation};
+use rcl_rt::{Code, EvalError, Pos};
+
+fn ty(text: &str) -> Type {
+    Type::parse(text).unwrap()
+}
+
+fn param(name: &str, t: &str, default: Option<&str>) -> Parameter {
+    Parameter {
+        default: default.map(str::to_owned),
+        ..Parameter::new(name, ty(t))
+    }
+}
+
+/// The parameters of the tests:
+///
+/// ```text
+/// primary param release: string
+/// param keep: int = 5
+/// param force: bool = false
+/// param servers: list[string] = []
+/// param timeout: duration = 30s
+/// param proxy: string? = null
+/// param configDir: string = "/etc/app"
+/// param ports: list[list[int]] = []
+/// ```
+fn params() -> Vec<Parameter> {
+    vec![
+        Parameter {
+            primary: true,
+            doc: Some("The release to deploy.\nA tag of the repository.".into()),
+            ..param("release", "string", None)
+        },
+        Parameter {
+            doc: Some("How many releases to keep.".into()),
+            ..param("keep", "int", Some("5"))
+        },
+        param("force", "bool", Some("false")),
+        param("servers", "list[string]", Some("[]")),
+        param("timeout", "duration", Some("30s")),
+        param("proxy", "string?", Some("null")),
+        param("configDir", "string", Some("\"/etc/app\"")),
+        param("ports", "list[list[int]]", Some("[]")),
+    ]
+}
+
+fn files() -> HashMap<&'static str, &'static str> {
+    HashMap::from([
+        (
+            "args.yaml",
+            "release: v1.20\nkeep: 0x10\nforce: true\nservers: [web1, web2]\n",
+        ),
+        (
+            "args.json",
+            r#"{"release": "v2", "keep": 3, "ports": [[80, 443]]}"#,
+        ),
+        ("version.yaml", "release: 1.20\n"),
+        ("empty.yaml", ""),
+        ("comments.yaml", "# nothing here\n"),
+        ("null.yaml", "proxy: ~\nrelease: r\n"),
+        ("null-release.yaml", "release:\n"),
+        ("unknown.yaml", "release: r\nbogus: 1\n"),
+        ("bad.yaml", "release: [r\n"),
+        ("twice.yaml", "release: a\nrelease: b\n"),
+        ("wrong.yaml", "release: r\nkeep: lots\nservers: [a, [b]]\n"),
+        ("bad.json", "{\"release\": \"r\",}"),
+        ("list.yaml", "- a\n"),
+    ])
+}
+
+fn run(argv: &[&str]) -> Result<Bound, Vec<ArgError>> {
+    let files = files();
+    let read = move |path: &str| {
+        files
+            .get(path)
+            .map(|s| (*s).to_owned())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))
+    };
+    let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    bind(&params(), &argv, &read)
+}
+
+/// The values that a run gets, in typed notation, for the parameters that
+/// the command line gives. `-` stands for "the default".
+fn bound(argv: &[&str]) -> String {
+    match run(argv) {
+        Ok(Bound::Run(values)) => params()
+            .iter()
+            .zip(values)
+            .filter_map(|(p, v)| v.map(|v| format!("{}={}", p.name, notation::write(&v))))
+            .collect::<Vec<_>>()
+            .join(" "),
+        Ok(Bound::Help) => "help".into(),
+        Err(errors) => errors
+            .iter()
+            .map(|e| format!("error: {e}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+#[test]
+fn the_forms_of_an_option() {
+    let rows: &[(&str, &[&str], &str)] = &[
+        ("--name=value", &["--release=v1"], r#"release="v1""#),
+        ("--name value", &["--release", "v1"], r#"release="v1""#),
+        (
+            "--name for a bool",
+            &["r", "--force"],
+            r#"release="r" force=true"#,
+        ),
+        (
+            "--name=true",
+            &["r", "--force=true"],
+            r#"release="r" force=true"#,
+        ),
+        (
+            "--name=false",
+            &["r", "--force=false"],
+            r#"release="r" force=false"#,
+        ),
+        (
+            "--name value is not for a bool",
+            &["--force", "r"],
+            r#"release="r" force=true"#,
+        ),
+        (
+            "-- ends the options",
+            &["--", "--force"],
+            r#"release="--force""#,
+        ),
+        (
+            "the value of an option can look like one",
+            &["r", "--keep", "-3"],
+            r#"release="r" keep=-3"#,
+        ),
+        (
+            "a value after = can hold =",
+            &["--release=a=b"],
+            r#"release="a=b""#,
+        ),
+        ("an empty value", &["--release="], r#"release="""#),
+        ("a single - is a value", &["-"], r#"release="-""#),
+        (
+            "the primary parameter as an option",
+            &["--keep=1", "--release", "r"],
+            r#"release="r" keep=1"#,
+        ),
+        (
+            "an option after the positional argument",
+            &["r", "--keep=2"],
+            r#"release="r" keep=2"#,
+        ),
+        (
+            "the option of a camel-case name",
+            &["r", "--config-dir", "/srv"],
+            r#"release="r" configDir="/srv""#,
+        ),
+        ("--help", &["--keep=x", "--help"], "help"),
+        ("-h", &["-h"], "help"),
+        (
+            "--help as the value of an option",
+            &["--release", "--help"],
+            r#"release="--help""#,
+        ),
+    ];
+    for (name, argv, want) in rows {
+        assert_eq!(bound(argv), *want, "{name}: {argv:?}");
+    }
+}
+
+#[test]
+fn errors_of_options() {
+    let rows: &[(&str, &[&str], &str)] = &[
+        (
+            "an unknown option",
+            &["r", "--nope"],
+            "error: unknown option --nope",
+        ),
+        (
+            "the name as declared",
+            &["r", "--configDir=/x"],
+            "error: unknown option --configDir",
+        ),
+        (
+            "no short options",
+            &["r", "-k", "3"],
+            "error: unknown option -k\nerror: unexpected argument \"3\": release takes one value",
+        ),
+        (
+            "a positional argument that starts with a hyphen",
+            &["-r"],
+            "error: unknown option -r\nerror: the parameter release is required: give it with --release or the positional argument",
+        ),
+        (
+            "an option without its value",
+            &["r", "--keep"],
+            "error: the option --keep needs a value",
+        ),
+        (
+            "an option twice",
+            &["r", "--keep=1", "--keep=2"],
+            "error: the option --keep is given twice",
+        ),
+        (
+            "the primary parameter both ways",
+            &["r", "--release=s"],
+            "error: release is given both as --release and as a positional argument",
+        ),
+        (
+            "two positional arguments",
+            &["r", "s"],
+            r#"error: unexpected argument "s": release takes one value"#,
+        ),
+        (
+            "a tool option that is not there yet",
+            &["r", "--dry-run"],
+            "error: the option --dry-run is not supported yet",
+        ),
+        (
+            "--help with a value",
+            &["r", "--help=yes"],
+            "error: the option --help takes no value",
+        ),
+        (
+            "a missing required parameter",
+            &["--keep=1"],
+            "error: the parameter release is required: give it with --release or the positional argument",
+        ),
+        (
+            "all errors together",
+            &["--keep=x", "--force=yes", "--nope"],
+            "error: unknown option --nope\nerror: --keep: \"x\" is not a value of the type int\nerror: --force: \"yes\" is not a value of the type bool\nerror: the parameter release is required: give it with --release or the positional argument",
+        ),
+    ];
+    for (name, argv, want) in rows {
+        assert_eq!(bound(argv), *want, "{name}: {argv:?}");
+    }
+}
+
+#[test]
+fn values_by_type() {
+    let rows: &[(&str, &[&str], &str)] = &[
+        (
+            "string: the text as it is",
+            &[" a b "],
+            r#"release=" a b ""#,
+        ),
+        ("int", &["r", "--keep=007"], r#"release="r" keep=7"#),
+        (
+            "int, negative",
+            &["r", "--keep=-12"],
+            r#"release="r" keep=-12"#,
+        ),
+        ("bool", &["r", "--force=true"], r#"release="r" force=true"#),
+        (
+            "duration",
+            &["r", "--timeout=1m30s"],
+            r#"release="r" timeout={"$duration":"1m30s"}"#,
+        ),
+        (
+            "T? as T",
+            &["r", "--proxy=null"],
+            r#"release="r" proxy="null""#,
+        ),
+        (
+            "list: the option once for every element",
+            &["r", "--servers=a", "--servers", "b"],
+            r#"release="r" servers=["a","b"]"#,
+        ),
+    ];
+    for (name, argv, want) in rows {
+        assert_eq!(bound(argv), *want, "{name}: {argv:?}");
+    }
+    let errors: &[(&str, &[&str], &str)] = &[
+        (
+            "int with +",
+            &["r", "--keep=+1"],
+            "error: --keep: \"+1\" is not a value of the type int",
+        ),
+        (
+            "int in hex",
+            &["r", "--keep=0x10"],
+            "error: --keep: \"0x10\" is not a value of the type int",
+        ),
+        (
+            "int out of range",
+            &["r", "--keep=9223372036854775808"],
+            "error: --keep: \"9223372036854775808\" is not a value of the type int",
+        ),
+        (
+            "int with spaces",
+            &["r", "--keep= 1"],
+            "error: --keep: \" 1\" is not a value of the type int",
+        ),
+        (
+            "bool in capitals",
+            &["r", "--force=True"],
+            "error: --force: \"True\" is not a value of the type bool",
+        ),
+        (
+            "duration",
+            &["r", "--timeout=30"],
+            "error: --timeout: \"30\" is not a value of the type duration",
+        ),
+        (
+            "a nested list goes through the file",
+            &["r", "--ports=1"],
+            "error: --ports: a value of the type list[list[int]] is given through the argument file",
+        ),
+    ];
+    for (name, argv, want) in errors {
+        assert_eq!(bound(argv), *want, "{name}: {argv:?}");
+    }
+}
+
+#[test]
+fn a_list_as_the_primary_parameter() {
+    let params = vec![Parameter {
+        primary: true,
+        ..param("hosts", "list[string]", None)
+    }];
+    let argv: Vec<OsString> = ["a", "--", "-b", "c"].iter().map(OsString::from).collect();
+    let read = |_: &str| -> std::io::Result<String> { unreachable!() };
+    let Ok(Bound::Run(values)) = bind(&params, &argv, &read) else {
+        panic!("not bound");
+    };
+    assert_eq!(
+        notation::write(values[0].as_ref().unwrap()),
+        r#"["a","-b","c"]"#
+    );
+}
+
+#[test]
+fn a_scenario_without_a_primary_parameter() {
+    let params = vec![param("keep", "int", Some("5"))];
+    let argv = vec![OsString::from("x")];
+    let read = |_: &str| -> std::io::Result<String> { unreachable!() };
+    let errors = bind(&params, &argv, &read).unwrap_err();
+    assert_eq!(
+        errors[0].message,
+        r#"unexpected argument "x": the scenario has no primary parameter"#
+    );
+}
+
+#[test]
+fn the_argument_file() {
+    let rows: &[(&str, &[&str], &str)] = &[
+        (
+            "YAML",
+            &["--args-file", "args.yaml"],
+            r#"release="v1.20" keep=16 force=true servers=["web1","web2"]"#,
+        ),
+        (
+            "JSON",
+            &["--args-file=args.json"],
+            r#"release="v2" keep=3 ports=[[80,443]]"#,
+        ),
+        (
+            "a plain scalar as a string",
+            &["--args-file=version.yaml"],
+            r#"release="1.20""#,
+        ),
+        (
+            "an option wins",
+            &["--args-file=args.json", "--keep=9"],
+            r#"release="v2" keep=9 ports=[[80,443]]"#,
+        ),
+        (
+            "a list from the command line replaces the list of the file",
+            &["--args-file=args.yaml", "--servers=db"],
+            r#"release="v1.20" keep=16 force=true servers=["db"]"#,
+        ),
+        (
+            "the positional argument wins",
+            &["s", "--args-file=args.json"],
+            r#"release="s" keep=3 ports=[[80,443]]"#,
+        ),
+        (
+            "an empty file",
+            &["r", "--args-file=empty.yaml"],
+            r#"release="r""#,
+        ),
+        (
+            "a file of comments",
+            &["r", "--args-file=comments.yaml"],
+            r#"release="r""#,
+        ),
+        (
+            "null blocks the default",
+            &["--args-file=null.yaml"],
+            r#"release="r" proxy=null"#,
+        ),
+    ];
+    for (name, argv, want) in rows {
+        assert_eq!(bound(argv), *want, "{name}: {argv:?}");
+    }
+    let errors: &[(&str, &[&str], &str)] = &[
+        (
+            "null for a type that is not nullable",
+            &["--args-file=null-release.yaml"],
+            "error: the argument file null-release.yaml: RCL6103 /release: expected string, found null",
+        ),
+        (
+            "a key that is not a parameter",
+            &["--args-file=unknown.yaml"],
+            r#"error: the argument file unknown.yaml: /bogus: the scenario has no parameter "bogus""#,
+        ),
+        (
+            "YAML that is not valid",
+            &["r", "--args-file=bad.yaml"],
+            "error: the argument file bad.yaml: RCL6101",
+        ),
+        (
+            "JSON that is not valid",
+            &["r", "--args-file=bad.json"],
+            "error: the argument file bad.json: RCL6101",
+        ),
+        (
+            "a key twice",
+            &["--args-file=twice.yaml"],
+            "error: the argument file twice.yaml: RCL6102",
+        ),
+        (
+            "every value that does not fit",
+            &["--args-file=wrong.yaml"],
+            "error: the argument file wrong.yaml: RCL6103 /keep: expected int, found a string\nerror: the argument file wrong.yaml: RCL6103 /servers/1: expected string, found an array",
+        ),
+        (
+            "a document that is not an object",
+            &["r", "--args-file=list.yaml"],
+            "error: the argument file list.yaml: the document is not an object of arguments",
+        ),
+        (
+            "a file that cannot be read",
+            &["r", "--args-file=none.yaml"],
+            "error: the argument file none.yaml cannot be read: no such file",
+        ),
+        (
+            "the option twice",
+            &["r", "--args-file=args.yaml", "--args-file=args.json"],
+            "error: the option --args-file is given twice",
+        ),
+    ];
+    for (name, argv, want) in errors {
+        let got = bound(argv);
+        assert!(
+            got.starts_with(want),
+            "{name}: {argv:?}\n got: {got}\nwant: {want}"
+        );
+    }
+}
+
+#[test]
+fn option_names() {
+    let rows = [
+        ("release", "release"),
+        ("configDir", "config-dir"),
+        ("max_retries", "max-retries"),
+        ("HTTPPort", "httpport"),
+        ("httpPort2", "http-port2"),
+        ("v2Name", "v2-name"),
+        ("a_B", "a-b"),
+    ];
+    for (name, want) in rows {
+        assert_eq!(option_name(name), want, "{name}");
+    }
+    assert!(cli::TOOL_OPTIONS.contains(&"args-file"));
+}
+
+#[test]
+fn help_lists_every_parameter() {
+    let want = "\
+Usage: deploy [options] [--] <release>
+
+Parameters:
+  --release <string>  (positional, required)
+      The release to deploy.
+      A tag of the repository.
+  --keep <int>  (default: 5)
+      How many releases to keep.
+  --force  (default: false)
+  --servers <list[string]>  (default: [], repeat for each element)
+  --timeout <duration>  (default: 30s)
+  --proxy <string?>  (default: null)
+  --config-dir <string>  (default: \"/etc/app\")
+  --ports <list[list[int]]>  (default: [], repeat for each element)
+
+Options:
+  --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json
+  -h, --help          Print this help
+";
+    assert_eq!(cli::help("deploy", &params()), want);
+}
+
+/// `exec [cmd...]` whose output is the text of its result.
+fn program() -> Program {
+    let inv = Invocation::new(&EXEC, Pos(0))
+        .arg("cmd", Expr::new(Pos(1), |_, f| Ok(f.get(0, 0).clone())))
+        .unwrap()
+        .slot(1);
+    Program {
+        positions: vec![
+            Position::new("main.rcl", 3, 1),
+            Position::new("main.rcl", 3, 6),
+        ],
+        scenario: Scenario {
+            params: vec![rcl_rt::engine::Param {
+                name: "cmd".into(),
+                slot: 0,
+                default: None,
+            }],
+            slots: 2,
+            steps: vec![Step::Invoke(inv)],
+            output: Some(Expr::new(Pos(0), |_, f| {
+                let r = f.get(0, 1).as_record().unwrap();
+                match r.field("text") {
+                    Some(t) => Ok(t.clone()),
+                    None => Err(rcl_rt::engine::Stop::Error(EvalError::new(
+                        Code::OPERATION_FAILED,
+                        Pos(0),
+                        "no text",
+                    ))),
+                }
+            })),
+        },
+    }
+}
+
+#[test]
+fn exit_statuses() {
+    let params = vec![Parameter {
+        primary: true,
+        ..param("cmd", "list[string]", None)
+    }];
+    let rows: &[(&[&str], i32, &str, &str)] = &[
+        (
+            &["--", "deploy", "--now"],
+            exit::SUCCESS,
+            "\"done\"\n",
+            "Success:",
+        ),
+        (&["broken"], exit::FAILED, "", "RCL5101"),
+        (&[], exit::USAGE, "", "app: the parameter cmd is required"),
+        (
+            &["--help"],
+            exit::SUCCESS,
+            "Usage: app [options] [--] <cmd>...\n",
+            "",
+        ),
+    ];
+    for (argv, status, stdout, stderr) in rows {
+        let machine = Scripted::new(
+            "local",
+            vec![
+                ExecEntry::exit(&["deploy", "--now"], 0, "done\n", ""),
+                ExecEntry::exit(&["broken"], 7, "", "it broke\n"),
+            ],
+        );
+        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let got = cli::run_with(
+            "app",
+            &program(),
+            &params,
+            &argv,
+            &machine,
+            &mut out,
+            &mut err,
+            Style::default(),
+        );
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(got, *status, "{argv:?}: {err}");
+        assert!(out.starts_with(stdout), "{argv:?}: stdout {out:?}");
+        assert!(err.contains(stderr), "{argv:?}: stderr {err:?}");
+        if *status == exit::FAILED {
+            assert!(err.contains("it broke"), "{err}");
+        }
+    }
+}
