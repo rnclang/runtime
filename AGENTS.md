@@ -63,8 +63,9 @@ depends on the runtime issue then closes the criterion.
   `crates/rcl-rt-pack` is the static library that exports the C interface.
   `crates/rcl-spec` fetches and verifies the files of the specification;
   rnclang/runcil uses it too. `xtask` holds the tasks that need more than
-  `cargo`, such as building packs (rnclang/runtime#10); run it with
-  `cargo xtask`.
+  `cargo`; run it with `cargo xtask`. `cargo xtask pack --target <triple>`
+  builds a pack (docs/pack.md), and `cargo xtask abi-test` links a module
+  written in IR against the pack of this machine and runs it.
 - Every module has a module comment (`//!`) that says what the module is for.
 - No global state: no `static mut`, no lazy or mutable global, no
   thread-local state. A module gets its clock, its sink of events and its

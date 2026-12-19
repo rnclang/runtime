@@ -1,0 +1,108 @@
+name: Packs
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pack-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pack:
+    name: Pack (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # The program runs on the arm64 runner with Rosetta.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Install zstd if the runner lacks it
+        run: |
+          if ! command -v zstd; then
+            if command -v brew; then brew install zstd; else sudo apt-get install -y zstd; fi
+          fi
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Fetch the pinned files of the specification
+        run: cargo xtask spec
+
+      - name: Build the pack
+        run: |
+          cargo xtask pack --target ${{ matrix.target }} | tee pack.txt
+          {
+            echo "### Pack for ${{ matrix.target }}"
+            echo '```text'
+            sed "s|$PWD/||" pack.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Link a module written in IR against the pack and run it
+        run: cargo xtask abi-test --target ${{ matrix.target }}
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: pack-${{ matrix.target }}
+          path: target/packs/pack-*.tar.zst
+          if-no-files-found: error
+
+  release:
+    name: Attach the packs to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pack-*
+          path: packs
+          merge-multiple: true
+
+      - name: Write the file of digests
+        working-directory: packs
+        run: sha256sum pack-*.tar.zst | tee SHA256SUMS
+
+      - name: Create the release or add to it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        working-directory: packs
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Packs of the runtime for $TAG."
+          fi
+          gh release upload "$TAG" --clobber pack-*.tar.zst SHA256SUMS

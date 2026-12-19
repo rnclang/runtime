@@ -1,6 +1,7 @@
 ; A module written by hand in the place of `runcil build`. It calls every
 ; function of the C interface, version 1. `cargo xtask abi-test` links it
-; with the bitcode of the runtime and runs it. The scenario:
+; against a pack with the linker of the Rust release and runs it. The
+; scenario:
 ;
 ;   primary param name: string = "world"
 ;   param count: int = 2
@@ -17,8 +18,9 @@
 ;
 ;   output [shown.text, shown.exitCode, count + 1, true, null]
 ;
-; The target triple and the data layout are added by the task, from the
-; bitcode of the runtime.
+; The task puts the target triple and the data layout of the pack before it,
+; and then abi.ll of the pack with the declarations of the functions, as a
+; generated module has them.
 
 %v = type { i64, i64 }
 %pos = type { ptr, i64, i64, i64 }
@@ -27,24 +29,6 @@
 %param = type { ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr }
 
-declare void @rcl_abi_1()
-declare i32 @rcl_run(i32, ptr, ptr)
-declare void @rcl_v_null(ptr)
-declare void @rcl_v_bool(i32, ptr)
-declare void @rcl_v_int(i64, ptr)
-declare void @rcl_v_str(ptr, i64, ptr)
-declare void @rcl_v_copy(ptr, ptr)
-declare void @rcl_v_drop(ptr)
-declare void @rcl_list_new(ptr, i64, ptr)
-declare ptr @rcl_frame_get(ptr, i64, i64)
-declare i32 @rcl_v_truth(ptr)
-declare void @rcl_eq(ptr, ptr, ptr)
-declare void @rcl_ne(ptr, ptr, ptr)
-declare void @rcl_not(ptr, ptr)
-declare i32 @rcl_int_add(ptr, i32, ptr, ptr, ptr)
-declare void @rcl_str_concat(ptr, ptr, ptr)
-declare i32 @rcl_str_build(ptr, i32, ptr, i64, ptr)
-declare void @rcl_rec_get(ptr, i64, ptr)
 @rcl_op_message = external global { ptr, ptr }
 @rcl_op_exec = external global { ptr, ptr }
 
