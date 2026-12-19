@@ -50,7 +50,8 @@ depends on the runtime issue then closes the criterion.
 - The toolchain is pinned once, in `rust-toolchain.toml`.
 - The workspace has three crates. `crates/rcl-rt` is the runtime.
   `crates/rcl-rt-pack` is the static library that exports the C interface.
-  `xtask` builds packs; run it with `cargo xtask`.
+  `xtask` holds the tasks that need more than `cargo`, such as building packs
+  (rnclang/runtime#10); run it with `cargo xtask`.
 - Every module has a module comment (`//!`) that says what the module is for.
 - No global state: no `static mut`, no lazy or mutable global, no
   thread-local state. A module gets its clock, its sink of events and its
