@@ -9,6 +9,8 @@ pub mod clock;
 pub mod diag;
 pub mod engine;
 pub mod event;
+pub mod host;
+pub mod op;
 pub mod ops;
 pub mod value;
 

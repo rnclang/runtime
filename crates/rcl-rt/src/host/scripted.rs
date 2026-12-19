@@ -1,0 +1,127 @@
+//! A machine that answers from a script, for tests and test harnesses.
+//!
+//! The script stands for the machine, not for the engine: it returns what a
+//! machine observes, such as the exit code of a process. The engine under
+//! test applies `okCodes` and `readOnly` and decides how the run goes on.
+//! A call is answered by the first entry that was not used before and that
+//! has its arguments. A call without such an entry fails with `RCL5006`.
+
+use std::sync::Mutex;
+
+use super::{ExecRequest, ExecResult, Exit, Failure, Machine};
+
+/// An entry of the script for `exec`.
+#[derive(Clone, Debug)]
+pub struct ExecEntry {
+    /// The command that the call must have.
+    pub cmd: Vec<String>,
+    /// The environment that the call must have, if it is compared.
+    pub env: Option<Vec<(String, String)>>,
+    /// The working directory that the call must have, if it is compared.
+    pub workdir: Option<String>,
+    /// The answer of the machine.
+    pub answer: Result<ExecResult, Failure>,
+}
+
+impl ExecEntry {
+    /// An entry for `cmd` that ends with `code` and the two outputs.
+    pub fn exit(cmd: &[&str], code: i32, stdout: &str, stderr: &str) -> ExecEntry {
+        ExecEntry {
+            cmd: cmd.iter().map(|s| (*s).to_owned()).collect(),
+            env: None,
+            workdir: None,
+            answer: Ok(ExecResult {
+                exit: Exit::Code(code),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            }),
+        }
+    }
+
+    /// An entry for `cmd` that the machine answers with a failure.
+    pub fn failure(cmd: &[&str], failure: Failure) -> ExecEntry {
+        ExecEntry {
+            cmd: cmd.iter().map(|s| (*s).to_owned()).collect(),
+            env: None,
+            workdir: None,
+            answer: Err(failure),
+        }
+    }
+
+    fn matches(&self, request: &ExecRequest) -> bool {
+        self.cmd == request.cmd
+            && self.env.as_ref().is_none_or(|env| *env == request.env)
+            && self
+                .workdir
+                .as_ref()
+                .is_none_or(|w| request.workdir.as_ref() == Some(w))
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    entries: Vec<(ExecEntry, bool)>,
+    calls: Vec<ExecRequest>,
+}
+
+/// A scripted machine.
+#[derive(Debug)]
+pub struct Scripted {
+    name: String,
+    state: Mutex<State>,
+}
+
+impl Scripted {
+    /// A machine with the name `name` and the entries of a script.
+    pub fn new(name: &str, entries: Vec<ExecEntry>) -> Scripted {
+        Scripted {
+            name: name.to_owned(),
+            state: Mutex::new(State {
+                entries: entries.into_iter().map(|e| (e, false)).collect(),
+                calls: Vec::new(),
+            }),
+        }
+    }
+
+    /// The calls of `exec` that the machine received, in their order.
+    pub fn calls(&self) -> Vec<ExecRequest> {
+        self.state.lock().expect("the script").calls.clone()
+    }
+
+    /// The entries that no call used.
+    pub fn unused(&self) -> Vec<ExecEntry> {
+        let state = self.state.lock().expect("the script");
+        state
+            .entries
+            .iter()
+            .filter(|(_, used)| !used)
+            .map(|(e, _)| e.clone())
+            .collect()
+    }
+}
+
+impl Machine for Scripted {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn exec(&self, request: &ExecRequest) -> Result<ExecResult, Failure> {
+        let mut state = self.state.lock().expect("the script");
+        state.calls.push(request.clone());
+        let entry = state
+            .entries
+            .iter_mut()
+            .find(|(e, used)| !used && e.matches(request));
+        match entry {
+            Some((e, used)) => {
+                *used = true;
+                e.answer.clone()
+            }
+            None => Err(Failure::new(
+                crate::diag::Code::OPERATION_FAILED,
+                super::Progress::NotStarted,
+                format!("the script has no entry for exec {:?}", request.cmd),
+            )),
+        }
+    }
+}

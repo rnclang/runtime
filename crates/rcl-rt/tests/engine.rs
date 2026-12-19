@@ -9,6 +9,7 @@ use rcl_rt::engine::{
     Progress, Scenario, Step, Stop, run,
 };
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
+use rcl_rt::host::scripted::Scripted;
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, EvalError, Pos, ops};
 
@@ -165,10 +166,12 @@ fn execute(
 ) -> (rcl_rt::engine::RunResult, Vec<String>) {
     let clock = ManualClock::new(Timestamp::default());
     let mut sink = Recorder::default();
+    let target = Scripted::new("local", vec![]);
     let mut env = Env {
         clock: &clock,
         sink: &mut sink,
         mode: &Run,
+        target: &target,
     };
     let result = run(program, &mut env, args);
     (result, sink.lines)

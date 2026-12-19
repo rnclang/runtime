@@ -3,6 +3,8 @@
 
 use crate::clock::Clock;
 use crate::diag::Code;
+use crate::host::Machine;
+pub use crate::host::{Failure, Progress};
 use crate::value::{RecordType, StrRef, Value};
 
 /// The facts about an operation that the engine needs. Each operation has
@@ -109,50 +111,6 @@ pub fn error_value(code: Code, message: &str) -> Value {
     )
 }
 
-/// How far an operation got (the field `outcome`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Progress {
-    /// The operation did not start.
-    NotStarted,
-    /// The operation did its work.
-    Completed,
-    /// The engine cannot say how far it got.
-    Unknown,
-}
-
-impl Progress {
-    /// `"notStarted"`, `"completed"` or `"unknown"`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Progress::NotStarted => "notStarted",
-            Progress::Completed => "completed",
-            Progress::Unknown => "unknown",
-        }
-    }
-}
-
-/// The failure of an operation: its code, a message, and how far it got.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Failure {
-    /// The code, from the table of operations.md, section 7.
-    pub code: Code,
-    /// A text for people.
-    pub message: String,
-    /// The value of `outcome`.
-    pub progress: Progress,
-}
-
-impl Failure {
-    /// A failure.
-    pub fn new(code: Code, progress: Progress, message: impl Into<String>) -> Failure {
-        Failure {
-            code,
-            message: message.into(),
-            progress,
-        }
-    }
-}
-
 /// What one try of an operation gives.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Outcome {
@@ -230,6 +188,8 @@ pub struct ArgError {
 pub struct OpCx<'a> {
     /// The clock of the run.
     pub clock: &'a dyn Clock,
+    /// The machine that the operation works on: the target of the step.
+    pub machine: &'a dyn Machine,
 }
 
 /// An operation: the primitive work of a step.

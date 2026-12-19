@@ -1,0 +1,162 @@
+//! `exec`: runs a program and waits for it (operations.md, section 3).
+//!
+//! No shell is involved. The machine of the session starts the process; this
+//! operation checks the arguments, applies `okCodes` and `readOnly`, decodes
+//! the outputs and makes the result fields. `env`, `stdin`, `creates` and
+//! `removes` arrive with rnclang/runtime#21.
+
+use crate::diag::Code;
+use crate::engine::op::ArgError;
+use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
+use crate::host::{ExecRequest, Exit, Failure, Progress};
+use crate::value::{Kind, Value};
+
+crate::result_types!(
+    EXEC_RESULT,
+    EXEC_RESULT_OUTPUT,
+    "exec",
+    ["stdout", "stderr", "exitCode", "text"]
+);
+
+const CMD: usize = 0;
+const ENV: usize = 1;
+const WORKDIR: usize = 2;
+const READ_ONLY: usize = 3;
+const OK_CODES: usize = 4;
+
+/// The facts of `exec`.
+pub static EXEC_INFO: OpInfo = OpInfo {
+    name: "exec",
+    args: &["cmd", "env", "workdir", "readOnly", "okCodes"],
+    host: true,
+    result: &EXEC_RESULT,
+    result_with_output: &EXEC_RESULT_OUTPUT,
+};
+
+/// The operation `exec`.
+#[derive(Debug)]
+pub struct Exec;
+
+/// The operation `exec`.
+pub static EXEC: Exec = Exec;
+
+fn bad(index: usize, message: impl Into<String>) -> Result<(), ArgError> {
+    Err(ArgError {
+        index,
+        message: message.into(),
+    })
+}
+
+/// The white space of the language: tab, line feed, form feed, carriage
+/// return and space.
+fn is_space(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\u{c}' | '\r' | ' ')
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_list()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| s.as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+impl Operation for Exec {
+    fn info(&self) -> &'static OpInfo {
+        &EXEC_INFO
+    }
+
+    fn check(&self, args: &Args) -> Result<(), ArgError> {
+        let Some(cmd) = args.get(CMD).as_list() else {
+            return bad(CMD, "cmd is required");
+        };
+        match cmd.first().and_then(Value::as_str) {
+            None => return bad(CMD, "cmd has no element"),
+            Some("") => return bad(CMD, "the first element of cmd is empty"),
+            Some(_) => {}
+        }
+        if cmd
+            .iter()
+            .any(|s| s.as_str().unwrap_or_default().contains('\0'))
+        {
+            return bad(CMD, "an element of cmd contains U+0000");
+        }
+        if !args.get(ENV).is_missing() {
+            return bad(ENV, "this runtime does not support env yet");
+        }
+        if let Some(dir) = args.get(WORKDIR).as_str()
+            && (dir.is_empty() || dir.contains('\0'))
+        {
+            return bad(WORKDIR, "workdir is empty or contains U+0000");
+        }
+        Ok(())
+    }
+
+    fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
+        let cmd = strings(args.get(CMD));
+        let request = ExecRequest {
+            cmd,
+            env: Vec::new(),
+            workdir: args.get(WORKDIR).as_str().map(str::to_owned),
+            stdin: Vec::new(),
+        };
+        let read_only = args.get(READ_ONLY).as_bool().unwrap_or(false);
+        let changed = if read_only { Some(false) } else { None };
+        let ok_codes: Vec<i64> = match args.get(OK_CODES).kind() {
+            Kind::List => args
+                .get(OK_CODES)
+                .as_list()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Value::as_int)
+                .collect(),
+            _ => vec![0],
+        };
+
+        let result = match cx.machine.exec(&request) {
+            Ok(result) => result,
+            Err(failure) => {
+                let changed = match failure.progress {
+                    Progress::NotStarted => Some(false),
+                    _ => changed,
+                };
+                return Outcome::failure(failure, changed);
+            }
+        };
+        let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        let text = stdout.trim_end_matches(is_space).to_owned();
+        let name = &request.cmd[0];
+        let (exit_code, failure) = match result.exit {
+            Exit::Code(code) if ok_codes.contains(&i64::from(code)) => {
+                (Value::int(code.into()), None)
+            }
+            Exit::Code(code) => (
+                Value::int(code.into()),
+                Some(Failure::new(
+                    Code::UNACCEPTED_EXIT_CODE,
+                    Progress::Completed,
+                    format!("{name} ended with the exit code {code}"),
+                )),
+            ),
+            Exit::Signal(signal) => (
+                Value::NULL,
+                Some(Failure::new(
+                    Code::ENDED_BY_SIGNAL,
+                    Progress::Completed,
+                    format!("{name} was ended by the signal {signal}"),
+                )),
+            ),
+        };
+        Outcome {
+            failure,
+            changed,
+            fields: vec![
+                Value::string(stdout),
+                Value::string(stderr),
+                exit_code,
+                Value::string(text),
+            ],
+        }
+    }
+}
