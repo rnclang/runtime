@@ -15,7 +15,7 @@ use crate::{Result, host_target, llvm_bin, root, run};
 
 /// What the test program must do for each command line: the arguments,
 /// the exit status, the standard output, and a text in the standard error.
-const CASES: [(&[&str], i32, &str, &str); 5] = [
+const CASES: [(&[&str], i32, &str, &str); 6] = [
     (
         &[],
         0,
@@ -39,6 +39,16 @@ const CASES: [(&[&str], i32, &str, &str); 5] = [
         2,
         "",
         "--count: \"x\" is not a value of the type int",
+    ),
+    (
+        &["--version"],
+        0,
+        concat!(
+            "abi-test (Runcil runtime ",
+            env!("CARGO_PKG_VERSION"),
+            ")\n"
+        ),
+        "",
     ),
     (
         &["--help"],
@@ -232,7 +242,12 @@ fn run_cases(mode: &str, triple: &str, program: &Path) -> Result<Option<Vec<Prin
         } else {
             got_out == stdout
         };
-        let ok = out.status.code() == Some(status) && out_ok && got_err.contains(stderr);
+        let err_ok = if stderr.is_empty() {
+            got_err.is_empty()
+        } else {
+            got_err.contains(stderr)
+        };
+        let ok = out.status.code() == Some(status) && out_ok && err_ok;
         println!("{} {mode}: {args:?}", if ok { "ok  " } else { "FAIL" });
         if !ok {
             failed.push(format!(

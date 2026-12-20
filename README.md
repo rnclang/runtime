@@ -11,6 +11,9 @@ The contract below covers the symbols available to generated code. The
 implementations. A program can call them directly only once they have an ABI
 entry. The interface is under development.
 
+Run a compiled scenario with `--version` to print its program name and
+runtime version. Like `--help`, this skips argument binding and all steps.
+
 ## Regenerate the contract
 
 ```sh
