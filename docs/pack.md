@@ -27,6 +27,7 @@ because a pack records the pinned commit of the specification.
 | File | Linux | macOS | What it is |
 |---|---|---|---|
 | `rt.bc` | Yes | Yes | The bitcode of `rcl-rt-pack` as a static library, built with the profile `pack` (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`). It holds the runtime, its crates and the parts of the Rust standard library that they reach |
+| `rt.a` | Yes | Yes | The same runtime from the same compilation as a static library of native objects, for the link mode `objects`. It also holds the objects of `compiler_builtins` |
 | `libcompiler_builtins.a` | Yes | Yes | Native code of the Rust release, which Rust keeps out of link-time optimization |
 | `crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libunwind.a` | Yes | | musl 1.2.5 and the unwinder, from `self-contained` of the Rust release |
 | `libSystem.tbd` | | Yes | A stub of the system library in the TBD format, version 4 |
@@ -72,19 +73,25 @@ the release before.
 | `spec.commit` | The commit of `spec.lock` |
 | `spec.contracts` | The SHA-256 of every file under `rnclang/spec/contracts/`, by its path |
 | `link.flavor` | The flavor of `rust-lld`: `gnu` or `darwin` |
-| `link.merged` | The arguments of `rust-lld -flavor <flavor>` for the link mode `merged` |
+| `link.merged` | The arguments of `rust-lld -flavor <flavor>` for the link mode `merged`, which names `rt.bc` |
+| `link.objects` | The arguments for the link mode `objects`, which names `rt.a` in the place of `rt.bc` |
 | `files` | The SHA-256 of every other file of the pack, by its path |
 
 In the arguments, `{pack}` stands for the directory of the pack, `{input}`
 for the bitcode of the scenario, and `{output}` for the program. `runcil`
 replaces them and passes each argument as it is, without a shell.
 
-The link takes the bitcode of the scenario and `rt.bc` together, with
-link-time optimization at level 1 (`--lto-O1`): the bitcode is already
-optimized, and level 2 doubled the time of a link for the same size. The
-arguments keep `rust_eh_personality` (`-u`): `rt.bc` defines it, and objects
-of `libcompiler_builtins.a` that the link pulls in after the optimization
-refer to it.
+The two link modes (design/architecture.md, section 4.3) differ in the
+runtime only. `merged`, the default of `runcil build`, takes the bitcode of
+the scenario and `rt.bc` together, with link-time optimization at level 1
+(`--lto-O1`): the bitcode is already optimized, and level 2 doubled the time
+of a link for the same size. `objects`, the default of `runcil run`, takes
+`rt.a`, which was compiled when the pack was built, so a link takes
+hundredths of a second. In both modes the linker removes what the scenario
+does not reach (`--gc-sections`, `-dead_strip`). The arguments keep
+`rust_eh_personality` (`-u`): the runtime defines it, and objects of
+`libcompiler_builtins.a` that the link pulls in after the optimization refer
+to it.
 
 ## Licenses
 
@@ -99,9 +106,10 @@ build.
 
 ## Tests and releases
 
-`cargo xtask abi-test --target <triple>` builds the pack, links a module
-written in IR against it and runs the program where the machine can
-(docs/abi.md, section Tests).
+`cargo xtask abi-test --target <triple>` builds the pack, links modules
+written in IR against it in both link modes, checks that a program holds no
+symbol of an operation that it does not use, and runs the programs where
+the machine can (docs/abi.md, section Tests).
 
 The workflow `Packs` builds and tests the four packs on Linux runners for
 Linux and on macOS runners for macOS, and writes the size of every file into

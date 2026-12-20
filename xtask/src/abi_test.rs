@@ -1,9 +1,11 @@
-//! The task `abi-test`: links a module written by hand against a pack, as
-//! `runcil build` will, and runs the program.
+//! The task `abi-test`: links modules written by hand against a pack in
+//! both link modes, as `runcil build` and `runcil run` will, checks that a
+//! program holds no symbol of an operation that it does not use, and runs
+//! the programs.
 
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -51,8 +53,8 @@ const CASES: [(&[&str], i32, &str, &str); 5] = [
 const BAD_ARCH: i32 = 86;
 
 /// Builds the pack of `triple`, compares its `abi.json` with docs/abi.md,
-/// links the module of the test against it, and runs the program if this
-/// machine can.
+/// links the modules of the test against it in both link modes, and runs
+/// the programs if this machine can.
 pub fn abi_test(triple: &str) -> Result<()> {
     let target = Target::find(triple)?;
     let pack = pack::build(target)?;
@@ -65,39 +67,113 @@ pub fn abi_test(triple: &str) -> Result<()> {
     compare(&read("abi.json")?)?;
     println!("ok   abi.json lists the functions, operations and tables of docs/abi.md");
 
-    // The module starts as a generated one does: with the triple and the
-    // data layout of the pack and with abi.ll.
     let bin = llvm_bin()?;
     let dir = root().join("target/abi-test").join(target.name());
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let text = |name: &str| fs::read_to_string(name).map_err(|e| format!("{name}: {e}"));
+    let sample = assemble(&bin, &pack, &manifest, &dir, "abi")?;
+    let lean = assemble(&bin, &pack, &manifest, &dir, "message")?;
+
+    let mut programs = Vec::new();
+    for mode in MODES {
+        let program = link(&bin, &pack, &manifest, mode, &sample, &dir)?;
+        let lean = link(&bin, &pack, &manifest, mode, &lean, &dir)?;
+        // The sample uses `exec`, so a symbol of it shows that the check
+        // can see one.
+        let used = exec_symbols(&bin, &program)?;
+        let unused = exec_symbols(&bin, &lean)?;
+        if used.is_empty() {
+            return Err(format!(
+                "{mode}: {} has no symbol of exec, so the symbol test cannot see one",
+                program.display()
+            ));
+        }
+        if !unused.is_empty() {
+            return Err(format!(
+                "{mode}: {} does not use exec and holds its symbols {unused:?}",
+                lean.display()
+            ));
+        }
+        println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
+        programs.push((mode, program, lean));
+    }
+
+    let host = host_target()?;
+    if !target.runs_on(Target::find(&host)?) {
+        println!("skip this machine ({host}) cannot run a program for {triple}");
+        return Ok(());
+    }
+    let mut outputs = Vec::new();
+    for (mode, program, lean) in &programs {
+        let Some(out) = run_cases(mode, triple, program)? else {
+            return Ok(());
+        };
+        let lean_out = Command::new(lean)
+            .arg0("message")
+            .output()
+            .map_err(|e| format!("{}: {e}", lean.display()))?;
+        let lean_err = String::from_utf8_lossy(&lean_out.stderr);
+        if !lean_out.status.success() || !lean_err.contains("Hello") {
+            return Err(format!(
+                "{}: {}, stderr {lean_err:?}",
+                lean.display(),
+                lean_out.status
+            ));
+        }
+        println!("ok   {mode}: the program without exec runs");
+        outputs.push(out);
+    }
+    if outputs.windows(2).any(|w| w[0] != w[1]) {
+        return Err("the programs of the two link modes print differently".to_owned());
+    }
+    println!("ok   the programs of both link modes print the same");
+    Ok(())
+}
+
+/// The link modes of a pack.
+const MODES: [&str; 2] = ["merged", "objects"];
+
+/// Writes the module `crates/rcl-rt-pack/tests/<name>.ll` as a generated one
+/// starts, with the triple, the data layout and `abi.ll` of the pack, and
+/// assembles it into `<name>.bc` in `dir`.
+fn assemble(bin: &Path, pack: &Path, manifest: &Value, dir: &Path, name: &str) -> Result<PathBuf> {
+    let text =
+        |path: &Path| fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
     let module = format!(
         "target datalayout = \"{}\"\ntarget triple = \"{}\"\n\n{}\n{}",
         manifest["datalayout"].as_str().unwrap_or_default(),
         manifest["triple"].as_str().unwrap_or_default(),
-        text(&pack.join("abi.ll").to_string_lossy())?,
-        text(
-            &root()
-                .join("crates/rcl-rt-pack/tests/abi.ll")
-                .to_string_lossy()
-        )?,
+        text(&pack.join("abi.ll"))?,
+        text(&root().join(format!("crates/rcl-rt-pack/tests/{name}.ll")))?,
     );
-    let source = dir.join("abi.ll");
-    let input = dir.join("abi.bc");
-    let program = dir.join("abi-test");
-    fs::write(&source, module).map_err(|e| e.to_string())?;
+    let source = dir.join(format!("{name}.ll"));
+    let out = dir.join(format!("{name}.bc"));
+    fs::write(&source, module).map_err(|e| format!("{}: {e}", source.display()))?;
     run(Command::new(bin.join("llvm-as"))
         .arg(&source)
         .arg("-o")
-        .arg(&input))?;
+        .arg(&out))?;
+    Ok(out)
+}
 
+/// Links `input` with `rust-lld` and the arguments of `pack.json` for a link
+/// mode into `<input name>-<mode>` next to it.
+fn link(
+    bin: &Path,
+    pack: &Path,
+    manifest: &Value,
+    mode: &str,
+    input: &Path,
+    dir: &Path,
+) -> Result<PathBuf> {
+    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+    let program = dir.join(format!("{stem}-{mode}"));
     let link = &manifest["link"];
     let flavor = link["flavor"]
         .as_str()
         .ok_or("pack.json has no link.flavor")?;
-    let args: Vec<String> = link["merged"]
+    let args: Vec<String> = link[mode]
         .as_array()
-        .ok_or("pack.json has no link.merged")?
+        .ok_or_else(|| format!("pack.json has no link.{mode}"))?
         .iter()
         .map(|a| {
             expand(
@@ -113,13 +189,20 @@ pub fn abi_test(triple: &str) -> Result<()> {
     run(Command::new(bin.join("rust-lld"))
         .args(["-flavor", flavor])
         .args(&args))?;
-    println!("ok   linked {}", program.display());
-    let host = host_target()?;
-    if !target.runs_on(Target::find(&host)?) {
-        println!("skip this machine ({host}) cannot run a program for {triple}");
-        return Ok(());
-    }
-    run_cases(triple, &program)
+    Ok(program)
+}
+
+/// The symbols of a program that belong to the operation `exec`: its data
+/// symbol and the Rust items of `rcl_rt::op::exec`.
+fn exec_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
+    let text = run(Command::new(bin.join("llvm-nm"))
+        .arg("--demangle")
+        .arg(program))?;
+    Ok(text
+        .lines()
+        .filter(|l| l.contains("rcl_op_exec") || l.contains("rcl_rt::op::exec"))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Compares `abi.json` with docs/abi.md: the functions of "Exported
@@ -396,21 +479,27 @@ fn documented_tables(doc: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Runs the program with each case, if this machine can run it.
-fn run_cases(triple: &str, program: &Path) -> Result<()> {
+/// What a program printed for one case: the exit status, the standard
+/// output, and the standard error without the time of the run.
+type Printed = (Option<i32>, String, String);
+
+/// Runs the program of a link mode with each case. Gives what it printed,
+/// or nothing if this machine cannot run it after all.
+fn run_cases(mode: &str, triple: &str, program: &Path) -> Result<Option<Vec<Printed>>> {
     let mut failed = Vec::new();
+    let mut printed = Vec::new();
     for (args, status, stdout, stderr) in CASES {
         // The program names itself by its first argument as it is.
         let out = match Command::new(program).arg0("abi-test").args(args).output() {
             Ok(out) => out,
             Err(e) if e.raw_os_error() == Some(BAD_ARCH) => {
                 println!("skip this machine cannot run a program for {triple}: {e}");
-                return Ok(());
+                return Ok(None);
             }
             Err(e) => return Err(format!("{}: {e}", program.display())),
         };
-        let got_out = String::from_utf8_lossy(&out.stdout);
-        let got_err = String::from_utf8_lossy(&out.stderr);
+        let got_out = String::from_utf8_lossy(&out.stdout).into_owned();
+        let got_err = String::from_utf8_lossy(&out.stderr).into_owned();
         // The help is checked by its first line; every other standard
         // output is compared whole.
         let out_ok = if args == ["--help"] {
@@ -419,19 +508,32 @@ fn run_cases(triple: &str, program: &Path) -> Result<()> {
             got_out == stdout
         };
         let ok = out.status.code() == Some(status) && out_ok && got_err.contains(stderr);
-        println!("{} {args:?}", if ok { "ok  " } else { "FAIL" });
+        println!("{} {mode}: {args:?}", if ok { "ok  " } else { "FAIL" });
         if !ok {
             failed.push(format!(
-                "{args:?}: status {:?}, want {status}\nstdout: {got_out:?}\nwant:   {stdout:?}\nstderr: {got_err:?}\nwant a part: {stderr:?}",
+                "{mode}: {args:?}: status {:?}, want {status}\nstdout: {got_out:?}\nwant:   {stdout:?}\nstderr: {got_err:?}\nwant a part: {stderr:?}",
                 out.status.code()
             ));
         }
+        printed.push((out.status.code(), got_out, without_time(&got_err)));
     }
     if failed.is_empty() {
-        Ok(())
+        Ok(Some(printed))
     } else {
         Err(failed.join("\n\n"))
     }
+}
+
+/// The text without the time at the end of a summary line, such as
+/// `in 0.0s`, which differs between two runs.
+fn without_time(text: &str) -> String {
+    text.lines()
+        .map(|l| match l.rsplit_once(" in ") {
+            Some((head, tail)) if tail.ends_with('s') => head,
+            _ => l,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Replaces each placeholder `{name}` of `template` by its value, in one pass

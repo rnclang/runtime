@@ -103,14 +103,15 @@ pub fn build(target: &Target) -> Result<PathBuf> {
     let spec = rcl_spec::ensure(&root).map_err(|e| e.to_string())?;
     let lock = rcl_spec::Lock::read(&root).map_err(|e| e.to_string())?;
     let bin = llvm_bin()?;
-    let bc = bitcode(target)?;
+    let rt = compile(target)?;
 
     let dir = root.join("target/packs").join(target.name());
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    copy(&bc, &dir.join("rt.bc"))?;
+    copy(&rt.bitcode, &dir.join("rt.bc"))?;
+    copy(&rt.objects, &dir.join("rt.a"))?;
     let lib = sysroot()?
         .join("lib/rustlib")
         .join(target.triple)
@@ -131,7 +132,7 @@ pub fn build(target: &Target) -> Result<PathBuf> {
     write(&dir.join("abi.ll"), &module.declarations(abi))?;
     write(&dir.join("abi.json"), &json_text(&module.abi_json(abi)))?;
     if target.darwin() {
-        let work = bc.with_file_name("whole.dylib");
+        let work = rt.bitcode.with_file_name("whole.dylib");
         write(
             &dir.join("libSystem.tbd"),
             &tbd(&bin, &module, &dir, &work)?,
@@ -157,18 +158,25 @@ pub fn build(target: &Target) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Builds the bitcode of the runtime for `target` with the profile `pack`
-/// and gives its path. The task names the file, because the place of the
-/// bitcode in the target directory of cargo changes between Rust releases.
-fn bitcode(target: &Target) -> Result<PathBuf> {
+/// The runtime of a target from one compilation: as bitcode, and as a
+/// static library of native objects.
+struct Runtime {
+    bitcode: PathBuf,
+    objects: PathBuf,
+}
+
+/// Builds the runtime for `target` with the profile `pack` and gives the
+/// paths of its two forms. The task names the files, because their place in
+/// the target directory of cargo changes between Rust releases.
+fn compile(target: &Target) -> Result<Runtime> {
     let root = root();
-    let out = root
-        .join("target/packs/build")
-        .join(target.triple)
-        .join("rt.bc");
-    let parent = out.parent().unwrap_or(&root);
-    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    if !out.exists() {
+    let dir = root.join("target/packs/build").join(target.triple);
+    let rt = Runtime {
+        bitcode: dir.join("rt.bc"),
+        objects: dir.join("rt.a"),
+    };
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !rt.bitcode.exists() || !rt.objects.exists() {
         // Cargo does not know the file that `--emit` names. A build that
         // cargo finds fresh would not write it again.
         run(Command::new(env!("CARGO")).current_dir(&root).args([
@@ -183,17 +191,21 @@ fn bitcode(target: &Target) -> Result<PathBuf> {
         ]))?;
     }
     let mut emit = std::ffi::OsString::from("--emit=llvm-bc=");
-    emit.push(&out);
+    emit.push(&rt.bitcode);
+    emit.push(",link=");
+    emit.push(&rt.objects);
     run(Command::new(env!("CARGO"))
         .current_dir(&root)
         .args(["rustc", "--quiet", "--package", "rcl-rt-pack"])
         .args(["--profile", "pack", "--crate-type", "staticlib"])
         .args(["--target", target.triple, "--"])
         .arg(emit))?;
-    if !out.exists() {
-        return Err(format!("cargo rustc wrote no {}", out.display()));
+    for path in [&rt.bitcode, &rt.objects] {
+        if !path.exists() {
+            return Err(format!("cargo rustc wrote no {}", path.display()));
+        }
     }
-    Ok(out)
+    Ok(rt)
 }
 
 /// `libcompiler_builtins-<hash>.rlib` of the Rust release for a target.
@@ -527,34 +539,35 @@ fn tbd(bin: &Path, module: &Module, dir: &Path, work: &Path) -> Result<String> {
     ))
 }
 
-/// The arguments of `rust-lld` for each link mode. `{pack}` stands for the
-/// directory of the pack, `{input}` for the bitcode of the scenario and
-/// `{output}` for the program.
+/// The arguments of `rust-lld` for each link mode: `merged` with `rt.bc`,
+/// which the link optimizes together with the scenario, and `objects` with
+/// `rt.a`. `{pack}` stands for the directory of the pack, `{input}` for the
+/// bitcode of the scenario and `{output}` for the program.
 fn link(target: &Target, module: &Module) -> Result<Value> {
-    // The bitcode defines `rust_eh_personality`, and objects of
+    let darwin = if target.darwin() {
+        Some(darwin(&module.triple)?)
+    } else {
+        None
+    };
+    // The runtime defines `rust_eh_personality`, and objects of
     // `libcompiler_builtins` that the link pulls in late refer to it. `-u`
     // keeps it through link-time optimization.
-    if target.darwin() {
-        let (arch, version) = darwin(&module.triple)?;
-        Ok(json!({
-            "flavor": "darwin",
-            "merged": [
+    #[rustfmt::skip]
+    let args = |runtime: &str| -> Vec<String> {
+        let list = match darwin {
+            Some((arch, version)) => vec![
                 "-arch", arch,
                 "-platform_version", "macos", version, version,
                 "-dead_strip",
                 "--lto-O1",
                 "-u", "_rust_eh_personality",
                 "{input}",
-                "{pack}/rt.bc",
+                runtime,
                 "{pack}/libcompiler_builtins.a",
                 "{pack}/libSystem.tbd",
                 "-o", "{output}",
             ],
-        }))
-    } else {
-        Ok(json!({
-            "flavor": "gnu",
-            "merged": [
+            None => vec![
                 "-static",
                 "--gc-sections",
                 "--eh-frame-hdr",
@@ -564,15 +577,21 @@ fn link(target: &Target, module: &Module) -> Result<Value> {
                 "{pack}/crt1.o",
                 "{pack}/crti.o",
                 "{input}",
-                "{pack}/rt.bc",
+                runtime,
                 "{pack}/libunwind.a",
                 "{pack}/libc.a",
                 "{pack}/libcompiler_builtins.a",
                 "{pack}/crtn.o",
                 "-o", "{output}",
             ],
-        }))
-    }
+        };
+        list.into_iter().map(str::to_owned).collect()
+    };
+    Ok(json!({
+        "flavor": if darwin.is_some() { "darwin" } else { "gnu" },
+        "merged": args("{pack}/rt.bc"),
+        "objects": args("{pack}/rt.a"),
+    }))
 }
 
 /// The files of a directory with their sizes, by their paths from it.

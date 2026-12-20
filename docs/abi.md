@@ -172,8 +172,13 @@ with the same types, the operations of "Symbols of operations" with the same
 arguments and result fields, and the tables above with the same fields in
 the same order and the same marks, and nothing else. Then it links
 `crates/rcl-rt-pack/tests/abi.ll`, a module written by hand that calls every
-function above, against the pack, as `runcil build` will: the triple and
-the data layout of the pack and its `abi.ll` come first. If the machine can
-run the program, it runs it with five command lines and compares the exit
-status and the output. Without `--target` the target is the one of the
-machine (musl on Linux). CI runs it for the four targets.
+function above, against the pack, as `runcil build` and `runcil run` will:
+the triple and the data layout of the pack and its `abi.ll` come first. It
+links in both link modes, `merged` and `objects` (docs/pack.md). It also
+links `crates/rcl-rt-pack/tests/message.ll`, which uses `message` and not
+`exec`, and fails if that program holds a symbol of `exec` (`rcl_op_exec`
+or an item of `rcl_rt::op::exec`), or if the program of `abi.ll` holds none.
+If the machine can run the programs, it runs each program of `abi.ll` with
+five command lines, compares the exit status and the output, and checks that
+the two modes print the same. Without `--target` the target is the one of
+the machine (musl on Linux). CI runs it for the four targets.
