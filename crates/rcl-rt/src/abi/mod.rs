@@ -18,6 +18,7 @@
 //! produced: pointers are valid, strings are UTF-8, indexes are in range.
 //! That is why most of them are `unsafe`.
 
+mod suite;
 pub mod tables;
 
 use std::ffi::{CStr, OsString, c_char};
@@ -29,7 +30,7 @@ use crate::engine::{Cx, Frame, OpInfo, Operation};
 use crate::ops;
 use crate::value::{RecordType, Value};
 
-pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, Thunk};
+pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, RclTest, Thunk};
 
 /// An operation as a symbol of the runtime. A step table holds the address
 /// of such a symbol.
@@ -90,6 +91,29 @@ pub unsafe extern "C" fn rcl_run(
     let (program, params) = unsafe { tables::load(&*program) };
     let rest = args.get(1..).unwrap_or_default();
     cli::main(&name, &program, &params, rest)
+}
+
+/// Runs the checks of a test program. Return 1 if any check failed.
+///
+/// # Safety
+///
+/// Each table holds the given number of rows and may be null if empty.
+/// The positions and names refer to constant UTF-8. Each test points to
+/// a generated comparison function with the signature [`Thunk`]. All
+/// position indexes are valid and all constants live for the whole run.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_run_tests(
+    positions: *const RclPosition,
+    position_count: i64,
+    tests: *const RclTest,
+    test_count: i64,
+) -> i32 {
+    // SAFETY: the caller supplies valid tables, strings and functions.
+    unsafe {
+        let positions = slice(positions, position_count);
+        let tests = slice(tests, test_count);
+        suite::run(positions, tests, &mut std::io::stderr().lock())
+    }
 }
 
 /// Writes null.

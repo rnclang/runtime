@@ -93,15 +93,18 @@ pub fn abi_test(triple: &str) -> Result<()> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let sample = assemble(&bin, &pack, &manifest, &dir, "abi")?;
     let lean = assemble(&bin, &pack, &manifest, &dir, "message")?;
+    let suite = assemble(&bin, &pack, &manifest, &dir, "suite")?;
 
     let mut programs = Vec::new();
     for mode in MODES {
         let program = link(&bin, &pack, &manifest, mode, &sample, &dir)?;
         let lean = link(&bin, &pack, &manifest, mode, &lean, &dir)?;
+        let suite = link(&bin, &pack, &manifest, mode, &suite, &dir)?;
         // The sample uses `exec`, so a symbol of it shows that the check
         // can see one.
         let used = exec_symbols(&bin, &program)?;
-        let unused = exec_symbols(&bin, &lean)?;
+        let mut unused = exec_symbols(&bin, &lean)?;
+        unused.extend(exec_symbols(&bin, &suite)?);
         if used.is_empty() {
             return Err(format!(
                 "{mode}: {} has no symbol of exec, so the symbol test cannot see one",
@@ -110,12 +113,11 @@ pub fn abi_test(triple: &str) -> Result<()> {
         }
         if !unused.is_empty() {
             return Err(format!(
-                "{mode}: {} does not use exec and holds its symbols {unused:?}",
-                lean.display()
+                "{mode}: a message or test program holds symbols of exec {unused:?}"
             ));
         }
         println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
-        programs.push((mode, program, lean));
+        programs.push((mode, program, lean, suite));
     }
 
     let host = host_target()?;
@@ -124,7 +126,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean) in &programs {
+    for (mode, program, lean, suite) in &programs {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
@@ -141,6 +143,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
             ));
         }
         println!("ok   {mode}: the program without exec runs");
+        run_suite(mode, suite)?;
         outputs.push(out);
     }
     if outputs.windows(2).any(|w| w[0] != w[1]) {
@@ -152,6 +155,38 @@ pub fn abi_test(triple: &str) -> Result<()> {
 
 /// The link modes of a pack.
 const MODES: [&str; 2] = ["merged", "objects"];
+
+/// A test program has no arguments to bind and no scenario output.
+fn run_suite(mode: &str, program: &Path) -> Result<()> {
+    for count in 0..=2 {
+        let out = Command::new(program)
+            .args(&["first", "rest"][..count])
+            .output()
+            .map_err(|e| format!("{}: {e}", program.display()))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let want = if count == 2 {
+            concat!(
+                "main.rcl:8:1: test \"overflow\" failed\n",
+                "lib.rcl:2:19: RCL4001: 9223372036854775807 + 1 is outside the range of int\n",
+                "main.rcl:12:1: test \"different\" failed\n",
+            )
+        } else {
+            ""
+        };
+        if out.status.code() != Some(i32::from(count == 2))
+            || !out.stdout.is_empty()
+            || stderr != want
+        {
+            return Err(format!(
+                "{mode}: test program with {count} arguments: {}, stdout {:?}, stderr {stderr:?}, expected {want:?}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout)
+            ));
+        }
+    }
+    println!("ok   {mode}: empty, passing and failing test programs");
+    Ok(())
+}
 
 /// Writes the module `crates/rcl-rt-pack/tests/<name>.ll` as a generated one
 /// starts, with the triple, the data layout and `abi.ll` of the pack, and
