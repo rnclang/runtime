@@ -28,6 +28,8 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_record", 4),
         ("rcl_type", 4),
         ("rcl_member", 4),
+        ("rcl_binding", 2),
+        ("rcl_template", 5),
     ];
     let layouts = tables::layouts();
     assert_eq!(layouts.len(), want.len());
@@ -575,6 +577,12 @@ fn the_tables_name_their_fields() {
             "rcl_member",
             &["ty", "optional", "default_value", "default_len"],
             &["default_value", "default_len"],
+        ),
+        ("rcl_binding", &["slot", "init"], &[]),
+        (
+            "rcl_template",
+            &["param_count", "slots", "bindings", "binding_count", "body"],
+            &["bindings", "binding_count"],
         ),
     ];
     assert_eq!(tables::TABLES.len(), want.len());

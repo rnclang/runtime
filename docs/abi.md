@@ -20,6 +20,7 @@ runtime. It belongs to this implementation; design/architecture.md, section
   a value or 1 for an error. `rcl_map_new` takes `ptr ctx, ptr positions`
   instead, with a position for each key. The error is stored in the
   context, and the module returns the status at once.
+  A callback can also return 2 for Unknown. A template passes this status through.
 - Strings are UTF-8 with a length. A string of the module is a constant that
   lives for the whole program.
 - Tables have fields of pointer size only. A string in a table is two
@@ -41,6 +42,10 @@ writes to a frame.
 
 `main` of the module calls `rcl_abi_1` and then `rcl_run` for a scenario
 or `rcl_run_tests` for a test program.
+
+For a standard function the module supplies an array of `rcl_type` rows
+in type parameter order and an array of `count` values in argument order.
+`parse[T](text)` takes one type and one value.
 
 ## Exported functions
 
@@ -94,8 +99,21 @@ or `rcl_run_tests` for a test program.
 | Function | Meaning |
 |---|---|
 | `i32 rcl_int_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Add integers. Report `RCL4001` at `pos` on overflow. |
+| `i32 rcl_int_mul(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Multiply integers. Report `RCL4001` at `pos` on overflow. |
 | `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
 | `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
+
+### Standard functions
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_parse(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Parse one string as the scalar type in `types`. Report `RCL4006` at `pos` without exposing invalid text. |
+
+### Templates
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_render(ptr ctx, i32 pos, ptr template, ptr args, ptr out)` | Render a template in a fresh frame. Evaluate omitted defaults and all locals before the body. Preserve the position of an error and add the call site. |
 
 ## Symbols of operations
 
@@ -283,6 +301,33 @@ the default. An optional field cannot have a default.
 | 1 | `optional` | | One for an optional field, zero otherwise |
 | 2 | `default_value` | yes | Constant UTF-8 data for the field default |
 | 3 | `default_len` | yes | Default length in bytes |
+
+### `rcl_binding`
+
+Initialize one slot of a template from a generated expression.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `slot` | | Index of the parameter or local in the frame |
+| 1 | `init` | | Expression function for a default, a value or a section |
+
+### `rcl_template`
+
+Describe the frame and functions of a template independently of its caller.
+
+The caller evaluates the supplied arguments in source order. It passes
+one value per parameter in declaration order, using Missing for each
+omitted argument. An explicit null is a supplied argument. With no
+parameters, `args` can be null. The call site is the position of `render`
+or a negative number for the implicit call in a test.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `param_count` | | The first slots of the frame hold this many arguments |
+| 1 | `slots` | | The total number of parameters, values and sections |
+| 2 | `bindings` | yes | Array of `rcl_binding` in dependency order, defaults before locals |
+| 3 | `binding_count` | yes | The number of initializers |
+| 4 | `body` | | Expression function for the result |
 
 ## Regenerating the ABI contract
 

@@ -27,7 +27,9 @@ pub(super) unsafe fn run(rows: &[RclPosition], tests: &[RclTest], writer: &mut i
         match result {
             Err(Stop::Error(error)) => {
                 let origin = positions.get(error.pos.0 as usize).unwrap_or(at);
-                let _ = writeln!(writer, "{origin}: {error}");
+                let code = error.code;
+                let message = crate::engine::error_message(error, &positions);
+                let _ = writeln!(writer, "{origin}: {code}: {message}");
             }
             Err(Stop::Unknown) => {
                 let _ = writeln!(writer, "{at}: the comparison has no known value");
