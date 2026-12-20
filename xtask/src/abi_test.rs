@@ -100,11 +100,14 @@ pub fn abi_test(triple: &str) -> Result<()> {
         .ok_or("pack.json has no link.merged")?
         .iter()
         .map(|a| {
-            a.as_str()
-                .unwrap_or_default()
-                .replace("{pack}", &pack.to_string_lossy())
-                .replace("{input}", &input.to_string_lossy())
-                .replace("{output}", &program.to_string_lossy())
+            expand(
+                a.as_str().unwrap_or_default(),
+                &[
+                    ("pack", &pack.to_string_lossy()),
+                    ("input", &input.to_string_lossy()),
+                    ("output", &program.to_string_lossy()),
+                ],
+            )
         })
         .collect();
     run(Command::new(bin.join("rust-lld"))
@@ -230,5 +233,51 @@ fn run_cases(triple: &str, program: &Path) -> Result<()> {
         Ok(())
     } else {
         Err(failed.join("\n\n"))
+    }
+}
+
+/// Replaces each placeholder `{name}` of `template` by its value, in one pass
+/// over the template, so that a value that holds a placeholder, such as a
+/// path with `{input}` in it, is inserted as it is. An unknown placeholder
+/// stays as it is.
+fn expand(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let found = vars.iter().find_map(|(name, value)| {
+            let token = format!("{{{name}}}");
+            tail.starts_with(&token).then_some((token.len(), *value))
+        });
+        match found {
+            Some((len, value)) => {
+                out.push_str(value);
+                rest = &tail[len..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand;
+
+    #[test]
+    fn expand_inserts_values_literally() {
+        let vars = [
+            ("pack", "/tmp/{input}/p"),
+            ("input", "/in"),
+            ("output", "/out"),
+        ];
+        assert_eq!(expand("{pack}/rt.bc", &vars), "/tmp/{input}/p/rt.bc");
+        assert_eq!(expand("-o{output} {input}", &vars), "-o/out /in");
+        assert_eq!(expand("{other} {", &vars), "{other} {");
     }
 }

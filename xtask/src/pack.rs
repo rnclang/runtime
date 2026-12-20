@@ -68,10 +68,13 @@ impl Target {
     }
 
     /// Whether a program for this target may run on the machine of `host`:
-    /// the same system and processor, or macOS, which runs an x86_64
-    /// program on arm64 with Rosetta if it is installed.
+    /// the same system and processor, or an x86_64 program on an arm64 Mac,
+    /// which runs it with Rosetta if it is installed. An Intel Mac cannot
+    /// run an arm64 program.
     pub fn runs_on(&self, host: &Target) -> bool {
-        self.os == host.os && (self.arch == host.arch || self.darwin())
+        self.os == host.os
+            && (self.arch == host.arch
+                || (self.darwin() && self.arch == "amd64" && host.arch == "arm64"))
     }
 }
 

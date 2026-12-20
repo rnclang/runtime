@@ -56,6 +56,7 @@ jobs:
         run: cargo xtask spec
 
       - name: Build the pack
+        shell: bash
         run: |
           cargo xtask pack --target ${{ matrix.target }} | tee pack.txt
           {
