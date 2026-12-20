@@ -40,7 +40,7 @@ pub use help::help;
 
 /// The exit statuses of a tool and of a built program.
 pub mod exit {
-    /// The run succeeded, or help was printed.
+    /// The run succeeded, or the program printed help or its version.
     pub const SUCCESS: i32 = 0;
     /// The scenario ran and failed, or the run was canceled.
     pub const FAILED: i32 = 1;
@@ -161,6 +161,8 @@ pub enum Bound {
     Run(Vec<Option<Value>>),
     /// The help text.
     Help,
+    /// The program name and runtime version.
+    Version,
 }
 
 /// Whether a value of the type can be written on the command line.
@@ -238,7 +240,6 @@ pub fn bind(
     let mut given: Vec<Given> = params.iter().map(|_| Given::default()).collect();
     let mut positional = Vec::new();
     let mut args_file: Option<String> = None;
-    let mut help = false;
     let primary = params.iter().position(|p| p.primary);
 
     let args: Vec<String> = argv
@@ -270,8 +271,7 @@ pub fn bind(
             continue;
         }
         if arg == "-h" {
-            help = true;
-            continue;
+            return Ok(Bound::Help);
         }
         let Some(body) = arg.strip_prefix("--") else {
             errors.push(ArgError::new(format!("unknown option {arg}")));
@@ -284,8 +284,11 @@ pub fn bind(
         let param = params.iter().position(|p| p.option == name);
         let Some(index) = param else {
             match name {
-                "help" if inline.is_none() => help = true,
-                "help" => errors.push(ArgError::new("the option --help takes no value")),
+                "help" if inline.is_none() => return Ok(Bound::Help),
+                "version" if inline.is_none() => return Ok(Bound::Version),
+                "help" | "version" => {
+                    errors.push(ArgError::new(format!("the option --{name} takes no value")))
+                }
                 "args-file" => {
                     let value = match inline {
                         Some(v) => Some(v),
@@ -331,10 +334,6 @@ pub fn bind(
         }
         g.by_option = true;
         g.values.push(value);
-    }
-
-    if help {
-        return Ok(Bound::Help);
     }
 
     if !positional.is_empty() {
@@ -507,7 +506,7 @@ fn read_args_file(
     }
 }
 
-/// Binds the command line, and prints help or errors. Gives the arguments
+/// Binds arguments or prints help, the version or errors. Gives the arguments
 /// for a run, or the exit status if nothing runs.
 pub fn arguments(
     program: &str,
@@ -519,6 +518,14 @@ pub fn arguments(
     let read = |path: &str| std::fs::read_to_string(path);
     match bind(params, argv, &read) {
         Ok(Bound::Run(values)) => Ok(values),
+        Ok(Bound::Version) => {
+            let _ = writeln!(
+                stdout,
+                "{program} (Runcil runtime {})",
+                env!("CARGO_PKG_VERSION")
+            );
+            Err(exit::SUCCESS)
+        }
         Ok(Bound::Help) => {
             let _ = stdout.write_all(help(program, params).as_bytes());
             Err(exit::SUCCESS)

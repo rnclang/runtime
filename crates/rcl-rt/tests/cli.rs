@@ -104,6 +104,7 @@ fn bound(argv: &[&str]) -> String {
             .collect::<Vec<_>>()
             .join(" "),
         Ok(Bound::Help) => "help".into(),
+        Ok(Bound::Version) => "version".into(),
         Err(errors) => errors
             .iter()
             .map(|e| format!("error: {e}"))
@@ -170,6 +171,16 @@ fn the_forms_of_an_option() {
             r#"release="r" configDir="/srv""#,
         ),
         ("--help", &["--keep=x", "--help"], "help"),
+        (
+            "--version as a parameter value",
+            &["--release", "--version"],
+            r#"release="--version""#,
+        ),
+        (
+            "--version after the end of the options",
+            &["--", "--version"],
+            r#"release="--version""#,
+        ),
         ("-h", &["-h"], "help"),
         (
             "--help as the value of an option",
@@ -234,6 +245,11 @@ fn errors_of_options() {
             "--help with a value",
             &["r", "--help=yes"],
             "error: the option --help takes no value",
+        ),
+        (
+            "--version with a value",
+            &["r", "--version=yes"],
+            "error: the option --version takes no value",
         ),
         (
             "a missing required parameter",
@@ -502,6 +518,7 @@ Parameters:
 Options:
   --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json
   -h, --help          Print this help
+  --version           Print the program name and runtime version
 ";
     assert_eq!(cli::help("deploy", &params()), want);
 }
@@ -541,6 +558,25 @@ fn program() -> Program {
 }
 
 #[test]
+fn version_needs_no_parameters_or_argument_file() {
+    for argv in [
+        vec!["--version"],
+        vec!["--args-file", "missing.yaml", "--version"],
+    ] {
+        let argv = argv.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = cli::arguments("deploy", &params(), &argv, &mut stdout, &mut stderr);
+        assert_eq!(result, Err(exit::SUCCESS));
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            concat!("deploy (Runcil runtime ", env!("CARGO_PKG_VERSION"), ")\n")
+        );
+        assert!(stderr.is_empty());
+    }
+}
+
+#[test]
 fn exit_statuses() {
     let params = vec![Parameter {
         primary: true,
@@ -555,6 +591,12 @@ fn exit_statuses() {
         ),
         (&["broken"], exit::FAILED, "", "RCL5101"),
         (&[], exit::USAGE, "", "app: the parameter cmd is required"),
+        (
+            &["--version"],
+            exit::SUCCESS,
+            concat!("app (Runcil runtime ", env!("CARGO_PKG_VERSION"), ")\n"),
+            "",
+        ),
         (
             &["--help"],
             exit::SUCCESS,
@@ -587,7 +629,11 @@ fn exit_statuses() {
         let err = String::from_utf8(err).unwrap();
         assert_eq!(got, *status, "{argv:?}: {err}");
         assert!(out.starts_with(stdout), "{argv:?}: stdout {out:?}");
-        assert!(err.contains(stderr), "{argv:?}: stderr {err:?}");
+        if stderr.is_empty() {
+            assert!(err.is_empty(), "{argv:?}: stderr {err:?}");
+        } else {
+            assert!(err.contains(stderr), "{argv:?}: stderr {err:?}");
+        }
         if *status == exit::FAILED {
             assert!(err.contains("it broke"), "{err}");
         }
