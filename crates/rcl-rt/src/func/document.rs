@@ -338,9 +338,13 @@ pub fn to_value(node: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> 
                             format!("{} has no field {key:?}", rt.name()),
                         ));
                     };
-                    values[index] = to_value(value, &fields[index], &at)?;
+                    values[index] = to_value(value, &fields[index].ty, &at)?;
                 }
-                if let Some(i) = values.iter().position(Value::is_missing) {
+                if let Some(i) = values
+                    .iter()
+                    .zip(fields)
+                    .position(|(value, field)| value.is_missing() && !field.optional)
+                {
                     return Err(DecodeError::new(
                         Code::INVALID_EXTERNAL_DATA,
                         at,

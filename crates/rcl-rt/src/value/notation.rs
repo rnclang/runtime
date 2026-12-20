@@ -270,7 +270,7 @@ fn value(doc: &Json, ty: &Type, pointer: &mut String) -> Result<Value, NotationE
                 };
                 let len = pointer.len();
                 push_token(pointer, key);
-                fields[index] = value(member, &types[index], pointer)?;
+                fields[index] = value(member, &types[index].ty, pointer)?;
                 pointer.truncate(len);
             }
             Ok(Value::record(rt, fields))
