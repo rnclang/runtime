@@ -43,12 +43,13 @@ some:
 }
 
 ; template twice returns int:
-;     param text: string = "21"
+;     param text: string = trim(resources.digits)
 ;     values:
-;         count: parse[int](text) * 2
+;         count: parse[int](text) * len(resources.raw)
 ;     data: count
 @int = private constant { i64, ptr, ptr, ptr } { i64 3, ptr null, ptr null, ptr null }
-@digits = private constant [2 x i8] c"21"
+@digits = private constant [5 x i8] c" 21\0D\0A"
+@raw = private constant [2 x i8] c"\00\FF"
 @bindings = private constant [2 x { i64, ptr }] [
   { i64, ptr } { i64 0, ptr @default_text },
   { i64, ptr } { i64 1, ptr @double_text }
@@ -59,26 +60,37 @@ some:
 
 define internal i32 @default_text(ptr %ctx, ptr %frame, ptr %out) {
 entry:
-  call void @rcl_v_str(ptr @digits, i64 2, ptr %out)
-  ret i32 0
+  %arg = alloca %v
+  store %v zeroinitializer, ptr %arg
+  call void @rcl_v_str(ptr @digits, i64 5, ptr %arg)
+  %status = call i32 @rcl_fn_trim(ptr %ctx, i32 2, ptr null, ptr %arg, i64 1, ptr %out)
+  call void @rcl_v_drop(ptr %arg)
+  ret i32 %status
 }
 
 define internal i32 @double_text(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   %n = alloca %v
   %two = alloca %v
+  %bytes = alloca %v
+  store %v zeroinitializer, ptr %bytes
   store %v zeroinitializer, ptr %n
   store %v zeroinitializer, ptr %two
   %text = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 0)
   %status = call i32 @rcl_fn_parse(ptr %ctx, i32 2, ptr @int, ptr %text, i64 1, ptr %n)
   %ok = icmp eq i32 %status, 0
-  br i1 %ok, label %multiply, label %done
+  br i1 %ok, label %length, label %done
+length:
+  call void @rcl_v_bytes(ptr @raw, i64 2, ptr %bytes)
+  %size = call i32 @rcl_fn_len(ptr %ctx, i32 2, ptr null, ptr %bytes, i64 1, ptr %two)
+  %valid = icmp eq i32 %size, 0
+  br i1 %valid, label %multiply, label %done
 multiply:
-  call void @rcl_v_int(i64 2, ptr %two)
   %product = call i32 @rcl_int_mul(ptr %ctx, i32 2, ptr %n, ptr %two, ptr %out)
   br label %done
 done:
-  %result = phi i32 [ %status, %entry ], [ %product, %multiply ]
+  %result = phi i32 [ %status, %entry ], [ %size, %length ], [ %product, %multiply ]
+  call void @rcl_v_drop(ptr %bytes)
   call void @rcl_v_drop(ptr %n)
   call void @rcl_v_drop(ptr %two)
   ret i32 %result

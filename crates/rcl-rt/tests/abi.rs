@@ -641,3 +641,35 @@ const LEADING: [&str; 10] = [
     "error",
     "output",
 ];
+
+#[test]
+fn binary_constants_are_borrowed_and_len_obeys_the_value_type() {
+    static DATA: &[u8] = b"\0\xff\x80";
+    let mut raw = Value::bytes(vec![0]);
+    let mut copy = Value::MISSING;
+    let mut out = Value::MISSING;
+    let mut trimmed = Value::MISSING;
+    let text = Value::from_static(" \té\u{301}\r\n");
+    let list = Value::list(vec![Value::TRUE, Value::FALSE]);
+    let map = Value::map(vec![(Value::str("a"), Value::TRUE)]).expect("one key");
+    let cx = std::ptr::null_mut();
+    // SAFETY: DATA is static and the variables are live value slots.
+    // These functions never read a context or type argument.
+    unsafe {
+        rcl_v_bytes(DATA.as_ptr(), DATA.len() as i64, &mut raw);
+        rcl_v_copy(&raw, &mut copy);
+        rcl_v_drop(&mut raw);
+        assert!(raw.is_missing());
+        assert_eq!(copy, Value::bytes(DATA.to_vec()));
+        assert!(copy.as_str().is_none());
+        assert_eq!(copy.as_bytes().expect("binary").as_ptr(), DATA.as_ptr());
+        rcl_v_bytes(null(), 0, &mut raw);
+        assert_eq!(raw, Value::bytes(Vec::new()));
+        assert_eq!(rcl_fn_trim(cx, 0, null(), &text, 1, &mut trimmed), 0);
+        assert_eq!(trimmed, Value::str("é\u{301}"));
+        for (arg, want) in [(&raw, 0), (&copy, 3), (&trimmed, 2), (&list, 2), (&map, 1)] {
+            assert_eq!(rcl_fn_len(cx, 0, null(), arg, 1, &mut out), 0);
+            assert_eq!(out, Value::int(want));
+        }
+    }
+}
