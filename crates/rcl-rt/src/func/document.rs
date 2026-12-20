@@ -6,9 +6,45 @@
 
 use std::fmt;
 
+use super::conversion::parse_scalar;
 use crate::diag::Code;
+use crate::ops;
 use crate::value::json::Json;
-use crate::value::{Type, Value, parse_duration};
+use crate::value::{Field, Kind, RecordType, Type, Value, base64};
+
+/// Scalars have the same form in both documents except for string quoting.
+pub(super) fn write_scalar(out: &mut String, value: &Value, write_str: fn(&mut String, &str)) {
+    match value.kind() {
+        Kind::Null => out.push_str("null"),
+        Kind::String => write_str(out, value.as_str().expect("a string")),
+        Kind::Bytes => write_str(out, &base64::encode(value.as_bytes().expect("bytes"))),
+        Kind::Duration | Kind::Datetime => write_str(out, &ops::text(value).expect("a time")),
+        Kind::Int | Kind::Float | Kind::Bool => {
+            assert!(ops::write_text(out, value));
+        }
+        other => panic!("a value of kind {other:?} has no document form"),
+    }
+}
+
+/// Visit entries in the order required by both writers. Only a list
+/// element has no key.
+pub(super) fn entries(value: &Value, mut visit: impl FnMut(Option<&str>, &Value)) {
+    if let Some(list) = value.as_list() {
+        for v in list {
+            visit(None, v);
+        }
+    } else if let Some(map) = value.as_map() {
+        for (k, v) in map.iter() {
+            visit(Some(k), v);
+        }
+    } else if let Some(record) = value.as_record() {
+        for (k, v) in record.present() {
+            visit(Some(k), v);
+        }
+    } else {
+        unreachable!("only a collection has entries");
+    }
+}
 
 /// A node of a document.
 #[derive(Clone, Debug, PartialEq)]
@@ -172,13 +208,49 @@ fn plain_int(text: &str) -> Option<i64> {
     text.parse().ok()
 }
 
-/// The value of a JSON number for the target `int`: no fraction, no
-/// exponent, and in the range.
-fn json_int(text: &str) -> Option<i64> {
-    if text.contains(['.', 'e', 'E']) {
-        return None;
+fn token(raw: &str) -> Option<String> {
+    let mut text = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        text.push(match c {
+            '~' => match chars.next()? {
+                '0' => '~',
+                '1' => '/',
+                _ => return None,
+            },
+            c => c,
+        });
     }
-    text.parse().ok()
+    Some(text)
+}
+
+fn select<'a>(mut node: &'a Node, at: &str) -> Option<&'a Node> {
+    if at.is_empty() {
+        return Some(node);
+    }
+    for raw in at.strip_prefix('/')?.split('/') {
+        let key = token(raw)?;
+        node = match node {
+            Node::Object(members) => &members.iter().find(|(k, _)| k == &key)?.1,
+            Node::Array(items) => {
+                if (key.len() > 1 && key.starts_with('0')) || !digits(&key, 10) {
+                    return None;
+                }
+                items.get(key.parse::<usize>().ok()?)?
+            }
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+/// Selection happens after parsing the whole document, including the
+/// duplicate key checks, and before applying the target type.
+pub(super) fn decode_at(root: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> {
+    let node = select(root, at).ok_or_else(|| {
+        DecodeError::new(Code::PATH_NOT_FOUND, at, "the pointer selects no value")
+    })?;
+    to_value(node, ty, at)
 }
 
 fn found(node: &Node) -> &'static str {
@@ -214,8 +286,131 @@ fn is_null(node: &Node) -> bool {
     }
 }
 
-/// Converts a node to a value of the type `ty`. `at` is the JSON Pointer of
-/// the node.
+/// Build records in declaration order. The source iterator keeps document
+/// order so that the first bad value wins, even for an unsorted mapping.
+pub(super) fn record<'k, 'v, T: 'v>(
+    members: impl Iterator<Item = (&'k str, &'v T)>,
+    rt: &'static RecordType,
+    fields: &[Field],
+    at: &str,
+    decode: fn(&T, &Type, &str) -> Result<Value, DecodeError>,
+) -> Result<Value, DecodeError> {
+    let mut values = vec![Value::MISSING; rt.len()];
+    for (key, value) in members {
+        let path = pointer(at, key);
+        let Some(index) = rt.index(key) else {
+            return Err(DecodeError::new(
+                Code::INVALID_EXTERNAL_DATA,
+                path,
+                format!("expected {}, found an undeclared field {key:?}", rt.name()),
+            ));
+        };
+        values[index] = decode(value, &fields[index].ty, &path)?;
+    }
+    for (i, (v, field)) in values.iter_mut().zip(fields).enumerate() {
+        if v.is_missing() {
+            if let Some(default) = &field.default {
+                *v = default.clone();
+            } else if !field.optional {
+                let key = rt.fields()[i].as_str();
+                return Err(DecodeError::new(
+                    Code::INVALID_EXTERNAL_DATA,
+                    pointer(at, key),
+                    format!("expected {}, the field {key} is missing", field.ty),
+                ));
+            }
+        }
+    }
+    Ok(Value::record(rt, values))
+}
+
+/// Check map items before sorting them by key.
+pub(super) fn map<'k, 'v, T: 'v>(
+    members: impl Iterator<Item = (&'k str, &'v T)>,
+    item: &Type,
+    at: &str,
+    decode: fn(&T, &Type, &str) -> Result<Value, DecodeError>,
+) -> Result<Value, DecodeError> {
+    let entries = members
+        .map(|(key, value)| {
+            let v = decode(value, item, &pointer(at, key))?;
+            Ok((Value::str(key), v))
+        })
+        .collect::<Result<_, DecodeError>>()?;
+    Value::map(entries).map_err(|key| {
+        DecodeError::new(
+            Code::DUPLICATE_DOCUMENT_KEY,
+            pointer(at, key.as_str().expect("a string key")),
+            "duplicate key",
+        )
+    })
+}
+
+// YAML permits octal and hexadecimal integers, including integers too
+// large for i64. Keep the leading 53 bits, the rounding bit and whether
+// any later bit is set. This rounds once, even across a midpoint.
+fn radix_float(digits: &str, width: u32) -> Option<f64> {
+    let mut top = 0u64;
+    let mut shift = 0;
+    let mut sticky = false;
+    for digit in digits.chars() {
+        let bits = digit.to_digit(1 << width)?;
+        for n in (0..width).rev() {
+            let bit = (bits >> n) & 1;
+            if top < (1 << 53) {
+                top = (top << 1) | u64::from(bit);
+            } else {
+                sticky |= bit != 0;
+                shift += 1;
+                if shift > 970 {
+                    return None;
+                }
+            }
+        }
+    }
+    if top < (1 << 53) {
+        return Some(top as f64);
+    }
+    let round_up = top & 1 != 0 && (sticky || top & 2 != 0);
+    Some(((top >> 1) + u64::from(round_up)) as f64 * 2f64.powi(shift + 1))
+}
+
+fn plain_float(text: &str) -> Option<f64> {
+    if let Some(oct) = text.strip_prefix("0o") {
+        radix_float(oct, 3)
+    } else if let Some(hex) = text.strip_prefix("0x") {
+        radix_float(hex, 4)
+    } else {
+        text.parse().ok()
+    }
+}
+
+fn is_non_finite(text: &str) -> bool {
+    matches!(
+        text.strip_prefix(['+', '-']).unwrap_or(text),
+        ".inf" | ".Inf" | ".INF"
+    ) || matches!(text, ".nan" | ".NaN" | ".NAN")
+}
+
+fn number(text: &str, ty: &Type, plain: bool) -> Option<Value> {
+    let integer = if plain {
+        match resolve(text) {
+            Resolved::Int => true,
+            Resolved::Float => false,
+            _ => return None,
+        }
+    } else {
+        !text.contains(['.', 'e', 'E'])
+    };
+    match ty {
+        Type::Int | Type::Any if integer => plain_int(text).map(Value::int),
+        Type::Float | Type::Any => plain_float(text).and_then(Value::float),
+        _ => None,
+    }
+}
+
+/// Converts a selected node to the requested type. The path always starts
+/// at the root of the original document.
 pub fn to_value(node: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> {
     if let Type::Nullable(inner) = ty {
         return if is_null(node) {
@@ -225,136 +420,67 @@ pub fn to_value(node: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> 
         };
     }
     let bad = || mismatch(at, ty, node);
-    match ty {
-        Type::Nullable(_) => unreachable!("handled above"),
-        Type::Bool => match node {
-            Node::Bool(b) => Ok(Value::bool(*b)),
-            Node::Plain(text) => match resolve(text) {
-                Resolved::Bool(b) => Ok(Value::bool(b)),
-                _ => Err(bad()),
-            },
-            _ => Err(bad()),
-        },
-        Type::Int => {
-            let n = match node {
-                Node::Number(text) => json_int(text),
-                Node::Plain(text) if resolve(text) == Resolved::Int => {
-                    let n = plain_int(text);
-                    if n.is_none() {
-                        return Err(DecodeError::new(
-                            Code::INVALID_EXTERNAL_DATA,
-                            at,
-                            format!("{text} is outside the range of int"),
-                        ));
-                    }
-                    n
-                }
-                _ => None,
-            };
-            n.map(Value::int).ok_or_else(bad)
-        }
-        Type::String => match node {
-            Node::Str(s) => Ok(Value::str(s)),
-            Node::Plain(text) if !is_null(node) => Ok(Value::str(text)),
-            _ => Err(bad()),
-        },
-        Type::Duration => {
-            let text = match node {
-                Node::Str(s) => s,
-                Node::Plain(text) if !is_null(node) => text,
-                _ => return Err(bad()),
-            };
-            parse_duration(text).map(Value::duration).ok_or_else(|| {
-                DecodeError::new(
-                    Code::INVALID_EXTERNAL_DATA,
-                    at,
-                    format!("{text:?} is not a duration"),
-                )
-            })
-        }
-        Type::List(element) => match node {
-            Node::Array(items) => items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| to_value(item, element, &pointer(at, &i.to_string())))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::list),
-            _ => Err(bad()),
-        },
-        Type::Any => match node {
-            Node::Null => Ok(Value::NULL),
-            Node::Bool(b) => Ok(Value::bool(*b)),
-            Node::Str(s) => Ok(Value::str(s)),
-            Node::Number(text) => json_int(text).map(Value::int).ok_or_else(|| {
-                DecodeError::new(
-                    Code::INVALID_EXTERNAL_DATA,
-                    at,
-                    "this runtime cannot decode a float yet",
-                )
-            }),
-            Node::Plain(text) => match resolve(text) {
-                Resolved::Null => Ok(Value::NULL),
-                Resolved::Bool(b) => Ok(Value::bool(b)),
-                Resolved::Int => plain_int(text).map(Value::int).ok_or_else(|| {
-                    DecodeError::new(
-                        Code::INVALID_EXTERNAL_DATA,
-                        at,
-                        format!("{text} is outside the range of int"),
-                    )
-                }),
-                Resolved::Float => Err(DecodeError::new(
-                    Code::INVALID_EXTERNAL_DATA,
-                    at,
-                    "this runtime cannot decode a float yet",
-                )),
-                Resolved::Str => Ok(Value::str(text)),
-            },
-            Node::Array(items) => items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| to_value(item, ty, &pointer(at, &i.to_string())))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::list),
-            Node::Object(_) => Err(DecodeError::new(
-                Code::INVALID_EXTERNAL_DATA,
-                at,
-                "this runtime cannot decode a map yet",
-            )),
-        },
-        Type::Float | Type::Datetime | Type::Bytes | Type::Map(_) => Err(DecodeError::new(
+    match (node, ty) {
+        (Node::Plain(s), _) if is_non_finite(s) => Err(DecodeError::new(
             Code::INVALID_EXTERNAL_DATA,
             at,
-            format!("this runtime cannot decode a value of the type {ty} yet"),
+            format!("expected {ty}, found a non-finite number"),
         )),
-        Type::Record(rt, fields) => match node {
-            Node::Object(members) => {
-                let mut values = vec![Value::MISSING; rt.len()];
-                for (key, value) in members {
-                    let at = pointer(at, key);
-                    let Some(index) = rt.index(key) else {
-                        return Err(DecodeError::new(
-                            Code::INVALID_EXTERNAL_DATA,
-                            at,
-                            format!("{} has no field {key:?}", rt.name()),
-                        ));
-                    };
-                    values[index] = to_value(value, &fields[index].ty, &at)?;
-                }
-                if let Some(i) = values
-                    .iter()
-                    .zip(fields)
-                    .position(|(value, field)| value.is_missing() && !field.optional)
-                {
-                    return Err(DecodeError::new(
-                        Code::INVALID_EXTERNAL_DATA,
-                        at,
-                        format!("the field {} is required", rt.fields()[i].as_str()),
-                    ));
-                }
-                Ok(Value::record(rt, values))
-            }
+        (Node::Null, Type::Any) => Ok(Value::NULL),
+        (Node::Bool(b), Type::Bool | Type::Any) => Ok(Value::bool(*b)),
+        (Node::Number(n), _) => number(n, ty, false).ok_or_else(bad),
+        (Node::Str(s), Type::String | Type::Any) => Ok(Value::str(s)),
+        (Node::Plain(s), Type::Any | Type::Bool | Type::Int | Type::Float) => match resolve(s) {
+            Resolved::Null if matches!(ty, Type::Any) => Ok(Value::NULL),
+            Resolved::Bool(b) if matches!(ty, Type::Bool | Type::Any) => Ok(Value::bool(b)),
+            Resolved::Str if matches!(ty, Type::Any) => Ok(Value::str(s)),
+            Resolved::Int | Resolved::Float => number(s, ty, true).ok_or_else(bad),
             _ => Err(bad()),
         },
+        (
+            Node::Plain(s) | Node::Str(s),
+            Type::String | Type::Duration | Type::Datetime | Type::Bytes,
+        ) if !is_null(node) => {
+            if matches!(ty, Type::Bytes) {
+                base64::decode(s).map(Value::bytes).ok_or_else(bad)
+            } else {
+                parse_scalar(s, ty).ok_or_else(bad)
+            }
+        }
+        (Node::Array(items), Type::List(_) | Type::Any) => {
+            let item = if let Type::List(item) = ty {
+                item.as_ref()
+            } else {
+                ty
+            };
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| to_value(v, item, &pointer(at, &i.to_string())))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::list)
+        }
+        (Node::Object(members), Type::Map(_) | Type::Any) => {
+            let item = if let Type::Map(item) = ty {
+                item.as_ref()
+            } else {
+                ty
+            };
+            map(
+                members.iter().map(|(k, v)| (k.as_str(), v)),
+                item,
+                at,
+                to_value,
+            )
+        }
+        (Node::Object(members), Type::Record(rt, fields)) => record(
+            members.iter().map(|(k, v)| (k.as_str(), v)),
+            rt,
+            fields,
+            at,
+            to_value,
+        ),
+        _ => Err(bad()),
     }
 }
 

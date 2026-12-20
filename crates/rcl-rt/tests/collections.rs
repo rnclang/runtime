@@ -281,6 +281,7 @@ fn sort_by_a_field() {
             Field {
                 ty: Type::String,
                 optional: true,
+                default: None,
             },
             Type::Nullable(Box::new(Type::String)).into(),
             Type::Bool.into(),

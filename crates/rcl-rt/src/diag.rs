@@ -57,6 +57,8 @@ impl Code {
     pub const DUPLICATE_DOCUMENT_KEY: Code = Code(6102);
     /// `RCL6103`: a value of a document does not fit its type.
     pub const INVALID_EXTERNAL_DATA: Code = Code(6103);
+    /// `RCL6104`: the pointer does not select a value.
+    pub const PATH_NOT_FOUND: Code = Code(6104);
     /// `RCL6105`: a document uses a feature that is not supported.
     pub const UNSUPPORTED_DOCUMENT: Code = Code(6105);
 

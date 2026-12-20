@@ -1,60 +1,65 @@
 //! JSON: `json(value)` and `json.decode[T]` (values.md, section 12).
 
-use super::document::{DecodeError, Node, to_value};
+use super::document::{self, DecodeError, Node};
+use crate::diag::{Code, EvalError, Pos};
 use crate::value::json::{self as reader, write_str};
-use crate::value::{Kind, Type, Value, format_duration};
+use crate::value::{Kind, Type, Value};
 
-/// Writes `value` as JSON, by values.md, section 12.1: no white space, the
-/// fields of a record in their order, a missing field left out.
-///
-/// # Panics
-///
-/// For a value of a kind that this runtime cannot write yet. The checker
-/// only lets values of the types of slice 1 reach it.
+/// Compact JSON with no trailing newline.
 pub fn encode(value: &Value) -> String {
+    encode_with(value, 0)
+}
+
+/// `json(value, indent: n)` for a computed indentation.
+pub fn encode_indent(pos: Pos, value: &Value, indent: i64) -> Result<String, EvalError> {
+    if !(0..=16).contains(&indent) {
+        return Err(EvalError::new(
+            Code::INVALID_ARGUMENT,
+            pos,
+            "json indent must be from 0 to 16",
+        ));
+    }
+    Ok(encode_with(value, indent as usize))
+}
+
+fn encode_with(value: &Value, indent: usize) -> String {
     let mut out = String::new();
-    write(&mut out, value);
+    write(&mut out, value, indent, 0);
     out
 }
 
-fn write(out: &mut String, value: &Value) {
+fn newline(out: &mut String, spaces: usize) {
+    out.push('\n');
+    out.extend(std::iter::repeat_n(' ', spaces));
+}
+
+fn write(out: &mut String, value: &Value, indent: usize, depth: usize) {
     match value.kind() {
-        Kind::Null => out.push_str("null"),
-        Kind::Bool => out.push_str(if value.as_bool() == Some(true) {
-            "true"
-        } else {
-            "false"
-        }),
-        Kind::Int => out.push_str(&value.as_int().unwrap_or_default().to_string()),
-        Kind::Duration => write_str(
-            out,
-            &format_duration(value.as_duration().unwrap_or_default()),
-        ),
-        Kind::String => write_str(out, value.as_str().unwrap_or_default()),
-        Kind::List => {
-            out.push('[');
-            for (i, item) in value.as_list().unwrap_or_default().iter().enumerate() {
-                if i > 0 {
+        Kind::List | Kind::Map | Kind::Record => {
+            let array = value.kind() == Kind::List;
+            out.push(if array { '[' } else { '{' });
+            let mut first = true;
+            let mut entry = |key: Option<&str>, item: &Value| {
+                if !first {
                     out.push(',');
                 }
-                write(out, item);
-            }
-            out.push(']');
-        }
-        Kind::Record => {
-            out.push('{');
-            let record = value.as_record().expect("a record");
-            for (i, (name, field)) in record.present().enumerate() {
-                if i > 0 {
-                    out.push(',');
+                first = false;
+                if indent != 0 {
+                    newline(out, depth + indent);
                 }
-                write_str(out, name);
-                out.push(':');
-                write(out, field);
+                if let Some(key) = key {
+                    write_str(out, key);
+                    out.push_str(if indent == 0 { ":" } else { ": " });
+                }
+                write(out, item, indent, depth + indent);
+            };
+            document::entries(value, &mut entry);
+            if indent != 0 && !first {
+                newline(out, depth);
             }
-            out.push('}');
+            out.push(if array { ']' } else { '}' });
         }
-        kind => panic!("json() of a value of the kind {kind:?} is not supported yet"),
+        _ => document::write_scalar(out, value, write_str),
     }
 }
 
@@ -67,5 +72,10 @@ pub fn parse(text: &str) -> Result<Node, DecodeError> {
 
 /// `json.decode[T](text)`: reads a document and converts it to `ty`.
 pub fn decode(text: &str, ty: &Type) -> Result<Value, DecodeError> {
-    to_value(&parse(text)?, ty, "")
+    decode_at(text, ty, "")
+}
+
+/// Read the whole document, then decode the value at a JSON Pointer.
+pub fn decode_at(text: &str, ty: &Type, at: &str) -> Result<Value, DecodeError> {
+    document::decode_at(&parse(text)?, ty, at)
 }

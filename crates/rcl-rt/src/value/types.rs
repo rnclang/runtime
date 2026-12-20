@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use super::RecordType;
+use super::{RecordType, Value};
 
 /// A type of the language, as far as the runtime reads values of it.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,7 +37,7 @@ pub enum Type {
     Record(&'static RecordType, Vec<Field>),
 }
 
-/// A field of a record type: its type, and whether it can be missing.
+/// A field of a record type, including its rule for missing data.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
     /// The type of the field.
@@ -45,6 +45,8 @@ pub struct Field {
     /// Whether the field is optional, `name?: T`, so that a record can lack
     /// it (language.md, section 5.1).
     pub optional: bool,
+    /// The checked default. An explicit null in the data blocks it.
+    pub default: Option<Value>,
 }
 
 /// A field that is not optional.
@@ -53,6 +55,7 @@ impl From<Type> for Field {
         Field {
             ty,
             optional: false,
+            default: None,
         }
     }
 }

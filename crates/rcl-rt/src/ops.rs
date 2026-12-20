@@ -19,7 +19,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use crate::diag::{Code, EvalError, Pos};
-use crate::value::{Kind, Value, format_duration};
+use crate::value::{Kind, Value, format_datetime, format_duration, format_float};
 
 fn expect_int(v: &Value, op: &str) -> i64 {
     v.as_int()
@@ -554,7 +554,12 @@ pub fn write_text(out: &mut String, v: &Value) -> bool {
         Kind::String => out.push_str(v.as_str().unwrap_or_default()),
         Kind::Int => out.push_str(&v.as_int().unwrap_or_default().to_string()),
         Kind::Bool => out.push_str(if truth(v) { "true" } else { "false" }),
+        Kind::Float => out.push_str(&format_float(v.as_float().expect("a float"))),
         Kind::Duration => out.push_str(&format_duration(v.as_duration().unwrap_or_default())),
+        Kind::Datetime => {
+            let (secs, nanos) = v.as_datetime().expect("a datetime");
+            out.push_str(&format_datetime(secs, nanos));
+        }
         _ => return false,
     }
     true

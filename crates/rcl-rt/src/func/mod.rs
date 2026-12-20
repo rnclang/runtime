@@ -1,15 +1,10 @@
 //! The standard functions, one submodule for each group of
 //! `functions.yaml`.
 //!
-//! This part has the strings and the regular expressions (values.md,
-//! sections 2 and 14), collections, maps, order, numbers, versions, quoting
-//! and encodings (sections 4, 8 and 15), and `default` and `expose` below.
-//! It also has what the command line of a scenario needs: reading JSON and
-//! YAML documents into values of the types of slice 1 (values.md, sections
-//! 12 and 13), and writing a value as JSON. rnclang/runtime#14 adds
-//! conversion and the rest of the documents.
+//! These include conversion and documents (values.md, sections 10 to 13).
 
 pub mod collections;
+pub mod conversion;
 pub mod document;
 pub mod encoding;
 pub mod json;
