@@ -246,6 +246,7 @@ impl Engine<'_, '_> {
         description: Option<&str>,
         attempt: u32,
         result: &Value,
+        error_at: Option<&Position>,
     ) {
         let info = inv.op.info();
         let time = self.env.clock.now();
@@ -260,6 +261,7 @@ impl Engine<'_, '_> {
             },
             attempt,
             result,
+            error_at,
         });
     }
 
@@ -275,11 +277,12 @@ impl Engine<'_, '_> {
         let duration = self.env.clock.elapsed() - started;
         let common = Common::not_started(&error, duration);
         let r = result(inv.op.info(), common, Value::MISSING, Vec::new());
-        self.finished(inv, frame.depth(), description, 0, &r);
+        let error = self.run_error(error);
+        self.finished(inv, frame.depth(), description, 0, &r, error.at.as_ref());
         if let Some(slot) = inv.slot {
             frame.set(slot, r);
         }
-        Err(self.run_error(error))
+        Err(error)
     }
 
     fn invoke(&mut self, inv: &Invocation, frame: &mut Frame<'_>) -> Result<(), RunError> {
@@ -293,7 +296,7 @@ impl Engine<'_, '_> {
                 Ok(_) => {
                     let duration = self.env.clock.elapsed() - started;
                     let r = result(info, Common::skipped(duration), Value::MISSING, Vec::new());
-                    self.finished(inv, frame.depth(), None, 0, &r);
+                    self.finished(inv, frame.depth(), None, 0, &r, None);
                     if let Some(slot) = inv.slot {
                         frame.set(slot, r);
                     }
@@ -396,7 +399,14 @@ impl Engine<'_, '_> {
         }
 
         // 9. The publication.
-        self.finished(inv, frame.depth(), description, 1, &r);
+        self.finished(
+            inv,
+            frame.depth(),
+            description,
+            1,
+            &r,
+            failure.as_ref().and_then(|e| e.at.as_ref()),
+        );
         if let Some(slot) = inv.slot {
             frame.set(slot, r);
         }

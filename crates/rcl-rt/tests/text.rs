@@ -198,6 +198,49 @@ fn an_error_outside_a_step() {
 }
 
 #[test]
+fn a_step_reports_an_expression_error_once_at_the_expression() {
+    let bad = || {
+        Expr::new(Pos(6), |_, _| {
+            Err(Stop::Error(EvalError::new(
+                Code::DUPLICATE_KEY,
+                Pos(6),
+                "duplicate key",
+            )))
+        })
+    };
+    for step in [
+        Invocation::new(&MESSAGE, Pos(3))
+            .arg("text", bad())
+            .unwrap(),
+        Invocation::new(&MESSAGE, Pos(3))
+            .arg("text", text("Starting"))
+            .unwrap()
+            .output(bad())
+            .slot(0),
+    ] {
+        let got = render(
+            |_| Program {
+                positions: positions(),
+                scenario: Scenario {
+                    params: vec![],
+                    slots: 1,
+                    steps: vec![Step::Invoke(step)],
+                    output: None,
+                },
+            },
+            Style::default(),
+        );
+        assert_eq!(got.matches("RCL4007").count(), 1, "{got}");
+        assert!(
+            got.contains("RCL4007 DuplicateKey at deploy.rcl:7:1"),
+            "{got}"
+        );
+        assert!(!got.contains("deploy.rcl:4:1"), "{got}");
+        assert!(got.contains("1 failed"), "{got}");
+    }
+}
+
+#[test]
 fn a_skipped_step_with_a_description() {
     // An operation can skip itself after its description was evaluated, as
     // exec does with `creates`.
@@ -227,6 +270,7 @@ fn a_skipped_step_with_a_description() {
         step,
         attempt: 0,
         result: &result,
+        error_at: None,
     });
     sink.event(&Event::End {
         time,

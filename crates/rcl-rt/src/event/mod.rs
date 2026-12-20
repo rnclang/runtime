@@ -169,6 +169,9 @@ pub enum Event<'a> {
         attempt: u32,
         /// The result record of the operation.
         result: &'a Value,
+        /// Where the failure occurred. An argument or output can fail at
+        /// a different position from the head of the step.
+        error_at: Option<&'a Position>,
     },
     /// A session is being opened.
     Opening {
