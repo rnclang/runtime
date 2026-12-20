@@ -20,6 +20,12 @@ after margin removal and folding. A section evaluates its separator after
 its texts, even when empty. These Rust services are internal until the
 template ABI is available.
 
+Repeat an option to supply a list or a map of scalars. For example,
+`--label env=prod --label tier=web` sets two keys in a `map[string]`.
+The first `=` separates the key and value. Repeating a key is an error.
+Options replace the entire value from `--args-file`. Use the file for
+nested collections, records, bytes and `any`.
+
 ## Regenerate the contract
 
 ```sh

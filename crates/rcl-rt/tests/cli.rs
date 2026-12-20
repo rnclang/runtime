@@ -513,7 +513,7 @@ Parameters:
   --timeout <duration>  (default: 30s)
   --proxy <string?>  (default: null)
   --config-dir <string>  (default: \"/etc/app\")
-  --ports <list[list[int]]>  (default: [], repeat for each element)
+  --ports <list[list[int]]>  (default: [], argument file only)
 
 Options:
   --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json

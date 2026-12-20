@@ -7,7 +7,7 @@
 
 use std::fmt::Write;
 
-use super::{Parameter, base, element};
+use super::{Parameter, base, element, on_command_line};
 use crate::value::Type;
 
 /// The help text of a program with the parameters `params`.
@@ -15,7 +15,7 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     let mut out = String::new();
     let primary = params.iter().find(|p| p.primary);
     let _ = write!(out, "Usage: {program} [options]");
-    if let Some(p) = primary {
+    if let Some(p) = primary.filter(|p| on_command_line(&p.ty)) {
         let dots = if element(&p.ty).is_some() { "..." } else { "" };
         let name = format!("<{}>{dots}", p.option);
         if p.required() {
@@ -37,15 +37,21 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         };
         let _ = write!(out, "  --{}{value}", p.option);
         let mut notes = Vec::new();
-        if p.primary {
+        if p.primary && on_command_line(&p.ty) {
             notes.push("positional".to_owned());
         }
         match &p.default {
             None => notes.push("required".to_owned()),
             Some(d) => notes.push(format!("default: {d}")),
         }
-        if element(&p.ty).is_some() {
-            notes.push("repeat for each element".to_owned());
+        if !on_command_line(&p.ty) {
+            notes.push("argument file only".to_owned());
+        } else {
+            match base(&p.ty) {
+                Type::List(_) => notes.push("repeat for each element".to_owned()),
+                Type::Map(_) => notes.push("repeat for each key=value entry".to_owned()),
+                _ => {}
+            }
         }
         let _ = writeln!(out, "  ({})", notes.join(", "));
         if let Some(doc) = &p.doc {

@@ -5,6 +5,7 @@
 ;
 ;   primary param name: string = "world"
 ;   param count: int = 2
+;   param label: map[string] = emptyMap[string]()
 ;
 ;   values:
 ;       greeting = "Hello, " + name
@@ -64,11 +65,15 @@
 @s.word.three = private unnamed_addr constant [5 x i8] c"three"
 
 @s.args = private unnamed_addr constant [4 x i8] c"Args"
-@fields = private constant [2 x %field] [
+@s.label = private unnamed_addr constant [5 x i8] c"label"
+@s.map = private unnamed_addr constant [11 x i8] c"map[string]"
+@s.empty = private unnamed_addr constant [18 x i8] c"emptyMap[string]()"
+@fields = private constant [3 x %field] [
   %field { ptr @s.name, i64 4 },
-  %field { ptr @s.count, i64 5 }
+  %field { ptr @s.count, i64 5 },
+  %field { ptr @s.label, i64 5 }
 ]
-@args.ty = private constant %record { ptr @s.args, i64 4, ptr @fields, i64 2 }
+@args.ty = private constant %record { ptr @s.args, i64 4, ptr @fields, i64 3 }
 
 @positions = private constant [10 x %pos] [
   %pos { ptr @s.file, i64 8, i64 1, i64 1 },
@@ -83,9 +88,10 @@
   %pos { ptr @s.file, i64 8, i64 14, i64 9 }
 ]
 
-@params = private constant [2 x %param] [
+@params = private constant [3 x %param] [
   %param { ptr @s.name, i64 4, ptr @s.name, i64 4, ptr @s.string, i64 6, ptr @s.world.text, i64 7, ptr @s.doc, i64 19, i64 1, i64 0, ptr @default.name },
-  %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count }
+  %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count },
+  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @s.map, i64 11, ptr @s.empty, i64 18, ptr null, i64 0, i64 0, i64 5, ptr @default.label }
 ]
 
 @args.message = private constant [1 x %arg] [
@@ -110,8 +116,8 @@
 
 @program = private constant %program {
   ptr @positions, i64 10,
-  ptr @params, i64 2,
-  i64 5,
+  ptr @params, i64 3,
+  i64 6,
   ptr @steps, i64 4,
   ptr @output
 }
@@ -127,6 +133,12 @@ define internal i32 @default.name(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   call void @rcl_v_str(ptr @s.world, i64 5, ptr %out)
   ret i32 0
+}
+
+define internal i32 @default.label(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %status = call i32 @rcl_map_new(ptr %ctx, ptr null, ptr null, i64 0, ptr %out)
+  ret i32 %status
 }
 
 define internal i32 @default.count(ptr %ctx, ptr %frame, ptr %out) {
@@ -294,10 +306,11 @@ entry:
 define internal i32 @output(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   %items = alloca [6 x %v]
-  %args = alloca [2 x %v]
-  store [2 x %v] zeroinitializer, ptr %args
-  %a0 = getelementptr [2 x %v], ptr %args, i64 0, i64 0
-  %a1 = getelementptr [2 x %v], ptr %args, i64 0, i64 1
+  %args = alloca [3 x %v]
+  store [3 x %v] zeroinitializer, ptr %args
+  %a0 = getelementptr [3 x %v], ptr %args, i64 0, i64 0
+  %a1 = getelementptr [3 x %v], ptr %args, i64 0, i64 1
+  %a2 = getelementptr [3 x %v], ptr %args, i64 0, i64 2
   %one = alloca %v
   store [6 x %v] zeroinitializer, ptr %items
   store %v zeroinitializer, ptr %one
@@ -321,6 +334,7 @@ rest:
   call void @rcl_v_null(ptr %i4)
   call void @rcl_frame_arg(ptr %frame, i64 0, i64 0, ptr %a0)
   call void @rcl_frame_arg(ptr %frame, i64 0, i64 1, ptr %a1)
+  call void @rcl_frame_arg(ptr %frame, i64 0, i64 5, ptr %a2)
   call void @rcl_rec_new(ptr @args.ty, ptr %args, ptr %i5)
   call void @rcl_list_new(ptr %items, i64 6, ptr %out)
   br label %exit
@@ -336,5 +350,6 @@ exit:
   call void @rcl_v_drop(ptr %i5)
   call void @rcl_v_drop(ptr %a0)
   call void @rcl_v_drop(ptr %a1)
+  call void @rcl_v_drop(ptr %a2)
   ret i32 %status
 }

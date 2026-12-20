@@ -11,6 +11,7 @@
 //! | `--name=value` | The value |
 //! | `--name value` | The same. Not for a `bool` parameter |
 //! | `--name` | `true`, for a `bool` parameter |
+//! | `--name key=value` | One entry of a map. Repeat for more keys |
 //! | `--` | Ends the options. What follows is positional |
 //!
 //! The option of a parameter is its name in lower case with hyphens
@@ -20,6 +21,7 @@
 
 mod help;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
 
@@ -34,7 +36,7 @@ use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
 use crate::host::local::Local;
-use crate::value::{Type, Value, parse_duration, parse_int};
+use crate::value::{Type, Value};
 
 pub use help::help;
 
@@ -167,25 +169,14 @@ pub enum Bound {
 
 /// Whether a value of the type can be written on the command line.
 fn on_command_line(ty: &Type) -> bool {
-    match ty {
-        Type::Bool | Type::Int | Type::String | Type::Duration => true,
-        Type::Nullable(inner) => on_command_line(inner),
-        Type::List(element) => !matches!(**element, Type::List(_)) && scalar(element),
-        Type::Any
-        | Type::Float
-        | Type::Datetime
-        | Type::Bytes
-        | Type::Map(_)
-        | Type::Record(..) => false,
-    }
-}
-
-fn scalar(ty: &Type) -> bool {
-    match ty {
-        Type::Bool | Type::Int | Type::String | Type::Duration => true,
-        Type::Nullable(inner) => scalar(inner),
-        _ => false,
-    }
+    let scalar = match base(ty) {
+        Type::List(element) | Type::Map(element) => base(element),
+        value => value,
+    };
+    matches!(
+        scalar,
+        Type::Bool | Type::Int | Type::Float | Type::String | Type::Duration | Type::Datetime
+    )
 }
 
 fn base(ty: &Type) -> &Type {
@@ -205,17 +196,36 @@ fn element(ty: &Type) -> Option<&Type> {
 /// Reads the text of a value by the rules of `parse[T]` (values.md,
 /// section 10.1).
 pub fn parse_text(ty: &Type, text: &str) -> Option<Value> {
-    match base(ty) {
-        Type::String => Some(Value::str(text)),
-        Type::Bool => match text {
-            "true" => Some(Value::TRUE),
-            "false" => Some(Value::FALSE),
-            _ => None,
-        },
-        Type::Int => parse_int(text).map(Value::int),
-        Type::Duration => parse_duration(text).map(Value::duration),
-        _ => None,
+    crate::func::conversion::parse_scalar(text, base(ty))
+}
+
+/// Parse every map entry independently so that a malformed value does
+/// not hide a second occurrence of its key.
+fn map_option(how: &str, ty: &Type, words: &[String], errors: &mut Vec<ArgError>) -> Value {
+    let mut keys = BTreeSet::new();
+    let mut entries = Vec::with_capacity(words.len());
+    for word in words {
+        let Some((key, text)) = word.split_once('=') else {
+            errors.push(ArgError::new(format!(
+                "{how}: expected key=value, got {word:?}"
+            )));
+            continue;
+        };
+        let first = keys.insert(key);
+        if !first {
+            errors.push(ArgError::new(format!(
+                "{how}: the key {key:?} is given twice"
+            )));
+        }
+        match parse_text(ty, text) {
+            Some(value) if first => entries.push((Value::str(key), value)),
+            Some(_) => {}
+            None => errors.push(ArgError::new(format!(
+                "{how}: {text:?} for key {key:?} is not a value of the type {ty}"
+            ))),
+        }
     }
+    Value::map(entries).expect("only the first occurrence of a key is inserted")
 }
 
 /// The values that the command line gives a parameter, in their order, with
@@ -328,7 +338,7 @@ pub fn bind(
             }
         };
         let g = &mut given[index];
-        if g.by_option && element(&p.ty).is_none() {
+        if g.by_option && !matches!(base(&p.ty), Type::List(_) | Type::Map(_)) {
             errors.push(ArgError::new(format!("the option --{name} is given twice")));
             continue;
         }
@@ -392,8 +402,9 @@ pub fn bind(
             )));
             continue;
         }
-        let value = match element(&p.ty) {
-            Some(e) => {
+        let value = match base(&p.ty) {
+            Type::Map(ty) => map_option(&how, ty, &g.values, &mut errors),
+            Type::List(e) => {
                 let mut items = Vec::with_capacity(g.values.len());
                 for text in &g.values {
                     match parse_text(e, text) {
@@ -405,7 +416,7 @@ pub fn bind(
                 }
                 Value::list(items)
             }
-            None => match parse_text(&p.ty, &g.values[0]) {
+            _ => match parse_text(&p.ty, &g.values[0]) {
                 Some(v) => v,
                 None => {
                     errors.push(ArgError::new(format!(
