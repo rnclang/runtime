@@ -112,7 +112,13 @@ A position index is an index into `positions`.
 ## Tests
 
 `cargo test` checks that every field of a table is a word, and drives the
-engine through a table with functions of C linkage. `cargo xtask abi-test`
-links `crates/rcl-rt-pack/tests/abi.ll`, a module written by hand that calls
-every function above, with the bitcode of the runtime for the machine it
-runs on, and runs the program.
+engine through a table with functions of C linkage. `cargo xtask abi-test
+[--target <triple>]` builds the pack of the target (docs/pack.md) and checks
+that its `abi.json` lists the functions of the table "Exported functions"
+with the same types, and no other. Then it links
+`crates/rcl-rt-pack/tests/abi.ll`, a module written by hand that calls every
+function above, against the pack, as `runcil build` will: the triple and
+the data layout of the pack and its `abi.ll` come first. If the machine can
+run the program, it runs it with five command lines and compares the exit
+status and the output. Without `--target` the target is the one of the
+machine (musl on Linux). CI runs it for the four targets.

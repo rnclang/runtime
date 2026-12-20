@@ -1,0 +1,94 @@
+# Packs
+
+A pack is the prepared runtime of one target: everything that `runcil` needs
+to link a program for it, besides `rust-lld` of the Rust release
+(design/architecture.md, section 7.1). `runcil` reads the arguments of the
+linker from the pack, so a new target is a new pack and `runcil` does not
+change.
+
+```text
+cargo xtask pack --target <triple>
+```
+
+builds the directory `target/packs/<os>-<arch>/` and the archive
+`target/packs/pack-<os>-<arch>.tar.zst`, and prints the size of every file.
+It needs `zstd` and `tar`, and refuses to run with `RUNCIL_SPEC_DIR` set,
+because a pack records the pinned commit of the specification.
+
+| Target | Pack |
+|---|---|
+| `x86_64-unknown-linux-musl` | `linux-amd64` |
+| `aarch64-unknown-linux-musl` | `linux-arm64` |
+| `aarch64-apple-darwin` | `darwin-arm64` |
+| `x86_64-apple-darwin` | `darwin-amd64` |
+
+## Files
+
+| File | Linux | macOS | What it is |
+|---|---|---|---|
+| `rt.bc` | Yes | Yes | The bitcode of `rcl-rt-pack` as a static library, built with the profile `pack` (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`). It holds the runtime, its crates and the parts of the Rust standard library that they reach |
+| `libcompiler_builtins.a` | Yes | Yes | Native code of the Rust release, which Rust keeps out of link-time optimization |
+| `crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libunwind.a` | Yes | | musl 1.2.5 and the unwinder, from `self-contained` of the Rust release |
+| `libSystem.tbd` | | Yes | A stub of the system library in the TBD format, version 4 |
+| `abi.ll` | Yes | Yes | A declaration of every function of the runtime, for the start of a generated module |
+| `abi.json` | Yes | Yes | The same functions as data: `{"abi": N, "functions": [{"name", "result", "params"}]}` |
+| `pack.json` | Yes | Yes | See below |
+| `licenses/` | Yes | Yes | See below |
+
+`abi.ll` and `abi.json` are read from `rt.bc`: every defined function with
+external linkage whose name starts with `rcl_`. A parameter or a result of a
+type that docs/abi.md does not allow fails the build.
+
+`libSystem.tbd` lists the symbols that a link of the whole runtime imports,
+plus `dyld_stub_binder`, which a program needs and a library does not. The
+task makes the list at every build, and it is never a file in git: the
+standard library of one Rust release imports other names than the one of
+the release before.
+
+## pack.json
+
+| Key | Value |
+|---|---|
+| `target` | The target of Rust, such as `x86_64-apple-darwin` |
+| `triple` | The triple of LLVM in `rt.bc`, such as `x86_64-apple-macosx10.12.0`. A generated module uses it |
+| `datalayout` | The data layout of LLVM in `rt.bc`. A generated module uses it |
+| `abi` | The number of the interface, from the function `rcl_abi_N` |
+| `rust`, `llvm` | The versions of Rust and LLVM that built the pack |
+| `spec.commit` | The commit of `spec.lock` |
+| `spec.contracts` | The SHA-256 of every file under `rnclang/spec/contracts/`, by its path |
+| `link.flavor` | The flavor of `rust-lld`: `gnu` or `darwin` |
+| `link.merged` | The arguments of `rust-lld -flavor <flavor>` for the link mode `merged` |
+| `files` | The SHA-256 of every other file of the pack, by its path |
+
+In the arguments, `{pack}` stands for the directory of the pack, `{input}`
+for the bitcode of the scenario, and `{output}` for the program. `runcil`
+replaces them and passes each argument as it is, without a shell.
+
+The link takes the bitcode of the scenario and `rt.bc` together, with
+link-time optimization at level 1 (`--lto-O1`): the bitcode is already
+optimized, and level 2 doubled the time of a link for the same size. The
+arguments keep `rust_eh_personality` (`-u`): `rt.bc` defines it, and objects
+of `libcompiler_builtins.a` that the link pulls in after the optimization
+refer to it.
+
+## Licenses
+
+`licenses/` holds the license of this repository (`LICENSE`), the notices of
+the Rust standard library with their license texts
+(`rust/COPYRIGHT-library.html`, `rust/licenses/`, from `share/doc/rust` of
+the Rust release), the notice of musl for Linux (`musl/COPYRIGHT`, kept in
+`xtask/licenses/` because the Rust release does not carry it), and the
+license files of every crate that the runtime links
+(`crates/<name>-<version>/`). A crate without a license file fails the
+build.
+
+## Tests and releases
+
+`cargo xtask abi-test --target <triple>` builds the pack, links a module
+written in IR against it and runs the program where the machine can
+(docs/abi.md, section Tests).
+
+The workflow `Packs` builds and tests the four packs on Linux runners for
+Linux and on macOS runners for macOS, and writes the size of every file into
+the summary of the run. For a tag `v*`, it attaches the four archives and
+`SHA256SUMS` to the release of the tag.

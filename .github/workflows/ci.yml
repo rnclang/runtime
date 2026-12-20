@@ -49,9 +49,6 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-features
 
-      - name: Link a module written in IR with the bitcode of the runtime
-        run: cargo xtask abi-test
-
   deny:
     name: Licenses and advisories
     runs-on: ubuntu-latest
