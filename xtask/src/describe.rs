@@ -25,7 +25,7 @@ pub fn tables(tables: &[Table]) -> Value {
     Value::Array(list)
 }
 
-/// The numbers of the step kinds by name.
+/// The numbers of the step or type kinds by name.
 pub fn kinds(kinds: &[(&str, usize)]) -> Value {
     let map: Map<String, Value> = kinds
         .iter()

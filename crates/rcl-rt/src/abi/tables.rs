@@ -17,9 +17,9 @@ use std::mem::{align_of, size_of};
 use crate::cli::Parameter;
 use crate::engine::{self, Cx, Expr, Frame, Invocation, Program, Scenario, Step, Stop};
 use crate::event::Position;
-use crate::value::{RecordType, StrRef, Type, Value};
+use crate::value::{RecordType, StrRef, Value};
 
-use super::OpRef;
+use super::{OpRef, RclMember, RclType, types};
 
 /// The function of an expression: `i32 (ptr ctx, ptr frame, ptr out)`. It
 /// returns 0 for a value, 1 for an error that it stored in the context, 2
@@ -213,7 +213,9 @@ crate::table! {
         pub option: *const u8,
         /// The length of the option.
         pub option_len: usize,
-        /// The bytes of the type, as the source writes it: `list[string]`.
+        /// The description used for argument binding.
+        pub type_ref: *const RclType,
+        /// The display text of the type, for help only.
         pub ty: *const u8,
         /// The length of the type.
         pub ty_len: usize,
@@ -345,14 +347,15 @@ pub(super) unsafe fn positions(rows: &[RclPosition]) -> Vec<Position> {
 ///
 /// # Panics
 ///
-/// If the table is not one that the generator writes: a type that does not
-/// parse, an argument name that the contract does not have, a step kind
+/// If the table is not one that the generator writes: an invalid type
+/// description, an argument name that the contract does not have, a step kind
 /// that does not exist.
 ///
 /// # Safety
 ///
 /// The table and everything it points to are valid and live for the whole
-/// program, and its functions have the signature [`Thunk`].
+/// program, its type descriptions are complete and acyclic, and its
+/// functions have the signature [`Thunk`].
 pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
     // SAFETY: by the contract of the function, for every read below.
     unsafe {
@@ -362,7 +365,7 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
         let mut cli = Vec::new();
         for p in items(table.params, table.param_count) {
             let name = text(p.name, p.name_len).expect("a parameter has a name");
-            let ty = text(p.ty, p.ty_len).expect("a parameter has a type");
+            let display_type = text(p.ty, p.ty_len).expect("a parameter has a display type");
             params.push(engine::Param {
                 name: name.to_owned(),
                 slot: p.slot,
@@ -373,7 +376,8 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
                 option: text(p.option, p.option_len)
                     .expect("a parameter has an option")
                     .to_owned(),
-                ty: Type::parse(ty).unwrap_or_else(|| panic!("the type {ty:?} does not parse")),
+                ty: types::decode(p.type_ref),
+                display_type: display_type.to_owned(),
                 default: text(p.default_text, p.default_len).map(str::to_owned),
                 doc: text(p.doc, p.doc_len).map(str::to_owned),
                 primary: p.primary != 0,
@@ -428,7 +432,7 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
 }
 
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 8] = [
+pub const TABLES: [Table; 10] = [
     RclPosition::TABLE,
     RclArg::TABLE,
     RclStep::TABLE,
@@ -437,6 +441,8 @@ pub const TABLES: [Table; 8] = [
     RclTest::TABLE,
     StrRef::TABLE,
     RecordType::TABLE,
+    RclType::TABLE,
+    RclMember::TABLE,
 ];
 
 /// The tables and their sizes in words, for tests and for docs/abi.md.
@@ -481,6 +487,16 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RecordType::TABLE.name,
             RecordType::WORDS,
             RecordType::fields_not_words(),
+        ),
+        (
+            RclType::TABLE.name,
+            RclType::WORDS,
+            RclType::fields_not_words(),
+        ),
+        (
+            RclMember::TABLE.name,
+            RclMember::WORDS,
+            RclMember::fields_not_words(),
         ),
     ]
 }

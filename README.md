@@ -43,7 +43,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-23 functions, 2 operation symbols and 8 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+23 functions, 2 operation symbols and 10 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -116,12 +116,16 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_position` | Map a position index to a source file, line and column. | `file`, `file_len`, `line`, `column` |
 | `rcl_arg` | Pass a named argument and its expression to an invocation. | `name`, `name_len`, `pos`, `thunk` |
 | `rcl_step` | Evaluate a value or invoke an operation and store its result. | `kind`, `op?`, `pos`, `slot`, `guard?`, `description?`, `args?`, `arg_count?`, `expr?` |
-| `rcl_param` | Describe a command-line parameter, its type and its default. | `name`, `name_len`, `option`, `option_len`, `ty`, `ty_len`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?` |
+| `rcl_param` | Describe a command-line parameter, its type and its default. | `name`, `name_len`, `option`, `option_len`, `type_ref`, `ty`, `ty_len`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?` |
 | `rcl_program` | Locate the entry frame, its steps, parameters and output. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?` |
 | `rcl_test` | Run one check of a test program. | `pos`, `name`, `name_len`, `check` |
 | `rcl_field` | Name a field of a record with a UTF-8 constant. | `ptr`, `len` |
 | `rcl_record` | Describe a record type with a name, field array and field names that live for the whole program. | `name`, `name_len`, `fields`, `count` |
+| `rcl_type` | Describe the type of a parameter or a nested value without parsing its display text. | `kind`, `inner?`, `record?`, `members?` |
+| `rcl_member` | Bind a record field according to its checked type, presence rule and constant default. | `ty`, `optional`, `default_value?`, `default_len?` |
 
 Step kinds in `rcl_step.kind` are `invocation = 1`, `value = 0`.
+
+Type kinds in `rcl_type.kind` are `any = 0`, `bool = 2`, `bytes = 8`, `datetime = 6`, `duration = 5`, `float = 4`, `int = 3`, `list = 9`, `map = 10`, `nullable = 1`, `record = 11`, `string = 7`.
 
 <!-- END GENERATED ABI -->

@@ -13,7 +13,7 @@ use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{Cx, Env, Frame, run};
 use rcl_rt::event::{Discard, Position, RunStatus};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
-use rcl_rt::value::{RecordType, StrRef, Value, notation};
+use rcl_rt::value::{RecordType, StrRef, Type, Value, notation};
 
 #[test]
 fn every_field_of_a_table_is_a_word() {
@@ -21,11 +21,13 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_position", 4),
         ("rcl_arg", 4),
         ("rcl_step", 9),
-        ("rcl_param", 13),
+        ("rcl_param", 14),
         ("rcl_program", 8),
         ("rcl_test", 4),
         ("rcl_field", 2),
         ("rcl_record", 4),
+        ("rcl_type", 4),
+        ("rcl_member", 4),
     ];
     let layouts = tables::layouts();
     assert_eq!(layouts.len(), want.len());
@@ -35,7 +37,7 @@ fn every_field_of_a_table_is_a_word() {
         assert_eq!(words, want_words, "{name}");
     }
     assert_eq!(size_of::<RclStep>(), 9 * size_of::<usize>());
-    assert_eq!(size_of::<RclParam>(), 13 * size_of::<usize>());
+    assert_eq!(size_of::<RclParam>(), 14 * size_of::<usize>());
     assert_eq!(size_of::<Value>(), 16);
 }
 
@@ -121,11 +123,28 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             column: 1,
         },
     ]));
+    let int = Box::leak(Box::new(RclType {
+        kind: 3,
+        inner: null(),
+        record: null(),
+        members: null(),
+    }));
+    let type_ref = if ty == "int?" {
+        Box::leak(Box::new(RclType {
+            kind: 1,
+            inner: int,
+            record: null(),
+            members: null(),
+        }))
+    } else {
+        int
+    };
     let params: &'static [RclParam] = Box::leak(Box::new([RclParam {
         name: N.as_ptr(),
         name_len: 1,
         option: N.as_ptr(),
         option_len: 1,
+        type_ref,
         ty: ty.as_ptr(),
         ty_len: ty.len(),
         default_text: "41".as_ptr(),
@@ -196,6 +215,14 @@ fn execute(n: Option<i64>) -> rcl_rt::engine::RunResult {
         target: &machine,
     };
     run(&program, &mut env, vec![n.map(Value::int)])
+}
+
+#[test]
+fn the_display_name_does_not_determine_how_a_parameter_binds() {
+    // SAFETY: the table uses the same int description as above.
+    let (_, params) = unsafe { tables::load(table_for_n("Port")) };
+    assert_eq!(params[0].display_type, "Port");
+    assert_eq!(params[0].ty, Type::Int);
 }
 
 #[test]
@@ -484,7 +511,7 @@ fn the_depth_of_a_variable_counts_outward() {
 /// their order, and which are optional.
 #[test]
 fn the_tables_name_their_fields() {
-    let want: [(&str, &[&str], &[&str]); 8] = [
+    let want: [(&str, &[&str], &[&str]); tables::TABLES.len()] = [
         ("rcl_position", &["file", "file_len", "line", "column"], &[]),
         ("rcl_arg", &["name", "name_len", "pos", "thunk"], &[]),
         (
@@ -509,6 +536,7 @@ fn the_tables_name_their_fields() {
                 "name_len",
                 "option",
                 "option_len",
+                "type_ref",
                 "ty",
                 "ty_len",
                 "default_text",
@@ -538,6 +566,16 @@ fn the_tables_name_their_fields() {
         ("rcl_test", &["pos", "name", "name_len", "check"], &[]),
         ("rcl_field", &["ptr", "len"], &[]),
         ("rcl_record", &["name", "name_len", "fields", "count"], &[]),
+        (
+            "rcl_type",
+            &["kind", "inner", "record", "members"],
+            &["inner", "record", "members"],
+        ),
+        (
+            "rcl_member",
+            &["ty", "optional", "default_value", "default_len"],
+            &["default_value", "default_len"],
+        ),
     ];
     assert_eq!(tables::TABLES.len(), want.len());
     for (table, (name, fields, optional)) in tables::TABLES.iter().zip(want) {

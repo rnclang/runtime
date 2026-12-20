@@ -80,6 +80,8 @@ pub struct Parameter {
     pub option: String,
     /// The type.
     pub ty: Type,
+    /// Type name for help, independent of the binding rules.
+    pub display_type: String,
     /// The default as the source writes it, or `None` for a required
     /// parameter.
     pub default: Option<String>,
@@ -96,6 +98,7 @@ impl Parameter {
         Parameter {
             name: name.to_owned(),
             option: option_name(name),
+            display_type: ty.to_string(),
             ty,
             default: None,
             doc: None,

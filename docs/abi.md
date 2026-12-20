@@ -190,15 +190,16 @@ Describe a command-line parameter, its type and its default.
 | 1 | `name_len` | | The name length in bytes |
 | 2 | `option` | | Without `--` |
 | 3 | `option_len` | | The option name length in bytes |
-| 4 | `ty` | | The type as the source writes it, such as `list[string]` |
-| 5 | `ty_len` | | The type name length in bytes |
-| 6 | `default_text` | yes | The default as the source writes it; null for a required parameter |
-| 7 | `default_len` | yes | The default expression length in bytes |
-| 8 | `doc` | yes | The documentation comment; null for none |
-| 9 | `doc_len` | yes | The documentation length in bytes |
-| 10 | `primary` | | 0 or 1 |
-| 11 | `slot` | | The slot in the frame of the scenario |
-| 12 | `default` | yes | The function of the default; null for a required parameter |
+| 4 | `type_ref` | | Pointer to the binding rules in `rcl_type` |
+| 5 | `ty` | | Display text for help, such as `list[string]` |
+| 6 | `ty_len` | | The type name length in bytes |
+| 7 | `default_text` | yes | The default as the source writes it; null for a required parameter |
+| 8 | `default_len` | yes | The default expression length in bytes |
+| 9 | `doc` | yes | The documentation comment; null for none |
+| 10 | `doc_len` | yes | The documentation length in bytes |
+| 11 | `primary` | | 0 or 1 |
+| 12 | `slot` | | The slot in the frame of the scenario |
+| 13 | `default` | yes | The function of the default; null for a required parameter |
 
 ### `rcl_program`
 
@@ -252,6 +253,37 @@ Describe a record type with a name, field array and field names that live for th
 | 2 | `fields` | | The array of `rcl_field` in declaration order. May be null for an empty record |
 | 3 | `count` | | The number of fields and of values passed to `rcl_rec_new` |
 
+### `rcl_type`
+
+Describe the type of a parameter or a nested value without parsing its display text.
+
+The `type_kinds` map in `abi.json` supplies the tags. A scalar uses its
+tag alone. A list, map or nullable type points to the type of its element,
+value or non-null form. A record points to its name table and the rules
+for each field. All descriptions form a finite, acyclic graph.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `kind` | | Type tag from the pack |
+| 1 | `inner` | yes | Child `rcl_type` for list, map and nullable types |
+| 2 | `record` | yes | Pointer to `rcl_record` for records |
+| 3 | `members` | yes | One `rcl_member` per record field in declaration order |
+
+### `rcl_member`
+
+Bind a record field according to its checked type, presence rule and constant default.
+
+A default is data in the [typed value notation](https://github.com/rnclang/rnclang/blob/master/spec/values.md).
+An absent pointer means no default. An explicit null in the file blocks
+the default. An optional field cannot have a default.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `ty` | | Pointer to the field's `rcl_type` |
+| 1 | `optional` | | One for an optional field, zero otherwise |
+| 2 | `default_value` | yes | Constant UTF-8 data for the field default |
+| 3 | `default_len` | yes | Default length in bytes |
+
 ## Regenerating the ABI contract
 
 Run `cargo xtask abi-doc` after changing this reference or an export.
@@ -259,7 +291,7 @@ The command builds a fresh pack and checks the signatures, operation
 arguments, result fields and table layouts before it updates the
 [README](../README.md). Keep a description in each function and operation
 row and a short paragraph under each table heading. The generator preserves
-the order of the groups and uses the field order and step kinds in the pack.
+the order of the groups and uses the field order, step kinds and type tags in the pack.
 
 Use `cargo xtask abi-doc --check` to report drift without editing the
 README. `cargo xtask abi-test` does the same check for its target.
@@ -276,6 +308,8 @@ fields in the same order and the same marks, and nothing else. An operation
 in `abi.json` has the keys `symbol`, `name`, `args` and `result` and no
 other, and its `result` starts with the common fields and `output`.
 
+It links `crates/rcl-rt-pack/tests/record.ll` to check record binding from
+YAML and JSON, including a list, a field default, null and an optional field.
 It links `crates/rcl-rt-pack/tests/suite.ll` to check empty, passing and
 failing test programs, including an evaluation error followed by a mismatch.
 Then it links `crates/rcl-rt-pack/tests/abi.ll`, a scenario written by hand
