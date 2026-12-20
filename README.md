@@ -1,17 +1,106 @@
 # Runcil runtime
 
-The runtime of [Runcil](https://github.com/rnclang/rnclang): processes, files, sessions over SSH
-and sudo, network operations, progress output, and the other services that a
-scenario calls. It is written in Rust and compiled to LLVM bitcode, which
-[runcil](https://github.com/rnclang/runcil) links with the code of a scenario into one static
-program.
+The runtime executes the program that [runcil](https://github.com/rnclang/runcil)
+builds from a [Runcil scenario](https://github.com/rnclang/rnclang). It binds
+arguments, evaluates steps on the local machine, reports progress and writes
+the scenario output. A [runtime pack](docs/pack.md) contains LLVM bitcode
+and native objects for one target.
 
-**Status:** design. Nothing is stable yet.
+The contract below covers the symbols available to generated code. The
+[standard functions](crates/rcl-rt/src/func) also contain internal Rust
+implementations. A program can call them directly only once they have an ABI
+entry. The interface is under development.
 
-Runcil has three repositories:
+## Regenerate the contract
 
-- [rnclang/rnclang](https://github.com/rnclang/rnclang): the specification of the language.
-- [rnclang/runcil](https://github.com/rnclang/runcil): the `runcil` command, which checks, formats,
-  lints, runs and builds scenarios.
-- [rnclang/runtime](https://github.com/rnclang/runtime): the runtime that every built program
-  contains.
+```sh
+cargo xtask abi-doc
+cargo xtask abi-doc --check
+```
+
+Both commands build a fresh pack for this machine with the
+[pinned toolchain](rust-toolchain.toml). The first updates the marked section
+of this file. The second checks it without writing the README. Edit the
+groups and descriptions in [docs/abi.md](docs/abi.md). CI checks the same
+contract against each target's `abi.json`.
+
+<!-- BEGIN GENERATED ABI -->
+
+## ABI 1
+
+20 functions, 2 operation symbols and 5 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+
+### Program entry
+
+| Function | Meaning |
+|---|---|
+| `void rcl_abi_1()` | Require ABI version 1 at link time. |
+| `i32 rcl_run(i32 argc, ptr argv, ptr program)` | Bind arguments and run the entry scenario. Write progress to stderr and JSON output to stdout. Return 0 for success, 1 for failure or 2 for invalid arguments. |
+
+### Values and ownership
+
+| Function | Meaning |
+|---|---|
+| `void rcl_v_null(ptr out)` | Write null. |
+| `void rcl_v_bool(i32 b, ptr out)` | Write `false` for zero and `true` for every other value. |
+| `void rcl_v_int(i64 n, ptr out)` | Write a signed integer. |
+| `void rcl_v_str(ptr bytes, i64 len, ptr out)` | Borrow a UTF-8 constant for the lifetime of the program. |
+| `void rcl_v_copy(ptr src, ptr out)` | Copy a value into `out`. |
+| `void rcl_v_drop(ptr v)` | Release a value and leave Missing in its slot. |
+
+### Lists and maps
+
+| Function | Meaning |
+|---|---|
+| `void rcl_list_new(ptr items, i64 count, ptr out)` | Copy `count` consecutive values into a list. |
+| `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Join lists in order, including arguments spread into a command line. Each input must be a list. |
+| `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Copy alternating string keys and values into a map. Each key has a 32-bit position index. Report `RCL4007` at the later occurrence of a duplicate key. |
+
+### Frames and records
+
+| Function | Meaning |
+|---|---|
+| `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | Borrow a slot for reading. Depth 0 selects this frame, depth 1 its parent. |
+| `void rcl_rec_get(ptr rec, i64 index, ptr out)` | Read a record field by index. An absent field gives Missing. |
+
+### Conditions and comparisons
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_v_truth(ptr v)` | Return 1 for `true` and 0 otherwise so generated code can branch. |
+| `void rcl_eq(ptr a, ptr b, ptr out)` | Compare two values for equality. |
+| `void rcl_ne(ptr a, ptr b, ptr out)` | Compare two values for inequality. |
+| `void rcl_not(ptr a, ptr out)` | Negate a Boolean value. |
+
+### Arithmetic and text
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_int_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Add integers. Report `RCL4001` at `pos` on overflow. |
+| `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
+| `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
+
+### Operations
+
+Pass the address of the operation symbol in a step. Each result starts with `status`, `outcome`, `succeeded`, `failed`, `skipped`, `changed`, `attempts`, `duration`, `error`, `output`. Operation-specific fields follow in the order shown.
+
+| Symbol | Operation | Arguments | Extra result fields | Meaning |
+|---|---|---|---|---|
+| `rcl_op_message` | `core/message` | `text` | | Print a message to the progress stream. |
+| `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes` | `stdout`, `stderr`, `exitCode`, `text` | Run a local program and check its exit code. |
+
+### Tables
+
+Each field takes one pointer-sized word. The first word has index 0. A `?` marks an optional word that can be zero. See [field definitions](docs/abi.md#tables) for their types and meanings.
+
+| Table | Purpose | Fields in word order |
+|---|---|---|
+| `rcl_position` | Map a position index to a source file, line and column. | `file`, `file_len`, `line`, `column` |
+| `rcl_arg` | Pass a named argument and its expression to an invocation. | `name`, `name_len`, `pos`, `thunk` |
+| `rcl_step` | Evaluate a value or invoke an operation and store its result. | `kind`, `op?`, `pos`, `slot`, `guard?`, `description?`, `args?`, `arg_count?`, `expr?` |
+| `rcl_param` | Describe a command-line parameter, its type and its default. | `name`, `name_len`, `option`, `option_len`, `ty`, `ty_len`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?` |
+| `rcl_program` | Locate the entry frame, its steps, parameters and output. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?` |
+
+Step kinds in `rcl_step.kind` are `invocation = 1`, `value = 0`.
+
+<!-- END GENERATED ABI -->
