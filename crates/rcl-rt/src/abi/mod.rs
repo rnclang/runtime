@@ -20,6 +20,7 @@
 
 mod suite;
 pub mod tables;
+mod types;
 
 use std::ffi::{CStr, OsString, c_char};
 use std::os::unix::ffi::OsStringExt;
@@ -31,6 +32,7 @@ use crate::ops;
 use crate::value::{RecordType, Value};
 
 pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, RclTest, Thunk};
+pub use types::{RclMember, RclType, TYPE_KINDS};
 
 /// An operation as a symbol of the runtime. A step table holds the address
 /// of such a symbol.

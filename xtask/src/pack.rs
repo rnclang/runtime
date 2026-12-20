@@ -512,6 +512,7 @@ impl Module {
             "functions": functions,
             "tables": describe::tables(&rcl_rt::abi::tables::TABLES),
             "kinds": describe::kinds(&rcl_rt::abi::tables::KINDS),
+            "type_kinds": describe::kinds(rcl_rt::abi::TYPE_KINDS),
             "operations": describe::operations(&rcl_rt::abi::operations()),
         })
     }

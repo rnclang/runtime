@@ -33,7 +33,7 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         let value = if matches!(base(&p.ty), Type::Bool) {
             String::new()
         } else {
-            format!(" <{}>", p.ty)
+            format!(" <{}>", p.display_type)
         };
         let _ = write!(out, "  --{}{value}", p.option);
         let mut notes = Vec::new();

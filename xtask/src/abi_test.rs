@@ -94,17 +94,20 @@ pub fn abi_test(triple: &str) -> Result<()> {
     let sample = assemble(&bin, &pack, &manifest, &dir, "abi")?;
     let lean = assemble(&bin, &pack, &manifest, &dir, "message")?;
     let suite = assemble(&bin, &pack, &manifest, &dir, "suite")?;
+    let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
 
     let mut programs = Vec::new();
     for mode in MODES {
         let program = link(&bin, &pack, &manifest, mode, &sample, &dir)?;
         let lean = link(&bin, &pack, &manifest, mode, &lean, &dir)?;
         let suite = link(&bin, &pack, &manifest, mode, &suite, &dir)?;
+        let record = link(&bin, &pack, &manifest, mode, &record, &dir)?;
         // The sample uses `exec`, so a symbol of it shows that the check
         // can see one.
         let used = exec_symbols(&bin, &program)?;
         let mut unused = exec_symbols(&bin, &lean)?;
         unused.extend(exec_symbols(&bin, &suite)?);
+        unused.extend(exec_symbols(&bin, &record)?);
         if used.is_empty() {
             return Err(format!(
                 "{mode}: {} has no symbol of exec, so the symbol test cannot see one",
@@ -113,11 +116,11 @@ pub fn abi_test(triple: &str) -> Result<()> {
         }
         if !unused.is_empty() {
             return Err(format!(
-                "{mode}: a message or test program holds symbols of exec {unused:?}"
+                "{mode}: a message, test or record program holds symbols of exec {unused:?}"
             ));
         }
         println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
-        programs.push((mode, program, lean, suite));
+        programs.push((mode, program, lean, suite, record));
     }
 
     let host = host_target()?;
@@ -126,7 +129,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean, suite) in &programs {
+    for (mode, program, lean, suite, record) in &programs {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
@@ -144,6 +147,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         }
         println!("ok   {mode}: the program without exec runs");
         run_suite(mode, suite)?;
+        run_record(mode, record, &dir)?;
         outputs.push(out);
     }
     if outputs.windows(2).any(|w| w[0] != w[1]) {
@@ -155,6 +159,66 @@ pub fn abi_test(triple: &str) -> Result<()> {
 
 /// The link modes of a pack.
 const MODES: [&str; 2] = ["merged", "objects"];
+
+/// Check the type descriptor against real files and the display spelling
+/// against help. A missing field differs from an explicit null.
+fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
+    let help = Command::new(program)
+        .arg("--help")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !help.status.success()
+        || !String::from_utf8_lossy(&help.stdout).contains("--server <app.Server>")
+    {
+        return Err(format!(
+            "{mode}: record help lost the display type: {help:?}"
+        ));
+    }
+    let cases = [
+        (
+            "default.yaml",
+            "server: {hosts: [web, db]}\n",
+            Some(serde_json::json!({"hosts": ["web", "db"], "port": 8080})),
+        ),
+        (
+            "explicit.json",
+            r#"{"server":{"hosts":[],"port":null,"zone":"eu"}}"#,
+            Some(serde_json::json!({"hosts":[],"port":null,"zone":"eu"})),
+        ),
+        (
+            "plain.yaml",
+            "server: {hosts: [web, 1.20]}\n",
+            Some(serde_json::json!({"hosts": ["web", "1.20"], "port": 8080})),
+        ),
+        ("invalid.yaml", "server: {hosts: [web, null]}\n", None),
+        ("invalid.json", r#"{"server":{"hosts":["web",1]}}"#, None),
+    ];
+    for (name, data, expected) in cases {
+        let path = dir.join(name);
+        fs::write(&path, data).map_err(|e| e.to_string())?;
+        let out = Command::new(program)
+            .arg("--args-file")
+            .arg(&path)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let ok = match expected {
+            Some(want) => {
+                out.status.success()
+                    && serde_json::from_slice::<Value>(&out.stdout).ok() == Some(want)
+            }
+            None => {
+                out.status.code() == Some(2)
+                    && out.stdout.is_empty()
+                    && String::from_utf8_lossy(&out.stderr).contains("/server/hosts/1")
+            }
+        };
+        if !ok {
+            return Err(format!("{mode}: binding a record from {name}: {out:?}"));
+        }
+    }
+    println!("ok   {mode}: bind a record from YAML and JSON");
+    Ok(())
+}
 
 /// A test program has no arguments to bind and no scenario output.
 fn run_suite(mode: &str, program: &Path) -> Result<()> {

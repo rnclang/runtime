@@ -1,5 +1,5 @@
-; A module written by hand in the place of `runcil build`. It calls every
-; function of the C interface, version 1. `cargo xtask abi-test` links it
+; A scenario written by hand in the place of `runcil build`.
+; It uses the C interface, version 1. `cargo xtask abi-test` links it
 ; against a pack with the linker of the Rust release and runs it. The
 ; scenario:
 ;
@@ -38,7 +38,8 @@
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr }
 %step = type { i64, ptr, i64, i64, ptr, ptr, ptr, i64, ptr }
-%param = type { ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr }
+%type = type { i64, ptr, ptr, ptr }
+%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
@@ -88,10 +89,14 @@
   %pos { ptr @s.file, i64 8, i64 14, i64 9 }
 ]
 
+@type.int = private constant %type { i64 3, ptr null, ptr null, ptr null }
+@type.string = private constant %type { i64 7, ptr null, ptr null, ptr null }
+@type.labels = private constant %type { i64 10, ptr @type.string, ptr null, ptr null }
+
 @params = private constant [3 x %param] [
-  %param { ptr @s.name, i64 4, ptr @s.name, i64 4, ptr @s.string, i64 6, ptr @s.world.text, i64 7, ptr @s.doc, i64 19, i64 1, i64 0, ptr @default.name },
-  %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count },
-  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @s.map, i64 11, ptr @s.empty, i64 18, ptr null, i64 0, i64 0, i64 5, ptr @default.label }
+  %param { ptr @s.name, i64 4, ptr @s.name, i64 4, ptr @type.string, ptr @s.string, i64 6, ptr @s.world.text, i64 7, ptr @s.doc, i64 19, i64 1, i64 0, ptr @default.name },
+  %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @type.int, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count },
+  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @type.labels, ptr @s.map, i64 11, ptr @s.empty, i64 18, ptr null, i64 0, i64 0, i64 5, ptr @default.label }
 ]
 
 @args.message = private constant [1 x %arg] [

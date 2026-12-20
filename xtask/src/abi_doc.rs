@@ -70,9 +70,6 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
         .as_array()
         .ok_or("abi.json has no operations")?;
     let layouts = abi["tables"].as_array().ok_or("abi.json has no tables")?;
-    let kinds = abi["kinds"]
-        .as_object()
-        .ok_or("abi.json has no step kinds")?;
     let marker = format!("rcl_abi_{version}");
     if !fns.iter().any(|f| f["name"] == marker) {
         return Err(format!("abi.json does not export {marker}"));
@@ -133,14 +130,30 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
             fields.join(", ")
         ));
     }
-    let kinds = kinds
-        .iter()
-        .map(|(k, v)| format!("`{k} = {v}`"))
-        .collect::<Vec<_>>();
-    out.push_str(&format!(
-        "\nStep kinds in `rcl_step.kind` are {}.\n",
-        kinds.join(", ")
-    ));
+    for (field, title, table) in [
+        ("kinds", "Step", "rcl_step"),
+        ("type_kinds", "Type", "rcl_type"),
+    ] {
+        let kinds = abi[field]
+            .as_object()
+            .filter(|map| !map.is_empty())
+            .ok_or_else(|| format!("abi.json has no {field}"))?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut labels = Vec::new();
+        for (name, value) in kinds {
+            let code = value
+                .as_u64()
+                .ok_or_else(|| format!("invalid {field}.{name}"))?;
+            if !seen.insert(code) {
+                return Err(format!("duplicate number {code} in {field}"));
+            }
+            labels.push(format!("`{name} = {code}`"));
+        }
+        out.push_str(&format!(
+            "\n{title} kinds in `{table}.kind` are {}.\n",
+            labels.join(", ")
+        ));
+    }
     Ok(out)
 }
 
