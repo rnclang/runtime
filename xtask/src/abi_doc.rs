@@ -183,7 +183,12 @@ fn compare(abi: &Value, doc: &str) -> Result<()> {
         documented_operations(doc)?,
         true,
     );
-    check("tables", tables(abi), documented_tables(doc)?, false);
+    check(
+        "tables",
+        tables(abi),
+        documented_tables(doc, &abi["kinds"])?,
+        false,
+    );
     if errors.is_empty() {
         Ok(())
     } else {
@@ -330,13 +335,32 @@ fn ticks(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn inline(text: &str) -> Result<&str> {
+    text.strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .filter(|s| !s.is_empty() && !s.contains('`'))
+        .ok_or_else(|| format!("docs/abi.md: expected a code span in {text:?}"))
+}
+
+fn field_names(text: &str) -> Result<Vec<String>> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(',')
+        .map(|s| inline(s.trim()).map(str::to_owned))
+        .collect()
+}
+
 /// The functions of the table "Exported functions" of docs/abi.md, such as
 /// `i32 rcl_run(i32 argc, ptr argv, ptr program)`, with the parameter names
 /// left out.
 fn documented_functions(doc: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for line in section(doc, "Exported functions")?.lines() {
-        if !line.starts_with("| `") {
+    for line in section(doc, "Exported functions")?.lines().skip(1) {
+        if line.is_empty()
+            || line.starts_with("### ")
+            || matches!(line, "| Function | Meaning |" | "|---|---|")
+        {
             continue;
         }
         let row =
@@ -351,18 +375,32 @@ fn documented_functions(doc: &str) -> Result<Vec<String>> {
                 "docs/abi.md: missing description for {signature_cell}"
             ));
         }
-        let text = signature_cell.trim_matches('`');
+        let text = inline(signature_cell)?;
         let (head, params) = text
             .split_once('(')
             .ok_or_else(|| format!("docs/abi.md: {text:?} is not a signature"))?;
         let (result, name) = head
             .split_once(' ')
             .ok_or_else(|| format!("docs/abi.md: {text:?} is not a signature"))?;
-        let params: Vec<String> = params
-            .trim_end_matches(')')
-            .split(',')
-            .filter_map(|p| p.split_whitespace().next().map(str::to_owned))
-            .collect();
+        let params = params
+            .strip_suffix(')')
+            .ok_or_else(|| format!("docs/abi.md: invalid signature {text:?}"))?;
+        let params = if params.is_empty() {
+            Vec::new()
+        } else {
+            params
+                .split(',')
+                .map(|param| {
+                    let mut words = param.split_whitespace();
+                    match (words.next(), words.next(), words.next()) {
+                        (Some(ty), Some(_), None) => Ok(ty.to_owned()),
+                        _ => Err(format!(
+                            "docs/abi.md: expected a type and name in {param:?}"
+                        )),
+                    }
+                })
+                .collect::<Result<_>>()?
+        };
         out.push(signature(&Function {
             name: name.to_owned(),
             result: result.to_owned(),
@@ -387,11 +425,11 @@ fn documented_operations(doc: &str) -> Result<Vec<String>> {
         ));
     }
     let mut out = Vec::new();
-    for line in text.lines() {
-        let Some(row) = cells(line) else { continue };
-        if !row[0].starts_with("`rcl_op_") {
-            continue;
-        }
+    let (_, rows) = text.split_once("\n| Symbol | Operation | Arguments | Extra result fields | Meaning |\n|---|---|---|---|---|\n")
+        .ok_or("docs/abi.md: missing operation table header")?;
+    for line in rows.trim_end().lines() {
+        let row =
+            cells(line).ok_or_else(|| format!("docs/abi.md: invalid operation row {line:?}"))?;
         let [symbol, name, args, fields, meaning] = row[..] else {
             return Err(format!("docs/abi.md: expected five cells in {line:?}"));
         };
@@ -399,10 +437,10 @@ fn documented_operations(doc: &str) -> Result<Vec<String>> {
             return Err(format!("docs/abi.md: missing description for {symbol}"));
         }
         out.push(operation(
-            &ticks(symbol).concat(),
-            &ticks(name).concat(),
-            &ticks(args),
-            &ticks(fields),
+            inline(symbol)?,
+            inline(name)?,
+            &field_names(args)?,
+            &field_names(fields)?,
         ));
     }
     Ok(out)
@@ -411,7 +449,7 @@ fn documented_operations(doc: &str) -> Result<Vec<String>> {
 /// The fields of the tables of the section "Tables" of docs/abi.md: under
 /// each heading such as ``### `rcl_step` ``, the rows that start with the
 /// number of a word.
-fn documented_tables(doc: &str) -> Result<Vec<String>> {
+fn documented_tables(doc: &str, kinds: &Value) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for part in section(doc, "Tables")?.split("\n### ").skip(1) {
         let name = ticks(part.lines().next().unwrap_or_default()).concat();
@@ -420,7 +458,20 @@ fn documented_tables(doc: &str) -> Result<Vec<String>> {
             let Ok(word) = row[0].parse::<usize>() else {
                 continue;
             };
-            let field = ticks(row.get(1).copied().unwrap_or_default()).concat();
+            let field = inline(row.get(1).copied().unwrap_or_default())?;
+            if name == "rcl_step" && field == "kind" {
+                if row.len() != 5 {
+                    return Err("docs/abi.md: expected two step kinds".into());
+                }
+                for (key, text) in [("value", row[3]), ("invocation", row[4])] {
+                    if kinds[key].as_u64().is_none_or(|n| n.to_string() != text) {
+                        return Err(format!(
+                            "docs/abi.md: rcl_step.kind for {key} is {text}, abi.json gives {}",
+                            kinds[key]
+                        ));
+                    }
+                }
+            }
             let mark = match row.get(2).copied().unwrap_or_default() {
                 "yes" => "optional",
                 "" => "required",

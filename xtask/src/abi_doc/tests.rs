@@ -28,10 +28,10 @@ The common fields are `status`, `outcome`, `succeeded`, `failed`, `skipped`,
 
 Describe a step.
 
-| Word | Field | Optional | Meaning |
-|---|---|---|---|
-| 0 | `kind` | | Select the step. |
-| 1 | `op` | yes | Pass the symbol. |
+| Word | Field | Optional | An entry of `values` | An invocation |
+|---|---|---|---|---|
+| 0 | `kind` | | 0 | 1 |
+| 1 | `op` | yes | null | Pass the symbol. |
 ";
 
 fn pack() -> Value {
@@ -117,4 +117,38 @@ fn missing_reversed_or_duplicate_markers_stop_the_write() {
         assert!(replace(&readme, "new").is_err(), "{readme}");
     }
     assert!(replace(&format!("{BEGIN}{END}"), BEGIN).is_err());
+}
+
+#[test]
+fn no_unchecked_row_reaches_the_readme() {
+    for (before, after) in [
+        (
+            "Read a value. |",
+            "Read a value. |\n| void rcl_removed() | Removed. |",
+        ),
+        (
+            "Read a value. |",
+            "Read a value. |\nvoid rcl_removed() | Removed.",
+        ),
+        (
+            "Display the text. |",
+            "Display the text. |\n| rcl_op_removed | old | | | Removed. |",
+        ),
+        ("`text` | | Display", "`text`, extra | | Display"),
+        ("`i32 rcl_read(ptr frame)`", "i32 rcl_read(ptr frame)"),
+    ] {
+        let doc = REFERENCE.replace(before, after);
+        assert!(contract(&pack(), &doc).is_err(), "{after}");
+    }
+}
+
+#[test]
+fn the_kind_row_matches_both_values_in_the_pack() {
+    for change in ["| 2 | 1 |", "| 0 | 2 |", "| 1 | 0 |", "| 0 |"] {
+        let doc = REFERENCE.replace("| 0 | 1 |", change);
+        assert!(contract(&pack(), &doc).is_err(), "{change}");
+    }
+    let mut abi = pack();
+    abi["kinds"]["value"] = json!(2);
+    assert!(contract(&abi, REFERENCE).is_err());
 }

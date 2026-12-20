@@ -160,8 +160,8 @@ Pass a named argument and its expression to an invocation.
 
 Evaluate a value or invoke an operation and store its result.
 
-`kind` is 0 for an entry of `values` and 1 for an invocation. `abi.json`
-gives these numbers in `kinds`, as `value` and `invocation`.
+The two entries in the `kind` row come from `kinds.value` and
+`kinds.invocation` in `abi.json`, in that order.
 
 | Word | Field | Optional | An entry of `values` | An invocation |
 |---|---|---|---|---|
