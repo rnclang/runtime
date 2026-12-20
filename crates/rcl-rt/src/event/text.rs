@@ -207,7 +207,12 @@ impl<W: Write + Send> Text<W> {
         self.out.flush()
     }
 
-    fn finished(&mut self, step: &StepInfo<'_>, result: &Value) -> io::Result<()> {
+    fn finished(
+        &mut self,
+        step: &StepInfo<'_>,
+        result: &Value,
+        error_at: Option<&Position>,
+    ) -> io::Result<()> {
         self.clear()?;
         let status = Status::of(result);
         self.counts[status as usize] += 1;
@@ -240,15 +245,9 @@ impl<W: Write + Send> Text<W> {
             };
             let (code, name, message) = (text("code"), text("name"), text("message"));
             let stderr = field("stderr");
-            self.block(
-                &indent,
-                &code,
-                &name,
-                Some(step.at),
-                &message,
-                stderr.as_ref(),
-            )?;
-            self.shown = Some((code, step.at.clone()));
+            let at = error_at.unwrap_or(step.at);
+            self.block(&indent, &code, &name, Some(at), &message, stderr.as_ref())?;
+            self.shown = Some((code, at.clone()));
         }
         self.out.flush()
     }
@@ -327,7 +326,12 @@ impl<W: Write + Send> Text<W> {
                 args,
                 ..
             } => self.started(step, *attempt, args),
-            Event::Finished { step, result, .. } => self.finished(step, result),
+            Event::Finished {
+                step,
+                result,
+                error_at,
+                ..
+            } => self.finished(step, result, *error_at),
             Event::End {
                 status,
                 duration,
