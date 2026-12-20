@@ -167,6 +167,18 @@ pub unsafe extern "C" fn rcl_v_str(bytes: *const u8, len: i64, out: *mut Value) 
     unsafe { *out = Value::from_static_bytes(bytes, len) };
 }
 
+/// Borrow the contents of a binary resource without interpreting its bytes.
+///
+/// # Safety
+///
+/// `bytes` points to `len` immutable bytes for the lifetime of the program.
+/// It may be null for length zero. `out` points to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_v_bytes(bytes: *const u8, len: i64, out: *mut Value) {
+    // SAFETY: the module's constants outlive all copies of the value.
+    unsafe { *out = Value::static_binary(slice(bytes, len)) };
+}
+
 /// Writes a copy of `src`.
 ///
 /// # Safety
@@ -387,6 +399,52 @@ pub unsafe extern "C" fn rcl_int_mul(
     let result = ops::int_mul(position(pos), unsafe { &*a }, unsafe { &*b });
     // SAFETY: by the contract of the function.
     unsafe { store(ctx, result, out) }
+}
+
+/// Count the code points, octets, elements or entries of a value.
+///
+/// # Safety
+///
+/// `args` points to one string, bytes, list or map. `out` points to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_fn_len(
+    _ctx: *mut Cx,
+    _pos: i32,
+    _types: *const RclType,
+    args: *const Value,
+    count: i64,
+    out: *mut Value,
+) -> i32 {
+    // SAFETY: the module supplies one value of a checked type.
+    let [arg] = (unsafe { slice(args, count) }) else {
+        unreachable!("len has one argument")
+    };
+    // SAFETY: by the contract of the function.
+    unsafe { *out = crate::func::collections::len(arg) };
+    0
+}
+
+/// Trim whitespace from both ends of a string.
+///
+/// # Safety
+///
+/// `args` points to one string and `out` to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_fn_trim(
+    _ctx: *mut Cx,
+    _pos: i32,
+    _types: *const RclType,
+    args: *const Value,
+    count: i64,
+    out: *mut Value,
+) -> i32 {
+    // SAFETY: the module supplies one string.
+    let [arg] = (unsafe { slice(args, count) }) else {
+        unreachable!("trim has one argument")
+    };
+    // SAFETY: by the contract of the function.
+    unsafe { *out = crate::func::text::trim(arg) };
+    0
 }
 
 /// `parse[T](text)`. Invalid text never appears in the error.

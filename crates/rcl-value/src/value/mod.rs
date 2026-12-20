@@ -22,12 +22,11 @@
 //! | 13 | Unknown, in a dry run | |
 //! | 14 | Not kept, in a resumed run | |
 //!
-//! The low byte of the tag word is the tag. Bit 8 marks a string whose bytes
-//! are static memory, such as a literal of a generated module: its payload
-//! points to the bytes, and bits 16 to 63 of the tag word hold the length.
-//! Such a string is not counted and allocates nothing. Every other kind with
-//! a pointer points to an immutable object with a reference count, so values
-//! can be shared between threads without a lock.
+//! The low byte of the tag word is the tag. Bit 8 marks a string or binary
+//! value in static storage. Its payload points to the bytes and bits 16 to
+//! 63 of the tag word hold the length. It needs no allocation or reference
+//! count. Other pointers refer to immutable objects with reference counts,
+//! so values can be shared between threads without a lock.
 //!
 //! A `float` is finite and never negative zero. A `datetime` holds the
 //! nanoseconds of its second, 0 to 999,999,999, in bits 32 to 63 of the tag
@@ -218,9 +217,23 @@ impl Value {
     /// while any copy of the value exists. Constants of a generated module and
     /// `'static` strings meet this.
     pub unsafe fn from_static_bytes(ptr: *const u8, len: usize) -> Value {
-        assert!(len <= MAX_STATIC_LEN, "a static string is too long");
+        // SAFETY: the caller guarantees valid UTF-8 for all copies.
+        unsafe { Self::constant(Kind::String, ptr, len) }
+    }
+
+    /// Borrow a binary constant. Embedded zeroes and non-UTF-8 bytes
+    /// retain their values.
+    pub fn static_binary(bytes: &'static [u8]) -> Value {
+        // SAFETY: the shared slice is valid for the entire program.
+        unsafe { Self::constant(Kind::Bytes, bytes.as_ptr(), bytes.len()) }
+    }
+
+    // SAFETY: the caller guarantees a String or Bytes tag, a valid
+    // immutable slice for all copies, and UTF-8 for String.
+    unsafe fn constant(kind: Kind, ptr: *const u8, len: usize) -> Value {
+        assert!(len <= MAX_STATIC_LEN, "a static value is too long");
         Value {
-            tag: Kind::String as u64 | STATIC | ((len as u64) << LEN_SHIFT),
+            tag: kind as u64 | STATIC | ((len as u64) << LEN_SHIFT),
             payload: ptr.expose_provenance() as u64,
         }
     }
@@ -377,7 +390,13 @@ impl Value {
         if self.kind() != Kind::Bytes {
             return None;
         }
-        // SAFETY: a `bytes` value points to a `Vec<u8>` made by
+        if self.tag & STATIC != 0 {
+            let len = (self.tag >> LEN_SHIFT) as usize;
+            let ptr = std::ptr::with_exposed_provenance::<u8>(self.payload as usize);
+            // SAFETY: static_binary stored a slice valid for the whole program.
+            return Some(unsafe { std::slice::from_raw_parts(ptr, len) });
+        }
+        // SAFETY: a counted `bytes` value points to a `Vec<u8>` made by
         // `Value::bytes`, and this value holds a count of it.
         Some(unsafe { &*self.ptr::<Vec<u8>>() })
     }
@@ -420,8 +439,8 @@ impl Value {
     /// Whether the value holds a count of an object.
     fn counted(&self) -> bool {
         match self.kind() {
-            Kind::String => self.tag & STATIC == 0,
-            Kind::Bytes | Kind::List | Kind::Map | Kind::Record => true,
+            Kind::String | Kind::Bytes => self.tag & STATIC == 0,
+            Kind::List | Kind::Map | Kind::Record => true,
             _ => false,
         }
     }

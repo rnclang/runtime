@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-26 functions, 2 operation symbols and 12 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+29 functions, 2 operation symbols and 12 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -66,6 +66,7 @@ contract against each target's `abi.json`.
 | `void rcl_v_bool(i32 b, ptr out)` | Write `false` for zero and `true` for every other value. |
 | `void rcl_v_int(i64 n, ptr out)` | Write a signed integer. |
 | `void rcl_v_str(ptr bytes, i64 len, ptr out)` | Borrow a UTF-8 constant for the lifetime of the program. |
+| `void rcl_v_bytes(ptr bytes, i64 len, ptr out)` | Borrow a binary constant. The pointer may be null for length zero. |
 | `void rcl_v_copy(ptr src, ptr out)` | Copy a value into `out`. |
 | `void rcl_v_drop(ptr v)` | Release a value and leave Missing in its slot. |
 
@@ -108,6 +109,8 @@ contract against each target's `abi.json`.
 
 | Function | Meaning |
 |---|---|
+| `i32 rcl_fn_len(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Count string code points, binary octets, list elements or map entries. |
+| `i32 rcl_fn_trim(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Remove whitespace at both ends of a string. |
 | `i32 rcl_fn_parse(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Parse one string as the scalar type in `types`. Report `RCL4006` at `pos` without exposing invalid text. |
 
 ### Templates
