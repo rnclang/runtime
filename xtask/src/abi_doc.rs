@@ -1,0 +1,437 @@
+//! Generate the contract in the README from a fresh pack. The signatures,
+//! operation layouts and table offsets must agree with the reference before
+//! the README can use its parameter names and descriptions.
+
+#[cfg(test)]
+mod tests;
+
+use std::fs;
+
+use serde_json::Value;
+
+use crate::pack::{self, Function, Target};
+use crate::{Result, host_target, root};
+
+const BEGIN: &str = "<!-- BEGIN GENERATED ABI -->";
+const END: &str = "<!-- END GENERATED ABI -->";
+
+/// Build a new host pack so the command never uses a stale manifest.
+pub fn generate(check: bool) -> Result<()> {
+    let dir = pack::build(Target::find(&host_target()?)?)?;
+    let path = dir.join("abi.json");
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let abi = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    update(&abi, check)
+}
+
+/// The pack tests call this in check mode for each target.
+pub fn update(abi: &Value, check: bool) -> Result<()> {
+    let source = root().join("docs/abi.md");
+    let doc = fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let path = root().join("README.md");
+    let old = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let new = replace(&old, &contract(abi, &doc)?)?;
+    if old == new {
+        println!("ok   README.md matches the pack and docs/abi.md");
+        return Ok(());
+    }
+    if check {
+        return Err("README.md has an outdated ABI contract. Run `cargo xtask abi-doc`.".into());
+    }
+    fs::write(&path, new).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("updated the ABI contract in README.md");
+    Ok(())
+}
+
+fn replace(readme: &str, body: &str) -> Result<String> {
+    let error = "README.md needs exactly one ordered pair of ABI markers";
+    if readme.matches(BEGIN).count() != 1
+        || readme.matches(END).count() != 1
+        || body.contains(BEGIN)
+        || body.contains(END)
+    {
+        return Err(error.into());
+    }
+    let (before, tail) = readme.split_once(BEGIN).ok_or(error)?;
+    let (_, after) = tail.split_once(END).ok_or(error)?;
+    Ok(format!(
+        "{before}{BEGIN}\n\n{}\n\n{END}{after}",
+        body.trim()
+    ))
+}
+
+fn contract(abi: &Value, doc: &str) -> Result<String> {
+    compare(abi, doc)?;
+    let version = abi["abi"].as_u64().ok_or("abi.json has no ABI number")?;
+    let fns = abi["functions"]
+        .as_array()
+        .ok_or("abi.json has no functions")?;
+    let ops = abi["operations"]
+        .as_array()
+        .ok_or("abi.json has no operations")?;
+    let layouts = abi["tables"].as_array().ok_or("abi.json has no tables")?;
+    let kinds = abi["kinds"]
+        .as_object()
+        .ok_or("abi.json has no step kinds")?;
+    let marker = format!("rcl_abi_{version}");
+    if !fns.iter().any(|f| f["name"] == marker) {
+        return Err(format!("abi.json does not export {marker}"));
+    }
+
+    // Only copy the checked tables. Their named parameters, groups and
+    // explanations supply the information that the bitcode cannot express.
+    let groups = section(doc, "Exported functions")?
+        .strip_prefix("Exported functions\n")
+        .unwrap_or_default()
+        .trim();
+    if !groups.starts_with("### ") {
+        return Err("docs/abi.md must group exported functions under headings".into());
+    }
+    let (_, operations) = section(doc, "Symbols of operations")?
+        .split_once("\n| Symbol |")
+        .ok_or("docs/abi.md has no operation table")?;
+    let mut out = format!(
+        "## ABI {version}\n\n{} functions, {} operation symbols and {} tables. \
+         All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. \
+         Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. \
+         See the [calling convention](docs/abi.md#rules) for ownership and error handling.\n\n\
+         {groups}\n\n### Operations\n\n\
+         Pass the address of the operation symbol in a step. Each result starts with {}. \
+         Operation-specific fields follow in the order shown.\n\n| Symbol |{}\n\n\
+         ### Tables\n\n\
+         Each field takes one pointer-sized word. The first word has index 0. \
+         A `?` marks an optional word that can be zero. \
+         See [field definitions](docs/abi.md#tables) for their types and meanings.\n\n\
+         | Table | Purpose | Fields in word order |\n|---|---|---|\n",
+        fns.len(),
+        ops.len(),
+        layouts.len(),
+        names(&LEADING_FIELDS),
+        operations.trim_end()
+    );
+    let descriptions = section(doc, "Tables")?;
+    for table in layouts {
+        let name = table["name"].as_str().ok_or("missing table name")?;
+        let description = descriptions
+            .split_once(&format!("\n### `{name}`\n\n"))
+            .and_then(|(_, part)| part.split_once("\n\n"))
+            .map(|(text, _)| text.trim())
+            .filter(|s| !s.is_empty() && !s.contains(['|', '\n']))
+            .ok_or_else(|| format!("docs/abi.md needs a one-line description for {name}"))?;
+        let fields = table["fields"]
+            .as_array()
+            .ok_or("missing table fields")?
+            .iter()
+            .map(|f| {
+                let key = f["name"].as_str().ok_or("missing field name")?;
+                let suffix = if f["optional"] == true { "?" } else { "" };
+                Ok(format!("`{key}{suffix}`"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.push_str(&format!(
+            "| `{name}` | {description} | {} |\n",
+            fields.join(", ")
+        ));
+    }
+    let kinds = kinds
+        .iter()
+        .map(|(k, v)| format!("`{k} = {v}`"))
+        .collect::<Vec<_>>();
+    out.push_str(&format!(
+        "\nStep kinds in `rcl_step.kind` are {}.\n",
+        kinds.join(", ")
+    ));
+    Ok(out)
+}
+
+fn names(fields: &[&str]) -> String {
+    fields
+        .iter()
+        .map(|s| format!("`{s}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Compares `abi.json` with docs/abi.md: the functions of "Exported
+/// functions" with their types, the operations of "Symbols of operations"
+/// with their arguments and result fields, and the fields of the tables in
+/// their order with their marks. Nothing else may be in either.
+fn compare(abi: &Value, doc: &str) -> Result<()> {
+    let mut errors = Vec::new();
+    let mut check = |what: &str, mut got: Vec<String>, mut want: Vec<String>, sort: bool| {
+        if sort {
+            got.sort();
+            want.sort();
+        }
+        if got != want {
+            let missing: Vec<_> = want.iter().filter(|w| !got.contains(w)).collect();
+            let extra: Vec<_> = got.iter().filter(|g| !want.contains(g)).collect();
+            errors.push(format!(
+                "the {what} of abi.json and docs/abi.md differ\nonly in docs/abi.md: {missing:#?}\nonly in abi.json: {extra:#?}"
+            ));
+        }
+    };
+    check(
+        "functions",
+        functions(abi),
+        documented_functions(doc)?,
+        true,
+    );
+    check(
+        "operations",
+        operations(abi)?,
+        documented_operations(doc)?,
+        true,
+    );
+    check("tables", tables(abi), documented_tables(doc)?, false);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+/// The strings of a JSON array.
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn signature(f: &Function) -> String {
+    format!("{} {}({})", f.result, f.name, f.params.join(", "))
+}
+
+/// The functions of `abi.json`, as `i32 rcl_run(i32, ptr, ptr)`.
+fn functions(abi: &Value) -> Vec<String> {
+    let empty = Vec::new();
+    abi["functions"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .map(|f| {
+            signature(&Function {
+                name: f["name"].as_str().unwrap_or_default().to_owned(),
+                result: f["result"].as_str().unwrap_or_default().to_owned(),
+                params: strings(&f["params"]),
+            })
+        })
+        .collect()
+}
+
+/// The operations of `abi.json`, as `rcl_op_exec core/exec (cmd, ...) ->
+/// stdout, ...`. The result fields are those after the common fields and
+/// `output`, which every result has (docs/abi.md).
+fn operations(abi: &Value) -> Result<Vec<String>> {
+    let empty = Vec::new();
+    let mut out = Vec::new();
+    for op in abi["operations"].as_array().unwrap_or(&empty) {
+        let symbol = op["symbol"].as_str().unwrap_or_default();
+        if let Some(object) = op.as_object() {
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            if keys != ["args", "name", "result", "symbol"] {
+                return Err(format!(
+                    "abi.json: {symbol} has the keys {keys:?}, not args, name, result and symbol"
+                ));
+            }
+        }
+        let result = strings(&op["result"]);
+        let head = result.len().min(LEADING_FIELDS.len());
+        if result[..head] != LEADING_FIELDS {
+            return Err(format!(
+                "abi.json: the result of {symbol} does not start with {LEADING_FIELDS:?}: {result:?}"
+            ));
+        }
+        out.push(operation(
+            symbol,
+            op["name"].as_str().unwrap_or_default(),
+            &strings(&op["args"]),
+            &result[head..],
+        ));
+    }
+    Ok(out)
+}
+
+/// The fields with which every result starts: the common fields as
+/// docs/abi.md names them, then `output`.
+const LEADING_FIELDS: [&str; 10] = [
+    "status",
+    "outcome",
+    "succeeded",
+    "failed",
+    "skipped",
+    "changed",
+    "attempts",
+    "duration",
+    "error",
+    "output",
+];
+
+fn operation(symbol: &str, name: &str, args: &[String], fields: &[String]) -> String {
+    format!(
+        "{symbol} {name} ({}) -> {}",
+        args.join(", "),
+        fields.join(", ")
+    )
+}
+
+/// The fields of the tables of `abi.json` in their order, as
+/// `rcl_step 1 op optional`.
+fn tables(abi: &Value) -> Vec<String> {
+    let empty = Vec::new();
+    let mut out = Vec::new();
+    for table in abi["tables"].as_array().unwrap_or(&empty) {
+        let name = table["name"].as_str().unwrap_or_default();
+        for (i, f) in table["fields"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .enumerate()
+        {
+            let mark = if f["optional"] == true {
+                "optional"
+            } else {
+                "required"
+            };
+            out.push(format!(
+                "{name} {i} {} {mark}",
+                f["name"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+    out
+}
+
+/// The section `## <title>` of docs/abi.md.
+fn section<'a>(doc: &'a str, title: &str) -> Result<&'a str> {
+    doc.split("\n## ")
+        .find(|s| s.lines().next() == Some(title))
+        .ok_or_else(|| format!("docs/abi.md has no section {title}"))
+}
+
+/// The cells of a row of a Markdown table, or nothing for another line.
+fn cells(line: &str) -> Option<Vec<&str>> {
+    let inner = line.strip_prefix('|')?.strip_suffix('|')?;
+    Some(inner.split('|').map(str::trim).collect())
+}
+
+/// The texts between backticks.
+fn ticks(text: &str) -> Vec<String> {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The functions of the table "Exported functions" of docs/abi.md, such as
+/// `i32 rcl_run(i32 argc, ptr argv, ptr program)`, with the parameter names
+/// left out.
+fn documented_functions(doc: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for line in section(doc, "Exported functions")?.lines() {
+        if !line.starts_with("| `") {
+            continue;
+        }
+        let row =
+            cells(line).ok_or_else(|| format!("docs/abi.md: invalid function row {line:?}"))?;
+        let [signature_cell, meaning] = row[..] else {
+            return Err(format!(
+                "docs/abi.md: expected a function and its meaning in {line:?}"
+            ));
+        };
+        if meaning.is_empty() {
+            return Err(format!(
+                "docs/abi.md: missing description for {signature_cell}"
+            ));
+        }
+        let text = signature_cell.trim_matches('`');
+        let (head, params) = text
+            .split_once('(')
+            .ok_or_else(|| format!("docs/abi.md: {text:?} is not a signature"))?;
+        let (result, name) = head
+            .split_once(' ')
+            .ok_or_else(|| format!("docs/abi.md: {text:?} is not a signature"))?;
+        let params: Vec<String> = params
+            .trim_end_matches(')')
+            .split(',')
+            .filter_map(|p| p.split_whitespace().next().map(str::to_owned))
+            .collect();
+        out.push(signature(&Function {
+            name: name.to_owned(),
+            result: result.to_owned(),
+            params,
+        }));
+    }
+    Ok(out)
+}
+
+/// The operations of the table of "Symbols of operations" of docs/abi.md,
+/// and a check of its sentence about the common fields and `output`.
+fn documented_operations(doc: &str) -> Result<Vec<String>> {
+    let text = section(doc, "Symbols of operations")?;
+    let common = text
+        .split("\n\n")
+        .find(|p| p.contains("common"))
+        .map(ticks)
+        .unwrap_or_default();
+    if common[..common.len().min(LEADING_FIELDS.len())] != LEADING_FIELDS {
+        return Err(format!(
+            "docs/abi.md: a result does not start with {LEADING_FIELDS:?}: {common:?}"
+        ));
+    }
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(row) = cells(line) else { continue };
+        if !row[0].starts_with("`rcl_op_") {
+            continue;
+        }
+        let [symbol, name, args, fields, meaning] = row[..] else {
+            return Err(format!("docs/abi.md: expected five cells in {line:?}"));
+        };
+        if meaning.is_empty() {
+            return Err(format!("docs/abi.md: missing description for {symbol}"));
+        }
+        out.push(operation(
+            &ticks(symbol).concat(),
+            &ticks(name).concat(),
+            &ticks(args),
+            &ticks(fields),
+        ));
+    }
+    Ok(out)
+}
+
+/// The fields of the tables of the section "Tables" of docs/abi.md: under
+/// each heading such as ``### `rcl_step` ``, the rows that start with the
+/// number of a word.
+fn documented_tables(doc: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for part in section(doc, "Tables")?.split("\n### ").skip(1) {
+        let name = ticks(part.lines().next().unwrap_or_default()).concat();
+        for line in part.lines() {
+            let Some(row) = cells(line) else { continue };
+            let Ok(word) = row[0].parse::<usize>() else {
+                continue;
+            };
+            let field = ticks(row.get(1).copied().unwrap_or_default()).concat();
+            let mark = match row.get(2).copied().unwrap_or_default() {
+                "yes" => "optional",
+                "" => "required",
+                other => {
+                    return Err(format!(
+                        "docs/abi.md: {name}.{field} is optional {other:?}, not yes or empty"
+                    ));
+                }
+            };
+            out.push(format!("{name} {word} {field} {mark}"));
+        }
+    }
+    Ok(out)
+}

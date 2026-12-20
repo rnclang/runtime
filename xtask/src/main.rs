@@ -2,6 +2,7 @@
 //!
 //! Run them with `cargo xtask <task>`.
 
+mod abi_doc;
 mod abi_test;
 mod describe;
 mod pack;
@@ -20,6 +21,9 @@ Tasks:
                              x86_64-unknown-linux-musl,
                              aarch64-unknown-linux-musl,
                              aarch64-apple-darwin and x86_64-apple-darwin
+  abi-doc [--check]          Build a host pack and update the ABI contract in
+                             README.md. With --check, fail on drift without
+                             changing the README
   abi-test [--target <triple>]
                              Build the pack of a target, the one of this
                              machine by default, link
@@ -46,6 +50,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["pack", "--target", target] => pack::pack(target),
+        ["abi-doc"] => abi_doc::generate(false),
+        ["abi-doc", "--check"] => abi_doc::generate(true),
         ["abi-test"] => host_target().and_then(|t| abi_test::abi_test(&t)),
         ["abi-test", "--target", target] => abi_test::abi_test(target),
         ["spec", rest @ ..] => spec(rest),

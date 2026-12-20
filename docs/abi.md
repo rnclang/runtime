@@ -42,28 +42,55 @@ stored in `ctx`, or 2 for Unknown in a dry run. It reads variables with
 
 ## Exported functions
 
+### Program entry
+
 | Function | Meaning |
 |---|---|
-| `void rcl_abi_1()` | The number of the interface. A module for another number does not link |
-| `i32 rcl_run(i32 argc, ptr argv, ptr program)` | Binds the command line of the program to its parameters, runs the entry scenario on the local machine with progress on standard error, writes the output as JSON on standard output, and gives the exit status: 0, 1 or 2 |
-| `void rcl_v_null(ptr out)` | Writes null |
-| `void rcl_v_bool(i32 b, ptr out)` | Writes `false` for 0 and `true` for any other number |
-| `void rcl_v_int(i64 n, ptr out)` | Writes an int |
-| `void rcl_v_str(ptr bytes, i64 len, ptr out)` | Writes a string that points to a constant of the module and copies nothing |
-| `void rcl_v_copy(ptr src, ptr out)` | Writes a copy of a value |
-| `void rcl_v_drop(ptr v)` | Drops a value and leaves Missing |
-| `void rcl_list_new(ptr items, i64 count, ptr out)` | Writes a list of copies of `count` values |
-| `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Writes a map of copies of `count` entries. `entries` points to `count` pairs of values: a key, which is a string, and then its value. `positions` points to `count` position indexes of 32 bits, one for each key. A key is an expression, so two keys can be equal at run time: that is `RCL4007` at the position of the later key, and no map is made |
-| `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Writes one list with the elements of `count` lists, in their order. A command line in which a `list[string]` spreads into words joins the list of each run of plain words and the spread values with it. A value that is not a list is a panic |
-| `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | The variable at a depth and a slot. The depth counts outward from `frame`: 0 is that frame, 1 is the frame around it. The pointer is only read |
-| `i32 rcl_v_truth(ptr v)` | 1 for `true`, 0 otherwise, for the branches of `and`, `or` and `if` |
-| `void rcl_eq(ptr a, ptr b, ptr out)` | `a == b` |
-| `void rcl_ne(ptr a, ptr b, ptr out)` | `a != b` |
-| `void rcl_not(ptr a, ptr out)` | `not a` |
-| `i32 rcl_int_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | `a + b` for ints. An overflow is `RCL4001` at `pos` |
-| `void rcl_str_concat(ptr a, ptr b, ptr out)` | `a + b` for strings |
-| `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | A string with insertions: the text forms of the parts, joined |
-| `void rcl_rec_get(ptr rec, i64 index, ptr out)` | The field at an index of a record, such as the result of a step. An absent field is Missing |
+| `void rcl_abi_1()` | Require ABI version 1 at link time. |
+| `i32 rcl_run(i32 argc, ptr argv, ptr program)` | Bind arguments and run the entry scenario. Write progress to stderr and JSON output to stdout. Return 0 for success, 1 for failure or 2 for invalid arguments. |
+
+### Values and ownership
+
+| Function | Meaning |
+|---|---|
+| `void rcl_v_null(ptr out)` | Write null. |
+| `void rcl_v_bool(i32 b, ptr out)` | Write `false` for zero and `true` for every other value. |
+| `void rcl_v_int(i64 n, ptr out)` | Write a signed integer. |
+| `void rcl_v_str(ptr bytes, i64 len, ptr out)` | Borrow a UTF-8 constant for the lifetime of the program. |
+| `void rcl_v_copy(ptr src, ptr out)` | Copy a value into `out`. |
+| `void rcl_v_drop(ptr v)` | Release a value and leave Missing in its slot. |
+
+### Lists and maps
+
+| Function | Meaning |
+|---|---|
+| `void rcl_list_new(ptr items, i64 count, ptr out)` | Copy `count` consecutive values into a list. |
+| `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Join lists in order, including arguments spread into a command line. Each input must be a list. |
+| `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Copy alternating string keys and values into a map. Each key has a 32-bit position index. Report `RCL4007` at the later occurrence of a duplicate key. |
+
+### Frames and records
+
+| Function | Meaning |
+|---|---|
+| `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | Borrow a slot for reading. Depth 0 selects this frame, depth 1 its parent. |
+| `void rcl_rec_get(ptr rec, i64 index, ptr out)` | Read a record field by index. An absent field gives Missing. |
+
+### Conditions and comparisons
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_v_truth(ptr v)` | Return 1 for `true` and 0 otherwise so generated code can branch. |
+| `void rcl_eq(ptr a, ptr b, ptr out)` | Compare two values for equality. |
+| `void rcl_ne(ptr a, ptr b, ptr out)` | Compare two values for inequality. |
+| `void rcl_not(ptr a, ptr out)` | Negate a Boolean value. |
+
+### Arithmetic and text
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_int_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Add integers. Report `RCL4001` at `pos` on overflow. |
+| `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
+| `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
 
 ## Symbols of operations
 
@@ -85,10 +112,10 @@ field. A field therefore has the same index in every result of an
 operation, wherever the value came from, and `abi.json` gives one list,
 `result`, with all fields in their order.
 
-| Symbol | Operation | Arguments | Result fields |
-|---|---|---|---|
-| `rcl_op_message` | `core/message` | `text` | |
-| `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes` | `stdout`, `stderr`, `exitCode`, `text` |
+| Symbol | Operation | Arguments | Extra result fields | Meaning |
+|---|---|---|---|---|
+| `rcl_op_message` | `core/message` | `text` | | Print a message to the progress stream. |
+| `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes` | `stdout`, `stderr`, `exitCode`, `text` | Run a local program and check its exit code. |
 
 ## Tables
 
@@ -109,23 +136,29 @@ nothing while it loads.
 
 ### `rcl_position`
 
+Map a position index to a source file, line and column.
+
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
 | 0 | `file` | | The file name, from the root of the project |
-| 1 | `file_len` | | |
+| 1 | `file_len` | | The file name length in bytes |
 | 2 | `line` | | From 1 |
 | 3 | `column` | | In code points, from 1 |
 
 ### `rcl_arg`
 
+Pass a named argument and its expression to an invocation.
+
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
 | 0 | `name` | | The name of the argument in the contract |
-| 1 | `name_len` | | |
+| 1 | `name_len` | | The name length in bytes |
 | 2 | `pos` | | The index of the position of the value |
 | 3 | `thunk` | | The function of the value |
 
 ### `rcl_step`
+
+Evaluate a value or invoke an operation and store its result.
 
 `kind` is 0 for an entry of `values` and 1 for an invocation. `abi.json`
 gives these numbers in `kinds`, as `value` and `invocation`.
@@ -144,41 +177,57 @@ gives these numbers in `kinds`, as `value` and `invocation`.
 
 ### `rcl_param`
 
+Describe a command-line parameter, its type and its default.
+
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
-| 0 | `name` | | |
-| 1 | `name_len` | | |
+| 0 | `name` | | The parameter name |
+| 1 | `name_len` | | The name length in bytes |
 | 2 | `option` | | Without `--` |
-| 3 | `option_len` | | |
+| 3 | `option_len` | | The option name length in bytes |
 | 4 | `ty` | | The type as the source writes it, such as `list[string]` |
-| 5 | `ty_len` | | |
+| 5 | `ty_len` | | The type name length in bytes |
 | 6 | `default_text` | yes | The default as the source writes it; null for a required parameter |
-| 7 | `default_len` | yes | |
+| 7 | `default_len` | yes | The default expression length in bytes |
 | 8 | `doc` | yes | The documentation comment; null for none |
-| 9 | `doc_len` | yes | |
+| 9 | `doc_len` | yes | The documentation length in bytes |
 | 10 | `primary` | | 0 or 1 |
 | 11 | `slot` | | The slot in the frame of the scenario |
 | 12 | `default` | yes | The function of the default; null for a required parameter |
 
 ### `rcl_program`
 
+Locate the entry frame, its steps, parameters and output.
+
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
 | 0 | `positions` | | The table of positions. A position index is an index into it |
-| 1 | `position_count` | | |
+| 1 | `position_count` | | The number of source positions |
 | 2 | `params` | yes | The parameters, in the order in which their defaults are evaluated |
-| 3 | `param_count` | yes | |
+| 3 | `param_count` | yes | The number of parameters |
 | 4 | `slots` | | The number of slots of the frame of the entry scenario |
-| 5 | `steps` | yes | |
-| 6 | `step_count` | yes | |
+| 5 | `steps` | yes | The steps of the entry scenario in source order |
+| 6 | `step_count` | yes | The number of steps |
 | 7 | `output` | yes | The function of the output; null for none |
+
+## Regenerating the ABI contract
+
+Run `cargo xtask abi-doc` after changing this reference or an export.
+The command builds a fresh pack and checks the signatures, operation
+arguments, result fields and table layouts before it updates the
+[README](../README.md). Keep a description in each function and operation
+row and a short paragraph under each table heading. The generator preserves
+the order of the groups and uses the field order and step kinds in the pack.
+
+Use `cargo xtask abi-doc --check` to report drift without editing the
+README. `cargo xtask abi-test` does the same check for its target.
 
 ## Tests
 
 `cargo test` checks that every field of a table is a word, and drives the
 engine through a table with functions of C linkage. `cargo xtask abi-test
 [--target <triple>]` builds the pack of the target (docs/pack.md) and checks
-that its `abi.json` lists the functions of the table "Exported functions"
+that its `abi.json` lists the functions of the section "Exported functions"
 with the same types, the operations of "Symbols of operations" with the same
 names, arguments and result fields, and the tables above with the same
 fields in the same order and the same marks, and nothing else. An operation
