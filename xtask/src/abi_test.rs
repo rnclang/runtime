@@ -232,7 +232,10 @@ fn run_suite(mode: &str, program: &Path) -> Result<()> {
             concat!(
                 "main.rcl:8:1: test \"overflow\" failed\n",
                 "lib.rcl:2:19: RCL4001: 9223372036854775807 + 1 is outside the range of int\n",
-                "main.rcl:12:1: test \"different\" failed\n",
+                "main.rcl:12:1: test \"invalid\" failed\n",
+                "lib.rcl:2:19: RCL4006: the text is not a value of type int\n",
+                "main.rcl:14:13: called render here\n",
+                "main.rcl:16:1: test \"different\" failed\n",
             )
         } else {
             ""

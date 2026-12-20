@@ -32,6 +32,19 @@ use crate::diag::{EvalError, Pos};
 use crate::event::Position;
 use crate::value::Value;
 
+/// Format a template call chain only when reporting the error. The
+/// diagnostic keeps its original position inside the template.
+pub(crate) fn error_message(error: EvalError, positions: &[Position]) -> String {
+    use std::fmt::Write as _;
+    let mut message = error.message;
+    for site in error.render_calls {
+        if let Some(position) = positions.get(site.0 as usize) {
+            let _ = write!(message, "\n{position}: called render here");
+        }
+    }
+    message
+}
+
 /// Why an evaluation stopped without a value.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Stop {

@@ -43,7 +43,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-23 functions, 2 operation symbols and 10 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+26 functions, 2 operation symbols and 12 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -95,8 +95,21 @@ contract against each target's `abi.json`.
 | Function | Meaning |
 |---|---|
 | `i32 rcl_int_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Add integers. Report `RCL4001` at `pos` on overflow. |
+| `i32 rcl_int_mul(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Multiply integers. Report `RCL4001` at `pos` on overflow. |
 | `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
 | `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
+
+### Standard functions
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_parse(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Parse one string as the scalar type in `types`. Report `RCL4006` at `pos` without exposing invalid text. |
+
+### Templates
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_render(ptr ctx, i32 pos, ptr template, ptr args, ptr out)` | Render a template in a fresh frame. Evaluate omitted defaults and all locals before the body. Preserve the position of an error and add the call site. |
 
 ### Operations
 
@@ -123,6 +136,8 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_record` | Describe a record type with a name, field array and field names that live for the whole program. | `name`, `name_len`, `fields`, `count` |
 | `rcl_type` | Describe the type of a parameter or a nested value without parsing its display text. | `kind`, `inner?`, `record?`, `members?` |
 | `rcl_member` | Bind a record field according to its checked type, presence rule and constant default. | `ty`, `optional`, `default_value?`, `default_len?` |
+| `rcl_binding` | Initialize one slot of a template from a generated expression. | `slot`, `init` |
+| `rcl_template` | Describe the frame and functions of a template independently of its caller. | `param_count`, `slots`, `bindings?`, `binding_count?`, `body` |
 
 Step kinds in `rcl_step.kind` are `invocation = 1`, `value = 0`.
 

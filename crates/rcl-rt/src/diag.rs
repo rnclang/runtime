@@ -147,6 +147,8 @@ pub struct EvalError {
     pub pos: Pos,
     /// A text for people.
     pub message: String,
+    /// Call sites of `render`, starting with the innermost call.
+    pub render_calls: Vec<Pos>,
 }
 
 impl EvalError {
@@ -156,6 +158,7 @@ impl EvalError {
             code,
             pos,
             message: message.into(),
+            render_calls: Vec::new(),
         }
     }
 }

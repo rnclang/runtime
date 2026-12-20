@@ -18,6 +18,7 @@
 //! produced: pointers are valid, strings are UTF-8, indexes are in range.
 //! That is why most of them are `unsafe`.
 
+mod render;
 mod suite;
 pub mod tables;
 mod types;
@@ -31,6 +32,7 @@ use crate::engine::{Cx, Frame, OpInfo, Operation};
 use crate::ops;
 use crate::value::{RecordType, Value};
 
+pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, RclTest, Thunk};
 pub use types::{RclMember, RclType, TYPE_KINDS};
 
@@ -363,6 +365,53 @@ pub unsafe extern "C" fn rcl_int_add(
 ) -> i32 {
     // SAFETY: by the contract of the function.
     let result = ops::int_add(position(pos), unsafe { &*a }, unsafe { &*b });
+    // SAFETY: by the contract of the function.
+    unsafe { store(ctx, result, out) }
+}
+
+/// `a * b` for two ints. An overflow is `RCL4001` at `pos`.
+///
+/// # Safety
+///
+/// `ctx` is the current context. Both operands point to integers and
+/// `out` points to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_int_mul(
+    ctx: *mut Cx,
+    pos: i32,
+    a: *const Value,
+    b: *const Value,
+    out: *mut Value,
+) -> i32 {
+    // SAFETY: by the contract of the function.
+    let result = ops::int_mul(position(pos), unsafe { &*a }, unsafe { &*b });
+    // SAFETY: by the contract of the function.
+    unsafe { store(ctx, result, out) }
+}
+
+/// `parse[T](text)`. Invalid text never appears in the error.
+///
+/// # Safety
+///
+/// `ctx` is the current context. `types` points to one checked type
+/// description, `args` to one valid string and `out` to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_fn_parse(
+    ctx: *mut Cx,
+    pos: i32,
+    types: *const RclType,
+    args: *const Value,
+    count: i64,
+    out: *mut Value,
+) -> i32 {
+    // SAFETY: the module supplies one scalar type and one string.
+    let ty = unsafe { types::decode(types) };
+    // SAFETY: args points to count values and may be null only for zero.
+    let [arg] = (unsafe { slice(args, count) }) else {
+        unreachable!("parse has one argument")
+    };
+    let text = arg.as_str().expect("parse takes a string");
+    let result = crate::func::conversion::parse(position(pos), text, &ty);
     // SAFETY: by the contract of the function.
     unsafe { store(ctx, result, out) }
 }

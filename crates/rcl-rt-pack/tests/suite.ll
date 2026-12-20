@@ -1,5 +1,5 @@
 ; Test program with no scenario. With no arguments run an empty suite,
-; with one run only the first test, and with more run all three.
+; with one run only the first test, and with more run all four.
 %v = type { i64, i64 }
 %pos = type { ptr, i64, i64, i64 }
 %test = type { i64, ptr, i64, ptr }
@@ -8,19 +8,23 @@
 @lib = private constant [7 x i8] c"lib.rcl"
 @same = private constant [4 x i8] c"same"
 @overflow = private constant [8 x i8] c"overflow"
+@invalid = private constant [7 x i8] c"invalid"
 @different = private constant [9 x i8] c"different"
 
-@positions = private constant [4 x %pos] [
+@positions = private constant [6 x %pos] [
   %pos { ptr @file, i64 8, i64 4, i64 1 },
   %pos { ptr @file, i64 8, i64 8, i64 1 },
   %pos { ptr @lib, i64 7, i64 2, i64 19 },
-  %pos { ptr @file, i64 8, i64 12, i64 1 }
+  %pos { ptr @file, i64 8, i64 12, i64 1 },
+  %pos { ptr @file, i64 8, i64 16, i64 1 },
+  %pos { ptr @file, i64 8, i64 14, i64 13 }
 ]
 
-@tests = private constant [3 x %test] [
+@tests = private constant [4 x %test] [
   %test { i64 0, ptr @same, i64 4, ptr @pass },
   %test { i64 1, ptr @overflow, i64 8, ptr @error },
-  %test { i64 3, ptr @different, i64 9, ptr @mismatch }
+  %test { i64 3, ptr @invalid, i64 7, ptr @parse_error },
+  %test { i64 4, ptr @different, i64 9, ptr @mismatch }
 ]
 
 define i32 @main(i32 %argc, ptr %argv) {
@@ -33,19 +37,90 @@ none:
   ret i32 %zero
 some:
   %first = icmp eq i32 %argc, 2
-  %count = select i1 %first, i64 1, i64 3
-  %code = call i32 @rcl_run_tests(ptr @positions, i64 4, ptr @tests, i64 %count)
+  %count = select i1 %first, i64 1, i64 4
+  %code = call i32 @rcl_run_tests(ptr @positions, i64 6, ptr @tests, i64 %count)
   ret i32 %code
+}
+
+; template twice returns int:
+;     param text: string = "21"
+;     values:
+;         count: parse[int](text) * 2
+;     data: count
+@int = private constant { i64, ptr, ptr, ptr } { i64 3, ptr null, ptr null, ptr null }
+@digits = private constant [2 x i8] c"21"
+@bindings = private constant [2 x { i64, ptr }] [
+  { i64, ptr } { i64 0, ptr @default_text },
+  { i64, ptr } { i64 1, ptr @double_text }
+]
+@template = private constant { i64, i64, ptr, i64, ptr } {
+  i64 1, i64 2, ptr @bindings, i64 2, ptr @body
+}
+
+define internal i32 @default_text(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  call void @rcl_v_str(ptr @digits, i64 2, ptr %out)
+  ret i32 0
+}
+
+define internal i32 @double_text(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %n = alloca %v
+  %two = alloca %v
+  store %v zeroinitializer, ptr %n
+  store %v zeroinitializer, ptr %two
+  %text = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 0)
+  %status = call i32 @rcl_fn_parse(ptr %ctx, i32 2, ptr @int, ptr %text, i64 1, ptr %n)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %multiply, label %done
+multiply:
+  call void @rcl_v_int(i64 2, ptr %two)
+  %product = call i32 @rcl_int_mul(ptr %ctx, i32 2, ptr %n, ptr %two, ptr %out)
+  br label %done
+done:
+  %result = phi i32 [ %status, %entry ], [ %product, %multiply ]
+  call void @rcl_v_drop(ptr %n)
+  call void @rcl_v_drop(ptr %two)
+  ret i32 %result
+}
+
+define internal i32 @body(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %v0 = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 1)
+  call void @rcl_v_copy(ptr %v0, ptr %out)
+  ret i32 0
 }
 
 define internal i32 @pass(ptr %ctx, ptr %frame, ptr %out) {
 entry:
-  %v0 = alloca %v
-  store %v zeroinitializer, ptr %v0
-  call void @rcl_v_str(ptr @same, i64 4, ptr %v0)
-  call void @rcl_eq(ptr %v0, ptr %v0, ptr %out)
-  call void @rcl_v_drop(ptr %v0)
-  ret i32 0
+  %arg = alloca %v
+  %got = alloca %v
+  %want = alloca %v
+  store %v zeroinitializer, ptr %arg
+  store %v zeroinitializer, ptr %got
+  store %v zeroinitializer, ptr %want
+  %status = call i32 @rcl_render(ptr %ctx, i32 -1, ptr @template, ptr %arg, ptr %got)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %compare, label %done
+compare:
+  call void @rcl_v_int(i64 42, ptr %want)
+  call void @rcl_eq(ptr %got, ptr %want, ptr %out)
+  br label %done
+done:
+  call void @rcl_v_drop(ptr %arg)
+  call void @rcl_v_drop(ptr %got)
+  call void @rcl_v_drop(ptr %want)
+  ret i32 %status
+}
+
+define internal i32 @parse_error(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %arg = alloca %v
+  store %v zeroinitializer, ptr %arg
+  call void @rcl_v_str(ptr @same, i64 4, ptr %arg)
+  %status = call i32 @rcl_render(ptr %ctx, i32 5, ptr @template, ptr %arg, ptr %out)
+  call void @rcl_v_drop(ptr %arg)
+  ret i32 %status
 }
 
 define internal i32 @error(ptr %ctx, ptr %frame, ptr %out) {

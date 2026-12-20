@@ -189,8 +189,8 @@ impl Engine<'_, '_> {
     fn run_error(&self, e: EvalError) -> RunError {
         RunError {
             code: e.code,
-            message: e.message,
             at: self.program.position(e.pos).cloned(),
+            message: super::error_message(e, &self.program.positions),
         }
     }
 
