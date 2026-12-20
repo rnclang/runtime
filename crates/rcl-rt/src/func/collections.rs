@@ -113,24 +113,31 @@ fn hash(v: &Value, h: &mut DefaultHasher) {
         Kind::Duration => v.as_duration().hash(h),
         Kind::Datetime => v.as_datetime().hash(h),
         Kind::List => {
-            for item in v.as_list().unwrap_or_default() {
+            let items = v.as_list().expect("a list");
+            items.len().hash(h);
+            for item in items {
                 hash(item, h);
             }
         }
         Kind::Map => {
-            for (key, value) in v.as_map().expect("a map").iter() {
+            let entries = v.as_map().expect("a map");
+            entries.len().hash(h);
+            for (key, value) in entries.iter() {
                 key.hash(h);
                 hash(value, h);
             }
         }
         Kind::Record => {
             let mut sum = 0u64;
+            let mut count = 0usize;
             for (name, value) in v.as_record().expect("a record").present() {
+                count += 1;
                 let mut field = DefaultHasher::new();
                 name.hash(&mut field);
                 hash(value, &mut field);
                 sum = sum.wrapping_add(field.finish());
             }
+            count.hash(h);
             sum.hash(h);
         }
         _ => {}
@@ -291,4 +298,24 @@ pub fn omit(items: &Value, keys: &Value) -> Value {
 /// `emptyMap()`: a map without entries.
 pub fn empty_map() -> Value {
     Value::map(Vec::new()).expect("no keys")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_distinguishes_nested_list_boundaries() {
+        fn digest(value: Value) -> u64 {
+            let mut h = DefaultHasher::new();
+            hash(&value, &mut h);
+            h.finish()
+        }
+
+        let empty = Value::list(vec![]);
+        let nested = Value::list(vec![empty.clone()]);
+        let a = Value::list(vec![empty.clone(), nested.clone()]);
+        let b = Value::list(vec![nested, empty]);
+        assert_ne!(digest(a), digest(b));
+    }
 }
