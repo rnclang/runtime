@@ -22,12 +22,23 @@ several changes are in progress. Do not touch changes that are not yours.
 
 - The specification decides. If the code has to differ, propose the change in
   rnclang/rnclang first and link it from the pull request.
-- The specification is a git submodule at `rnclang/`. A file that an issue
-  calls `spec/contracts/core.yaml` or `conformance/run/...` is
+- The files of the specification are in `rnclang/`, which is downloaded and
+  is not in git. `spec.lock` pins a commit of rnclang/rnclang and the SHA-256
+  of every file. `cargo build` fetches the files by itself, and
+  `cargo xtask spec` does it alone. A file that an issue calls
+  `spec/contracts/core.yaml` or `conformance/run/...` is
   `rnclang/spec/contracts/core.yaml` or `rnclang/conformance/run/...` here.
-  Build scripts read the contract files from `rnclang/spec/contracts/`.
-  A change that follows a newer revision of the specification moves the
-  submodule in the same pull request.
+  Build scripts find the files with `rcl_spec::for_build()`, and tests with
+  `rcl_spec::dir()`. Do not edit the files in `rnclang/`: the next build
+  restores them.
+- A change of the pin is a pull request that changes `spec.lock`, written by
+  `cargo xtask spec update <tag, branch or commit>`, together with the code
+  that the new files need. `spec update` downloads the archive again and
+  does not trust the cache. `cargo xtask spec check` verifies the lock and
+  removes the cached archive if it differs.
+- `RUNCIL_SPEC_DIR` points the build at another directory, such as a checkout
+  of the specification, without verification. `RUNCIL_OFFLINE=1` turns
+  downloads off. The archives are cached in `~/.cache/rnclang/spec/`.
 
 ## Conformance cases
 
@@ -48,10 +59,12 @@ depends on the runtime issue then closes the criterion.
 ## Rust code
 
 - The toolchain is pinned once, in `rust-toolchain.toml`.
-- The workspace has three crates. `crates/rcl-rt` is the runtime.
+- The workspace has four crates. `crates/rcl-rt` is the runtime.
   `crates/rcl-rt-pack` is the static library that exports the C interface.
-  `xtask` holds the tasks that need more than `cargo`, such as building packs
-  (rnclang/runtime#10); run it with `cargo xtask`.
+  `crates/rcl-spec` fetches and verifies the files of the specification;
+  rnclang/runcil uses it too. `xtask` holds the tasks that need more than
+  `cargo`, such as building packs (rnclang/runtime#10); run it with
+  `cargo xtask`.
 - Every module has a module comment (`//!`) that says what the module is for.
 - No global state: no `static mut`, no lazy or mutable global, no
   thread-local state. A module gets its clock, its sink of events and its

@@ -10,9 +10,17 @@ use std::process::{Command, ExitCode};
 const USAGE: &str = "usage: cargo xtask <task>
 
 Tasks:
-  abi-test  Link crates/rcl-rt-pack/tests/abi.ll with the bitcode of the
-            runtime for this machine, run the program, and check what it does
-  help      Print this text
+  abi-test             Link crates/rcl-rt-pack/tests/abi.ll with the bitcode of
+                       the runtime for this machine, run the program, and check
+                       what it does
+  spec                 Fetch the files of the specification that spec.lock pins
+                       into rnclang/, if they are not there, and print the
+                       directory
+  spec update <name>   Pin a tag, a branch or a full commit id of the
+                       specification: write spec.lock and fill rnclang/
+  spec check           Build the lock again from the archive of the pinned
+                       commit and fail if it differs from spec.lock
+  help                 Print this text
 ";
 
 fn main() -> ExitCode {
@@ -23,6 +31,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("abi-test") => abi_test(),
+        Some("spec") => spec(&args[1..]),
         Some(task) => {
             eprintln!("xtask: unknown task {task:?}\n\n{USAGE}");
             return ExitCode::from(2);
@@ -38,6 +47,21 @@ fn main() -> ExitCode {
 }
 
 type Result<T> = std::result::Result<T, String>;
+
+fn spec(args: &[String]) -> Result<()> {
+    let root = root();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] => {
+            let dir = rcl_spec::ensure(&root).map_err(|e| e.to_string())?;
+            println!("{}", dir.display());
+            Ok(())
+        }
+        ["update", name] => rcl_spec::update(&root, name).map_err(|e| e.to_string()),
+        ["check"] => rcl_spec::check(&root).map_err(|e| e.to_string()),
+        _ => Err(format!("unknown arguments of spec: {args:?}\n\n{USAGE}")),
+    }
+}
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
