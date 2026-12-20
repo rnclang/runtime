@@ -10,14 +10,15 @@ use std::fmt;
 
 use super::Value;
 
-/// A piece of UTF-8 text that is never freed: a pointer and a length.
-///
-/// This is the layout of text in the tables of a generated module.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct StrRef {
-    ptr: *const u8,
-    len: usize,
+crate::table! {
+    @declare(pub(self))
+    /// A piece of UTF-8 text that is never freed. A generated module
+    /// uses this layout for the name of each record field.
+    #[derive(Clone, Copy)]
+    pub struct StrRef as rcl_field {
+        required ptr: *const u8,
+        required len: usize,
+    }
 }
 
 // SAFETY: a `StrRef` points to text that never changes and is never freed,
@@ -61,13 +62,15 @@ impl fmt::Debug for StrRef {
     }
 }
 
-/// The description of a record type: its name and the names of its fields in
-/// their order.
-#[repr(C)]
-pub struct RecordType {
-    name: StrRef,
-    fields: *const StrRef,
-    count: usize,
+crate::table! {
+    @declare(pub(self))
+    /// The name of a record type and the names of its fields in order.
+    pub struct RecordType as rcl_record {
+        required name: *const u8,
+        required name_len: usize,
+        required fields: *const StrRef,
+        required count: usize,
+    }
 }
 
 // SAFETY: a `RecordType` holds only pointers to text and to an array that
@@ -80,14 +83,15 @@ impl RecordType {
     /// A record type of the program.
     pub const fn new(name: &'static str, fields: &'static [StrRef]) -> RecordType {
         RecordType {
-            name: StrRef::new(name),
+            name: name.as_ptr(),
+            name_len: name.len(),
             fields: fields.as_ptr(),
             count: fields.len(),
         }
     }
 
-    /// A record type that is made while the program runs, such as one that
-    /// the interpreter of `runcil` builds from a plan. It is never freed.
+    /// A record type built at run time, for example by a test that
+    /// supplies a plan. It is never freed.
     pub fn leak(name: &str, fields: &[&str]) -> &'static RecordType {
         let name: &'static str = Box::leak(name.into());
         let fields: Vec<StrRef> = fields
@@ -100,7 +104,11 @@ impl RecordType {
 
     /// The name of the type, for messages.
     pub fn name(&self) -> &'static str {
-        self.name.as_str()
+        StrRef {
+            ptr: self.name,
+            len: self.name_len,
+        }
+        .as_str()
     }
 
     /// The names of the fields, in their order.

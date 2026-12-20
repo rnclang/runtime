@@ -19,7 +19,7 @@
 ;           GREETING: greeting
 ;       readOnly: true
 ;
-;   output [shown.text, shown.exitCode, count + 1, true, null]
+;   output [shown.text, shown.exitCode, count + 1, true, null, args]
 ;
 ; The command line spreads `words` into two words, so `cmd` joins three
 ; lists: the plain words before it, `words`, and the plain word after it.
@@ -32,6 +32,8 @@
 ; none of its own.
 
 %v = type { i64, i64 }
+%field = type { ptr, i64 }
+%record = type { ptr, i64, ptr, i64 }
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr }
 %step = type { i64, ptr, i64, i64, ptr, ptr, ptr, i64, ptr }
@@ -60,6 +62,13 @@
 @s.word.one = private unnamed_addr constant [3 x i8] c"one"
 @s.word.two = private unnamed_addr constant [3 x i8] c"two"
 @s.word.three = private unnamed_addr constant [5 x i8] c"three"
+
+@s.args = private unnamed_addr constant [4 x i8] c"Args"
+@fields = private constant [2 x %field] [
+  %field { ptr @s.name, i64 4 },
+  %field { ptr @s.count, i64 5 }
+]
+@args.ty = private constant %record { ptr @s.args, i64 4, ptr @fields, i64 2 }
 
 @positions = private constant [10 x %pos] [
   %pos { ptr @s.file, i64 8, i64 1, i64 1 },
@@ -281,18 +290,23 @@ entry:
   ret i32 %status
 }
 
-; [shown.text, shown.exitCode, count + 1, true, null]
+; [shown.text, shown.exitCode, count + 1, true, null, args]
 define internal i32 @output(ptr %ctx, ptr %frame, ptr %out) {
 entry:
-  %items = alloca [5 x %v]
+  %items = alloca [6 x %v]
+  %args = alloca [2 x %v]
+  store [2 x %v] zeroinitializer, ptr %args
+  %a0 = getelementptr [2 x %v], ptr %args, i64 0, i64 0
+  %a1 = getelementptr [2 x %v], ptr %args, i64 0, i64 1
   %one = alloca %v
-  store [5 x %v] zeroinitializer, ptr %items
+  store [6 x %v] zeroinitializer, ptr %items
   store %v zeroinitializer, ptr %one
-  %i0 = getelementptr [5 x %v], ptr %items, i64 0, i64 0
-  %i1 = getelementptr [5 x %v], ptr %items, i64 0, i64 1
-  %i2 = getelementptr [5 x %v], ptr %items, i64 0, i64 2
-  %i3 = getelementptr [5 x %v], ptr %items, i64 0, i64 3
-  %i4 = getelementptr [5 x %v], ptr %items, i64 0, i64 4
+  %i0 = getelementptr [6 x %v], ptr %items, i64 0, i64 0
+  %i1 = getelementptr [6 x %v], ptr %items, i64 0, i64 1
+  %i2 = getelementptr [6 x %v], ptr %items, i64 0, i64 2
+  %i3 = getelementptr [6 x %v], ptr %items, i64 0, i64 3
+  %i4 = getelementptr [6 x %v], ptr %items, i64 0, i64 4
+  %i5 = getelementptr [6 x %v], ptr %items, i64 0, i64 5
   %shown = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 4)
   call void @rcl_rec_get(ptr %shown, i64 13, ptr %i0)
   call void @rcl_rec_get(ptr %shown, i64 12, ptr %i1)
@@ -305,7 +319,10 @@ entry:
 rest:
   call void @rcl_v_bool(i32 1, ptr %i3)
   call void @rcl_v_null(ptr %i4)
-  call void @rcl_list_new(ptr %items, i64 5, ptr %out)
+  call void @rcl_frame_arg(ptr %frame, i64 0, i64 0, ptr %a0)
+  call void @rcl_frame_arg(ptr %frame, i64 0, i64 1, ptr %a1)
+  call void @rcl_rec_new(ptr @args.ty, ptr %args, ptr %i5)
+  call void @rcl_list_new(ptr %items, i64 6, ptr %out)
   br label %exit
 
 exit:
@@ -316,5 +333,8 @@ exit:
   call void @rcl_v_drop(ptr %i2)
   call void @rcl_v_drop(ptr %i3)
   call void @rcl_v_drop(ptr %i4)
+  call void @rcl_v_drop(ptr %i5)
+  call void @rcl_v_drop(ptr %a0)
+  call void @rcl_v_drop(ptr %a1)
   ret i32 %status
 }

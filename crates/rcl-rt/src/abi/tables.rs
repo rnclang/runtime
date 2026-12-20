@@ -7,7 +7,7 @@
 //! describes each table for `abi.json` of a pack: the generator finds a
 //! field by its name.
 //!
-//! The engine does not read these tables while it runs. [`load`] turns them
+//! Record values borrow their type tables. [`load`] turns the other tables
 //! into the tables of the engine once, wrapping each generated function in
 //! a closure, so that a built program and `runcil run` drive the same
 //! engine. It evaluates nothing while it loads.
@@ -17,7 +17,7 @@ use std::mem::{align_of, size_of};
 use crate::cli::Parameter;
 use crate::engine::{self, Cx, Expr, Frame, Invocation, Program, Scenario, Step, Stop};
 use crate::event::Position;
-use crate::value::{Type, Value};
+use crate::value::{RecordType, StrRef, Type, Value};
 
 use super::OpRef;
 
@@ -79,7 +79,22 @@ pub struct Field {
 macro_rules! table {
     (@optional pub) => { false };
     (@optional optional) => { true };
+    (@optional required) => { false };
     (
+        $(#[$meta:meta])*
+        pub struct $name:ident as $table:ident { $($fields:tt)* }
+    ) => {
+        $crate::table! {
+            @declare(pub)
+            $(#[$meta])*
+            #[derive(Clone, Copy, Debug)]
+            pub struct $name as $table { $($fields)* }
+        }
+    };
+    // A type such as RecordType needs private fields to keep safe
+    // constructors in charge of the lifetime of the bytes it borrows.
+    (
+        @declare($visibility:vis)
         $(#[$meta:meta])*
         pub struct $name:ident as $table:ident {
             $( $(#[$fmeta:meta])* $kind:ident $field:ident : $ty:ty, )*
@@ -87,9 +102,8 @@ macro_rules! table {
     ) => {
         $(#[$meta])*
         #[repr(C)]
-        #[derive(Clone, Copy, Debug)]
         pub struct $name {
-            $( $(#[$fmeta])* pub $field: $ty, )*
+            $( $(#[$fmeta])* $visibility $field: $ty, )*
         }
 
         impl $name {
@@ -283,7 +297,7 @@ unsafe fn text(ptr: *const u8, len: usize) -> Option<&'static str> {
 /// # Safety
 ///
 /// `ptr` points to `count` items, or `count` is 0.
-unsafe fn items<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
+pub(super) unsafe fn items<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
     if count == 0 {
         return &[];
     }
@@ -390,12 +404,14 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
 }
 
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 5] = [
+pub const TABLES: [Table; 7] = [
     RclPosition::TABLE,
     RclArg::TABLE,
     RclStep::TABLE,
     RclParam::TABLE,
     RclProgram::TABLE,
+    StrRef::TABLE,
+    RecordType::TABLE,
 ];
 
 /// The tables and their sizes in words, for tests and for docs/abi.md.
@@ -425,6 +441,16 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclProgram::TABLE.name,
             RclProgram::WORDS,
             RclProgram::fields_not_words(),
+        ),
+        (
+            StrRef::TABLE.name,
+            StrRef::WORDS,
+            StrRef::fields_not_words(),
+        ),
+        (
+            RecordType::TABLE.name,
+            RecordType::WORDS,
+            RecordType::fields_not_words(),
         ),
     ]
 }

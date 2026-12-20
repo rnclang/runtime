@@ -221,7 +221,7 @@ impl Engine<'_, '_> {
                 panic!("the parameter {} has no value and no default", param.name);
             };
             let value = self.eval(default, frame).map_err(|e| self.run_error(e))?;
-            frame.set(param.slot, value);
+            frame.set_default(param.slot, value);
         }
         Ok(())
     }

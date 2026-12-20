@@ -13,7 +13,7 @@ use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{Cx, Env, Frame, run};
 use rcl_rt::event::{Discard, Position, RunStatus};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
-use rcl_rt::value::{Value, notation};
+use rcl_rt::value::{RecordType, StrRef, Value, notation};
 
 #[test]
 fn every_field_of_a_table_is_a_word() {
@@ -23,6 +23,8 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_step", 9),
         ("rcl_param", 13),
         ("rcl_program", 8),
+        ("rcl_field", 2),
+        ("rcl_record", 4),
     ];
     let layouts = tables::layouts();
     assert_eq!(layouts.len(), want.len());
@@ -94,6 +96,10 @@ unsafe extern "C" fn output(_: *mut Cx, frame: *const Frame<'_>, out: *mut Value
 /// `exec ["echo", "$(m)"] as r`, `output r.text`. It is leaked: a table of
 /// a module lives for the whole program.
 fn table() -> &'static RclProgram {
+    table_for_n(INT)
+}
+
+fn table_for_n(ty: &'static str) -> &'static RclProgram {
     let positions: &'static [RclPosition] = Box::leak(Box::new([
         RclPosition {
             file: FILE.as_ptr(),
@@ -119,8 +125,8 @@ fn table() -> &'static RclProgram {
         name_len: 1,
         option: N.as_ptr(),
         option_len: 1,
-        ty: INT.as_ptr(),
-        ty_len: 3,
+        ty: ty.as_ptr(),
+        ty_len: ty.len(),
         default_text: "41".as_ptr(),
         default_len: 2,
         doc: null(),
@@ -392,6 +398,62 @@ fn a_map_with_a_key_twice_returns_1() {
     assert_eq!(result.output, Some(Value::int(11)));
 }
 
+#[test]
+fn the_supplied_argument_stays_distinct_from_the_bound_parameter() {
+    unsafe extern "C" fn read(_: *mut Cx, frame: *const Frame<'_>, out: *mut Value) -> i32 {
+        static FIELDS: [StrRef; 2] = [StrRef::new("supplied"), StrRef::new("bound")];
+        static PAIR: RecordType = RecordType::new("Pair", &FIELDS);
+        // SAFETY: the engine owns the parent frame. The child outlives
+        // both reads. PAIR lives for the program and describes two values.
+        unsafe {
+            let child = Frame::child(&*frame, 0);
+            let mut fields: [Value; 2] = Default::default();
+            rcl_frame_arg(&child, 1, 0, &mut fields[0]);
+            rcl_v_copy(rcl_frame_get(&child, 1, 0), &mut fields[1]);
+            rcl_rec_new(&PAIR, fields.as_ptr(), out);
+        }
+        0
+    }
+
+    let program = Box::leak(Box::new(RclProgram {
+        steps: null(),
+        step_count: 0,
+        output: Some(read),
+        ..*table_for_n("int?")
+    }));
+    // SAFETY: the program and its tables live for the whole test process.
+    let (program, _) = unsafe { tables::load(program) };
+    let machine = Scripted::new("local", vec![]);
+    let clock = ManualClock::new(Timestamp::default());
+    let mut sink = Discard;
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &Run,
+        target: &machine,
+    };
+    for (arg, supplied, bound) in [
+        (None, Value::MISSING, Value::int(41)),
+        (Some(Value::int(41)), Value::int(41), Value::int(41)),
+        (Some(Value::NULL), Value::NULL, Value::NULL),
+    ] {
+        let result = run(&program, &mut env, vec![arg]);
+        let output = result.output.unwrap();
+        let pair = output.as_record().unwrap();
+        assert_eq!(pair.ty().name(), "Pair");
+        assert_eq!(pair.fields(), [supplied, bound]);
+    }
+}
+
+#[test]
+fn a_record_without_fields_needs_no_array() {
+    static EMPTY: RecordType = RecordType::new("Empty", &[]);
+    let mut output = Value::int(1);
+    // SAFETY: EMPTY has no fields and output is initialized.
+    unsafe { rcl_rec_new(&EMPTY, null(), &mut output) };
+    assert!(output.as_record().unwrap().fields().is_empty());
+}
+
 /// `rcl_frame_get` counts the depth outward from the frame that it
 /// receives: 0 is that frame, 1 the frame around it.
 #[test]
@@ -421,7 +483,7 @@ fn the_depth_of_a_variable_counts_outward() {
 /// their order, and which are optional.
 #[test]
 fn the_tables_name_their_fields() {
-    let want: [(&str, &[&str], &[&str]); 5] = [
+    let want: [(&str, &[&str], &[&str]); 7] = [
         ("rcl_position", &["file", "file_len", "line", "column"], &[]),
         ("rcl_arg", &["name", "name_len", "pos", "thunk"], &[]),
         (
@@ -472,6 +534,8 @@ fn the_tables_name_their_fields() {
             ],
             &["params", "param_count", "steps", "step_count", "output"],
         ),
+        ("rcl_field", &["ptr", "len"], &[]),
+        ("rcl_record", &["name", "name_len", "fields", "count"], &[]),
     ];
     assert_eq!(tables::TABLES.len(), want.len());
     for (table, (name, fields, optional)) in tables::TABLES.iter().zip(want) {

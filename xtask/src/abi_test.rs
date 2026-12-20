@@ -19,13 +19,13 @@ const CASES: [(&[&str], i32, &str, &str); 5] = [
     (
         &[],
         0,
-        "[\"Hello, world one two three\",0,3,true,null]\n",
+        "[\"Hello, world one two three\",0,3,true,null,{}]\n",
         "Hello, world\n",
     ),
     (
         &["Ann", "--count=5"],
         0,
-        "[\"Hello, Ann one two three\",0,6,true,null]\n",
+        "[\"Hello, Ann one two three\",0,6,true,null,{\"name\":\"Ann\",\"count\":5}]\n",
         "ok      Print Ann",
     ),
     (

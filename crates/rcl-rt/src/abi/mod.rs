@@ -27,7 +27,7 @@ use crate::cli;
 use crate::diag::Pos;
 use crate::engine::{Cx, Frame, OpInfo, Operation};
 use crate::ops;
-use crate::value::Value;
+use crate::value::{RecordType, Value};
 
 pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, Thunk};
 
@@ -256,6 +256,26 @@ pub unsafe extern "C" fn rcl_frame_get(
     unsafe { (*frame).get(depth, slot) }
 }
 
+/// Copies the caller's argument. An omitted argument gives Missing even
+/// when its parameter has a default.
+///
+/// # Safety
+///
+/// `frame`, `depth` and `slot` meet the requirements of [`rcl_frame_get`].
+/// The slot belongs to a parameter. `out` points to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_frame_arg(
+    frame: *const Frame<'_>,
+    depth: i64,
+    slot: i64,
+    out: *mut Value,
+) {
+    let depth = usize::try_from(depth).expect("a depth is not negative");
+    let slot = usize::try_from(slot).expect("a slot is not negative");
+    // SAFETY: the engine owns the frame and the caller owns the output.
+    unsafe { *out = (*frame).argument(depth, slot) };
+}
+
 /// The truth of a value for `and`, `or`, `when` and `if`: 1 for `true`, 0
 /// otherwise.
 ///
@@ -352,6 +372,25 @@ pub unsafe extern "C" fn rcl_str_build(
     // SAFETY: by the contract of the function.
     unsafe { *out = ops::str_build(parts) };
     0
+}
+
+/// Writes a record. The field values are in declaration order. A Missing
+/// value marks an absent field.
+///
+/// # Safety
+///
+/// `ty` points to a record type. It, its array of field names and all
+/// UTF-8 bytes they refer to are immutable constants of the program.
+/// `fields` holds one valid value per field, or may be null for an empty
+/// record. `out` points to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_rec_new(ty: *const RecordType, fields: *const Value, out: *mut Value) {
+    // SAFETY: the type and its contents live for the whole program.
+    let ty = unsafe { &*ty };
+    // SAFETY: the caller passes one value for each field of the type.
+    let fields = unsafe { tables::items(fields, ty.len()) };
+    // SAFETY: the caller owns the output.
+    unsafe { *out = Value::record(ty, fields.to_vec()) };
 }
 
 /// The field at `index` of a record, such as the result of a step. A field
