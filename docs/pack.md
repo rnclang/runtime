@@ -12,7 +12,8 @@ cargo xtask pack --target <triple>
 
 builds the directory `target/packs/<os>-<arch>/` and the archive
 `target/packs/pack-<os>-<arch>.tar.zst`, and prints the size of every file.
-It needs `zstd`, and refuses to run with `RUNCIL_SPEC_DIR` set,
+It needs `zstd`, and `tar` to unpack the specification on a fresh
+checkout. It refuses to run with `RUNCIL_SPEC_DIR` set,
 because a pack records the pinned commit of the specification.
 
 | Target | Pack |
@@ -110,7 +111,10 @@ every crate, through `CARGO_ENCODED_RUSTFLAGS`:
 The paths of `--emit` are relative to the workspace, because cargo puts a
 hash of the arguments of `cargo rustc` into the name of the object in
 `rt.a`. After the build, the task searches every file of the pack and the
-text of `rt.bc` for the paths of the table, and fails if it finds one.
+text of `rt.bc` for the paths of the table, and fails if it finds one. A
+relative `CARGO_HOME` is taken from the directory in which the task runs.
+The search skips a path that is the same as its replacement, such as
+`CARGO_HOME=/cargo`: such a path cannot be told from its remapped form.
 
 The task writes the archive itself, as a tar in the ustar format: the
 entries are sorted by path, and every entry has the time 0, the owner and

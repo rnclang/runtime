@@ -160,8 +160,7 @@ pub fn build(target: &Target) -> Result<PathBuf> {
         "files": digests(&dir)?,
     });
     write(&dir.join("pack.json"), &json_text(&pack))?;
-    let prefixes: Vec<PathBuf> = remaps.into_iter().map(|(from, _)| from).collect();
-    check_paths(&dir, &ir, &prefixes)?;
+    check_paths(&dir, &ir, &scan_prefixes(remaps))?;
     Ok(dir)
 }
 
@@ -194,6 +193,17 @@ fn remaps(root: &Path) -> Result<Vec<(PathBuf, String)>> {
     Ok(out)
 }
 
+/// The sources of `remaps` that the pack must not hold. A source that is
+/// the same as its replacement, such as `CARGO_HOME=/cargo`, cannot be told
+/// from its remapped form, so it is left out.
+fn scan_prefixes(remaps: Vec<(PathBuf, String)>) -> Vec<PathBuf> {
+    remaps
+        .into_iter()
+        .filter(|(from, to)| from.as_os_str() != to.as_str())
+        .map(|(from, _)| from)
+        .collect()
+}
+
 /// A path, and its form without symbolic links if that differs, such as
 /// /private/tmp for /tmp on macOS. Either can reach the compiler.
 fn forms(path: PathBuf) -> Vec<PathBuf> {
@@ -203,10 +213,14 @@ fn forms(path: PathBuf) -> Vec<PathBuf> {
     }
 }
 
-/// The cargo home: `CARGO_HOME`, or `.cargo` in the home directory.
+/// The cargo home: `CARGO_HOME`, or `.cargo` in the home directory. Cargo
+/// takes a relative `CARGO_HOME` from the working directory, and so does
+/// this function, so that a path such as `.` never becomes a prefix to
+/// search for.
 fn cargo_home() -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("CARGO_HOME").filter(|h| !h.is_empty()) {
-        return Ok(PathBuf::from(home));
+        return std::path::absolute(&home)
+            .map_err(|e| format!("CARGO_HOME {}: {e}", PathBuf::from(home).display()));
     }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -313,8 +327,11 @@ fn compile(target: &Target, remaps: &[(PathBuf, String)]) -> Result<Runtime> {
     emit.push(build.join("rt.bc"));
     emit.push(",link=");
     emit.push(build.join("rt.a"));
+    // The build runs in the workspace, so it gets the cargo home that the
+    // remaps name, also when CARGO_HOME is relative to another directory.
     run(Command::new(env!("CARGO"))
         .current_dir(&root)
+        .env("CARGO_HOME", cargo_home()?)
         .env("CARGO_ENCODED_RUSTFLAGS", remap_flags(remaps)?)
         .env_remove("RUSTFLAGS")
         .args(["rustc", "--quiet", "--package", "rcl-rt-pack"])
@@ -991,7 +1008,30 @@ fn tar_header(data: &mut Vec<u8>, name: &str, mode: u32, size: usize, kind: u8) 
 
 #[cfg(test)]
 mod tests {
-    use super::{contains, tar_header};
+    use std::path::PathBuf;
+
+    use super::{contains, scan_prefixes, tar_header};
+
+    /// A source that equals its replacement is not searched for: the
+    /// remapped paths would match it.
+    #[test]
+    fn a_remap_onto_itself_is_not_searched() {
+        let remaps = vec![
+            (PathBuf::from("/home/a/work"), ".".to_owned()),
+            (PathBuf::from("/cargo"), "/cargo".to_owned()),
+            (
+                PathBuf::from("/home/a/.rustup"),
+                "/rustc/sysroot".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            scan_prefixes(remaps),
+            [
+                PathBuf::from("/home/a/work"),
+                PathBuf::from("/home/a/.rustup")
+            ]
+        );
+    }
 
     #[test]
     fn contains_finds_a_path_anywhere() {
