@@ -24,6 +24,8 @@ impl Code {
     pub const CONVERSION_FAILED: Code = Code(4006);
     /// `RCL4007`: a map has two entries with the same key.
     pub const DUPLICATE_KEY: Code = Code(4007);
+    /// `RCL4011`: a computed regular expression is not valid.
+    pub const INVALID_COMPUTED_PATTERN: Code = Code(4011);
     /// `RCL4012`: a value or a computation exceeds a limit of the runtime.
     pub const LIMIT_EXCEEDED: Code = Code(4012);
     /// `RCL5001`: the operation `fail` ran.
