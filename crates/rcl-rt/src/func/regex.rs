@@ -39,6 +39,10 @@ const MAX_DEPTH: usize = 1000;
 /// The limit of the compiled size, in bytes, for `regex-lite`.
 const SIZE_LIMIT: usize = 64 << 20;
 
+/// The largest product of the counts of nested counted repetitions
+/// (values.md, section 14.1), as in RE2.
+const MAX_REPEAT: u32 = 1000;
+
 impl Pattern {
     /// Parses a pattern of the subset and compiles it.
     pub fn new(pattern: &str) -> Result<Pattern, PatternError> {
@@ -159,13 +163,30 @@ struct Flags {
     s: bool,
 }
 
-/// What the parser knows about an atom.
+/// What the parser knows about an atom, an item, a sequence or an
+/// alternation.
 #[derive(Clone, Copy)]
 struct Atom {
     /// It can match the empty text.
     nullable: bool,
     /// It is `^`, `$`, `\b` or `\B`.
     assertion: bool,
+    /// The largest product of the counts of counted repetitions that nest
+    /// in one another inside it; 1 when it has none.
+    repeat: u32,
+}
+
+impl Atom {
+    const PLAIN: Atom = Atom {
+        nullable: false,
+        assertion: false,
+        repeat: 1,
+    };
+    const ASSERTION: Atom = Atom {
+        nullable: true,
+        assertion: true,
+        repeat: 1,
+    };
 }
 
 /// What the parser knows about a quantifier.
@@ -175,6 +196,9 @@ struct Quantifier {
     zero: bool,
     /// It is `?` or `??`.
     optional: bool,
+    /// The count of a counted repetition: `m` of `{n,m}`, `n` of `{n}` and
+    /// `{n,}`. `*`, `+` and `?` have none.
+    count: Option<u32>,
 }
 
 /// A member of a class or an escape: one character or a set.
@@ -262,31 +286,39 @@ impl Parser<'_> {
         invalid("flags are i, m and s, in (?…) at the start of the pattern")
     }
 
-    fn alternation(&mut self) -> Result<bool, PatternError> {
-        let mut nullable = self.sequence()?;
+    fn alternation(&mut self) -> Result<Atom, PatternError> {
+        let mut all = self.sequence()?;
         while self.peek() == Some('|') {
             self.at += 1;
             self.out.push('|');
-            nullable |= self.sequence()?;
+            let next = self.sequence()?;
+            all.nullable |= next.nullable;
+            all.repeat = all.repeat.max(next.repeat);
         }
-        Ok(nullable)
+        Ok(all)
     }
 
-    fn sequence(&mut self) -> Result<bool, PatternError> {
-        let mut nullable = true;
+    fn sequence(&mut self) -> Result<Atom, PatternError> {
+        let mut all = Atom {
+            nullable: true,
+            assertion: false,
+            repeat: 1,
+        };
         while let Some(c) = self.peek() {
             if c == '|' || c == ')' {
                 break;
             }
-            nullable &= self.item()?;
+            let item = self.item()?;
+            all.nullable &= item.nullable;
+            all.repeat = all.repeat.max(item.repeat);
         }
-        Ok(nullable)
+        Ok(all)
     }
 
-    fn item(&mut self) -> Result<bool, PatternError> {
+    fn item(&mut self) -> Result<Atom, PatternError> {
         let atom = self.atom()?;
         let Some(q) = self.quantifier()? else {
-            return Ok(atom.nullable);
+            return Ok(atom);
         };
         if atom.assertion {
             return invalid("a quantifier follows ^, $, \\b or \\B");
@@ -299,16 +331,28 @@ impl Parser<'_> {
         if matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
             return invalid("a quantifier follows a quantifier");
         }
-        Ok(q.zero || atom.nullable)
+        // A count of 0 counts as 1, as in RE2: the repetitions around it and
+        // inside it still nest in one another.
+        let repeat = atom.repeat * q.count.map_or(1, |c| c.max(1));
+        if repeat > MAX_REPEAT {
+            return invalid(format!(
+                "the counts of nested repetitions multiply to {repeat}, more than {MAX_REPEAT}"
+            ));
+        }
+        Ok(Atom {
+            nullable: q.zero || atom.nullable,
+            assertion: false,
+            repeat,
+        })
     }
 
     /// A quantifier after an atom, written to the output.
     fn quantifier(&mut self) -> Result<Option<Quantifier>, PatternError> {
         let start = self.at;
-        let (min, optional) = match self.peek() {
-            Some('*') => (0, false),
-            Some('+') => (1, false),
-            Some('?') => (0, true),
+        let (min, optional, count) = match self.peek() {
+            Some('*') => (0, false, None),
+            Some('+') => (1, false, None),
+            Some('?') => (0, true, None),
             Some('{') => {
                 self.at += 1;
                 let n = self.number()?;
@@ -332,7 +376,7 @@ impl Parser<'_> {
                 }
                 // Back to the }, which the step below passes like a *.
                 self.at -= 1;
-                (n, false)
+                (n, false, Some(m.unwrap_or(n)))
             }
             _ => return Ok(None),
         };
@@ -345,6 +389,7 @@ impl Parser<'_> {
         Ok(Some(Quantifier {
             zero: min == 0,
             optional,
+            count,
         }))
     }
 
@@ -366,14 +411,7 @@ impl Parser<'_> {
     }
 
     fn atom(&mut self) -> Result<Atom, PatternError> {
-        let plain = Atom {
-            nullable: false,
-            assertion: false,
-        };
-        let assertion = Atom {
-            nullable: true,
-            assertion: true,
-        };
+        let (plain, assertion) = (Atom::PLAIN, Atom::ASSERTION);
         let Some(c) = self.next() else {
             unreachable!("a sequence stops at the end");
         };
@@ -397,16 +435,13 @@ impl Parser<'_> {
                     self.groups += 1;
                     self.out.push('(');
                 }
-                let nullable = self.alternation()?;
+                let inside = self.alternation()?;
                 if self.next() != Some(')') {
                     return invalid("a group is not closed");
                 }
                 self.out.push(')');
                 self.depth -= 1;
-                Ok(Atom {
-                    nullable,
-                    assertion: false,
-                })
+                Ok(inside)
             }
             '[' => {
                 self.class()?;

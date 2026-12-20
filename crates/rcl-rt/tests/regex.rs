@@ -214,6 +214,19 @@ fn patterns_outside_the_subset() {
         "+a",
         "?",
         r"\_\B?",
+        // additions.yaml: the counts of nested repetitions multiply to more
+        // than 1000.
+        "(?:a{1000}){1000}",
+        "(?:a{2,}){501}",
+        "(?:a{1,11}){100}",
+        // more
+        "((a{2}){2}){251}",
+        "(?:a{10}|b{101}){10}",
+        "(?:a{10}b{101}){10}",
+        "(?:(?:a{1000}){0}){2}",
+        "(?:(?:a{1000}){1}){2}",
+        "(?:(?:a{1000})?){2}",
+        "(?:(?:a{1000})+){2}",
     ];
     for pattern in rows {
         let e = matches("a", pattern).expect_err(pattern);
@@ -244,10 +257,35 @@ fn long_patterns() {
     assert_eq!(matches("a", &nested), Ok(Value::bool(true)));
     let wide = "[a-z]".repeat(200);
     assert_eq!(matches(&"q".repeat(200), &wide), Ok(Value::bool(true)));
-    // The subset allows repetitions inside repetitions; a program that
-    // large is RCL4012, a limit of this implementation.
-    let e = matches("a", "(?:(?:a{1000}){1000}){1000}").unwrap_err();
+    // A pattern whose program is larger than this implementation compiles
+    // is RCL4012.
+    let e = matches("a", &r"\W{1000}".repeat(1000)).unwrap_err();
     assert_eq!((e.code, e.pos), (Code::LIMIT_EXCEEDED, AT), "{e:?}");
+}
+
+/// Nested counted repetitions whose counts multiply to 1000 at most are in
+/// the subset (values.md, section 14.1). The other side of the limit is in
+/// `patterns_outside_the_subset`.
+#[test]
+fn nested_repetitions() {
+    let a1000 = "a".repeat(1000);
+    let rows = [
+        // additions.yaml
+        ("a", "^(?:a{10}){100}$", false),
+        // more
+        (a1000.as_str(), "^(?:a{10}){100}$", true),
+        (a1000.as_str(), "^(?:a{2,}){500}$", true),
+        (a1000.as_str(), "^(?:(?:a{2}){1,10}){50}$", true),
+        ("b", "^(?:(?:a{1000}){0}b){1}$", true),
+        ("ab", "^(?:a{1000}|a)(?:b{1000}|b)$", true),
+        ("ab", "^(?:a{1000}b{1}){0,1}ab$", true),
+        ("aa", "^(?:a+){1000}$", false),
+        (a1000.as_str(), "^(?:a+){1000}$", true),
+        ("aa", "^(?:a{1000})+$", false),
+    ];
+    for (text, pattern, want) in rows {
+        assert_eq!(matches(text, pattern), Ok(Value::bool(want)), "{pattern:?}");
+    }
 }
 
 /// A replacement with a `$` that is not valid, or with a group that the
