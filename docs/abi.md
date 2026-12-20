@@ -35,8 +35,9 @@ i32 thunk(ptr ctx, ptr frame, ptr out)
 ```
 
 It returns 0 with its value in `out`, 1 for an error that a runtime function
-stored in `ctx`, or 2 for Unknown in a dry run. It reads variables with
-`rcl_frame_get` and never writes to a frame.
+stored in `ctx`, or 2 for Unknown in a dry run. It reads bound values with
+`rcl_frame_get` and supplied arguments with `rcl_frame_arg`. It never
+writes to a frame.
 
 `main` of the module calls `rcl_abi_1` and then `rcl_run`.
 
@@ -73,6 +74,8 @@ stored in `ctx`, or 2 for Unknown in a dry run. It reads variables with
 | Function | Meaning |
 |---|---|
 | `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | Borrow a slot for reading. Depth 0 selects this frame, depth 1 its parent. |
+| `void rcl_frame_arg(ptr frame, i64 depth, i64 slot, ptr out)` | Copy the argument the caller supplied for a parameter. An omitted argument stays Missing even after binding a default. Explicit null stays null. |
+| `void rcl_rec_new(ptr ty, ptr fields, ptr out)` | Borrow a constant `rcl_record` type and copy its field values in declaration order. Missing marks an absent field. The pointer to the values can be null for an empty record. |
 | `void rcl_rec_get(ptr rec, i64 index, ptr out)` | Read a record field by index. An absent field gives Missing. |
 
 ### Conditions and comparisons
@@ -209,6 +212,26 @@ Locate the entry frame, its steps, parameters and output.
 | 5 | `steps` | yes | The steps of the entry scenario in source order |
 | 6 | `step_count` | yes | The number of steps |
 | 7 | `output` | yes | The function of the output; null for none |
+
+### `rcl_field`
+
+Name a field of a record with a UTF-8 constant.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `ptr` | | The bytes of the field name |
+| 1 | `len` | | The name length in bytes |
+
+### `rcl_record`
+
+Describe a record type with a name, field array and field names that live for the whole program.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `name` | | The UTF-8 name of the type |
+| 1 | `name_len` | | The name length in bytes |
+| 2 | `fields` | | The array of `rcl_field` in declaration order. May be null for an empty record |
+| 3 | `count` | | The number of fields and of values passed to `rcl_rec_new` |
 
 ## Regenerating the ABI contract
 

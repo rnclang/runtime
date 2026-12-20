@@ -28,7 +28,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-20 functions, 2 operation symbols and 5 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+22 functions, 2 operation symbols and 7 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -61,6 +61,8 @@ contract against each target's `abi.json`.
 | Function | Meaning |
 |---|---|
 | `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | Borrow a slot for reading. Depth 0 selects this frame, depth 1 its parent. |
+| `void rcl_frame_arg(ptr frame, i64 depth, i64 slot, ptr out)` | Copy the argument the caller supplied for a parameter. An omitted argument stays Missing even after binding a default. Explicit null stays null. |
+| `void rcl_rec_new(ptr ty, ptr fields, ptr out)` | Borrow a constant `rcl_record` type and copy its field values in declaration order. Missing marks an absent field. The pointer to the values can be null for an empty record. |
 | `void rcl_rec_get(ptr rec, i64 index, ptr out)` | Read a record field by index. An absent field gives Missing. |
 
 ### Conditions and comparisons
@@ -100,6 +102,8 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_step` | Evaluate a value or invoke an operation and store its result. | `kind`, `op?`, `pos`, `slot`, `guard?`, `description?`, `args?`, `arg_count?`, `expr?` |
 | `rcl_param` | Describe a command-line parameter, its type and its default. | `name`, `name_len`, `option`, `option_len`, `ty`, `ty_len`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?` |
 | `rcl_program` | Locate the entry frame, its steps, parameters and output. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?` |
+| `rcl_field` | Name a field of a record with a UTF-8 constant. | `ptr`, `len` |
+| `rcl_record` | Describe a record type with a name, field array and field names that live for the whole program. | `name`, `name_len`, `fields`, `count` |
 
 Step kinds in `rcl_step.kind` are `invocation = 1`, `value = 0`.
 
