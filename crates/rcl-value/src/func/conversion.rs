@@ -16,7 +16,8 @@ pub fn parse(pos: Pos, text: &str, ty: &Type) -> Result<Value, EvalError> {
     })
 }
 
-pub(crate) fn parse_scalar(text: &str, ty: &Type) -> Option<Value> {
+/// Parse a scalar without producing a diagnostic, as for a command-line option.
+pub fn parse_scalar(text: &str, ty: &Type) -> Option<Value> {
     match ty {
         Type::String => Some(Value::str(text)),
         Type::Int => parse_int(text).map(Value::int),

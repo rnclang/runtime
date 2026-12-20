@@ -2,9 +2,9 @@
 //! 8 and 11.1), with the rows of the evaluate cases `collections.yaml` and
 //! of `additions.yaml` for `concat`.
 
-use rcl_rt::func::{self, collections as c, number, order};
-use rcl_rt::value::{Field, RecordType, Type, Value, notation, parse_datetime};
-use rcl_rt::{Code, EvalError, Pos};
+use rcl_value::func::{self, collections as c, number, order};
+use rcl_value::value::{Field, RecordType, Type, Value, notation, parse_datetime};
+use rcl_value::{Code, EvalError, Pos};
 
 const AT: Pos = Pos(11);
 

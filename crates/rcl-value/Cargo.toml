@@ -1,0 +1,16 @@
+[package]
+name = "rcl-value"
+description = "Runcil values, operators, standard functions and template text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+regex-lite = "0.1.9"
+saphyr-parser = "0.4.1"
+sha2 = { version = "0.11.3", default-features = false }

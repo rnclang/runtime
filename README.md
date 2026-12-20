@@ -7,18 +7,23 @@ the scenario output. A [runtime pack](docs/pack.md) contains LLVM bitcode
 and native objects for one target.
 
 The contract below covers the symbols available to generated code. The
-[standard functions](crates/rcl-rt/src/func) also contain internal Rust
+[standard functions](crates/rcl-value/src/func) also contain internal Rust
 implementations. A program can call them directly only once they have an ABI
 entry. The interface is under development.
+
+The runtime and the checker share [`rcl-value`](crates/rcl-value).
+It supplies values, operators, conversions, standard functions and template
+text without a dependency on the execution engine. Pin it to the same
+revision as the packs when building a compiler.
 
 Run a compiled scenario with `--version` to print its program name and
 runtime version. Like `--help`, this skips argument binding and all steps.
 
-The [template text module](crates/rcl-rt/src/text.rs) evaluates guarded
+The [template text module](crates/rcl-value/src/text.rs) evaluates guarded
 sections and inserts their fragments. The caller supplies literal spans
 after margin removal and folding. A section evaluates its separator after
-its texts, even when empty. These Rust services are internal until the
-template ABI is available.
+its texts, even when empty. The frame ABI calls the generated body. Iteration and fragment
+insertion still use internal Rust services.
 
 Repeat an option to supply a list or a map of scalars. For example,
 `--label env=prod --label tier=web` sets two keys in a `map[string]`.

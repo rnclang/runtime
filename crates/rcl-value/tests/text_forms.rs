@@ -1,7 +1,7 @@
 //! The text forms and the parsers of values.md, sections 3 to 10, with the
 //! rows of its tables.
 
-use rcl_rt::value::{
+use rcl_value::value::{
     Kind, MAX_DATETIME_SECS, MIN_DATETIME_SECS, Value, base64, format_datetime, format_float,
     parse_datetime, parse_float, parse_int,
 };

@@ -2,9 +2,9 @@
 //! 14), with the rows of the specification and of the evaluate cases
 //! `regex.yaml`.
 
-use rcl_rt::func::regex;
-use rcl_rt::value::Value;
-use rcl_rt::{Code, EvalError, Pos};
+use rcl_value::func::regex;
+use rcl_value::value::Value;
+use rcl_value::{Code, EvalError, Pos};
 
 const AT: Pos = Pos(7);
 

@@ -1,8 +1,8 @@
 //! Source examples of sections 10 and 22 of language.md and the expected
 //! strings and evaluation order from conformance/evaluate/templates.yaml.
 
-use rcl_rt::Value;
-use rcl_rt::text::{Block, section};
+use rcl_value::Value;
+use rcl_value::text::{Block, section};
 
 fn list(texts: &[&str]) -> Value {
     Value::list(texts.iter().map(|s| Value::str(s)).collect())

@@ -1,8 +1,8 @@
 //! The document examples in conformance/evaluate/documents.yaml.
 
-use rcl_rt::func::{json, yaml};
-use rcl_rt::value::{Field, RecordType, Type, Value};
-use rcl_rt::{Code, Pos};
+use rcl_value::func::{json, yaml};
+use rcl_value::value::{Field, RecordType, Type, Value};
+use rcl_value::{Code, Pos};
 
 fn ty(text: &str) -> Type {
     Type::parse(text).expect("a standard type")

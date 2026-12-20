@@ -2,9 +2,9 @@
 //! (gdx.md, sections 8.5, 8.8 and 10.4, and values.md, sections 3 and 9,
 //! of the specification that Runcil ports).
 
-use rcl_rt::ops;
-use rcl_rt::value::{RecordType, StrRef, Value};
-use rcl_rt::{Code, Pos};
+use rcl_value::ops;
+use rcl_value::value::{RecordType, StrRef, Value};
+use rcl_value::{Code, Pos};
 
 static PAIR_FIELDS: [StrRef; 2] = [StrRef::new("a"), StrRef::new("b")];
 static PAIR: RecordType = RecordType::new("Pair", &PAIR_FIELDS);
@@ -229,7 +229,7 @@ fn maps_from_entries() {
     for (entries, positions, want) in rows {
         let positions: Vec<Pos> = positions.into_iter().map(Pos).collect();
         match (ops::map_new(entries, &positions), want) {
-            (Ok(map), Ok(want)) => assert_eq!(rcl_rt::value::notation::write(&map), want),
+            (Ok(map), Ok(want)) => assert_eq!(rcl_value::value::notation::write(&map), want),
             (Err(e), Err(at)) => {
                 assert_eq!(e.code, Code::DUPLICATE_KEY);
                 assert_eq!(e.code.name(), "DuplicateKey");

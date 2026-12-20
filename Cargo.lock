@@ -102,9 +102,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "rcl-spec",
- "regex-lite",
- "saphyr-parser",
- "sha2",
+ "rcl-value",
 ]
 
 [[package]]
@@ -118,6 +116,15 @@ dependencies = [
 name = "rcl-spec"
 version = "0.0.0"
 dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "rcl-value"
+version = "0.0.0"
+dependencies = [
+ "regex-lite",
+ "saphyr-parser",
  "sha2",
 ]
 

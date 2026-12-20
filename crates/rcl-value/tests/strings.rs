@@ -1,9 +1,9 @@
 //! The functions of the group "Strings" (values.md, section 2), with the
 //! rows of the specification and of the evaluate cases `text.yaml`.
 
-use rcl_rt::func::text;
-use rcl_rt::value::Value;
-use rcl_rt::{Code, Pos};
+use rcl_value::func::text;
+use rcl_value::value::Value;
+use rcl_value::{Code, Pos};
 
 const AT: Pos = Pos(7);
 
