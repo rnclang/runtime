@@ -267,7 +267,7 @@ also links `crates/rcl-rt-pack/tests/message.ll`, which uses `message` and
 not `exec`, and fails if that program holds a symbol of `exec`
 (`rcl_op_exec` or an item of `rcl_rt::op::exec`), or if the program of
 `abi.ll` holds none. If the machine can run the programs, it runs each
-program of `abi.ll` with six command lines, compares the exit status and
+program of `abi.ll` with eight command lines, compares the exit status and
 the output, and checks that the two modes print the same. Without
 `--target` the target is the one of the machine (musl on Linux). CI runs it
 for the four targets.
