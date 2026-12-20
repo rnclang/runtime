@@ -12,7 +12,8 @@ cargo xtask pack --target <triple>
 
 builds the directory `target/packs/<os>-<arch>/` and the archive
 `target/packs/pack-<os>-<arch>.tar.zst`, and prints the size of every file.
-It needs `zstd` and `tar`, and refuses to run with `RUNCIL_SPEC_DIR` set,
+It needs `zstd`, and `tar` to unpack the specification on a fresh
+checkout. It refuses to run with `RUNCIL_SPEC_DIR` set,
 because a pack records the pinned commit of the specification.
 
 | Target | Pack |
@@ -92,6 +93,33 @@ does not reach (`--gc-sections`, `-dead_strip`). The arguments keep
 `rust_eh_personality` (`-u`): the runtime defines it, and objects of
 `libcompiler_builtins.a` that the link pulls in after the optimization refer
 to it.
+
+## Paths of the build machine
+
+A pack holds no path of the machine that built it. A pack built from the
+same commit in another directory has the same files, and its archive has
+the same digest. The task builds the runtime with `--remap-path-prefix` for
+every crate, through `CARGO_ENCODED_RUSTFLAGS`:
+
+| Path | Becomes |
+|---|---|
+| The workspace | `.` |
+| The cargo home, with the crates of the registry | `/cargo` |
+| The Rust sysroot | `/rustc/sysroot` |
+| The sources of the standard library in the sysroot, `lib/rustlib/src/rust` of the component `rust-src` | `/rustc/<commit of rustc>`, the paths that the standard library has without that component |
+
+The paths of `--emit` are relative to the workspace, because cargo puts a
+hash of the arguments of `cargo rustc` into the name of the object in
+`rt.a`. After the build, the task searches every file of the pack and the
+text of `rt.bc` for the paths of the table, and fails if it finds one. A
+relative `CARGO_HOME` is taken from the directory in which the task runs.
+The search skips a path that is the same as its replacement, such as
+`CARGO_HOME=/cargo`: such a path cannot be told from its remapped form.
+
+The task writes the archive itself, as a tar in the ustar format: the
+entries are sorted by path, and every entry has the time 0, the owner and
+the group 0, and the mode 0644, or 0755 for a directory and for a file that
+may be executed. `zstd` then compresses it.
 
 ## Licenses
 

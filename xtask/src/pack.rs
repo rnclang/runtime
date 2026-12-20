@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -103,7 +105,8 @@ pub fn build(target: &Target) -> Result<PathBuf> {
     let spec = rcl_spec::ensure(&root).map_err(|e| e.to_string())?;
     let lock = rcl_spec::Lock::read(&root).map_err(|e| e.to_string())?;
     let bin = llvm_bin()?;
-    let rt = compile(target)?;
+    let remaps = remaps(&root)?;
+    let rt = compile(target, &remaps)?;
 
     let dir = root.join("target/packs").join(target.name());
     if dir.exists() {
@@ -123,9 +126,11 @@ pub fn build(target: &Target) -> Result<PathBuf> {
         }
     }
 
+    // llvm-dis writes the name of the file that it reads into the text, so
+    // it reads the file by its name in the pack.
     let ir = run(Command::new(bin.join("llvm-dis"))
-        .arg(dir.join("rt.bc"))
-        .args(["-o", "-"]))?;
+        .current_dir(&dir)
+        .args(["rt.bc", "-o", "-"]))?;
     let module = Module::read(&ir)?;
     let abi = module.abi()?;
     module.check_operations()?;
@@ -155,7 +160,128 @@ pub fn build(target: &Target) -> Result<PathBuf> {
         "files": digests(&dir)?,
     });
     write(&dir.join("pack.json"), &json_text(&pack))?;
+    check_paths(&dir, &ir, &scan_prefixes(remaps))?;
     Ok(dir)
+}
+
+/// The paths of the build machine that the compiler could write into a
+/// pack, such as the file names of panic locations, each with the path that
+/// replaces it: the workspace, the cargo home with the crates of the
+/// registry, and the Rust sysroot.
+///
+/// rustc applies the last prefix that matches, so the sources of the
+/// standard library, which are inside the sysroot, come last. They become
+/// `/rustc/<commit>`, the paths that the standard library carries when the
+/// component `rust-src` is not installed.
+fn remaps(root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let sysroot = sysroot()?;
+    let commit = rustc_value("commit-hash:")?;
+    let mut out = Vec::new();
+    for (path, to) in [
+        (root.to_path_buf(), ".".to_owned()),
+        (cargo_home()?, "/cargo".to_owned()),
+        (sysroot.clone(), "/rustc/sysroot".to_owned()),
+        (
+            sysroot.join("lib/rustlib/src/rust"),
+            format!("/rustc/{commit}"),
+        ),
+    ] {
+        for form in forms(path) {
+            out.push((form, to.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// The sources of `remaps` that the pack must not hold. A source that is
+/// the same as its replacement, such as `CARGO_HOME=/cargo`, cannot be told
+/// from its remapped form, so it is left out.
+fn scan_prefixes(remaps: Vec<(PathBuf, String)>) -> Vec<PathBuf> {
+    remaps
+        .into_iter()
+        .filter(|(from, to)| from.as_os_str() != to.as_str())
+        .map(|(from, _)| from)
+        .collect()
+}
+
+/// A path, and its form without symbolic links if that differs, such as
+/// /private/tmp for /tmp on macOS. Either can reach the compiler.
+fn forms(path: PathBuf) -> Vec<PathBuf> {
+    match fs::canonicalize(&path) {
+        Ok(real) if real != path => vec![real, path],
+        _ => vec![path],
+    }
+}
+
+/// The cargo home: `CARGO_HOME`, or `.cargo` in the home directory. Cargo
+/// takes a relative `CARGO_HOME` from the working directory, and so does
+/// this function, so that a path such as `.` never becomes a prefix to
+/// search for.
+fn cargo_home() -> Result<PathBuf> {
+    if let Some(home) = std::env::var_os("CARGO_HOME").filter(|h| !h.is_empty()) {
+        return std::path::absolute(&home)
+            .map_err(|e| format!("CARGO_HOME {}: {e}", PathBuf::from(home).display()));
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".cargo"))
+        .ok_or_else(|| "neither CARGO_HOME nor HOME is set".to_owned())
+}
+
+/// The flags of rustc for `remaps`, for `CARGO_ENCODED_RUSTFLAGS`, which
+/// separates them with 0x1f so that a path may hold a space.
+fn remap_flags(remaps: &[(PathBuf, String)]) -> Result<String> {
+    let mut flags = Vec::new();
+    for (from, to) in remaps {
+        let from = from
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", from.display()))?;
+        flags.push(format!("--remap-path-prefix={from}={to}"));
+    }
+    Ok(flags.join("\x1f"))
+}
+
+/// Fails if a file of the pack holds one of `prefixes`, a path of the build
+/// machine. The strings of the bitcode are not aligned to bytes, so for
+/// `rt.bc` its text `ir` is searched too.
+fn check_paths(dir: &Path, ir: &str, prefixes: &[PathBuf]) -> Result<()> {
+    let mut found = Vec::new();
+    let mut search = |name: &str, data: &[u8]| {
+        for prefix in prefixes {
+            if contains(data, prefix.as_os_str().as_bytes()) {
+                found.push(format!("{name} holds {}", prefix.display()));
+            }
+        }
+    };
+    search("the text of rt.bc", ir.as_bytes());
+    for path in files(dir)? {
+        let data = fs::read(dir.join(&path)).map_err(|e| format!("{path}: {e}"))?;
+        search(&path, &data);
+    }
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the pack holds paths of this machine:\n{}",
+            found.join("\n")
+        ))
+    }
+}
+
+/// Whether `needle`, which is not empty, occurs in `data`.
+fn contains(data: &[u8], needle: &[u8]) -> bool {
+    let Some((first, rest)) = needle.split_first() else {
+        return false;
+    };
+    let mut at = 0;
+    while let Some(i) = data[at..].iter().position(|b| b == first) {
+        let start = at + i + 1;
+        if data[start..].starts_with(rest) {
+            return true;
+        }
+        at = start;
+    }
+    false
 }
 
 /// The runtime of a target from one compilation: as bitcode, and as a
@@ -167,10 +293,17 @@ struct Runtime {
 
 /// Builds the runtime for `target` with the profile `pack` and gives the
 /// paths of its two forms. The task names the files, because their place in
-/// the target directory of cargo changes between Rust releases.
-fn compile(target: &Target) -> Result<Runtime> {
+/// the target directory of cargo changes between Rust releases. The flags
+/// of `remaps` apply to every crate of the build, so that no path of the
+/// build machine reaches the code.
+fn compile(target: &Target, remaps: &[(PathBuf, String)]) -> Result<Runtime> {
     let root = root();
-    let dir = root.join("target/packs/build").join(target.triple);
+    // Cargo runs rustc in the root of the workspace. The paths of `--emit`
+    // are relative to it, because cargo puts a hash of the arguments into
+    // the name of the object in `rt.a`, and an absolute path would make the
+    // pack differ by directory.
+    let build = Path::new("target/packs/build").join(target.triple);
+    let dir = root.join(&build);
     let rt = Runtime {
         bitcode: dir.join("rt.bc"),
         objects: dir.join("rt.a"),
@@ -191,11 +324,16 @@ fn compile(target: &Target) -> Result<Runtime> {
         ]))?;
     }
     let mut emit = std::ffi::OsString::from("--emit=llvm-bc=");
-    emit.push(&rt.bitcode);
+    emit.push(build.join("rt.bc"));
     emit.push(",link=");
-    emit.push(&rt.objects);
+    emit.push(build.join("rt.a"));
+    // The build runs in the workspace, so it gets the cargo home that the
+    // remaps name, also when CARGO_HOME is relative to another directory.
     run(Command::new(env!("CARGO"))
         .current_dir(&root)
+        .env("CARGO_HOME", cargo_home()?)
+        .env("CARGO_ENCODED_RUSTFLAGS", remap_flags(remaps)?)
+        .env_remove("RUSTFLAGS")
         .args(["rustc", "--quiet", "--package", "rcl-rt-pack"])
         .args(["--profile", "pack", "--crate-type", "staticlib"])
         .args(["--target", target.triple, "--"])
@@ -788,27 +926,149 @@ fn crates(target: &Target) -> Result<BTreeMap<String, PathBuf>> {
 }
 
 /// Packs the directory into `target/packs/pack-<os>-<arch>.tar.zst`.
+///
+/// The same files give the same archive. The task writes the tar itself,
+/// because the tar programs of macOS and Linux need different options for
+/// this: the entries are sorted by path, each directory before what it
+/// holds, and every entry has the time 0, the owner 0, the group 0, and the
+/// mode 0644, or 0755 for a directory and for a file that may be executed.
 fn archive(target: &Target, dir: &Path) -> Result<PathBuf> {
     let base = dir.parent().unwrap_or(dir);
     let tar = base.join(format!("pack-{}.tar", target.name()));
     let out = base.join(format!("pack-{}.tar.zst", target.name()));
-    let mut entries: Vec<String> = fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .collect();
-    entries.sort();
-    // COPYFILE_DISABLE keeps the tar of macOS from adding `._` files.
-    run(Command::new("tar")
-        .env("COPYFILE_DISABLE", "1")
-        .arg("-cf")
-        .arg(&tar)
-        .arg("-C")
-        .arg(dir)
-        .args(&entries))?;
+    let mut entries: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for path in files(dir)? {
+        let path = PathBuf::from(path);
+        for parent in path.ancestors().skip(1) {
+            if !parent.as_os_str().is_empty() {
+                entries.insert(parent.to_path_buf(), true);
+            }
+        }
+        entries.insert(path, false);
+    }
+    let mut data = Vec::new();
+    for (path, is_dir) in entries {
+        let name = path
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
+        if is_dir {
+            tar_header(&mut data, &format!("{name}/"), 0o755, 0, b'5')?;
+            continue;
+        }
+        let full = dir.join(&path);
+        let content = fs::read(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+        let executable = fs::metadata(&full)
+            .map_err(|e| format!("{}: {e}", full.display()))?
+            .permissions()
+            .mode()
+            & 0o111
+            != 0;
+        let mode = if executable { 0o755 } else { 0o644 };
+        tar_header(&mut data, name, mode, content.len(), b'0')?;
+        data.extend_from_slice(&content);
+        data.resize(data.len().next_multiple_of(512), 0);
+    }
+    // The end of the archive: two blocks of zeros.
+    data.resize(data.len() + 1024, 0);
+    fs::write(&tar, &data).map_err(|e| format!("{}: {e}", tar.display()))?;
     run(Command::new("zstd")
         .args(["-q", "-19", "-f", "--rm"])
         .arg(&tar)
         .arg("-o")
         .arg(&out))?;
     Ok(out)
+}
+
+/// Appends the header of an entry of a tar archive in the ustar format,
+/// with the time 0, the owner 0 and the group 0. `kind` is `b'0'` for a
+/// file and `b'5'` for a directory.
+fn tar_header(data: &mut Vec<u8>, name: &str, mode: u32, size: usize, kind: u8) -> Result<()> {
+    if name.len() > 100 {
+        return Err(format!(
+            "{name}: a path in a pack has at most 100 bytes in the archive"
+        ));
+    }
+    let mut header = [0u8; 512];
+    let mut put = |at: usize, bytes: &[u8]| header[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, name.as_bytes());
+    put(100, format!("{mode:07o}\0").as_bytes());
+    put(108, b"0000000\0");
+    put(116, b"0000000\0");
+    put(124, format!("{size:011o}\0").as_bytes());
+    put(136, b"00000000000\0");
+    put(148, b"        ");
+    put(156, &[kind]);
+    put(257, b"ustar\0");
+    put(263, b"00");
+    let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    data.extend_from_slice(&header);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{contains, scan_prefixes, tar_header};
+
+    /// A source that equals its replacement is not searched for: the
+    /// remapped paths would match it.
+    #[test]
+    fn a_remap_onto_itself_is_not_searched() {
+        let remaps = vec![
+            (PathBuf::from("/home/a/work"), ".".to_owned()),
+            (PathBuf::from("/cargo"), "/cargo".to_owned()),
+            (
+                PathBuf::from("/home/a/.rustup"),
+                "/rustc/sysroot".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            scan_prefixes(remaps),
+            [
+                PathBuf::from("/home/a/work"),
+                PathBuf::from("/home/a/.rustup")
+            ]
+        );
+    }
+
+    #[test]
+    fn contains_finds_a_path_anywhere() {
+        let rows: [(&[u8], &[u8], bool); 6] = [
+            (b"/home/a/.cargo/x.rs", b"/home/a/.cargo", true),
+            (b"x\0/home/a/.cargo", b"/home/a/.cargo", true),
+            (b"/home/a/.carg", b"/home/a/.cargo", false),
+            (b"//home/a", b"/home/a", true),
+            (b"", b"/home", false),
+            (b"/cargo/registry", b"/home", false),
+        ];
+        for (data, needle, want) in rows {
+            assert_eq!(contains(data, needle), want, "{needle:?} in {data:?}");
+        }
+    }
+
+    /// A header has the fields of ustar at their places, with the time, the
+    /// owner and the group 0, and a checksum that a reader accepts: the sum
+    /// of its bytes with the checksum field read as spaces.
+    #[test]
+    fn a_tar_header_is_fixed_but_for_name_mode_size_and_kind() {
+        let mut data = Vec::new();
+        tar_header(&mut data, "licenses/LICENSE", 0o644, 1075, b'0').unwrap();
+        assert_eq!(data.len(), 512);
+        assert_eq!(&data[..16], b"licenses/LICENSE");
+        assert_eq!(&data[100..108], b"0000644\0");
+        assert_eq!(&data[108..124], b"0000000\x000000000\0");
+        assert_eq!(&data[124..136], b"00000002063\0");
+        assert_eq!(&data[136..148], b"00000000000\0");
+        assert_eq!(data[156], b'0');
+        assert_eq!(&data[257..265], b"ustar\x0000");
+        let stored = std::str::from_utf8(&data[148..154]).unwrap();
+        let stored = u32::from_str_radix(stored, 8).unwrap();
+        let mut copy = data.clone();
+        copy[148..156].copy_from_slice(b"        ");
+        let sum: u32 = copy.iter().map(|b| u32::from(*b)).sum();
+        assert_eq!(stored, sum);
+        assert!(tar_header(&mut data, &"x".repeat(101), 0o644, 0, b'0').is_err());
+    }
 }
