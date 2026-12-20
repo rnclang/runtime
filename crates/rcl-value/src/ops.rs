@@ -530,13 +530,34 @@ pub fn map_new(entries: Vec<(Value, Value)>, positions: &[Pos]) -> Result<Value,
         positions.len(),
         "a map needs one position for each key"
     );
+    checked_map(entries, positions.iter().copied())
+}
+
+/// Publish a collected map after evaluating its entries. Every key
+/// comes from the same expression.
+///
+/// # Errors
+///
+/// Report the first repeated key at the key expression.
+///
+/// # Panics
+///
+/// All keys must be strings.
+pub fn collected_map(entries: Vec<(Value, Value)>, pos: Pos) -> Result<Value, EvalError> {
+    checked_map(entries, std::iter::repeat(pos))
+}
+
+fn checked_map(
+    entries: Vec<(Value, Value)>,
+    positions: impl Iterator<Item = Pos>,
+) -> Result<Value, EvalError> {
     let mut seen = BTreeSet::new();
     for ((key, _), pos) in entries.iter().zip(positions) {
         let key = expect_str(key, "a key of a map");
         if !seen.insert(key) {
             return Err(EvalError::new(
                 Code::DUPLICATE_KEY,
-                *pos,
+                pos,
                 format!("the map has the key {key:?} twice"),
             ));
         }

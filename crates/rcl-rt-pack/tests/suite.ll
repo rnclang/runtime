@@ -1,5 +1,5 @@
 ; Test program with no scenario. With no arguments run an empty suite,
-; with one run only the first test, and with more run all four.
+; with one run the passing tests, and with more run all five.
 %v = type { i64, i64 }
 %pos = type { ptr, i64, i64, i64 }
 %test = type { i64, ptr, i64, ptr }
@@ -20,8 +20,10 @@
   %pos { ptr @file, i64 8, i64 14, i64 13 }
 ]
 
-@tests = private constant [4 x %test] [
+@insert_name = private constant [6 x i8] c"insert"
+@tests = private constant [5 x %test] [
   %test { i64 0, ptr @same, i64 4, ptr @pass },
+  %test { i64 0, ptr @insert_name, i64 6, ptr @insert },
   %test { i64 1, ptr @overflow, i64 8, ptr @error },
   %test { i64 3, ptr @invalid, i64 7, ptr @parse_error },
   %test { i64 4, ptr @different, i64 9, ptr @mismatch }
@@ -37,7 +39,7 @@ none:
   ret i32 %zero
 some:
   %first = icmp eq i32 %argc, 2
-  %count = select i1 %first, i64 1, i64 4
+  %count = select i1 %first, i64 2, i64 5
   %code = call i32 @rcl_run_tests(ptr @positions, i64 6, ptr @tests, i64 %count)
   ret i32 %code
 }
@@ -161,4 +163,41 @@ entry:
   call void @rcl_v_drop(ptr %a)
   call void @rcl_v_drop(ptr %b)
   ret i32 0
+}
+
+; A section without each gives one element. Insert it with a margin.
+@spaces = private constant [2 x i8] c"  "
+@wanted = private constant [7 x i8] c"  same\0A"
+@fragment = private constant {i64, ptr, i64, i64, i64} {
+  i64 0, ptr @spaces, i64 2, i64 1, i64 0
+}
+
+define internal i32 @line(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  call void @rcl_v_str(ptr @same, i64 4, ptr %out)
+  ret i32 0
+}
+
+define internal i32 @insert(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %list = alloca %v
+  %actual = alloca %v
+  %expected = alloca %v
+  store %v zeroinitializer, ptr %list
+  store %v zeroinitializer, ptr %actual
+  store %v zeroinitializer, ptr %expected
+  %status = call i32 @rcl_collect(ptr %ctx, i32 0, ptr %frame, ptr null,
+    ptr null, ptr null, ptr @line, ptr %list)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %compare, label %done
+compare:
+  call void @rcl_block_build(ptr %list, i64 1, ptr @fragment, i64 1, ptr %actual)
+  call void @rcl_v_str(ptr @wanted, i64 7, ptr %expected)
+  call void @rcl_eq(ptr %actual, ptr %expected, ptr %out)
+  br label %done
+done:
+  call void @rcl_v_drop(ptr %list)
+  call void @rcl_v_drop(ptr %actual)
+  call void @rcl_v_drop(ptr %expected)
+  ret i32 %status
 }

@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-29 functions, 2 operation symbols and 12 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+31 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -77,6 +77,7 @@ contract against each target's `abi.json`.
 | `void rcl_list_new(ptr items, i64 count, ptr out)` | Copy `count` consecutive values into a list. |
 | `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Join lists in order, including arguments spread into a command line. Each input must be a list. |
 | `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Copy alternating string keys and values into a map. Each key has a 32-bit position index. Report `RCL4007` at the later occurrence of a duplicate key. |
+| `i32 rcl_collect(ptr ctx, i32 pos, ptr parent, ptr source, ptr when, ptr key, ptr item, ptr out)` | Filter and transform a collection in a child frame. A key callback selects a map and a null source selects one iteration. |
 
 ### Frames and records
 
@@ -118,6 +119,7 @@ contract against each target's `abi.json`.
 | Function | Meaning |
 |---|---|
 | `i32 rcl_render(ptr ctx, i32 pos, ptr template, ptr args, ptr out)` | Render a template in a fresh frame. Evaluate omitted defaults and all locals before the body. Preserve the position of an error and add the call site. |
+| `void rcl_block_build(ptr values, i64 count, ptr fragments, i64 fragment_count, ptr out)` | Render scalar parts and fragment lines using the indentation, line feeds and separators of the template. |
 
 ### Operations
 
@@ -146,6 +148,7 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_member` | Bind a record field according to its checked type, presence rule and constant default. | `ty`, `optional`, `default_value?`, `default_len?` |
 | `rcl_binding` | Initialize one slot of a template from a generated expression. | `slot`, `init` |
 | `rcl_template` | Describe the frame and functions of a template independently of its caller. | `param_count`, `slots`, `bindings?`, `binding_count?`, `body` |
+| `rcl_fragment` | Describe one list insertion in a formatted block or external template. | `index`, `indent`, `indent_len`, `line_feed`, `separator` |
 
 Step kinds in `rcl_step.kind` are `invocation = 1`, `value = 0`.
 
