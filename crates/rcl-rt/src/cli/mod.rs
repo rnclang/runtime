@@ -34,7 +34,7 @@ use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
 use crate::host::local::Local;
-use crate::value::{Type, Value, parse_duration};
+use crate::value::{Type, Value, parse_duration, parse_int};
 
 pub use help::help;
 
@@ -169,7 +169,12 @@ fn on_command_line(ty: &Type) -> bool {
         Type::Bool | Type::Int | Type::String | Type::Duration => true,
         Type::Nullable(inner) => on_command_line(inner),
         Type::List(element) => !matches!(**element, Type::List(_)) && scalar(element),
-        Type::Any | Type::Record(..) => false,
+        Type::Any
+        | Type::Float
+        | Type::Datetime
+        | Type::Bytes
+        | Type::Map(_)
+        | Type::Record(..) => false,
     }
 }
 
@@ -205,13 +210,7 @@ pub fn parse_text(ty: &Type, text: &str) -> Option<Value> {
             "false" => Some(Value::FALSE),
             _ => None,
         },
-        Type::Int => {
-            let digits = text.strip_prefix('-').unwrap_or(text);
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            text.parse().ok().map(Value::int)
-        }
+        Type::Int => parse_int(text).map(Value::int),
         Type::Duration => parse_duration(text).map(Value::duration),
         _ => None,
     }

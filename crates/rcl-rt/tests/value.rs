@@ -41,6 +41,10 @@ static HOST_FIELDS: [StrRef; 3] = [
 ];
 static HOST: RecordType = RecordType::new("Host", &HOST_FIELDS);
 
+fn float(x: f64) -> Value {
+    Value::float(x).unwrap()
+}
+
 fn host_type() -> Type {
     Type::Record(
         &HOST,
@@ -104,9 +108,13 @@ fn accessors_check_the_kind() {
         (Value::NULL, Kind::Null),
         (Value::TRUE, Kind::Bool),
         (Value::int(7), Kind::Int),
+        (Value::float(0.5).unwrap(), Kind::Float),
         (Value::duration(1), Kind::Duration),
+        (Value::datetime(1, 2).unwrap(), Kind::Datetime),
         (Value::str("s"), Kind::String),
+        (Value::bytes(vec![0]), Kind::Bytes),
         (Value::list(vec![]), Kind::List),
+        (Value::map(vec![]).unwrap(), Kind::Map),
         (Value::UNKNOWN, Kind::Unknown),
         (Value::NOT_KEPT, Kind::NotKept),
     ];
@@ -114,9 +122,42 @@ fn accessors_check_the_kind() {
         assert_eq!(v.kind(), kind);
         assert_eq!(v.as_bool().is_some(), kind == Kind::Bool);
         assert_eq!(v.as_int().is_some(), kind == Kind::Int);
+        assert_eq!(v.as_float().is_some(), kind == Kind::Float);
+        assert_eq!(v.as_duration().is_some(), kind == Kind::Duration);
+        assert_eq!(v.as_datetime().is_some(), kind == Kind::Datetime);
         assert_eq!(v.as_str().is_some(), kind == Kind::String);
+        assert_eq!(v.as_bytes().is_some(), kind == Kind::Bytes);
         assert_eq!(v.as_list().is_some(), kind == Kind::List);
+        assert_eq!(v.as_map().is_some(), kind == Kind::Map);
         assert!(v.as_record().is_none());
+    }
+}
+
+#[test]
+fn bytes_and_maps_are_counted_and_shared() {
+    let map = Value::map(vec![
+        (Value::from_static("k"), Value::bytes(vec![1, 2])),
+        (Value::str("l"), Value::list(vec![Value::str("x")])),
+    ])
+    .unwrap();
+    let before = allocations();
+    let copies: Vec<Value> = (0..10).map(|_| map.clone()).collect();
+    assert_eq!(allocations(), before + 1, "only the vector allocates");
+    drop(map);
+    let handles: Vec<_> = copies
+        .into_iter()
+        .map(|mine| {
+            std::thread::spawn(move || {
+                let m = mine.as_map().unwrap();
+                (
+                    m.len(),
+                    m.get("k").and_then(Value::as_bytes).map(<[u8]>::len),
+                )
+            })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), (2, Some(2)));
     }
 }
 
@@ -232,6 +273,64 @@ fn the_notation_round_trips_every_kind() {
             Type::Any,
             r#"[null,true,"s",1]"#,
         ),
+        (float(1.0), Type::Float, r#"{"$float":"1.0"}"#),
+        (float(-0.1), Type::Float, r#"{"$float":"-0.1"}"#),
+        (float(1e21), Type::Float, r#"{"$float":"1e+21"}"#),
+        (float(5e-324), Type::Float, r#"{"$float":"5e-324"}"#),
+        (
+            Value::datetime(1_772_366_400, 500_000_000).unwrap(),
+            Type::Datetime,
+            r#"{"$datetime":"2026-03-01T12:00:00.5Z"}"#,
+        ),
+        (Value::bytes(vec![]), Type::Bytes, r#"{"$bytes":""}"#),
+        (
+            Value::bytes(b"foobar".to_vec()),
+            Type::Bytes,
+            r#"{"$bytes":"Zm9vYmFy"}"#,
+        ),
+        (
+            Value::map(vec![]).unwrap(),
+            Type::Map(Box::new(Type::Int)),
+            r#"{"$map":{}}"#,
+        ),
+        (
+            Value::map(vec![
+                (Value::str("b"), Value::int(2)),
+                (Value::str("$int"), Value::int(1)),
+                (Value::str("a"), Value::MISSING),
+            ])
+            .unwrap(),
+            Type::Map(Box::new(Type::Int)),
+            r#"{"$map":{"$int":1,"a":{"$missing":true},"b":2}}"#,
+        ),
+        (
+            Value::map(vec![(
+                Value::str("h"),
+                Value::record(&HOST, vec![Value::str("w"), Value::MISSING, Value::NULL]),
+            )])
+            .unwrap(),
+            Type::Nullable(Box::new(Type::Map(Box::new(host_type())))),
+            r#"{"$map":{"h":{"name":"w","$$tag":null}}}"#,
+        ),
+        (
+            Value::list(vec![
+                float(2.5),
+                Value::duration(1),
+                Value::datetime(0, 0).unwrap(),
+                Value::bytes(vec![0xff]),
+                Value::map(vec![(
+                    Value::str("m"),
+                    Value::map(vec![(Value::str("x"), Value::list(vec![]))]).unwrap(),
+                )])
+                .unwrap(),
+            ]),
+            Type::Any,
+            concat!(
+                r#"[{"$float":"2.5"},{"$duration":"1ns"},"#,
+                r#"{"$datetime":"1970-01-01T00:00:00Z"},{"$bytes":"/w=="},"#,
+                r#"{"$map":{"m":{"$map":{"x":[]}}}}]"#,
+            ),
+        ),
     ];
     for (value, ty, text) in rows {
         assert_eq!(notation::write(&value), text);
@@ -254,6 +353,28 @@ fn the_reader_accepts_other_spellings_of_the_same_value() {
             r#"{"$duration":"90s"}"#,
             Type::Duration,
             Value::duration(90_000_000_000),
+        ),
+        (r#"{"$float":"3"}"#, Type::Float, float(3.0)),
+        (r#"{"$float":"-0"}"#, Type::Float, float(0.0)),
+        (r#"{"$float":"15E-8"}"#, Type::Float, float(1.5e-7)),
+        (
+            r#"{"$datetime":"2026-03-01T13:00:00+01:00"}"#,
+            Type::Datetime,
+            Value::datetime(1_772_366_400, 0).unwrap(),
+        ),
+        (
+            r#"{"$map":{"b":1,"a":2}}"#,
+            Type::Map(Box::new(Type::Int)),
+            Value::map(vec![
+                (Value::str("a"), Value::int(2)),
+                (Value::str("b"), Value::int(1)),
+            ])
+            .unwrap(),
+        ),
+        (
+            r#"{"$map":{"n":{"$int":"5"}}}"#,
+            Type::Any,
+            Value::map(vec![(Value::str("n"), Value::int(5))]).unwrap(),
         ),
     ];
     for (text, ty, value) in rows {
@@ -280,8 +401,64 @@ fn the_reader_rejects_values_that_do_not_fit() {
         (r#"{"a":1}"#, Type::Any, 6103, ""),
         ("[1,]", Type::Any, 6101, ""),
         (r#"{"name":"a","name":"b"}"#, host_type(), 6102, ""),
+        ("1.5", Type::Float, 6103, ""),
+        ("1", Type::Float, 6103, ""),
+        ("1.5", Type::Any, 6103, ""),
+        (r#"{"$int":"1"}"#, Type::Float, 6103, ""),
+        (r#"{"$float":"1.0"}"#, Type::Any, 0, ""),
+        (r#"{"$float":1.5}"#, Type::Float, 6103, ""),
+        (r#"{"$float":"1e400"}"#, Type::Float, 6103, ""),
+        (r#"{"$float":"NaN"}"#, Type::Float, 6103, ""),
+        (r#"{"$float":".5"}"#, Type::Float, 6103, ""),
+        (
+            r#"{"$datetime":"2026-02-29T00:00:00Z"}"#,
+            Type::Datetime,
+            6103,
+            "",
+        ),
+        (
+            r#"{"$datetime":"2026-03-01 12:00:00Z"}"#,
+            Type::Datetime,
+            6103,
+            "",
+        ),
+        (
+            r#"{"$datetime":"2026-03-01T12:00:00Z"}"#,
+            Type::String,
+            6103,
+            "",
+        ),
+        (r#"{"$bytes":"Zg"}"#, Type::Bytes, 6103, ""),
+        (r#"{"$bytes":"Zh=="}"#, Type::Bytes, 6103, ""),
+        (r#""Zg==""#, Type::Bytes, 6103, ""),
+        (r#"{"$map":[]}"#, Type::Map(Box::new(Type::Int)), 6103, ""),
+        (
+            r#"{"$map":{"a":"x"}}"#,
+            Type::Map(Box::new(Type::Int)),
+            6103,
+            "/$map/a",
+        ),
+        (r#"{"$map":{"a/b":[1,"x"]}}"#, Type::Any, 0, ""),
+        (
+            r#"{"$map":{"a/b":[1,"x"]}}"#,
+            Type::Map(Box::new(Type::List(Box::new(Type::Int)))),
+            6103,
+            "/$map/a~1b/1",
+        ),
+        (r#"{"$map":{"a":1}}"#, Type::Int, 6103, ""),
+        (r#"{"a":1}"#, Type::Map(Box::new(Type::Int)), 6103, ""),
+        (
+            r#"{"$map":{"a":1,"a":2}}"#,
+            Type::Map(Box::new(Type::Int)),
+            6102,
+            "",
+        ),
     ];
     for (text, ty, code, pointer) in rows {
+        if code == 0 {
+            assert!(notation::read(text, &ty).is_ok(), "{text}");
+            continue;
+        }
         let err = notation::read(text, &ty).expect_err(text);
         assert_eq!(err.code.0, code, "{text}: {err}");
         assert_eq!(err.pointer, pointer, "{text}: {err}");

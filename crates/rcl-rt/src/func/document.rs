@@ -289,7 +289,7 @@ pub fn to_value(node: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> 
                 DecodeError::new(
                     Code::INVALID_EXTERNAL_DATA,
                     at,
-                    "this runtime has no float yet",
+                    "this runtime cannot decode a float yet",
                 )
             }),
             Node::Plain(text) => match resolve(text) {
@@ -305,7 +305,7 @@ pub fn to_value(node: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> 
                 Resolved::Float => Err(DecodeError::new(
                     Code::INVALID_EXTERNAL_DATA,
                     at,
-                    "this runtime has no float yet",
+                    "this runtime cannot decode a float yet",
                 )),
                 Resolved::Str => Ok(Value::str(text)),
             },
@@ -318,9 +318,14 @@ pub fn to_value(node: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> 
             Node::Object(_) => Err(DecodeError::new(
                 Code::INVALID_EXTERNAL_DATA,
                 at,
-                "this runtime has no maps yet",
+                "this runtime cannot decode a map yet",
             )),
         },
+        Type::Float | Type::Datetime | Type::Bytes | Type::Map(_) => Err(DecodeError::new(
+            Code::INVALID_EXTERNAL_DATA,
+            at,
+            format!("this runtime cannot decode a value of the type {ty} yet"),
+        )),
         Type::Record(rt, fields) => match node {
             Node::Object(members) => {
                 let mut values = vec![Value::MISSING; rt.len()];

@@ -8,8 +8,12 @@
 //! |---|---|
 //! | `null`, `bool`, `string` | `null`, `true`, `false`, a string |
 //! | `int` | A number if its size is at most 2^53 - 1; otherwise `{"$int": "…"}` |
+//! | `float` | `{"$float": "…"}` with the text form |
 //! | `duration` | `{"$duration": "…"}` with the text form |
+//! | `datetime` | `{"$datetime": "…"}` with the text form |
+//! | `bytes` | `{"$bytes": "…"}` in base64 |
 //! | List | An array |
+//! | Map | `{"$map": {…}}` with the entries, in ascending order of the keys |
 //! | Record | An object with the fields that are present |
 //! | Missing, on its own | `{"$missing": true}` |
 //! | Not kept | `{"$redacted": true}` |
@@ -17,7 +21,12 @@
 //!
 //! A marker is an object with exactly one key, which is one of the keys of
 //! markers. Every other object is a record. A record field whose name starts
-//! with `$` is written with one more `$` in front.
+//! with `$` is written with one more `$` in front. The keys of a map stand in
+//! `$map` as they are.
+//!
+//! A reader accepts the text of `$float`, `$duration` and `$datetime` in the
+//! form of `parse[T]` (values.md, section 10.1). A float is never a bare
+//! number, and an integer is never `$float`.
 //!
 //! The notation gives the fields of a record but not their order, so a reader
 //! needs the type of what it reads.
@@ -25,7 +34,10 @@
 use std::fmt;
 
 use super::json::{self, Json};
-use super::{Kind, Type, Value, format_duration, parse_duration};
+use super::{
+    Kind, Type, Value, base64, format_datetime, format_duration, format_float, parse_datetime,
+    parse_duration, parse_float, parse_int,
+};
 use crate::diag::Code;
 
 /// The largest size of an integer that is written as a bare number.
@@ -55,7 +67,7 @@ pub fn write(value: &Value) -> String {
 ///
 /// # Panics
 ///
-/// For a kind that this runtime cannot make yet, such as `float`.
+/// For a stream, which this runtime cannot make yet.
 pub fn write_to(out: &mut String, value: &Value) {
     match value.kind() {
         Kind::Missing => out.push_str("{\"$missing\":true}"),
@@ -75,11 +87,25 @@ pub fn write_to(out: &mut String, value: &Value) {
                 out.push_str("\"}");
             }
         }
-        Kind::Duration => {
-            out.push_str("{\"$duration\":\"");
-            out.push_str(&format_duration(value.as_duration().unwrap_or_default()));
-            out.push_str("\"}");
+        Kind::Float => marker_text(
+            out,
+            "$float",
+            &format_float(value.as_float().unwrap_or_default()),
+        ),
+        Kind::Duration => marker_text(
+            out,
+            "$duration",
+            &format_duration(value.as_duration().unwrap_or_default()),
+        ),
+        Kind::Datetime => {
+            let (secs, nanos) = value.as_datetime().unwrap_or_default();
+            marker_text(out, "$datetime", &format_datetime(secs, nanos));
         }
+        Kind::Bytes => marker_text(
+            out,
+            "$bytes",
+            &base64::encode(value.as_bytes().unwrap_or_default()),
+        ),
         Kind::String => json::write_str(out, value.as_str().unwrap_or_default()),
         Kind::List => {
             out.push('[');
@@ -90,6 +116,18 @@ pub fn write_to(out: &mut String, value: &Value) {
                 write_to(out, item);
             }
             out.push(']');
+        }
+        Kind::Map => {
+            out.push_str("{\"$map\":{");
+            for (i, (key, item)) in value.as_map().expect("a map").iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json::write_str(out, key);
+                out.push(':');
+                write_to(out, item);
+            }
+            out.push_str("}}");
         }
         Kind::Record => {
             out.push('{');
@@ -112,6 +150,15 @@ pub fn write_to(out: &mut String, value: &Value) {
         Kind::NotKept => out.push_str("{\"$redacted\":true}"),
         kind => panic!("the notation of the kind {kind:?} is not implemented yet"),
     }
+}
+
+/// Appends a marker whose value is a text, such as `{"$float":"1.5"}`.
+fn marker_text(out: &mut String, key: &str, text: &str) {
+    out.push_str("{\"");
+    out.push_str(key);
+    out.push_str("\":");
+    json::write_str(out, text);
+    out.push('}');
 }
 
 /// An error of the reader of the notation.
@@ -244,37 +291,73 @@ fn list(items: &[Json], item: &Type, pointer: &mut String) -> Result<Value, Nota
     Ok(Value::list(out))
 }
 
-fn marked(key: &str, inner: &Json, ty: &Type, pointer: &str) -> Result<Value, NotationError> {
+fn marked(
+    key: &str,
+    inner: &Json,
+    ty: &Type,
+    pointer: &mut String,
+) -> Result<Value, NotationError> {
+    let invalid = |message: String| NotationError {
+        code: Code::INVALID_EXTERNAL_DATA,
+        pointer: pointer.clone(),
+        message,
+    };
     let flag = || match inner {
         Json::Bool(true) => Ok(()),
-        _ => Err(NotationError {
-            code: Code::INVALID_EXTERNAL_DATA,
-            pointer: pointer.to_owned(),
-            message: format!("the marker {key} must have the value true"),
-        }),
+        _ => Err(invalid(format!(
+            "the marker {key} must have the value true"
+        ))),
     };
     let text = || match inner {
         Json::String(s) => Ok(s.as_str()),
-        _ => Err(NotationError {
-            code: Code::INVALID_EXTERNAL_DATA,
-            pointer: pointer.to_owned(),
-            message: format!("the marker {key} must have a string"),
-        }),
+        _ => Err(invalid(format!("the marker {key} must have a string"))),
     };
     let base = match ty {
         Type::Nullable(inner) => inner.as_ref(),
         other => other,
     };
+    let any = matches!(base, Type::Any);
+    let not_a = |what: &str| mismatch(pointer, ty, &format!("a {key} that is not {what}"));
     match key {
         "$missing" => flag().map(|()| Value::MISSING),
         "$unknown" => flag().map(|()| Value::UNKNOWN),
         "$redacted" => flag().map(|()| Value::NOT_KEPT),
-        "$int" if matches!(base, Type::Int | Type::Any) => integer_text(text()?)
+        "$int" if any || matches!(base, Type::Int) => parse_int(text()?)
             .map(Value::int)
-            .ok_or_else(|| mismatch(pointer, ty, "an $int that is not an integer")),
-        "$duration" if matches!(base, Type::Duration | Type::Any) => parse_duration(text()?)
+            .ok_or_else(|| not_a("an integer")),
+        "$float" if any || matches!(base, Type::Float) => parse_float(text()?)
+            .and_then(Value::float)
+            .ok_or_else(|| not_a("a float")),
+        "$duration" if any || matches!(base, Type::Duration) => parse_duration(text()?)
             .map(Value::duration)
-            .ok_or_else(|| mismatch(pointer, ty, "a $duration that is not a duration")),
+            .ok_or_else(|| not_a("a duration")),
+        "$datetime" if any || matches!(base, Type::Datetime) => parse_datetime(text()?)
+            .and_then(|(secs, nanos)| Value::datetime(secs, nanos))
+            .ok_or_else(|| not_a("a datetime")),
+        "$bytes" if any || matches!(base, Type::Bytes) => base64::decode(text()?)
+            .map(Value::bytes)
+            .ok_or_else(|| not_a("base64")),
+        "$map" if any || matches!(base, Type::Map(_)) => {
+            let item = match base {
+                Type::Map(item) => item.as_ref(),
+                _ => &Type::Any,
+            };
+            let Json::Object(members) = inner else {
+                return Err(invalid("the marker $map must have an object".to_owned()));
+            };
+            let len = pointer.len();
+            push_token(pointer, key);
+            let mut entries = Vec::with_capacity(members.len());
+            for (name, member) in members {
+                let at = pointer.len();
+                push_token(pointer, name);
+                entries.push((Value::str(name), value(member, item, pointer)?));
+                pointer.truncate(at);
+            }
+            pointer.truncate(len);
+            // The reader of JSON has rejected a key that occurs twice.
+            Ok(Value::map(entries).expect("unique keys"))
+        }
         _ => Err(mismatch(pointer, ty, key)),
     }
 }
@@ -282,15 +365,6 @@ fn marked(key: &str, inner: &Json, ty: &Type, pointer: &str) -> Result<Value, No
 /// The integer of a JSON number without fraction and exponent.
 fn integer(text: &str) -> Option<i64> {
     if text.contains(['.', 'e', 'E']) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-/// The integer of the text of `$int`: an optional minus sign and digits.
-fn integer_text(text: &str) -> Option<i64> {
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     text.parse().ok()
