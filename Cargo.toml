@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rcl-rt", "crates/rcl-rt-pack", "crates/rcl-spec", "xtask"]
+members = ["crates/rcl-rt", "crates/rcl-rt-pack", "crates/rcl-spec", "crates/rcl-value", "xtask"]
 
 [workspace.package]
 version = "0.0.0"

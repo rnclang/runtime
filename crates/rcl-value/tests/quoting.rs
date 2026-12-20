@@ -1,9 +1,9 @@
 //! Quoting, escaping and versions (values.md, sections 15.1 and 15.2), with
 //! the rows of the evaluate cases `text.yaml`.
 
-use rcl_rt::func::{quote, version};
-use rcl_rt::value::Value;
-use rcl_rt::{Code, Pos};
+use rcl_value::func::{quote, version};
+use rcl_value::value::Value;
+use rcl_value::{Code, Pos};
 
 const AT: Pos = Pos(3);
 

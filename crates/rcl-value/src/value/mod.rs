@@ -217,7 +217,7 @@ impl Value {
     /// The bytes must be valid UTF-8, must not change, and must stay valid
     /// while any copy of the value exists. Constants of a generated module and
     /// `'static` strings meet this.
-    pub(crate) unsafe fn from_static_bytes(ptr: *const u8, len: usize) -> Value {
+    pub unsafe fn from_static_bytes(ptr: *const u8, len: usize) -> Value {
         assert!(len <= MAX_STATIC_LEN, "a static string is too long");
         Value {
             tag: Kind::String as u64 | STATIC | ((len as u64) << LEN_SHIFT),

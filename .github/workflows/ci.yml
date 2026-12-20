@@ -59,7 +59,7 @@ jobs:
           symbols=$("$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-nm" --defined-only --demangle "$program")
           # Demangle first. A shared generic such as str::strip_prefix can
           # carry the name of the crate that instantiated it in its link name.
-          grep -Fq 'rcl_rt::value::json::' <<<"$symbols"
+          grep -Fq 'rcl_value::value::json::' <<<"$symbols"
           if [[ $symbols == *saphyr_parser::* ]]; then
             echo "The JSON example linked the YAML parser" >&2
             exit 1

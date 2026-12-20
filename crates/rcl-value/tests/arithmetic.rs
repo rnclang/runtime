@@ -2,9 +2,9 @@
 //! values.md, sections 3 to 6), with the rows of the evaluate cases
 //! `operators.yaml`.
 
-use rcl_rt::ops;
-use rcl_rt::value::{Value, parse_datetime, parse_duration};
-use rcl_rt::{Code, EvalError, Pos};
+use rcl_value::ops;
+use rcl_value::value::{Value, parse_datetime, parse_duration};
+use rcl_value::{Code, EvalError, Pos};
 
 const AT: Pos = Pos(9);
 

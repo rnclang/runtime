@@ -35,6 +35,7 @@ fn the_runtime_has_no_global_state() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     sources(&root, &mut files);
+    sources(&value_sources(), &mut files);
     assert!(!files.is_empty());
     let mut found = Vec::new();
     for file in files {
@@ -50,4 +51,58 @@ fn the_runtime_has_no_global_state() {
         }
     }
     assert!(found.is_empty(), "global state:\n{}", found.join("\n"));
+}
+
+fn value_sources() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../rcl-value/src")
+}
+
+#[test]
+fn the_value_library_needs_no_runtime_or_host_services() {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "tree",
+            "--locked",
+            "--offline",
+            "-p",
+            "rcl-value",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .expect("dependency tree of the value library");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8(output.stdout).expect("a dependency tree");
+    let mut names = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next());
+    assert_eq!(names.next(), Some("rcl-value"));
+    assert!(
+        names.all(|name| !name.starts_with("rcl-") && name != "xtask"),
+        "{tree}"
+    );
+
+    let mut files = Vec::new();
+    sources(&value_sources(), &mut files);
+    assert!(!files.is_empty());
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let code: String = text.split_whitespace().collect();
+        for forbidden in [
+            "std::process",
+            "std::fs",
+            "std::net",
+            "std::time::SystemTime",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "{} uses {forbidden}",
+                path.display()
+            );
+        }
+    }
 }

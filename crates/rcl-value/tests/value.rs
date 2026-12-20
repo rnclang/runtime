@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use rcl_rt::value::{Kind, RecordType, StrRef, Type, Value, notation};
+use rcl_value::value::{Kind, RecordType, StrRef, Type, Value, notation};
 
 /// Counts the allocations of the current thread, so that a test can show
 /// that something allocates nothing.

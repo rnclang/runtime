@@ -1,9 +1,9 @@
 //! Encodings and digests (values.md, section 15.3), with the rows of the
 //! evaluate cases `additions.yaml`.
 
-use rcl_rt::func::encoding as e;
-use rcl_rt::value::Value;
-use rcl_rt::{Code, Pos};
+use rcl_value::func::encoding as e;
+use rcl_value::value::Value;
+use rcl_value::{Code, Pos};
 
 const AT: Pos = Pos(5);
 

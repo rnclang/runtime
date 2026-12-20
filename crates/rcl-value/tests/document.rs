@@ -1,9 +1,9 @@
 //! Reading JSON and YAML documents into values (values.md, sections 12.3
 //! and 13.2), and writing values as JSON (section 12.1).
 
-use rcl_rt::Code;
-use rcl_rt::func::{json, yaml};
-use rcl_rt::value::{Field, RecordType, Type, Value, notation};
+use rcl_value::Code;
+use rcl_value::func::{json, yaml};
+use rcl_value::value::{Field, RecordType, Type, Value, notation};
 
 fn ty(text: &str) -> Type {
     Type::parse(text).unwrap()
@@ -131,10 +131,10 @@ fn yaml_limits() {
 #[test]
 fn the_merge_key_is_an_ordinary_key() {
     let node = yaml::parse("base: &b {a: 1}\nother:\n  <<: *b\n").unwrap();
-    let rcl_rt::func::document::Node::Object(members) = node else {
+    let rcl_value::func::document::Node::Object(members) = node else {
         panic!("not an object");
     };
-    let rcl_rt::func::document::Node::Object(other) = &members[1].1 else {
+    let rcl_value::func::document::Node::Object(other) = &members[1].1 else {
         panic!("not an object");
     };
     assert_eq!(other[0].0, "<<");

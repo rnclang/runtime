@@ -59,7 +59,9 @@ depends on the runtime issue then closes the criterion.
 ## Rust code
 
 - The toolchain is pinned once, in `rust-toolchain.toml`.
-- The workspace has four crates. `crates/rcl-rt` is the runtime.
+- The workspace has five crates. `crates/rcl-rt` is the runtime.
+  `crates/rcl-value` holds pure values, operators, standard functions and
+  template text. The checker uses it at the same revision as the packs.
   `crates/rcl-rt-pack` is the static library that exports the C interface.
   `crates/rcl-spec` fetches and verifies the files of the specification;
   rnclang/runcil uses it too. `xtask` holds the tasks that need more than
