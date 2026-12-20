@@ -19,20 +19,20 @@ const CASES: [(&[&str], i32, &str, &str); 5] = [
     (
         &[],
         0,
-        "[\"Hello, world\",0,3,true,null]\n",
+        "[\"Hello, world one two three\",0,3,true,null]\n",
         "Hello, world\n",
     ),
     (
         &["Ann", "--count=5"],
         0,
-        "[\"Hello, Ann\",0,6,true,null]\n",
+        "[\"Hello, Ann one two three\",0,6,true,null]\n",
         "ok      Print Ann",
     ),
     (
         &["--count=9223372036854775807"],
         1,
         "",
-        "RCL4001 IntegerOverflow at main.rcl:10:17",
+        "RCL4001 IntegerOverflow at main.rcl:11:17",
     ),
     (
         &["--count=x"],
@@ -279,47 +279,43 @@ fn functions(abi: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The operations of `abi.json`, as `rcl_op_exec exec (cmd, ...) -> stdout,
-/// ...`. The result fields are those after the common fields; the two lists
-/// of fields must differ by `output` after the common ones.
+/// The operations of `abi.json`, as `rcl_op_exec core/exec (cmd, ...) ->
+/// stdout, ...`. The result fields are those after the common fields and
+/// `output`, which every result has (docs/abi.md).
 fn operations(abi: &Value) -> Result<Vec<String>> {
     let empty = Vec::new();
     let mut out = Vec::new();
     for op in abi["operations"].as_array().unwrap_or(&empty) {
         let symbol = op["symbol"].as_str().unwrap_or_default();
-        let plain = strings(&op["result"]);
-        let with_output = strings(&op["result_with_output"]);
-        let common = with_output
-            .iter()
-            .position(|f| f == "output")
-            .ok_or_else(|| format!("abi.json: {symbol} has no field output"))?;
-        let mut expected = plain[..common.min(plain.len())].to_vec();
-        expected.push("output".to_owned());
-        expected.extend_from_slice(&plain[common.min(plain.len())..]);
-        if expected != with_output || common != COMMON_FIELDS.len() {
-            return Err(format!(
-                "abi.json: the results of {symbol} are not the {} common fields, output and the same fields: {plain:?}, {with_output:?}",
-                COMMON_FIELDS.len()
-            ));
+        if let Some(object) = op.as_object() {
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            if keys != ["args", "name", "result", "symbol"] {
+                return Err(format!(
+                    "abi.json: {symbol} has the keys {keys:?}, not args, name, result and symbol"
+                ));
+            }
         }
-        if plain[..common] != COMMON_FIELDS {
+        let result = strings(&op["result"]);
+        let head = result.len().min(LEADING_FIELDS.len());
+        if result[..head] != LEADING_FIELDS {
             return Err(format!(
-                "abi.json: the common fields of {symbol} are {:?}, not {COMMON_FIELDS:?}",
-                &plain[..common]
+                "abi.json: the result of {symbol} does not start with {LEADING_FIELDS:?}: {result:?}"
             ));
         }
         out.push(operation(
             symbol,
             op["name"].as_str().unwrap_or_default(),
             &strings(&op["args"]),
-            &plain[common..],
+            &result[head..],
         ));
     }
     Ok(out)
 }
 
-/// The common fields of a result, as docs/abi.md names them.
-const COMMON_FIELDS: [&str; 9] = [
+/// The fields with which every result starts: the common fields as
+/// docs/abi.md names them, then `output`.
+const LEADING_FIELDS: [&str; 10] = [
     "status",
     "outcome",
     "succeeded",
@@ -329,6 +325,7 @@ const COMMON_FIELDS: [&str; 9] = [
     "attempts",
     "duration",
     "error",
+    "output",
 ];
 
 fn operation(symbol: &str, name: &str, args: &[String], fields: &[String]) -> String {
@@ -419,7 +416,7 @@ fn documented_functions(doc: &str) -> Result<Vec<String>> {
 }
 
 /// The operations of the table of "Symbols of operations" of docs/abi.md,
-/// and a check of its sentence about the common fields.
+/// and a check of its sentence about the common fields and `output`.
 fn documented_operations(doc: &str) -> Result<Vec<String>> {
     let text = section(doc, "Symbols of operations")?;
     let common = text
@@ -427,9 +424,9 @@ fn documented_operations(doc: &str) -> Result<Vec<String>> {
         .find(|p| p.contains("common"))
         .map(ticks)
         .unwrap_or_default();
-    if common[..common.len().min(COMMON_FIELDS.len())] != COMMON_FIELDS {
+    if common[..common.len().min(LEADING_FIELDS.len())] != LEADING_FIELDS {
         return Err(format!(
-            "docs/abi.md: the common fields of a result are not {COMMON_FIELDS:?}: {common:?}"
+            "docs/abi.md: a result does not start with {LEADING_FIELDS:?}: {common:?}"
         ));
     }
     let mut out = Vec::new();

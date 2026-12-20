@@ -149,20 +149,11 @@ impl Common {
     }
 }
 
-/// Builds the result record of an operation. `fields` holds the result
-/// fields of the contract, or nothing if all are absent.
-fn result(
-    info: &OpInfo,
-    with_output: bool,
-    common: Common,
-    output: Value,
-    fields: Vec<Value>,
-) -> Value {
-    let ty = if with_output {
-        info.result_with_output
-    } else {
-        info.result
-    };
+/// Builds the result record of an operation. `output` is Missing for a step
+/// without an output, and before the output is evaluated. `fields` holds
+/// the result fields of the contract, or nothing if all are absent.
+fn result(info: &OpInfo, common: Common, output: Value, fields: Vec<Value>) -> Value {
+    let ty = info.result;
     let mut values = Vec::with_capacity(ty.len());
     values.push(Value::from_static(common.status));
     values.push(Value::from_static(common.progress.as_str()));
@@ -173,9 +164,7 @@ fn result(
     values.push(Value::int(common.attempts));
     values.push(Value::duration(common.duration));
     values.push(common.error);
-    if with_output {
-        values.push(output);
-    }
+    values.push(output);
     let count = info.result_fields();
     if fields.is_empty() {
         values.extend(std::iter::repeat_n(Value::MISSING, count));
@@ -285,13 +274,7 @@ impl Engine<'_, '_> {
     ) -> Result<(), RunError> {
         let duration = self.env.clock.elapsed() - started;
         let common = Common::not_started(&error, duration);
-        let r = result(
-            inv.op.info(),
-            inv.output.is_some(),
-            common,
-            Value::MISSING,
-            Vec::new(),
-        );
+        let r = result(inv.op.info(), common, Value::MISSING, Vec::new());
         self.finished(inv, frame.depth(), description, 0, &r);
         if let Some(slot) = inv.slot {
             frame.set(slot, r);
@@ -301,7 +284,6 @@ impl Engine<'_, '_> {
 
     fn invoke(&mut self, inv: &Invocation, frame: &mut Frame<'_>) -> Result<(), RunError> {
         let info = inv.op.info();
-        let with_output = inv.output.is_some();
         let started = self.env.clock.elapsed();
 
         // 1. The guard.
@@ -310,13 +292,7 @@ impl Engine<'_, '_> {
                 Ok(v) if ops::truth(&v) => {}
                 Ok(_) => {
                     let duration = self.env.clock.elapsed() - started;
-                    let r = result(
-                        info,
-                        with_output,
-                        Common::skipped(duration),
-                        Value::MISSING,
-                        Vec::new(),
-                    );
+                    let r = result(info, Common::skipped(duration), Value::MISSING, Vec::new());
                     self.finished(inv, frame.depth(), None, 0, &r);
                     if let Some(slot) = inv.slot {
                         frame.set(slot, r);
@@ -391,15 +367,10 @@ impl Engine<'_, '_> {
             at: Some(at.clone()),
         });
         let common = Common::of(&outcome, 1, duration);
-        let mut r = result(
-            info,
-            with_output,
-            common,
-            Value::MISSING,
-            outcome.fields.clone(),
-        );
+        let mut r = result(info, common, Value::MISSING, outcome.fields.clone());
 
-        // 6. The output, after a success.
+        // 6. The output, after a success. It reads the result without an
+        // output, and the step publishes a new record with the output.
         if failure.is_none()
             && let Some(output) = &inv.output
         {
@@ -409,7 +380,7 @@ impl Engine<'_, '_> {
             match self.eval(output, frame) {
                 Ok(v) => {
                     let common = Common::of(&outcome, 1, duration);
-                    r = result(info, true, common, v, outcome.fields.clone());
+                    r = result(info, common, v, outcome.fields.clone());
                 }
                 Err(e) => {
                     let common = Common {
@@ -418,7 +389,7 @@ impl Engine<'_, '_> {
                         progress: Progress::Completed,
                         ..Common::of(&outcome, 1, duration)
                     };
-                    r = result(info, true, common, Value::MISSING, outcome.fields.clone());
+                    r = result(info, common, Value::MISSING, outcome.fields.clone());
                     failure = Some(self.run_error(e));
                 }
             }

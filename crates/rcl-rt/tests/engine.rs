@@ -13,17 +13,17 @@ use rcl_rt::host::scripted::Scripted;
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, EvalError, Pos, ops};
 
-rcl_rt::result_types!(ECHO_RESULT, ECHO_RESULT_OUT, "echo", ["text", "n"]);
+rcl_rt::result_type!(ECHO_RESULT, "echo", ["text", "n"]);
 
 /// Gives its arguments back as result fields.
 struct Echo;
 
 static ECHO_INFO: OpInfo = OpInfo {
+    contract: "test",
     name: "echo",
     args: &["text", "n"],
     host: false,
     result: &ECHO_RESULT,
-    result_with_output: &ECHO_RESULT_OUT,
 };
 
 impl Operation for Echo {
@@ -46,17 +46,17 @@ impl Operation for Echo {
     }
 }
 
-rcl_rt::result_types!(BREAK_RESULT, BREAK_RESULT_OUT, "break", []);
+rcl_rt::result_type!(BREAK_RESULT, "break", []);
 
 /// Always fails with RCL5101.
 struct Break;
 
 static BREAK_INFO: OpInfo = OpInfo {
+    contract: "test",
     name: "break",
     args: &[],
     host: false,
     result: &BREAK_RESULT,
-    result_with_output: &BREAK_RESULT_OUT,
 };
 
 impl Operation for Break {

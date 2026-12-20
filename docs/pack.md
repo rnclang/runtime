@@ -50,7 +50,7 @@ have in `rt.bc`, such as `<{ ptr, ptr }>`.
 | `functions` | `[{"name", "result", "params"}]`, the types as LLVM writes them |
 | `tables` | `[{"name", "fields": [{"name", "optional"}]}]`, the fields in their order, from the macro `table!` of the runtime |
 | `kinds` | The numbers of the step kinds by name: `{"value": 0, "invocation": 1}` |
-| `operations` | `[{"symbol", "name", "args", "result", "result_with_output"}]`: the contract name, the argument names, and the fields of the result in their order without and with an output, from the constant `OpInfo` of each operation |
+| `operations` | `[{"symbol", "name", "args", "result"}]`: the name as a plan has it, such as `core/exec`, the argument names, and the fields of the result in their order, from the constant `OpInfo` of each operation. Every result of an operation has this one layout: the common fields, then `output`, then the result fields of the contract |
 
 The task fails if the operation symbols of `rt.bc` differ from the list of
 `rcl_rt::abi::operations()`.

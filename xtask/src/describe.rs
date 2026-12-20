@@ -6,7 +6,6 @@
 
 use rcl_rt::abi::tables::Table;
 use rcl_rt::engine::OpInfo;
-use rcl_rt::value::RecordType;
 use serde_json::{Map, Value, json};
 
 /// Every table with the names of its fields in their order, each marked as
@@ -35,19 +34,20 @@ pub fn kinds(kinds: &[(&str, usize)]) -> Value {
     Value::Object(map)
 }
 
-/// Every operation: its symbol, its contract name, its argument names, and
-/// the fields of its result in their order, without and with an output.
+/// Every operation: its symbol, its name as a plan has it (`core/exec`),
+/// its argument names, and the fields of its result in their order. Every
+/// result of an operation has this one layout, with `output` after the
+/// common fields (design/architecture.md, section 5.7).
 pub fn operations(ops: &[(&str, &OpInfo)]) -> Value {
-    let names = |t: &RecordType| -> Vec<&str> { t.fields().iter().map(|f| f.as_str()).collect() };
     let list: Vec<Value> = ops
         .iter()
         .map(|(symbol, info)| {
+            let result: Vec<&str> = info.result.fields().iter().map(|f| f.as_str()).collect();
             json!({
                 "symbol": symbol,
-                "name": info.name,
+                "name": info.plan_name(),
                 "args": info.args,
-                "result": names(info.result),
-                "result_with_output": names(info.result_with_output),
+                "result": result,
             })
         })
         .collect();

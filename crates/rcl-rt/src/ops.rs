@@ -1,6 +1,6 @@
 //! Operators of the language, for slice 1: equality, the logical operators,
-//! integer addition, string concatenation, the read of a field, and the text
-//! form of a value in an insertion.
+//! integer addition, string concatenation, the read of a field, a map from
+//! its entries, and the text form of a value in an insertion.
 //!
 //! The checker knows the type of every operand, so a caller picks the
 //! function for that type: `int_add` for two integers, `str_concat` for two
@@ -11,6 +11,8 @@
 //! `and` and `or` evaluate their right operand only when they need it, so
 //! they are branches of the caller, not functions here. `truth` gives the
 //! value that such a branch tests.
+
+use std::collections::BTreeSet;
 
 use crate::diag::{Code, EvalError, Pos};
 use crate::value::{Kind, Value, format_duration};
@@ -97,6 +99,36 @@ pub fn field(record: &Value, index: usize) -> Value {
     r.get(index)
         .unwrap_or_else(|| panic!("the type {} has no field {index}", r.ty().name()))
         .clone()
+}
+
+/// A map from the entries of a map literal: each a key, which is a string,
+/// and its value, with `positions` holding the position of each key. A key
+/// is an expression, so two keys can be equal only while the program runs.
+/// The first key that equals an earlier one is then `RCL4007` at its
+/// position, and no map is made.
+///
+/// # Panics
+///
+/// If a key is not a string, or `positions` does not have one position for
+/// each entry.
+pub fn map_new(entries: Vec<(Value, Value)>, positions: &[Pos]) -> Result<Value, EvalError> {
+    assert_eq!(
+        entries.len(),
+        positions.len(),
+        "a map needs one position for each key"
+    );
+    let mut seen = BTreeSet::new();
+    for ((key, _), pos) in entries.iter().zip(positions) {
+        let key = expect_str(key, "a key of a map");
+        if !seen.insert(key) {
+            return Err(EvalError::new(
+                Code::DUPLICATE_KEY,
+                *pos,
+                format!("the map has the key {key:?} twice"),
+            ));
+        }
+    }
+    Ok(Value::map(entries).expect("the keys are distinct"))
 }
 
 /// Appends the text form of a value to `out`, as an insertion and

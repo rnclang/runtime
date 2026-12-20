@@ -11,7 +11,7 @@
 //!   is dropped.
 //! - A function that can fail takes the context and the index of a position
 //!   first, and returns 0 for a value or 1 for an error, which it stored in
-//!   the context.
+//!   the context. `rcl_map_new` takes an index for each key.
 //! - Tables have fields of pointer size only ([`tables`]).
 //!
 //! The functions trust their caller, generated code that a checked plan
@@ -173,6 +173,67 @@ pub unsafe extern "C" fn rcl_list_new(items: *const Value, count: i64, out: *mut
     let items = unsafe { slice(items, count) };
     // SAFETY: by the contract of the function.
     unsafe { *out = Value::list(items.to_vec()) };
+}
+
+/// Writes one list with the elements of `count` lists at `lists`, in their
+/// order. The generator uses it for a command line in which a
+/// `list[string]` spreads into words (design/architecture.md, section 5.7).
+///
+/// # Panics
+///
+/// If a value is not a list. The checker gave every part this type.
+///
+/// # Safety
+///
+/// `lists` points to `count` valid values, or `count` is 0. `out` points to
+/// a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_list_concat(lists: *const Value, count: i64, out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    let lists = unsafe { slice(lists, count) };
+    let mut items = Vec::new();
+    for list in lists {
+        items.extend_from_slice(list.as_list().expect("a part of a joined list is a list"));
+    }
+    // SAFETY: by the contract of the function.
+    unsafe { *out = Value::list(items) };
+}
+
+/// Writes a map of copies of `count` entries. `entries` holds two values
+/// for each entry: a key, which is a string, and then its value.
+/// `positions` holds the index of the position of each key. Two keys that
+/// are equal are `RCL4007` at the position of the later one
+/// (design/architecture.md, section 5.7).
+///
+/// # Safety
+///
+/// `ctx` is the context that the engine passed. `positions` points to
+/// `count` indexes and `entries` to `2 * count` valid values, or `count` is
+/// 0. `out` points to a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rcl_map_new(
+    ctx: *mut Cx,
+    positions: *const i32,
+    entries: *const Value,
+    count: i64,
+    out: *mut Value,
+) -> i32 {
+    // SAFETY: by the contract of the function.
+    let positions: Vec<Pos> = unsafe { slice(positions, count) }
+        .iter()
+        .map(|p| position(*p))
+        .collect();
+    let values = count.checked_mul(2).expect("a count of entries fits");
+    // SAFETY: by the contract of the function.
+    let entries = unsafe { slice(entries, values) }
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[key, value]| (key.clone(), value.clone()))
+        .collect();
+    let result = ops::map_new(entries, &positions);
+    // SAFETY: by the contract of the function.
+    unsafe { store(ctx, result, out) }
 }
 
 /// Gives a pointer to the variable at `depth` and `slot`. The depth counts
