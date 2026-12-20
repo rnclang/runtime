@@ -49,9 +49,9 @@ fn host_type() -> Type {
     Type::Record(
         &HOST,
         vec![
-            Type::String,
-            Type::Int,
-            Type::Nullable(Box::new(Type::String)),
+            Type::String.into(),
+            Type::Int.into(),
+            Type::Nullable(Box::new(Type::String)).into(),
         ],
     )
 }

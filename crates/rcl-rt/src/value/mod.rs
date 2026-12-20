@@ -55,7 +55,7 @@ pub use duration::{format_duration, parse_duration};
 pub use map::Map;
 pub use number::{format_float, parse_float, parse_int};
 pub use record::{Record, RecordType, StrRef};
-pub use types::Type;
+pub use types::{Field, Type};
 
 /// The kind of a value: the low byte of its tag word.
 #[repr(u8)]

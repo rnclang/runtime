@@ -3,7 +3,7 @@
 
 use rcl_rt::Code;
 use rcl_rt::func::{json, yaml};
-use rcl_rt::value::{RecordType, Type, Value, notation};
+use rcl_rt::value::{Field, RecordType, Type, Value, notation};
 
 fn ty(text: &str) -> Type {
     Type::parse(text).unwrap()
@@ -151,7 +151,7 @@ fn json_by_the_target_type() {
         (r#"["a"]"#, ty("list[string]"), r#"["a"]"#),
         (
             r#"{"label": "p", "x": 2}"#,
-            Type::Record(point, vec![Type::Int, Type::String]),
+            Type::Record(point, vec![Type::Int.into(), Type::String.into()]),
             r#"{"x":2,"label":"p"}"#,
         ),
     ];
@@ -172,13 +172,13 @@ fn json_by_the_target_type() {
         ),
         (
             r#"{"x": 1, "y": 2}"#,
-            Type::Record(point, vec![Type::Int, Type::String]),
+            Type::Record(point, vec![Type::Int.into(), Type::String.into()]),
             Code::INVALID_EXTERNAL_DATA,
             "/y",
         ),
         (
             r#"{"x": 1}"#,
-            Type::Record(point, vec![Type::Int, Type::String]),
+            Type::Record(point, vec![Type::Int.into(), Type::String.into()]),
             Code::INVALID_EXTERNAL_DATA,
             "",
         ),
@@ -195,6 +195,35 @@ fn json_by_the_target_type() {
         if !at.is_empty() {
             assert_eq!(e.at, at, "{text}: {e}");
         }
+    }
+}
+
+#[test]
+fn decoding_distinguishes_optional_fields_from_nullable_fields() {
+    let record = RecordType::leak("Endpoint", &["label", "port"]);
+    let endpoint = Type::Record(
+        record,
+        vec![
+            Field {
+                ty: Type::String,
+                optional: true,
+            },
+            ty("int?").into(),
+        ],
+    );
+    for decode in [json::decode, yaml::decode] {
+        let value = decode(r#"{"port":null}"#, &endpoint).expect("label is optional");
+        assert_eq!(
+            value,
+            Value::record(record, vec![Value::MISSING, Value::NULL])
+        );
+        let error = decode("{}", &endpoint).expect_err("port is required");
+        assert_eq!(error.code, Code::INVALID_EXTERNAL_DATA);
+        assert!(error.to_string().contains("port"), "{error}");
+        let error = decode(r#"{"label":null,"port":80}"#, &endpoint)
+            .expect_err("a present label must be a string");
+        assert_eq!(error.code, Code::INVALID_EXTERNAL_DATA);
+        assert_eq!(error.at, "/label");
     }
 }
 

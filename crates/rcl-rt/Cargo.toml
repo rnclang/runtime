@@ -14,6 +14,7 @@ workspace = true
 libc = { version = "0.2.191", default-features = false }
 regex-lite = "0.1.9"
 saphyr-parser = "0.4.1"
+sha2 = { version = "0.11.3", default-features = false }
 
 [build-dependencies]
 rcl-spec = { path = "../rcl-spec" }

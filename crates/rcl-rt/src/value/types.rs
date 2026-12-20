@@ -1,9 +1,8 @@
 //! Descriptions of types, for reading values from data and from a command
 //! line.
 //!
-//! The checker has the full types of the language. The runtime needs a type
-//! only where it reads a value from text: the typed notation, an argument
-//! file and an option of the command line.
+//! The runtime uses types to decode values and to check a field name
+//! computed at run time, including on an empty list passed to `sortBy`.
 
 use std::fmt;
 
@@ -34,8 +33,28 @@ pub enum Type {
     List(Box<Type>),
     /// `map[T]`: a map from strings to values of `T`.
     Map(Box<Type>),
-    /// A record type, with the type of each field in its order.
-    Record(&'static RecordType, Vec<Type>),
+    /// A record type, with each field in its order.
+    Record(&'static RecordType, Vec<Field>),
+}
+
+/// A field of a record type: its type, and whether it can be missing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    /// The type of the field.
+    pub ty: Type,
+    /// Whether the field is optional, `name?: T`, so that a record can lack
+    /// it (language.md, section 5.1).
+    pub optional: bool,
+}
+
+/// A field that is not optional.
+impl From<Type> for Field {
+    fn from(ty: Type) -> Field {
+        Field {
+            ty,
+            optional: false,
+        }
+    }
 }
 
 impl Type {
@@ -72,6 +91,15 @@ impl Type {
     /// Whether `null` is a value of the type.
     pub fn accepts_null(&self) -> bool {
         matches!(self, Type::Nullable(_) | Type::Any)
+    }
+
+    /// Whether the type is ordered (language.md, section 4.8): `int`,
+    /// `float`, `string`, `duration` or `datetime`. A nullable type is not.
+    pub fn is_ordered(&self) -> bool {
+        matches!(
+            self,
+            Type::Int | Type::Float | Type::String | Type::Duration | Type::Datetime
+        )
     }
 }
 

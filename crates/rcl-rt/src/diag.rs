@@ -18,12 +18,19 @@ impl Code {
     pub const INTEGER_OVERFLOW: Code = Code(4001);
     /// `RCL4002`: a division by zero.
     pub const DIVISION_BY_ZERO: Code = Code(4002);
+    /// `RCL4003`: the result of a float operation is not a finite number.
+    pub const NOT_FINITE: Code = Code(4003);
+    /// `RCL4004`: a list has no element with this index.
+    pub const INDEX_OUT_OF_RANGE: Code = Code(4004);
     /// `RCL4005`: a value is outside the limits of its argument.
     pub const INVALID_ARGUMENT: Code = Code(4005);
     /// `RCL4006`: a value cannot be parsed or converted.
     pub const CONVERSION_FAILED: Code = Code(4006);
     /// `RCL4007`: a map has two entries with the same key.
     pub const DUPLICATE_KEY: Code = Code(4007);
+    /// `RCL4009`: a value of the type `any` does not have the type that an
+    /// access needs.
+    pub const DYNAMIC_TYPE_MISMATCH: Code = Code(4009);
     /// `RCL4011`: a computed regular expression is not valid.
     pub const INVALID_COMPUTED_PATTERN: Code = Code(4011);
     /// `RCL4012`: a value or a computation exceeds a limit of the runtime.

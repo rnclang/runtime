@@ -104,6 +104,7 @@ dependencies = [
  "rcl-spec",
  "regex-lite",
  "saphyr-parser",
+ "sha2",
 ]
 
 [[package]]
