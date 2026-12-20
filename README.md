@@ -14,6 +14,12 @@ entry. The interface is under development.
 Run a compiled scenario with `--version` to print its program name and
 runtime version. Like `--help`, this skips argument binding and all steps.
 
+The [template text module](crates/rcl-rt/src/text.rs) evaluates guarded
+sections and inserts their fragments. The caller supplies literal spans
+after margin removal and folding. A section evaluates its separator after
+its texts, even when empty. These Rust services are internal until the
+template ABI is available.
+
 ## Regenerate the contract
 
 ```sh
