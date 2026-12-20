@@ -39,7 +39,8 @@ stored in `ctx`, or 2 for Unknown in a dry run. It reads bound values with
 `rcl_frame_get` and supplied arguments with `rcl_frame_arg`. It never
 writes to a frame.
 
-`main` of the module calls `rcl_abi_1` and then `rcl_run`.
+`main` of the module calls `rcl_abi_1` and then `rcl_run` for a scenario
+or `rcl_run_tests` for a test program.
 
 ## Exported functions
 
@@ -49,6 +50,7 @@ writes to a frame.
 |---|---|
 | `void rcl_abi_1()` | Require ABI version 1 at link time. |
 | `i32 rcl_run(i32 argc, ptr argv, ptr program)` | Bind arguments and run the entry scenario. Write progress to stderr and JSON output to stdout. Return 0 for success, 1 for failure or 2 for invalid arguments. |
+| `i32 rcl_run_tests(ptr positions, i64 position_count, ptr tests, i64 test_count)` | Run every compiled check in a fresh context and frame. Report failed tests and evaluation errors on stderr. Return 0 if all pass or the table is empty, 1 otherwise. |
 
 ### Values and ownership
 
@@ -213,6 +215,23 @@ Locate the entry frame, its steps, parameters and output.
 | 6 | `step_count` | yes | The number of steps |
 | 7 | `output` | yes | The function of the output; null for none |
 
+### `rcl_test`
+
+Run one check of a test program.
+
+The function evaluates the template and
+expected value and compares them with `rcl_eq`. It returns a Boolean through
+`out` or reports an evaluation error through the context. A test program
+uses an array of these rows and a position table. Either pointer may be
+null when its count is zero. It has no scenario table or argument binding.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `pos` | | Position index of the test keyword |
+| 1 | `name` | | Test name as UTF-8 |
+| 2 | `name_len` | | Test name length in bytes |
+| 3 | `check` | | Expression function that returns the comparison |
+
 ### `rcl_field`
 
 Name a field of a record with a UTF-8 constant.
@@ -257,8 +276,10 @@ fields in the same order and the same marks, and nothing else. An operation
 in `abi.json` has the keys `symbol`, `name`, `args` and `result` and no
 other, and its `result` starts with the common fields and `output`.
 
-Then it links `crates/rcl-rt-pack/tests/abi.ll`, a module written by hand
-that calls every function above, against the pack, as `runcil build` and
+It links `crates/rcl-rt-pack/tests/suite.ll` to check empty, passing and
+failing test programs, including an evaluation error followed by a mismatch.
+Then it links `crates/rcl-rt-pack/tests/abi.ll`, a scenario written by hand
+that calls the other functions, against the pack, as `runcil build` and
 `runcil run` will: the triple and the data layout of the pack and its
 `abi.ll` come first. The module passes a map as `env` and a joined list as
 `cmd` of `exec`, and the program prints the variable and the words. The

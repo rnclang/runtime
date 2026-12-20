@@ -259,8 +259,22 @@ crate::table! {
     }
 }
 
+crate::table! {
+    /// A named template check in a test program.
+    pub struct RclTest as rcl_test {
+        /// The index of the position of the `test` keyword.
+        pub pos: usize,
+        /// The UTF-8 bytes of the test name.
+        pub name: *const u8,
+        /// The length of the name in bytes.
+        pub name_len: usize,
+        /// The function that renders and compares the values.
+        pub check: Thunk,
+    }
+}
+
 /// Wraps a generated function in a closure of the engine.
-fn wrap(pos: usize, f: Thunk) -> Expr {
+pub(super) fn wrap(pos: usize, f: Thunk) -> Expr {
     Expr::new(pos_of(pos), move |cx: &mut Cx, frame: &Frame<'_>| {
         let mut out = Value::MISSING;
         // SAFETY: the function comes from the program table, whose contract
@@ -285,7 +299,7 @@ fn pos_of(pos: usize) -> crate::diag::Pos {
 ///
 /// `ptr` points to `len` bytes of UTF-8 that live for the whole program, or
 /// is null.
-unsafe fn text(ptr: *const u8, len: usize) -> Option<&'static str> {
+pub(super) unsafe fn text(ptr: *const u8, len: usize) -> Option<&'static str> {
     if ptr.is_null() {
         return None;
     }
@@ -303,6 +317,25 @@ pub(super) unsafe fn items<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
     }
     // SAFETY: by the contract of the function.
     unsafe { std::slice::from_raw_parts(ptr, count) }
+}
+
+/// Read the positions shared by scenario and test programs.
+///
+/// # Safety
+///
+/// Every row points to a file name that lives for the whole program.
+pub(super) unsafe fn positions(rows: &[RclPosition]) -> Vec<Position> {
+    rows.iter()
+        .map(|p| {
+            // SAFETY: the caller supplies the file names as constant UTF-8.
+            let file = unsafe { text(p.file, p.file_len) }.unwrap_or_default();
+            Position::new(
+                file,
+                u32::try_from(p.line).unwrap_or(u32::MAX),
+                u32::try_from(p.column).unwrap_or(u32::MAX),
+            )
+        })
+        .collect()
 }
 
 /// Reads a program table into the tables of the engine and of the command
@@ -323,16 +356,7 @@ pub(super) unsafe fn items<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
 pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
     // SAFETY: by the contract of the function, for every read below.
     unsafe {
-        let positions = items(table.positions, table.position_count)
-            .iter()
-            .map(|p| {
-                Position::new(
-                    text(p.file, p.file_len).unwrap_or_default(),
-                    u32::try_from(p.line).unwrap_or(u32::MAX),
-                    u32::try_from(p.column).unwrap_or(u32::MAX),
-                )
-            })
-            .collect();
+        let positions = positions(items(table.positions, table.position_count));
 
         let mut params = Vec::new();
         let mut cli = Vec::new();
@@ -404,12 +428,13 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
 }
 
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 7] = [
+pub const TABLES: [Table; 8] = [
     RclPosition::TABLE,
     RclArg::TABLE,
     RclStep::TABLE,
     RclParam::TABLE,
     RclProgram::TABLE,
+    RclTest::TABLE,
     StrRef::TABLE,
     RecordType::TABLE,
 ];
@@ -441,6 +466,11 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclProgram::TABLE.name,
             RclProgram::WORDS,
             RclProgram::fields_not_words(),
+        ),
+        (
+            RclTest::TABLE.name,
+            RclTest::WORDS,
+            RclTest::fields_not_words(),
         ),
         (
             StrRef::TABLE.name,

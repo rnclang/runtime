@@ -23,6 +23,7 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_step", 9),
         ("rcl_param", 13),
         ("rcl_program", 8),
+        ("rcl_test", 4),
         ("rcl_field", 2),
         ("rcl_record", 4),
     ];
@@ -483,7 +484,7 @@ fn the_depth_of_a_variable_counts_outward() {
 /// their order, and which are optional.
 #[test]
 fn the_tables_name_their_fields() {
-    let want: [(&str, &[&str], &[&str]); 7] = [
+    let want: [(&str, &[&str], &[&str]); 8] = [
         ("rcl_position", &["file", "file_len", "line", "column"], &[]),
         ("rcl_arg", &["name", "name_len", "pos", "thunk"], &[]),
         (
@@ -534,6 +535,7 @@ fn the_tables_name_their_fields() {
             ],
             &["params", "param_count", "steps", "step_count", "output"],
         ),
+        ("rcl_test", &["pos", "name", "name_len", "check"], &[]),
         ("rcl_field", &["ptr", "len"], &[]),
         ("rcl_record", &["name", "name_len", "fields", "count"], &[]),
     ];
