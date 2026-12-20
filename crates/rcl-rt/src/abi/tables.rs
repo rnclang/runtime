@@ -2,13 +2,15 @@
 //!
 //! Every field of a table has the size and the alignment of a pointer, so
 //! a layout is a count of words and holds on 32-bit targets too. A string
-//! is two fields, its pointer and its length. The macro [`table!`] checks
-//! this when the crate is compiled.
+//! is two fields, its pointer and its length. The macro
+//! [`table!`](crate::table) checks this when the crate is compiled, and
+//! describes each table for `abi.json` of a pack: the generator finds a
+//! field by its name.
 //!
 //! The engine does not read these tables while it runs. [`load`] turns them
 //! into the tables of the engine once, wrapping each generated function in
 //! a closure, so that a built program and `runcil run` drive the same
-//! engine.
+//! engine. It evaluates nothing while it loads.
 
 use std::mem::{align_of, size_of};
 
@@ -30,13 +32,57 @@ pub const fn is_word<T>() -> bool {
     size_of::<T>() == size_of::<usize>() && align_of::<T>() == align_of::<usize>()
 }
 
-/// Declares a table: a `#[repr(C)]` struct whose fields must all be words.
-/// A field that is not is an error of the compilation.
+/// A table as `abi.json` of a pack describes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Table {
+    /// The name of the table, such as `rcl_step`.
+    pub name: &'static str,
+    /// The fields, in their order.
+    pub fields: &'static [Field],
+}
+
+/// A field of a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Field {
+    /// The name of the field, by which the generator finds it.
+    pub name: &'static str,
+    /// Whether all bits zero is a valid value of the field, meaning none or
+    /// absent. A generator that does not know an optional field leaves it
+    /// zero; a required field that it does not know is an error of the
+    /// build.
+    pub optional: bool,
+}
+
+/// Declares a table of the C interface: a `#[repr(C)]` struct whose fields
+/// must all be words, with the name of the table after `as`. A field that is
+/// not a word is an error of the compilation.
+///
+/// Every field is public. A field that starts with `optional` instead of
+/// `pub` is optional: all bits zero is a valid value of it, meaning none or
+/// absent. The constant `TABLE` of the struct describes it for `abi.json`.
+///
+/// ```
+/// rcl_rt::table! {
+///     /// A table for the example.
+///     pub struct Example as rcl_example {
+///         /// Always given.
+///         pub count: usize,
+///         /// Zero for none.
+///         optional items: *const u8,
+///     }
+/// }
+/// assert_eq!(Example::WORDS, 2);
+/// assert_eq!(Example::TABLE.name, "rcl_example");
+/// assert!(Example::TABLE.fields[1].optional);
+/// ```
+#[macro_export]
 macro_rules! table {
+    (@optional pub) => { false };
+    (@optional optional) => { true };
     (
         $(#[$meta:meta])*
-        pub struct $name:ident {
-            $( $(#[$fmeta:meta])* pub $field:ident : $ty:ty, )*
+        pub struct $name:ident as $table:ident {
+            $( $(#[$fmeta:meta])* $kind:ident $field:ident : $ty:ty, )*
         }
     ) => {
         $(#[$meta])*
@@ -49,26 +95,46 @@ macro_rules! table {
         impl $name {
             /// The names of the fields that are not words. Always empty:
             /// the compilation fails otherwise.
-            pub fn fields_not_words() -> Vec<&'static str> {
-                let mut bad = Vec::new();
-                $( if !is_word::<$ty>() { bad.push(stringify!($field)); } )*
+            pub fn fields_not_words() -> ::std::vec::Vec<&'static str> {
+                let mut bad = ::std::vec::Vec::new();
+                $( if !$crate::abi::tables::is_word::<$ty>() { bad.push(stringify!($field)); } )*
                 bad
             }
 
             /// The number of words of the table.
-            pub const WORDS: usize = 0 $( + { let _ = stringify!($field); 1 } )*;
+            pub const WORDS: usize = Self::TABLE.fields.len();
+
+            /// The table as `abi.json` describes it.
+            pub const TABLE: $crate::abi::tables::Table = $crate::abi::tables::Table {
+                name: stringify!($table),
+                fields: &[$(
+                    $crate::abi::tables::Field {
+                        name: stringify!($field),
+                        optional: $crate::table!(@optional $kind),
+                    },
+                )*],
+            };
         }
 
         const _: () = {
-            $( assert!(is_word::<$ty>(), concat!(stringify!($name), ".", stringify!($field), " is not of pointer size")); )*
-            assert!(size_of::<$name>() == $name::WORDS * size_of::<usize>());
+            $( assert!($crate::abi::tables::is_word::<$ty>(), concat!(stringify!($name), ".", stringify!($field), " is not of pointer size")); )*
+            assert!(::core::mem::size_of::<$name>() == $name::WORDS * ::core::mem::size_of::<usize>());
         };
     };
 }
 
-table! {
+/// The step kinds of [`RclStep::kind`] by name.
+pub const KINDS: [(&str, usize); 2] = [("value", KIND_VALUE), ("invocation", KIND_INVOCATION)];
+
+/// The kind of a step that is an entry of `values`.
+pub const KIND_VALUE: usize = 0;
+
+/// The kind of a step that is an invocation.
+pub const KIND_INVOCATION: usize = 1;
+
+crate::table! {
     /// A position of the source: `file:line:column`.
-    pub struct RclPosition {
+    pub struct RclPosition as rcl_position {
         /// The bytes of the file name, from the root of the project.
         pub file: *const u8,
         /// The length of the file name.
@@ -80,9 +146,9 @@ table! {
     }
 }
 
-table! {
+crate::table! {
     /// An argument of an invocation, by the name of the contract.
-    pub struct RclArg {
+    pub struct RclArg as rcl_arg {
         /// The bytes of the name.
         pub name: *const u8,
         /// The length of the name.
@@ -94,37 +160,37 @@ table! {
     }
 }
 
-table! {
+crate::table! {
     /// A step: an entry of `values` (kind 0) or an invocation (kind 1).
-    pub struct RclStep {
+    pub struct RclStep as rcl_step {
         /// 0 for an entry of `values`, 1 for an invocation.
         pub kind: usize,
         /// An invocation: the address of the symbol of the operation, such
         /// as `@rcl_op_exec`. An entry of `values`: null.
-        pub op: *const OpRef,
+        optional op: *const OpRef,
         /// The index of the position of the head of the step.
         pub pos: usize,
         /// An entry of `values`: its slot. An invocation: the slot of its
         /// result plus 1, or 0 for none.
         pub slot: usize,
         /// The guard, or null.
-        pub guard: Option<Thunk>,
+        optional guard: Option<Thunk>,
         /// The description, or null.
-        pub description: Option<Thunk>,
+        optional description: Option<Thunk>,
         /// The arguments, in the order of the source.
-        pub args: *const RclArg,
+        optional args: *const RclArg,
         /// The number of arguments.
-        pub arg_count: usize,
+        optional arg_count: usize,
         /// An entry of `values`: its expression. An invocation: its output,
         /// or null.
-        pub expr: Option<Thunk>,
+        optional expr: Option<Thunk>,
     }
 }
 
-table! {
+crate::table! {
     /// A parameter of the entry scenario: what the engine binds and what
     /// the command line shows.
-    pub struct RclParam {
+    pub struct RclParam as rcl_param {
         /// The bytes of the name.
         pub name: *const u8,
         /// The length of the name.
@@ -139,43 +205,43 @@ table! {
         pub ty_len: usize,
         /// The bytes of the default as the source writes it, or null for a
         /// required parameter.
-        pub default_text: *const u8,
+        optional default_text: *const u8,
         /// The length of the default text.
-        pub default_len: usize,
+        optional default_len: usize,
         /// The bytes of the documentation comment, or null.
-        pub doc: *const u8,
+        optional doc: *const u8,
         /// The length of the documentation comment.
-        pub doc_len: usize,
+        optional doc_len: usize,
         /// 1 for the primary parameter, 0 otherwise.
         pub primary: usize,
         /// The slot of the frame of the scenario.
         pub slot: usize,
         /// The function of the default, or null for a required parameter.
-        pub default: Option<Thunk>,
+        optional default: Option<Thunk>,
     }
 }
 
-table! {
+crate::table! {
     /// A program: the positions, the parameters and the steps of its entry
     /// scenario.
-    pub struct RclProgram {
+    pub struct RclProgram as rcl_program {
         /// The table of positions. A position index points into it.
         pub positions: *const RclPosition,
         /// The number of positions.
         pub position_count: usize,
         /// The parameters, in the order in which their defaults are
         /// evaluated.
-        pub params: *const RclParam,
+        optional params: *const RclParam,
         /// The number of parameters.
-        pub param_count: usize,
+        optional param_count: usize,
         /// The number of slots of the frame of the scenario.
         pub slots: usize,
         /// The steps.
-        pub steps: *const RclStep,
+        optional steps: *const RclStep,
         /// The number of steps.
-        pub step_count: usize,
+        optional step_count: usize,
         /// The output of the scenario, or null.
-        pub output: Option<Thunk>,
+        optional output: Option<Thunk>,
     }
 }
 
@@ -226,7 +292,9 @@ unsafe fn items<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
 }
 
 /// Reads a program table into the tables of the engine and of the command
-/// line.
+/// line. `rcl_run` calls it once, and the program holds one sequence, the
+/// entry scenario; a module invoked in several places will be loaded once,
+/// by the address of its table. Nothing is evaluated while it loads.
 ///
 /// # Panics
 ///
@@ -277,11 +345,11 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
         let mut steps = Vec::new();
         for s in items(table.steps, table.step_count) {
             match s.kind {
-                0 => steps.push(Step::Value {
+                KIND_VALUE => steps.push(Step::Value {
                     slot: s.slot,
                     expr: wrap(s.pos, s.expr.expect("an entry of values has an expression")),
                 }),
-                1 => {
+                KIND_INVOCATION => {
                     let op: OpRef = *s.op;
                     let mut inv = Invocation::new(op, pos_of(s.pos));
                     for a in items(s.args, s.arg_count) {
@@ -321,19 +389,40 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
     }
 }
 
+/// The tables, in the order of docs/abi.md.
+pub const TABLES: [Table; 5] = [
+    RclPosition::TABLE,
+    RclArg::TABLE,
+    RclStep::TABLE,
+    RclParam::TABLE,
+    RclProgram::TABLE,
+];
+
 /// The tables and their sizes in words, for tests and for docs/abi.md.
 pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
     vec![
         (
-            "rcl_position",
+            RclPosition::TABLE.name,
             RclPosition::WORDS,
             RclPosition::fields_not_words(),
         ),
-        ("rcl_arg", RclArg::WORDS, RclArg::fields_not_words()),
-        ("rcl_step", RclStep::WORDS, RclStep::fields_not_words()),
-        ("rcl_param", RclParam::WORDS, RclParam::fields_not_words()),
         (
-            "rcl_program",
+            RclArg::TABLE.name,
+            RclArg::WORDS,
+            RclArg::fields_not_words(),
+        ),
+        (
+            RclStep::TABLE.name,
+            RclStep::WORDS,
+            RclStep::fields_not_words(),
+        ),
+        (
+            RclParam::TABLE.name,
+            RclParam::WORDS,
+            RclParam::fields_not_words(),
+        ),
+        (
+            RclProgram::TABLE.name,
             RclProgram::WORDS,
             RclProgram::fields_not_words(),
         ),

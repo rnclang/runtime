@@ -19,8 +19,9 @@
 ;   output [shown.text, shown.exitCode, count + 1, true, null]
 ;
 ; The task puts the target triple and the data layout of the pack before it,
-; and then abi.ll of the pack with the declarations of the functions, as a
-; generated module has them.
+; and then abi.ll of the pack with the declarations of the functions and of
+; the operation symbols, as a generated module has them. The module declares
+; none of its own.
 
 %v = type { i64, i64 }
 %pos = type { ptr, i64, i64, i64 }
@@ -28,9 +29,6 @@
 %step = type { i64, ptr, i64, i64, ptr, ptr, ptr, i64, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr }
-
-@rcl_op_message = external global { ptr, ptr }
-@rcl_op_exec = external global { ptr, ptr }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.name = private unnamed_addr constant [4 x i8] c"name"

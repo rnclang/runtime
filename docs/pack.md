@@ -30,14 +30,29 @@ because a pack records the pinned commit of the specification.
 | `libcompiler_builtins.a` | Yes | Yes | Native code of the Rust release, which Rust keeps out of link-time optimization |
 | `crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libunwind.a` | Yes | | musl 1.2.5 and the unwinder, from `self-contained` of the Rust release |
 | `libSystem.tbd` | | Yes | A stub of the system library in the TBD format, version 4 |
-| `abi.ll` | Yes | Yes | A declaration of every function of the runtime, for the start of a generated module |
-| `abi.json` | Yes | Yes | The same functions as data: `{"abi": N, "functions": [{"name", "result", "params"}]}` |
+| `abi.ll` | Yes | Yes | A declaration of every function and every operation symbol of the runtime, for the start of a generated module |
+| `abi.json` | Yes | Yes | The interface as data, see below |
 | `pack.json` | Yes | Yes | See below |
 | `licenses/` | Yes | Yes | See below |
 
-`abi.ll` and `abi.json` are read from `rt.bc`: every defined function with
-external linkage whose name starts with `rcl_`. A parameter or a result of a
-type that docs/abi.md does not allow fails the build.
+The functions of `abi.ll` and `abi.json` are read from `rt.bc`: every
+defined function with external linkage whose name starts with `rcl_`. A
+parameter or a result of a type that docs/abi.md does not allow fails the
+build. The operation symbols `rcl_op_…` are declared with the type that they
+have in `rt.bc`, such as `<{ ptr, ptr }>`.
+
+`abi.json` has these keys (design/architecture.md, section 5.6):
+
+| Key | Value |
+|---|---|
+| `abi` | The number of the interface |
+| `functions` | `[{"name", "result", "params"}]`, the types as LLVM writes them |
+| `tables` | `[{"name", "fields": [{"name", "optional"}]}]`, the fields in their order, from the macro `table!` of the runtime |
+| `kinds` | The numbers of the step kinds by name: `{"value": 0, "invocation": 1}` |
+| `operations` | `[{"symbol", "name", "args", "result", "result_with_output"}]`: the contract name, the argument names, and the fields of the result in their order without and with an output, from the constant `OpInfo` of each operation |
+
+The task fails if the operation symbols of `rt.bc` differ from the list of
+`rcl_rt::abi::operations()`.
 
 `libSystem.tbd` lists the symbols that a link of the whole runtime imports,
 plus `dyld_stub_binder`, which a program needs and a library does not. The

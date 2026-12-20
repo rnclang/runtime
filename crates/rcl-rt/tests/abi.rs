@@ -136,7 +136,7 @@ fn table() -> &'static RclProgram {
     }]));
     let steps: &'static [RclStep] = Box::leak(Box::new([
         RclStep {
-            kind: 0,
+            kind: tables::KIND_VALUE,
             op: null(),
             pos: 1,
             slot: 1,
@@ -147,7 +147,7 @@ fn table() -> &'static RclProgram {
             expr: Some(value_m),
         },
         RclStep {
-            kind: 1,
+            kind: tables::KIND_INVOCATION,
             op: &raw const rcl_op_exec,
             pos: 2,
             slot: 3,
@@ -237,3 +237,145 @@ fn the_value_functions() {
         rcl_abi_1();
     }
 }
+
+/// `rcl_frame_get` counts the depth outward from the frame that it
+/// receives: 0 is that frame, 1 the frame around it.
+#[test]
+fn the_depth_of_a_variable_counts_outward() {
+    let mut root = Frame::root(2);
+    root.set(1, Value::int(10));
+    let mut middle = Frame::child(&root, 1);
+    middle.set(0, Value::int(20));
+    let mut inner = Frame::child(&middle, 1);
+    inner.set(0, Value::int(30));
+    // The frame, the depth, the slot, the value.
+    let rows: [(&Frame<'_>, i64, i64, i64); 5] = [
+        (&inner, 0, 0, 30),
+        (&inner, 1, 0, 20),
+        (&inner, 2, 1, 10),
+        (&middle, 0, 0, 20),
+        (&middle, 1, 1, 10),
+    ];
+    for (frame, depth, slot, want) in rows {
+        // SAFETY: the frames live on this stack, and every place exists.
+        let got = unsafe { &*rcl_frame_get(frame, depth, slot) };
+        assert_eq!(got.as_int(), Some(want), "depth {depth}, slot {slot}");
+    }
+}
+
+/// The description of the tables for `abi.json`: the names of the fields in
+/// their order, and which are optional.
+#[test]
+fn the_tables_name_their_fields() {
+    let want: [(&str, &[&str], &[&str]); 5] = [
+        ("rcl_position", &["file", "file_len", "line", "column"], &[]),
+        ("rcl_arg", &["name", "name_len", "pos", "thunk"], &[]),
+        (
+            "rcl_step",
+            &[
+                "kind",
+                "op",
+                "pos",
+                "slot",
+                "guard",
+                "description",
+                "args",
+                "arg_count",
+                "expr",
+            ],
+            &["op", "guard", "description", "args", "arg_count", "expr"],
+        ),
+        (
+            "rcl_param",
+            &[
+                "name",
+                "name_len",
+                "option",
+                "option_len",
+                "ty",
+                "ty_len",
+                "default_text",
+                "default_len",
+                "doc",
+                "doc_len",
+                "primary",
+                "slot",
+                "default",
+            ],
+            &["default_text", "default_len", "doc", "doc_len", "default"],
+        ),
+        (
+            "rcl_program",
+            &[
+                "positions",
+                "position_count",
+                "params",
+                "param_count",
+                "slots",
+                "steps",
+                "step_count",
+                "output",
+            ],
+            &["params", "param_count", "steps", "step_count", "output"],
+        ),
+    ];
+    assert_eq!(tables::TABLES.len(), want.len());
+    for (table, (name, fields, optional)) in tables::TABLES.iter().zip(want) {
+        assert_eq!(table.name, name);
+        let got: Vec<&str> = table.fields.iter().map(|f| f.name).collect();
+        assert_eq!(got, fields, "{name}");
+        let got: Vec<&str> = table
+            .fields
+            .iter()
+            .filter(|f| f.optional)
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(got, optional, "{name}");
+    }
+    assert_eq!(tables::KINDS, [("value", 0), ("invocation", 1)]);
+}
+
+/// The operations of `abi.json`: the symbol, the contract name, the
+/// arguments, and the result fields after the common ones.
+#[test]
+fn the_operations_name_their_arguments_and_results() {
+    let want: [(&str, &str, &[&str], &[&str]); 2] = [
+        ("rcl_op_message", "message", &["text"], &[]),
+        (
+            "rcl_op_exec",
+            "exec",
+            &["cmd", "env", "workdir", "readOnly", "okCodes"],
+            &["stdout", "stderr", "exitCode", "text"],
+        ),
+    ];
+    let ops = operations();
+    assert_eq!(ops.len(), want.len());
+    for ((symbol, info), (want_symbol, name, args, fields)) in ops.into_iter().zip(want) {
+        assert_eq!(symbol, want_symbol);
+        assert_eq!(info.name, name);
+        assert_eq!(info.args, args);
+        let names = |t: &rcl_rt::value::RecordType| -> Vec<&str> {
+            t.fields().iter().map(|f| f.as_str()).collect()
+        };
+        let plain = names(info.result);
+        let with_output = names(info.result_with_output);
+        assert_eq!(&plain[COMMON.len()..], fields, "{symbol}");
+        assert_eq!(&plain[..COMMON.len()], COMMON, "{symbol}");
+        assert_eq!(&with_output[..COMMON.len()], COMMON, "{symbol}");
+        assert_eq!(with_output[COMMON.len()], "output", "{symbol}");
+        assert_eq!(&with_output[COMMON.len() + 1..], fields, "{symbol}");
+    }
+}
+
+/// The common fields of a result, from `status` to `error`.
+const COMMON: [&str; 9] = [
+    "status",
+    "outcome",
+    "succeeded",
+    "failed",
+    "skipped",
+    "changed",
+    "attempts",
+    "duration",
+    "error",
+];

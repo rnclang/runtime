@@ -3,6 +3,7 @@
 //! Run them with `cargo xtask <task>`.
 
 mod abi_test;
+mod describe;
 mod pack;
 
 use std::path::{Path, PathBuf};
