@@ -1,4 +1,4 @@
-//! Reading YAML: `yaml.decode[T]` (values.md, section 13.2).
+//! YAML: `yaml(value)` and `yaml.decode[T]` (values.md, section 13).
 //!
 //! The text is read with the event parser of the crate `saphyr-parser`,
 //! which implements YAML 1.2. This module builds the nodes and applies the
@@ -11,14 +11,89 @@ use std::collections::{BTreeSet, HashMap};
 
 use saphyr_parser::{Event, Parser, ScalarStyle, ScanError, Span, Tag};
 
-use super::document::{DecodeError, Node, to_value};
+use super::document::{self, DecodeError, Node};
 use crate::diag::Code;
-use crate::value::json::MAX_DEPTH;
-use crate::value::{Type, Value};
+use crate::value::json::{MAX_DEPTH, write_quoted};
+use crate::value::{Kind, Type, Value};
 
 /// The largest number of nodes a document can have, aliases counted with
 /// the nodes that they copy. A larger document is `RCL4012`.
 pub const MAX_NODES: usize = 1_000_000;
+
+/// Canonical YAML in block style, including the final line feed.
+pub fn encode(value: &Value) -> String {
+    let mut out = String::new();
+    write(&mut out, value, 0);
+    out.push('\n');
+    out
+}
+
+fn write_str(out: &mut String, text: &str) {
+    const RESERVED: [&str; 10] = [
+        "null", "true", "false", "yes", "no", "on", "off", "y", "n", "nan",
+    ];
+    if text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !RESERVED.iter().any(|w| text.eq_ignore_ascii_case(w))
+    {
+        out.push_str(text);
+    } else {
+        write_quoted(out, text, true);
+    }
+}
+
+fn block(value: &Value) -> bool {
+    match value.kind() {
+        Kind::Map => !value.as_map().expect("a map").is_empty(),
+        Kind::List => !value.as_list().expect("a list").is_empty(),
+        Kind::Record => value
+            .as_record()
+            .expect("a record")
+            .present()
+            .next()
+            .is_some(),
+        _ => false,
+    }
+}
+
+fn next_line(out: &mut String, depth: usize) {
+    out.push('\n');
+    out.extend(std::iter::repeat_n(' ', depth));
+}
+
+// The caller starts the first line. A list item can then start a nested
+// collection on the same line as its dash, even when it is a list itself.
+fn write(out: &mut String, value: &Value, depth: usize) {
+    if !block(value) {
+        match value.kind() {
+            Kind::List => out.push_str("[]"),
+            Kind::Map | Kind::Record => out.push_str("{}"),
+            _ => document::write_scalar(out, value, write_str),
+        }
+        return;
+    }
+    let mut first = true;
+    document::entries(value, |key, item| {
+        if !first {
+            next_line(out, depth);
+        }
+        first = false;
+        if let Some(key) = key {
+            write_str(out, key);
+            out.push(':');
+            if block(item) {
+                next_line(out, depth + 2);
+            } else {
+                out.push(' ');
+            }
+        } else {
+            out.push_str("- ");
+        }
+        write(out, item, depth + 2);
+    });
+}
 
 fn malformed(e: &ScanError) -> DecodeError {
     let m = e.marker();
@@ -89,12 +164,29 @@ fn tag(tag: Option<&Cow<'_, Tag>>, span: &Span) -> Result<Tagged, DecodeError> {
     ))
 }
 
-fn size(node: &Node) -> usize {
-    match node {
-        Node::Array(items) => 1 + items.iter().map(size).sum::<usize>(),
-        Node::Object(members) => 1 + members.iter().map(|(_, v)| size(v)).sum::<usize>(),
-        _ => 1,
+// Check the copied subtree at the new location before allocating a copy.
+// A mapping has one node for each key as well as one for each value.
+fn expanded_size(node: &Node, depth: usize) -> Option<usize> {
+    if depth > MAX_DEPTH {
+        return None;
     }
+    match node {
+        Node::Array(items) => items.iter().try_fold(1, |total, item| {
+            Some(total + expanded_size(item, depth + 1)?)
+        }),
+        Node::Object(members) => members.iter().try_fold(1, |total, (_, item)| {
+            Some(total + 1 + expanded_size(item, depth + 1)?)
+        }),
+        _ => Some(1),
+    }
+}
+
+fn too_deep(span: &Span) -> DecodeError {
+    DecodeError::new(
+        Code::LIMIT_EXCEEDED,
+        at_span(span),
+        format!("the document is nested deeper than {MAX_DEPTH} levels"),
+    )
 }
 
 struct Builder<'a> {
@@ -137,11 +229,7 @@ impl<'a> Builder<'a> {
     /// Reads the node that starts with `event`.
     fn node(&mut self, event: Event<'a>, span: Span, depth: usize) -> Result<Node, DecodeError> {
         if depth > MAX_DEPTH {
-            return Err(DecodeError::new(
-                Code::LIMIT_EXCEEDED,
-                at_span(&span),
-                format!("the document is nested deeper than {MAX_DEPTH} levels"),
-            ));
+            return Err(too_deep(&span));
         }
         self.count(1, &span)?;
         match event {
@@ -163,15 +251,16 @@ impl<'a> Builder<'a> {
                 Ok(node)
             }
             Event::Alias(id) => {
-                let node = self.anchors.get(&id).cloned().ok_or_else(|| {
+                let node = self.anchors.get(&id).ok_or_else(|| {
                     DecodeError::new(
                         Code::MALFORMED_DOCUMENT,
                         at_span(&span),
                         "an alias to no anchor",
                     )
                 })?;
-                self.count(size(&node) - 1, &span)?;
-                Ok(node)
+                let size = expanded_size(node, depth).ok_or_else(|| too_deep(&span))?;
+                self.count(size - 1, &span)?;
+                Ok(self.anchors[&id].clone())
             }
             Event::SequenceStart(anchor, t) => {
                 if !matches!(tag(t.as_ref(), &span)?, Tagged::None | Tagged::Seq) {
@@ -281,5 +370,22 @@ pub fn parse(text: &str) -> Result<Node, DecodeError> {
 
 /// `yaml.decode[T](text)`: reads a document and converts it to `ty`.
 pub fn decode(text: &str, ty: &Type) -> Result<Value, DecodeError> {
-    to_value(&parse(text)?, ty, "")
+    decode_at(text, ty, "")
+}
+
+/// Read the whole document, then decode the value at a JSON Pointer.
+pub fn decode_at(text: &str, ty: &Type, at: &str) -> Result<Value, DecodeError> {
+    document::decode_at(&parse(text)?, ty, at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_mappings_count_their_keys_and_values() {
+        let doc = parse("a: [1, 2]\nb: {c: 3}\n").unwrap();
+        assert_eq!(expanded_size(&doc, 0), Some(9));
+        assert_eq!(expanded_size(&doc, MAX_DEPTH - 1), None);
+    }
 }

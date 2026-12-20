@@ -11,7 +11,7 @@ publish.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-rcl-rt = { path = "../rcl-rt" }
+rcl-rt = { path = "../rcl-rt", features = ["pack-exports"] }
 
 [lints]
 workspace = true

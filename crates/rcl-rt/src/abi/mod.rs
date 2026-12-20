@@ -36,12 +36,12 @@ pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, Thunk};
 pub type OpRef = &'static dyn Operation;
 
 /// The operation `message`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_message: OpRef = &crate::op::MESSAGE;
 
 /// The operation `exec`.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_exec: OpRef = &crate::op::EXEC;
 
@@ -57,7 +57,7 @@ pub fn operations() -> [(&'static str, &'static OpInfo); 2] {
 
 /// The number of the interface. A generated module calls it, so a module
 /// for another number does not link.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub extern "C" fn rcl_abi_1() {}
 
 /// Runs a program: binds its command line, runs its entry scenario, and
@@ -67,7 +67,7 @@ pub extern "C" fn rcl_abi_1() {}
 ///
 /// `argv` holds `argc` C strings, as `main` receives them. `program` points
 /// to a program table whose constants live for the whole run.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_run(
     argc: i32,
     argv: *const *const c_char,
@@ -97,7 +97,7 @@ pub unsafe extern "C" fn rcl_run(
 /// # Safety
 ///
 /// `out` points to a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_v_null(out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = Value::NULL };
@@ -108,7 +108,7 @@ pub unsafe extern "C" fn rcl_v_null(out: *mut Value) {
 /// # Safety
 ///
 /// `out` points to a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_v_bool(b: i32, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = Value::bool(b != 0) };
@@ -119,7 +119,7 @@ pub unsafe extern "C" fn rcl_v_bool(b: i32, out: *mut Value) {
 /// # Safety
 ///
 /// `out` points to a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_v_int(n: i64, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = Value::int(n) };
@@ -132,7 +132,7 @@ pub unsafe extern "C" fn rcl_v_int(n: i64, out: *mut Value) {
 ///
 /// The bytes are UTF-8, a constant of the module that lives for the whole
 /// program. `out` points to a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_v_str(bytes: *const u8, len: i64, out: *mut Value) {
     let len = usize::try_from(len).expect("a length is not negative");
     // SAFETY: by the contract of the function.
@@ -144,7 +144,7 @@ pub unsafe extern "C" fn rcl_v_str(bytes: *const u8, len: i64, out: *mut Value) 
 /// # Safety
 ///
 /// `src` and `out` point to valid values.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_v_copy(src: *const Value, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = (*src).clone() };
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn rcl_v_copy(src: *const Value, out: *mut Value) {
 /// # Safety
 ///
 /// `v` points to a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_v_drop(v: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *v = Value::MISSING };
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn rcl_v_drop(v: *mut Value) {
 ///
 /// `items` points to `count` valid values, or `count` is 0. `out` points to
 /// a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_list_new(items: *const Value, count: i64, out: *mut Value) {
     // SAFETY: by the contract of the function.
     let items = unsafe { slice(items, count) };
@@ -187,7 +187,7 @@ pub unsafe extern "C" fn rcl_list_new(items: *const Value, count: i64, out: *mut
 ///
 /// `lists` points to `count` valid values, or `count` is 0. `out` points to
 /// a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_list_concat(lists: *const Value, count: i64, out: *mut Value) {
     // SAFETY: by the contract of the function.
     let lists = unsafe { slice(lists, count) };
@@ -210,7 +210,7 @@ pub unsafe extern "C" fn rcl_list_concat(lists: *const Value, count: i64, out: *
 /// `ctx` is the context that the engine passed. `positions` points to
 /// `count` indexes and `entries` to `2 * count` valid values, or `count` is
 /// 0. `out` points to a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_map_new(
     ctx: *mut Cx,
     positions: *const i32,
@@ -244,7 +244,7 @@ pub unsafe extern "C" fn rcl_map_new(
 ///
 /// `frame` is the frame that the engine passed to the function. The checker
 /// gave the depth and the slot.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_frame_get(
     frame: *const Frame<'_>,
     depth: i64,
@@ -262,7 +262,7 @@ pub unsafe extern "C" fn rcl_frame_get(
 /// # Safety
 ///
 /// `v` points to a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_v_truth(v: *const Value) -> i32 {
     // SAFETY: by the contract of the function.
     i32::from(ops::truth(unsafe { &*v }))
@@ -273,7 +273,7 @@ pub unsafe extern "C" fn rcl_v_truth(v: *const Value) -> i32 {
 /// # Safety
 ///
 /// `a`, `b` and `out` point to valid values.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_eq(a: *const Value, b: *const Value, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = ops::eq(&*a, &*b) };
@@ -284,7 +284,7 @@ pub unsafe extern "C" fn rcl_eq(a: *const Value, b: *const Value, out: *mut Valu
 /// # Safety
 ///
 /// `a`, `b` and `out` point to valid values.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_ne(a: *const Value, b: *const Value, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = ops::ne(&*a, &*b) };
@@ -295,7 +295,7 @@ pub unsafe extern "C" fn rcl_ne(a: *const Value, b: *const Value, out: *mut Valu
 /// # Safety
 ///
 /// `a` and `out` point to valid values.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_not(a: *const Value, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = ops::not(&*a) };
@@ -307,7 +307,7 @@ pub unsafe extern "C" fn rcl_not(a: *const Value, out: *mut Value) {
 ///
 /// `ctx` is the context that the engine passed. `a`, `b` and `out` point
 /// to valid values.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_int_add(
     ctx: *mut Cx,
     pos: i32,
@@ -326,7 +326,7 @@ pub unsafe extern "C" fn rcl_int_add(
 /// # Safety
 ///
 /// `a`, `b` and `out` point to valid values.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_str_concat(a: *const Value, b: *const Value, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = ops::str_concat(&*a, &*b) };
@@ -338,7 +338,7 @@ pub unsafe extern "C" fn rcl_str_concat(a: *const Value, b: *const Value, out: *
 ///
 /// `ctx` is the context that the engine passed. `parts` points to `count`
 /// valid values, or `count` is 0. `out` points to a valid value.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_str_build(
     ctx: *mut Cx,
     pos: i32,
@@ -360,7 +360,7 @@ pub unsafe extern "C" fn rcl_str_build(
 /// # Safety
 ///
 /// `rec` and `out` point to valid values.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_rec_get(rec: *const Value, index: i64, out: *mut Value) {
     let index = usize::try_from(index).expect("an index is not negative");
     // SAFETY: by the contract of the function.

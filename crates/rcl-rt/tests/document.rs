@@ -207,6 +207,7 @@ fn decoding_distinguishes_optional_fields_from_nullable_fields() {
             Field {
                 ty: Type::String,
                 optional: true,
+                default: None,
             },
             ty("int?").into(),
         ],

@@ -318,6 +318,11 @@ impl Reader<'_> {
 
 /// Appends `s` as a JSON string, with the escapes of values.md, section 12.1.
 pub fn write_str(out: &mut String, s: &str) {
+    write_quoted(out, s, false);
+}
+
+/// YAML uses JSON escapes with a few extra code points (section 13.1).
+pub(crate) fn write_quoted(out: &mut String, s: &str, yaml: bool) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -328,7 +333,19 @@ pub fn write_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if c < ' '
+                || (yaml
+                    && matches!(
+                        c,
+                        '\u{7f}'
+                            ..='\u{9f}'
+                                | '\u{2028}'
+                                | '\u{2029}'
+                                | '\u{feff}'
+                                | '\u{fffe}'
+                                | '\u{ffff}'
+                    )) =>
+            {
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
