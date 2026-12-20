@@ -30,6 +30,7 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_member", 4),
         ("rcl_binding", 2),
         ("rcl_template", 5),
+        ("rcl_fragment", 5),
     ];
     let layouts = tables::layouts();
     assert_eq!(layouts.len(), want.len());
@@ -583,6 +584,11 @@ fn the_tables_name_their_fields() {
             "rcl_template",
             &["param_count", "slots", "bindings", "binding_count", "body"],
             &["bindings", "binding_count"],
+        ),
+        (
+            "rcl_fragment",
+            &["index", "indent", "indent_len", "line_feed", "separator"],
+            &[],
         ),
     ];
     assert_eq!(tables::TABLES.len(), want.len());

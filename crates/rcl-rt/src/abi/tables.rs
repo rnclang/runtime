@@ -19,7 +19,7 @@ use crate::engine::{self, Cx, Expr, Frame, Invocation, Program, Scenario, Step, 
 use crate::event::Position;
 use crate::value::{RecordType, StrRef, Value};
 
-use super::{OpRef, RclBinding, RclMember, RclTemplate, RclType, types};
+use super::{OpRef, RclBinding, RclFragment, RclMember, RclTemplate, RclType, types};
 
 /// The function of an expression: `i32 (ptr ctx, ptr frame, ptr out)`. It
 /// returns 0 for a value, 1 for an error that it stored in the context, 2
@@ -322,7 +322,7 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
 }
 
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 12] = [
+pub const TABLES: [Table; 13] = [
     RclPosition::TABLE,
     RclArg::TABLE,
     RclStep::TABLE,
@@ -335,6 +335,7 @@ pub const TABLES: [Table; 12] = [
     RclMember::TABLE,
     RclBinding::TABLE,
     RclTemplate::TABLE,
+    RclFragment::TABLE,
 ];
 
 /// The tables and their sizes in words, for tests and for docs/abi.md.
@@ -399,6 +400,11 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclTemplate::TABLE.name,
             RclTemplate::WORDS,
             RclTemplate::fields_not_words(),
+        ),
+        (
+            RclFragment::TABLE.name,
+            RclFragment::WORDS,
+            RclFragment::fields_not_words(),
         ),
     ]
 }

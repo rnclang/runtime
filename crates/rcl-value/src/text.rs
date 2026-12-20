@@ -59,6 +59,18 @@ impl Block {
         self.output.push_str(text);
     }
 
+    /// Append the text form of one value in a formatted block.
+    ///
+    /// # Panics
+    ///
+    /// The checked value must have a scalar text form.
+    pub fn scalar(&mut self, value: &Value) {
+        assert!(
+            crate::ops::write_text(&mut self.output, value),
+            "a scalar insertion"
+        );
+    }
+
     /// Replace one fragment line. `indent` is the part of its indentation
     /// after the margin. `line_feed` says whether the source line has a
     /// line feed after chomping. A template file keeps its original ending.

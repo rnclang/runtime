@@ -50,6 +50,15 @@ in type parameter order and an array of `count` values in argument order.
 `parse[T](text)` takes one type and one value. `len` and `trim` each take one
 value and accept a null type pointer.
 
+For `rcl_collect`, `source` points to a list or map evaluated once.
+Visit elements in list order or ascending key order. Child slots 0 and 1 hold the index
+or key and the value. With a null source both slots are Missing. Callbacks
+can read the enclosing frame at depth 1. A null `when` includes every
+element. Otherwise evaluate the guard first and skip the element on false.
+For each included element evaluate the optional key and then the item.
+An error or Unknown returns its status immediately without writing a
+partial result. A repeated key gives `RCL4007` at `pos`.
+
 ## Exported functions
 
 ### Program entry
@@ -79,6 +88,7 @@ value and accept a null type pointer.
 | `void rcl_list_new(ptr items, i64 count, ptr out)` | Copy `count` consecutive values into a list. |
 | `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Join lists in order, including arguments spread into a command line. Each input must be a list. |
 | `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Copy alternating string keys and values into a map. Each key has a 32-bit position index. Report `RCL4007` at the later occurrence of a duplicate key. |
+| `i32 rcl_collect(ptr ctx, i32 pos, ptr parent, ptr source, ptr when, ptr key, ptr item, ptr out)` | Filter and transform a collection in a child frame. A key callback selects a map and a null source selects one iteration. |
 
 ### Frames and records
 
@@ -120,6 +130,7 @@ value and accept a null type pointer.
 | Function | Meaning |
 |---|---|
 | `i32 rcl_render(ptr ctx, i32 pos, ptr template, ptr args, ptr out)` | Render a template in a fresh frame. Evaluate omitted defaults and all locals before the body. Preserve the position of an error and add the call site. |
+| `void rcl_block_build(ptr values, i64 count, ptr fragments, i64 fragment_count, ptr out)` | Render scalar parts and fragment lines using the indentation, line feeds and separators of the template. |
 
 ## Symbols of operations
 
@@ -334,6 +345,25 @@ or a negative number for the implicit call in a test.
 | 2 | `bindings` | yes | Array of `rcl_binding` in dependency order, defaults before locals |
 | 3 | `binding_count` | yes | The number of initializers |
 | 4 | `body` | | Expression function for the result |
+
+### `rcl_fragment`
+
+Describe one list insertion in a formatted block or external template.
+
+The caller supplies `count` values in source order. The fragment rows are
+ordered by index. Each names a list of strings and optionally consumes
+the next slot as its separator. All other slots contribute scalar text.
+A missing separator means one line feed. A section evaluates its separator
+once after its texts. Only a direct insertion of that section supplies it
+to the block. The arrays may be null when their counts are zero.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `index` | | Index of the list in the array of values |
+| 1 | `indent` | | Pointer to the indentation after removing the margin |
+| 2 | `indent_len` | | Number of bytes of indentation |
+| 3 | `line_feed` | | One if the fragment line ends with a line feed |
+| 4 | `separator` | | One if a separator string follows the list in the array |
 
 ## Regenerating the ABI contract
 

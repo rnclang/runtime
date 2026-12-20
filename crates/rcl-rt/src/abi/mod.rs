@@ -18,6 +18,7 @@
 //! produced: pointers are valid, strings are UTF-8, indexes are in range.
 //! That is why most of them are `unsafe`.
 
+mod collect;
 mod render;
 mod suite;
 pub mod tables;
@@ -32,6 +33,7 @@ use crate::engine::{Cx, Frame, OpInfo, Operation};
 use crate::ops;
 use crate::value::{RecordType, Value};
 
+pub use collect::{RclFragment, rcl_block_build, rcl_collect};
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, RclTest, Thunk};
 pub use types::{RclMember, RclType, TYPE_KINDS};
