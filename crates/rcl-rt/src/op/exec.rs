@@ -2,8 +2,8 @@
 //!
 //! No shell is involved. The machine of the session starts the process; this
 //! operation checks the arguments, applies `okCodes` and `readOnly`, decodes
-//! the outputs and makes the result fields. `env`, `stdin`, `creates` and
-//! `removes` arrive with rnclang/runtime#21.
+//! the outputs and makes the result fields. `stdin`, `creates` and `removes`
+//! arrive with rnclang/runtime#21.
 
 use crate::diag::Code;
 use crate::engine::op::ArgError;
@@ -11,9 +11,8 @@ use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{ExecRequest, Exit, Failure, Progress};
 use crate::value::{Kind, Value};
 
-crate::result_types!(
+crate::result_type!(
     EXEC_RESULT,
-    EXEC_RESULT_OUTPUT,
     "exec",
     ["stdout", "stderr", "exitCode", "text"]
 );
@@ -26,11 +25,11 @@ const OK_CODES: usize = 4;
 
 /// The facts of `exec`.
 pub static EXEC_INFO: OpInfo = OpInfo {
+    contract: "core",
     name: "exec",
     args: &["cmd", "env", "workdir", "readOnly", "okCodes"],
     host: true,
     result: &EXEC_RESULT,
-    result_with_output: &EXEC_RESULT_OUTPUT,
 };
 
 /// The operation `exec`.
@@ -81,8 +80,21 @@ impl Operation for Exec {
         {
             return bad(CMD, "an element of cmd contains U+0000");
         }
-        if !args.get(ENV).is_missing() {
-            return bad(ENV, "this runtime does not support env yet");
+        if let Some(env) = args.get(ENV).as_map() {
+            for (name, value) in env.iter() {
+                if name.is_empty() {
+                    return bad(ENV, "a name of env is empty");
+                }
+                if name.contains(['=', '\0']) {
+                    return bad(
+                        ENV,
+                        format!("the name {name:?} of env contains = or U+0000"),
+                    );
+                }
+                if value.as_str().unwrap_or_default().contains('\0') {
+                    return bad(ENV, format!("the value of {name} in env contains U+0000"));
+                }
+            }
         }
         if let Some(dir) = args.get(WORKDIR).as_str()
             && (dir.is_empty() || dir.contains('\0'))
@@ -96,7 +108,15 @@ impl Operation for Exec {
         let cmd = strings(args.get(CMD));
         let request = ExecRequest {
             cmd,
-            env: Vec::new(),
+            env: args
+                .get(ENV)
+                .as_map()
+                .map(|env| {
+                    env.iter()
+                        .map(|(k, v)| (k.to_owned(), v.as_str().unwrap_or_default().to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default(),
             workdir: args.get(WORKDIR).as_str().map(str::to_owned),
             stdin: Vec::new(),
         };

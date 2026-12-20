@@ -17,8 +17,9 @@ runtime. It belongs to this implementation; design/architecture.md, section
 - A function that gives a value writes it to its last parameter, `out`.
   `out` points to a valid value, Missing at least. The old value is dropped.
 - A function that can fail takes `ptr ctx, i32 pos` first and returns 0 for
-  a value or 1 for an error. The error is stored in the context, and the
-  module returns the status at once.
+  a value or 1 for an error. `rcl_map_new` takes `ptr ctx, ptr positions`
+  instead, with a position for each key. The error is stored in the
+  context, and the module returns the status at once.
 - Strings are UTF-8 with a length. A string of the module is a constant that
   lives for the whole program.
 - Tables have fields of pointer size only. A string in a table is two
@@ -52,6 +53,8 @@ stored in `ctx`, or 2 for Unknown in a dry run. It reads variables with
 | `void rcl_v_copy(ptr src, ptr out)` | Writes a copy of a value |
 | `void rcl_v_drop(ptr v)` | Drops a value and leaves Missing |
 | `void rcl_list_new(ptr items, i64 count, ptr out)` | Writes a list of copies of `count` values |
+| `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Writes a map of copies of `count` entries. `entries` points to `count` pairs of values: a key, which is a string, and then its value. `positions` points to `count` position indexes of 32 bits, one for each key. A key is an expression, so two keys can be equal at run time: that is `RCL4007` at the position of the later key, and no map is made |
+| `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Writes one list with the elements of `count` lists, in their order. A command line in which a `list[string]` spreads into words joins the list of each run of plain words and the spread values with it. A value that is not a list is a panic |
 | `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | The variable at a depth and a slot. The depth counts outward from `frame`: 0 is that frame, 1 is the frame around it. The pointer is only read |
 | `i32 rcl_v_truth(ptr v)` | 1 for `true`, 0 otherwise, for the branches of `and`, `or` and `if` |
 | `void rcl_eq(ptr a, ptr b, ptr out)` | `a == b` |
@@ -69,15 +72,23 @@ the address and never reads the symbol. The link keeps only the operations
 that a program uses. `abi.ll` of a pack declares every symbol with the type
 that it has in the bitcode.
 
-An argument is named by the name of the contract. A result has the common
-fields `status`, `outcome`, `succeeded`, `failed`, `skipped`, `changed`,
-`attempts`, `duration` and `error`, in this order; with an output, `output`
-follows them; then come the result fields below.
+An operation is named as a plan names it: the contract and the operation,
+such as `core/exec`. An argument is named by the name of the contract.
+
+Every result of an operation has one layout, whether its step has an output
+or not. It has the common fields `status`, `outcome`, `succeeded`, `failed`,
+`skipped`, `changed`, `attempts`, `duration` and `error`, in this order;
+then `output`; then the result fields below. `output` is Missing for a step
+without an output. The output of a step reads its own result with `output`
+Missing, and the step then publishes a new record with the output in that
+field. A field therefore has the same index in every result of an
+operation, wherever the value came from, and `abi.json` gives one list,
+`result`, with all fields in their order.
 
 | Symbol | Operation | Arguments | Result fields |
 |---|---|---|---|
-| `rcl_op_message` | `message` | `text` | |
-| `rcl_op_exec` | `exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes` | `stdout`, `stderr`, `exitCode`, `text` |
+| `rcl_op_message` | `core/message` | `text` | |
+| `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes` | `stdout`, `stderr`, `exitCode`, `text` |
 
 ## Tables
 
@@ -169,16 +180,22 @@ engine through a table with functions of C linkage. `cargo xtask abi-test
 [--target <triple>]` builds the pack of the target (docs/pack.md) and checks
 that its `abi.json` lists the functions of the table "Exported functions"
 with the same types, the operations of "Symbols of operations" with the same
-arguments and result fields, and the tables above with the same fields in
-the same order and the same marks, and nothing else. Then it links
-`crates/rcl-rt-pack/tests/abi.ll`, a module written by hand that calls every
-function above, against the pack, as `runcil build` and `runcil run` will:
-the triple and the data layout of the pack and its `abi.ll` come first. It
-links in both link modes, `merged` and `objects` (docs/pack.md). It also
-links `crates/rcl-rt-pack/tests/message.ll`, which uses `message` and not
-`exec`, and fails if that program holds a symbol of `exec` (`rcl_op_exec`
-or an item of `rcl_rt::op::exec`), or if the program of `abi.ll` holds none.
-If the machine can run the programs, it runs each program of `abi.ll` with
-five command lines, compares the exit status and the output, and checks that
-the two modes print the same. Without `--target` the target is the one of
-the machine (musl on Linux). CI runs it for the four targets.
+names, arguments and result fields, and the tables above with the same
+fields in the same order and the same marks, and nothing else. An operation
+in `abi.json` has the keys `symbol`, `name`, `args` and `result` and no
+other, and its `result` starts with the common fields and `output`.
+
+Then it links `crates/rcl-rt-pack/tests/abi.ll`, a module written by hand
+that calls every function above, against the pack, as `runcil build` and
+`runcil run` will: the triple and the data layout of the pack and its
+`abi.ll` come first. The module passes a map as `env` and a joined list as
+`cmd` of `exec`, and the program prints the variable and the words. The
+task links in both link modes, `merged` and `objects` (docs/pack.md). It
+also links `crates/rcl-rt-pack/tests/message.ll`, which uses `message` and
+not `exec`, and fails if that program holds a symbol of `exec`
+(`rcl_op_exec` or an item of `rcl_rt::op::exec`), or if the program of
+`abi.ll` holds none. If the machine can run the programs, it runs each
+program of `abi.ll` with five command lines, compares the exit status and
+the output, and checks that the two modes print the same. Without
+`--target` the target is the one of the machine (musl on Linux). CI runs it
+for the four targets.

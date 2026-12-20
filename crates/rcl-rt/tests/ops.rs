@@ -203,3 +203,39 @@ fn field_reads() {
     assert_eq!(ops::field(&r, 0), Value::int(1));
     assert!(ops::field(&r, 1).is_missing());
 }
+
+/// A map literal: its keys are sorted, and the first key that equals an
+/// earlier one is RCL4007 at its own position.
+#[test]
+fn maps_from_entries() {
+    let entry = |k: &str, v: i64| (Value::str(k), Value::int(v));
+    // The entries, the positions of the keys, and the map or the position
+    // of the error.
+    type Row = (Vec<(Value, Value)>, Vec<u32>, Result<&'static str, u32>);
+    let rows: Vec<Row> = vec![
+        (vec![], vec![], Ok(r#"{"$map":{}}"#)),
+        (
+            vec![entry("b", 2), entry("a", 1)],
+            vec![4, 5],
+            Ok(r#"{"$map":{"a":1,"b":2}}"#),
+        ),
+        (vec![entry("a", 1), entry("a", 2)], vec![4, 5], Err(5)),
+        (
+            vec![entry("a", 1), entry("b", 2), entry("b", 3), entry("a", 4)],
+            vec![4, 5, 6, 7],
+            Err(6),
+        ),
+    ];
+    for (entries, positions, want) in rows {
+        let positions: Vec<Pos> = positions.into_iter().map(Pos).collect();
+        match (ops::map_new(entries, &positions), want) {
+            (Ok(map), Ok(want)) => assert_eq!(rcl_rt::value::notation::write(&map), want),
+            (Err(e), Err(at)) => {
+                assert_eq!(e.code, Code::DUPLICATE_KEY);
+                assert_eq!(e.code.name(), "DuplicateKey");
+                assert_eq!(e.pos, Pos(at));
+            }
+            (got, want) => panic!("got {got:?}, want {want:?}"),
+        }
+    }
+}

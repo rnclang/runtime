@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::ptr::null;
 
 use rcl_rt::Code;
-use rcl_rt::abi::tables::{self, RclArg, RclParam, RclPosition, RclProgram, RclStep};
+use rcl_rt::abi::tables::{self, RclArg, RclParam, RclPosition, RclProgram, RclStep, Thunk};
 use rcl_rt::abi::*;
 use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
@@ -78,13 +78,14 @@ unsafe extern "C" fn arg_cmd(ctx: *mut Cx, frame: *const Frame<'_>, out: *mut Va
     0
 }
 
-// output: r.text
+// output: r.text, the field after the common fields, `output`, `stdout`,
+// `stderr` and `exitCode`.
 unsafe extern "C" fn output(_: *mut Cx, frame: *const Frame<'_>, out: *mut Value) -> i32 {
     // SAFETY: the engine passes a valid frame and value; slot 2 holds the
     // result of exec.
     unsafe {
         let r = rcl_frame_get(frame, 0, 2);
-        rcl_rec_get(r, 12, out);
+        rcl_rec_get(r, 13, out);
     }
     0
 }
@@ -238,6 +239,159 @@ fn the_value_functions() {
     }
 }
 
+/// `rcl_list_concat` joins lists in their order.
+#[test]
+fn joined_lists() {
+    let list = |items: &[&str]| Value::list(items.iter().map(|s| Value::str(s)).collect());
+    let rows: [(&[Value], &str); 4] = [
+        (&[], "[]"),
+        (&[list(&["a"])], r#"["a"]"#),
+        (
+            &[
+                list(&["sh", "-c"]),
+                list(&[]),
+                list(&["x", "y"]),
+                list(&["z"]),
+            ],
+            r#"["sh","-c","x","y","z"]"#,
+        ),
+        (&[list(&[]), list(&[])], "[]"),
+    ];
+    for (lists, want) in rows {
+        let mut out = Value::MISSING;
+        // SAFETY: `lists` holds `len` valid values, and `out` is valid.
+        unsafe { rcl_list_concat(lists.as_ptr(), lists.len() as i64, &mut out) };
+        assert_eq!(notation::write(&out), want);
+    }
+}
+
+const KEY_A: &str = "A";
+const KEY_B: &str = "B";
+
+// values: m = {B: 2, A: 1}, with the keys at the positions 1 and 2
+unsafe extern "C" fn map_distinct(ctx: *mut Cx, _: *const Frame<'_>, out: *mut Value) -> i32 {
+    let mut entries = [
+        Value::MISSING,
+        Value::MISSING,
+        Value::MISSING,
+        Value::MISSING,
+    ];
+    let positions = [1, 2];
+    // SAFETY: the engine passes a valid context and value; the strings are
+    // constants, and the arrays hold two entries.
+    unsafe {
+        rcl_v_str(KEY_B.as_ptr(), 1, &mut entries[0]);
+        rcl_v_int(2, &mut entries[1]);
+        rcl_v_str(KEY_A.as_ptr(), 1, &mut entries[2]);
+        rcl_v_int(1, &mut entries[3]);
+        rcl_map_new(ctx, positions.as_ptr(), entries.as_ptr(), 2, out)
+    }
+}
+
+// values: m = {A: 1, B: 2, A: 3}, with the keys at the positions 0, 1 and 2
+unsafe extern "C" fn map_twice(ctx: *mut Cx, _: *const Frame<'_>, out: *mut Value) -> i32 {
+    let mut entries: [Value; 6] = Default::default();
+    let positions = [0, 1, 2];
+    // SAFETY: the engine passes a valid context and value; the strings are
+    // constants, and the arrays hold three entries.
+    unsafe {
+        rcl_v_str(KEY_A.as_ptr(), 1, &mut entries[0]);
+        rcl_v_int(1, &mut entries[1]);
+        rcl_v_str(KEY_B.as_ptr(), 1, &mut entries[2]);
+        rcl_v_int(2, &mut entries[3]);
+        rcl_v_str(KEY_A.as_ptr(), 1, &mut entries[4]);
+        rcl_v_int(3, &mut entries[5]);
+        rcl_map_new(ctx, positions.as_ptr(), entries.as_ptr(), 3, out)
+    }
+}
+
+// output: m
+unsafe extern "C" fn slot_0(_: *mut Cx, frame: *const Frame<'_>, out: *mut Value) -> i32 {
+    // SAFETY: the engine passes a valid frame and value.
+    unsafe { rcl_v_copy(rcl_frame_get(frame, 0, 0), out) };
+    0
+}
+
+/// Runs a program with one entry of `values`, `thunk`, in slot 0, and the
+/// entry as its output.
+fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
+    let position = |line, column| RclPosition {
+        file: FILE.as_ptr(),
+        file_len: FILE.len(),
+        line,
+        column,
+    };
+    let positions: &'static [RclPosition] =
+        Box::leak(Box::new([position(2, 5), position(3, 5), position(4, 5)]));
+    let steps: &'static [RclStep] = Box::leak(Box::new([RclStep {
+        kind: tables::KIND_VALUE,
+        op: null(),
+        pos: 0,
+        slot: 0,
+        guard: None,
+        description: None,
+        args: null(),
+        arg_count: 0,
+        expr: Some(thunk),
+    }]));
+    let table: &'static RclProgram = Box::leak(Box::new(RclProgram {
+        positions: positions.as_ptr(),
+        position_count: positions.len(),
+        params: null(),
+        param_count: 0,
+        slots: 1,
+        steps: steps.as_ptr(),
+        step_count: 1,
+        output: Some(slot_0),
+    }));
+    // SAFETY: the table is built above and lives for the whole program.
+    let (program, _) = unsafe { tables::load(table) };
+    let machine = Scripted::new("local", vec![]);
+    let clock = ManualClock::new(Timestamp::default());
+    let mut sink = Discard;
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &Run,
+        target: &machine,
+    };
+    run(&program, &mut env, vec![])
+}
+
+/// `rcl_map_new` sorts the entries by key. Two equal keys are RCL4007 at
+/// the position of the later one, and the run fails there.
+#[test]
+fn maps_of_a_module() {
+    let result = run_value(map_distinct);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        notation::write(&result.output.unwrap()),
+        r#"{"$map":{"A":1,"B":2}}"#
+    );
+
+    let result = run_value(map_twice);
+    assert_eq!(result.status, RunStatus::Failed);
+    let error = result.error.unwrap();
+    assert_eq!(error.code, Code::DUPLICATE_KEY);
+    assert_eq!(error.at, Some(Position::new("main.rcl", 4, 5)));
+}
+
+/// `rcl_map_new` returns 1 for two equal keys and leaves `out` as it was.
+#[test]
+fn a_map_with_a_key_twice_returns_1() {
+    unsafe extern "C" fn status(ctx: *mut Cx, f: *const Frame<'_>, out: *mut Value) -> i32 {
+        let mut map = Value::MISSING;
+        // SAFETY: the engine passes a valid context, frame and value.
+        unsafe {
+            let status = map_twice(ctx, f, &mut map);
+            rcl_v_int(i64::from(status) * 10 + i64::from(map.is_missing()), out);
+        }
+        0
+    }
+    let result = run_value(status);
+    assert_eq!(result.output, Some(Value::int(11)));
+}
+
 /// `rcl_frame_get` counts the depth outward from the frame that it
 /// receives: 0 is that frame, 1 the frame around it.
 #[test]
@@ -335,15 +489,16 @@ fn the_tables_name_their_fields() {
     assert_eq!(tables::KINDS, [("value", 0), ("invocation", 1)]);
 }
 
-/// The operations of `abi.json`: the symbol, the contract name, the
-/// arguments, and the result fields after the common ones.
+/// The operations of `abi.json`: the symbol, the name as a plan has it,
+/// the arguments, and the result fields after the common ones and
+/// `output`.
 #[test]
 fn the_operations_name_their_arguments_and_results() {
     let want: [(&str, &str, &[&str], &[&str]); 2] = [
-        ("rcl_op_message", "message", &["text"], &[]),
+        ("rcl_op_message", "core/message", &["text"], &[]),
         (
             "rcl_op_exec",
-            "exec",
+            "core/exec",
             &["cmd", "env", "workdir", "readOnly", "okCodes"],
             &["stdout", "stderr", "exitCode", "text"],
         ),
@@ -352,23 +507,17 @@ fn the_operations_name_their_arguments_and_results() {
     assert_eq!(ops.len(), want.len());
     for ((symbol, info), (want_symbol, name, args, fields)) in ops.into_iter().zip(want) {
         assert_eq!(symbol, want_symbol);
-        assert_eq!(info.name, name);
+        assert_eq!(info.plan_name(), name);
         assert_eq!(info.args, args);
-        let names = |t: &rcl_rt::value::RecordType| -> Vec<&str> {
-            t.fields().iter().map(|f| f.as_str()).collect()
-        };
-        let plain = names(info.result);
-        let with_output = names(info.result_with_output);
-        assert_eq!(&plain[COMMON.len()..], fields, "{symbol}");
-        assert_eq!(&plain[..COMMON.len()], COMMON, "{symbol}");
-        assert_eq!(&with_output[..COMMON.len()], COMMON, "{symbol}");
-        assert_eq!(with_output[COMMON.len()], "output", "{symbol}");
-        assert_eq!(&with_output[COMMON.len() + 1..], fields, "{symbol}");
+        let result: Vec<&str> = info.result.fields().iter().map(|f| f.as_str()).collect();
+        assert_eq!(&result[..LEADING.len()], LEADING, "{symbol}");
+        assert_eq!(&result[LEADING.len()..], fields, "{symbol}");
     }
 }
 
-/// The common fields of a result, from `status` to `error`.
-const COMMON: [&str; 9] = [
+/// The fields with which every result starts: the common fields, from
+/// `status` to `error`, then `output`.
+const LEADING: [&str; 10] = [
     "status",
     "outcome",
     "succeeded",
@@ -378,4 +527,5 @@ const COMMON: [&str; 9] = [
     "attempts",
     "duration",
     "error",
+    "output",
 ];

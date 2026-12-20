@@ -8,15 +8,23 @@
 ;
 ;   values:
 ;       greeting = "Hello, " + name
+;       words = ["one", "two"]
 ;
 ;   message greeting
 ;
-;   exec ["sh", "-c", "printf '%s' \"$1\"", "sh", greeting] as shown:
+;   exec "sh -c 'printf \"%s %s\" \"$$GREETING\" \"$$*\"' sh $words three" as shown:
 ;       when: not (count + 1 == 4) and count != 0
 ;       description: "Print $(name)"
+;       env:
+;           GREETING: greeting
 ;       readOnly: true
 ;
 ;   output [shown.text, shown.exitCode, count + 1, true, null]
+;
+; The command line spreads `words` into two words, so `cmd` joins three
+; lists: the plain words before it, `words`, and the plain word after it.
+; Every result of `exec` has `output` after the common fields, so `text` is
+; the field 13 and `exitCode` the field 12.
 ;
 ; The task puts the target triple and the data layout of the pack before it,
 ; and then abi.ll of the pack with the declarations of the functions and of
@@ -45,18 +53,25 @@
 @s.readOnly = private unnamed_addr constant [8 x i8] c"readOnly"
 @s.sh = private unnamed_addr constant [2 x i8] c"sh"
 @s.c = private unnamed_addr constant [2 x i8] c"-c"
-@s.script = private unnamed_addr constant [16 x i8] c"printf '%s' \22$1\22"
+@s.script = private unnamed_addr constant [31 x i8] c"printf \22%s %s\22 \22$GREETING\22 \22$*\22"
 @s.print = private unnamed_addr constant [6 x i8] c"Print "
+@s.env = private unnamed_addr constant [3 x i8] c"env"
+@s.GREETING = private unnamed_addr constant [8 x i8] c"GREETING"
+@s.word.one = private unnamed_addr constant [3 x i8] c"one"
+@s.word.two = private unnamed_addr constant [3 x i8] c"two"
+@s.word.three = private unnamed_addr constant [5 x i8] c"three"
 
-@positions = private constant [8 x %pos] [
+@positions = private constant [10 x %pos] [
   %pos { ptr @s.file, i64 8, i64 1, i64 1 },
-  %pos { ptr @s.file, i64 8, i64 7, i64 1 },
-  %pos { ptr @s.file, i64 8, i64 9, i64 1 },
-  %pos { ptr @s.file, i64 8, i64 10, i64 17 },
-  %pos { ptr @s.file, i64 8, i64 9, i64 6 },
-  %pos { ptr @s.file, i64 8, i64 12, i64 15 },
+  %pos { ptr @s.file, i64 8, i64 8, i64 1 },
+  %pos { ptr @s.file, i64 8, i64 10, i64 1 },
+  %pos { ptr @s.file, i64 8, i64 11, i64 17 },
+  %pos { ptr @s.file, i64 8, i64 10, i64 6 },
+  %pos { ptr @s.file, i64 8, i64 15, i64 15 },
   %pos { ptr @s.file, i64 8, i64 5, i64 5 },
-  %pos { ptr @s.file, i64 8, i64 14, i64 41 }
+  %pos { ptr @s.file, i64 8, i64 17, i64 41 },
+  %pos { ptr @s.file, i64 8, i64 6, i64 5 },
+  %pos { ptr @s.file, i64 8, i64 14, i64 9 }
 ]
 
 @params = private constant [2 x %param] [
@@ -68,22 +83,27 @@
   %arg { ptr @s.text, i64 4, i64 1, ptr @arg.text }
 ]
 
-@args.exec = private constant [2 x %arg] [
+; The position of the key GREETING, for rcl_map_new.
+@keys.env = private constant [1 x i32] [i32 9]
+
+@args.exec = private constant [3 x %arg] [
   %arg { ptr @s.cmd, i64 3, i64 4, ptr @arg.cmd },
+  %arg { ptr @s.env, i64 3, i64 9, ptr @arg.env },
   %arg { ptr @s.readOnly, i64 8, i64 5, ptr @arg.readOnly }
 ]
 
-@steps = private constant [3 x %step] [
+@steps = private constant [4 x %step] [
   %step { i64 0, ptr null, i64 6, i64 2, ptr null, ptr null, ptr null, i64 0, ptr @value.greeting },
+  %step { i64 0, ptr null, i64 8, i64 3, ptr null, ptr null, ptr null, i64 0, ptr @value.words },
   %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr null, ptr null, ptr @args.message, i64 1, ptr null },
-  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 4, ptr @guard, ptr @description, ptr @args.exec, i64 2, ptr null }
+  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @guard, ptr @description, ptr @args.exec, i64 3, ptr null }
 ]
 
 @program = private constant %program {
-  ptr @positions, i64 8,
+  ptr @positions, i64 10,
   ptr @params, i64 2,
-  i64 4,
-  ptr @steps, i64 3,
+  i64 5,
+  ptr @steps, i64 4,
   ptr @output
 }
 
@@ -118,6 +138,21 @@ entry:
   ret i32 0
 }
 
+; words = ["one", "two"]
+define internal i32 @value.words(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %items = alloca [2 x %v]
+  store [2 x %v] zeroinitializer, ptr %items
+  %i0 = getelementptr [2 x %v], ptr %items, i64 0, i64 0
+  %i1 = getelementptr [2 x %v], ptr %items, i64 0, i64 1
+  call void @rcl_v_str(ptr @s.word.one, i64 3, ptr %i0)
+  call void @rcl_v_str(ptr @s.word.two, i64 3, ptr %i1)
+  call void @rcl_list_new(ptr %items, i64 2, ptr %out)
+  call void @rcl_v_drop(ptr %i0)
+  call void @rcl_v_drop(ptr %i1)
+  ret i32 0
+}
+
 ; message greeting
 define internal i32 @arg.text(ptr %ctx, ptr %frame, ptr %out) {
 entry:
@@ -126,29 +161,58 @@ entry:
   ret i32 0
 }
 
-; ["sh", "-c", "printf '%s' \"$1\"", "sh", greeting]
+; "sh -c '...' sh $words three": the plain words before `words`, `words`,
+; and the plain word after it, joined
 define internal i32 @arg.cmd(ptr %ctx, ptr %frame, ptr %out) {
 entry:
-  %items = alloca [5 x %v]
-  store [5 x %v] zeroinitializer, ptr %items
-  %i0 = getelementptr [5 x %v], ptr %items, i64 0, i64 0
-  %i1 = getelementptr [5 x %v], ptr %items, i64 0, i64 1
-  %i2 = getelementptr [5 x %v], ptr %items, i64 0, i64 2
-  %i3 = getelementptr [5 x %v], ptr %items, i64 0, i64 3
-  %i4 = getelementptr [5 x %v], ptr %items, i64 0, i64 4
-  call void @rcl_v_str(ptr @s.sh, i64 2, ptr %i0)
-  call void @rcl_v_str(ptr @s.c, i64 2, ptr %i1)
-  call void @rcl_v_str(ptr @s.script, i64 16, ptr %i2)
-  call void @rcl_v_str(ptr @s.sh, i64 2, ptr %i3)
-  %greeting = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 2)
-  call void @rcl_v_copy(ptr %greeting, ptr %i4)
-  call void @rcl_list_new(ptr %items, i64 5, ptr %out)
-  call void @rcl_v_drop(ptr %i0)
-  call void @rcl_v_drop(ptr %i1)
-  call void @rcl_v_drop(ptr %i2)
-  call void @rcl_v_drop(ptr %i3)
-  call void @rcl_v_drop(ptr %i4)
+  %head = alloca [4 x %v]
+  %tail = alloca %v
+  %parts = alloca [3 x %v]
+  store [4 x %v] zeroinitializer, ptr %head
+  store %v zeroinitializer, ptr %tail
+  store [3 x %v] zeroinitializer, ptr %parts
+  %h0 = getelementptr [4 x %v], ptr %head, i64 0, i64 0
+  %h1 = getelementptr [4 x %v], ptr %head, i64 0, i64 1
+  %h2 = getelementptr [4 x %v], ptr %head, i64 0, i64 2
+  %h3 = getelementptr [4 x %v], ptr %head, i64 0, i64 3
+  %p0 = getelementptr [3 x %v], ptr %parts, i64 0, i64 0
+  %p1 = getelementptr [3 x %v], ptr %parts, i64 0, i64 1
+  %p2 = getelementptr [3 x %v], ptr %parts, i64 0, i64 2
+  call void @rcl_v_str(ptr @s.sh, i64 2, ptr %h0)
+  call void @rcl_v_str(ptr @s.c, i64 2, ptr %h1)
+  call void @rcl_v_str(ptr @s.script, i64 31, ptr %h2)
+  call void @rcl_v_str(ptr @s.sh, i64 2, ptr %h3)
+  call void @rcl_list_new(ptr %head, i64 4, ptr %p0)
+  %words = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 3)
+  call void @rcl_v_copy(ptr %words, ptr %p1)
+  call void @rcl_v_str(ptr @s.word.three, i64 5, ptr %tail)
+  call void @rcl_list_new(ptr %tail, i64 1, ptr %p2)
+  call void @rcl_list_concat(ptr %parts, i64 3, ptr %out)
+  call void @rcl_v_drop(ptr %h0)
+  call void @rcl_v_drop(ptr %h1)
+  call void @rcl_v_drop(ptr %h2)
+  call void @rcl_v_drop(ptr %h3)
+  call void @rcl_v_drop(ptr %tail)
+  call void @rcl_v_drop(ptr %p0)
+  call void @rcl_v_drop(ptr %p1)
+  call void @rcl_v_drop(ptr %p2)
   ret i32 0
+}
+
+; env: GREETING: greeting
+define internal i32 @arg.env(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %entries = alloca [2 x %v]
+  store [2 x %v] zeroinitializer, ptr %entries
+  %k0 = getelementptr [2 x %v], ptr %entries, i64 0, i64 0
+  %v0 = getelementptr [2 x %v], ptr %entries, i64 0, i64 1
+  call void @rcl_v_str(ptr @s.GREETING, i64 8, ptr %k0)
+  %greeting = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 2)
+  call void @rcl_v_copy(ptr %greeting, ptr %v0)
+  %status = call i32 @rcl_map_new(ptr %ctx, ptr @keys.env, ptr %entries, i64 1, ptr %out)
+  call void @rcl_v_drop(ptr %k0)
+  call void @rcl_v_drop(ptr %v0)
+  ret i32 %status
 }
 
 ; readOnly: true
@@ -229,9 +293,9 @@ entry:
   %i2 = getelementptr [5 x %v], ptr %items, i64 0, i64 2
   %i3 = getelementptr [5 x %v], ptr %items, i64 0, i64 3
   %i4 = getelementptr [5 x %v], ptr %items, i64 0, i64 4
-  %shown = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 3)
-  call void @rcl_rec_get(ptr %shown, i64 12, ptr %i0)
-  call void @rcl_rec_get(ptr %shown, i64 11, ptr %i1)
+  %shown = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 4)
+  call void @rcl_rec_get(ptr %shown, i64 13, ptr %i0)
+  call void @rcl_rec_get(ptr %shown, i64 12, ptr %i1)
   %count = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 1)
   call void @rcl_v_int(i64 1, ptr %one)
   %sum = call i32 @rcl_int_add(ptr %ctx, i32 7, ptr %count, ptr %one, ptr %i2)

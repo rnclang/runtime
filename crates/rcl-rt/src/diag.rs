@@ -22,6 +22,8 @@ impl Code {
     pub const INVALID_ARGUMENT: Code = Code(4005);
     /// `RCL4006`: a value cannot be parsed or converted.
     pub const CONVERSION_FAILED: Code = Code(4006);
+    /// `RCL4007`: a map has two entries with the same key.
+    pub const DUPLICATE_KEY: Code = Code(4007);
     /// `RCL4012`: a value or a computation exceeds a limit of the runtime.
     pub const LIMIT_EXCEEDED: Code = Code(4012);
     /// `RCL5001`: the operation `fail` ran.

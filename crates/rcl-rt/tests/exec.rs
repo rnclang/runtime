@@ -10,7 +10,7 @@ use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::host::{Failure, Machine, Progress};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::{Value, notation};
-use rcl_rt::{Code, Pos};
+use rcl_rt::{Code, Pos, ops};
 
 #[derive(Default)]
 struct Recorder {
@@ -54,6 +54,23 @@ fn strs(items: &[&str]) -> Value {
 fn ints(items: &[i64]) -> Value {
     Value::list(items.iter().map(|i| Value::int(*i)).collect())
 }
+
+fn env(entries: &[(&str, &str)]) -> Value {
+    Value::map(
+        entries
+            .iter()
+            .map(|(k, v)| (Value::str(k), Value::str(v)))
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// The index of `stdout` in every result of `exec`: after the nine common
+/// fields and `output`.
+const STDOUT: usize = 10;
+
+/// The index of `output` in every result.
+const OUTPUT: usize = 9;
 
 /// One `exec` with `cmd` and the other arguments, whose result is the
 /// output of the scenario.
@@ -241,6 +258,26 @@ fn arguments_outside_their_limits() {
             exec(strs(&["true"]), vec![("workdir", Value::str(""))], None),
             3,
         ),
+        (
+            "a name of env with =",
+            exec(strs(&["true"]), vec![("env", env(&[("A=B", "c")]))], None),
+            3,
+        ),
+        (
+            "an empty name of env",
+            exec(strs(&["true"]), vec![("env", env(&[("", "c")]))], None),
+            3,
+        ),
+        (
+            "U+0000 in a name of env",
+            exec(strs(&["true"]), vec![("env", env(&[("A\0B", "c")]))], None),
+            3,
+        ),
+        (
+            "U+0000 in a value of env",
+            exec(strs(&["true"]), vec![("env", env(&[("A", "b\0c")]))], None),
+            3,
+        ),
     ];
     for (name, program, line) in rows {
         let machine = Scripted::new("web", vec![]);
@@ -251,6 +288,119 @@ fn arguments_outside_their_limits() {
         assert_eq!(events, ["finished exec \"failed\"", "end failed"], "{name}");
         assert!(machine.calls().is_empty(), "{name}");
     }
+}
+
+#[test]
+fn env_and_workdir_reach_the_machine() {
+    let program = exec(
+        strs(&["deploy"]),
+        vec![
+            ("env", env(&[("LOG_LEVEL", "info"), ("APP_ENV", "prod")])),
+            ("workdir", Value::str("/srv/app")),
+        ],
+        None,
+    );
+    let entry = ExecEntry {
+        env: Some(vec![
+            ("APP_ENV".to_owned(), "prod".to_owned()),
+            ("LOG_LEVEL".to_owned(), "info".to_owned()),
+        ]),
+        workdir: Some("/srv/app".to_owned()),
+        ..ExecEntry::exit(&["deploy"], 0, "", "")
+    };
+    let machine = Scripted::new("web", vec![entry]);
+    let (result, events) = execute(&program, &machine);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert!(machine.unused().is_empty(), "{:?}", machine.calls());
+    assert_eq!(
+        events[0],
+        r#"started exec on web cmd=["deploy"] env={"$map":{"APP_ENV":"prod","LOG_LEVEL":"info"}} workdir="/srv/app""#
+    );
+}
+
+/// Every result of `exec` has one layout, so `stdout` has the same index in
+/// the result of a step with an output and of one without.
+#[test]
+fn stdout_has_one_index_with_and_without_an_output() {
+    let plain = Invocation::new(&EXEC, Pos(0))
+        .arg("cmd", lit(1, strs(&["one"])))
+        .unwrap()
+        .slot(0);
+    let with_output = Invocation::new(&EXEC, Pos(0))
+        .arg("cmd", lit(1, strs(&["two"])))
+        .unwrap()
+        .output(lit(2, Value::int(7)))
+        .slot(1);
+    let program = Program {
+        positions: (1..=4).map(|l| Position::new("main.rcl", l, 1)).collect(),
+        scenario: Scenario {
+            params: vec![],
+            slots: 2,
+            steps: vec![Step::Invoke(plain), Step::Invoke(with_output)],
+            output: Some(Expr::new(Pos(0), |_, f| {
+                Ok(Value::list(vec![
+                    ops::field(f.get(0, 0), STDOUT),
+                    ops::field(f.get(0, 1), STDOUT),
+                    ops::field(f.get(0, 0), OUTPUT),
+                    ops::field(f.get(0, 1), OUTPUT),
+                ]))
+            })),
+        },
+    };
+    let machine = Scripted::new(
+        "web",
+        vec![
+            ExecEntry::exit(&["one"], 0, "1\n", ""),
+            ExecEntry::exit(&["two"], 0, "2\n", ""),
+        ],
+    );
+    let (result, _) = execute(&program, &machine);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        notation::write(&result.output.unwrap()),
+        r#"["1\n","2\n",{"$missing":true},7]"#
+    );
+}
+
+/// With `output: result`, the output is the result without an output, and
+/// a later step reads `stdout` of it.
+#[test]
+fn an_output_that_is_its_own_result() {
+    // exec "deploy" as r:
+    //     output: result
+    // message r.output.stdout
+    let deploy = Invocation::new(&EXEC, Pos(0))
+        .arg("cmd", lit(1, strs(&["deploy"])))
+        .unwrap()
+        .output(Expr::new(Pos(2), |_, f| Ok(f.get(0, 0).clone())))
+        .slot(0);
+    let message = Invocation::new(&MESSAGE, Pos(3))
+        .arg(
+            "text",
+            Expr::new(Pos(3), |_, f| {
+                Ok(ops::field(&ops::field(f.get(0, 0), OUTPUT), STDOUT))
+            }),
+        )
+        .unwrap();
+    let program = Program {
+        positions: (1..=4).map(|l| Position::new("main.rcl", l, 1)).collect(),
+        scenario: Scenario {
+            params: vec![],
+            slots: 1,
+            steps: vec![Step::Invoke(deploy), Step::Invoke(message)],
+            output: Some(Expr::new(Pos(0), |_, f| {
+                Ok(ops::field(f.get(0, 0), OUTPUT))
+            })),
+        },
+    };
+    let machine = Scripted::new("web", vec![ExecEntry::exit(&["deploy"], 0, "done", "")]);
+    let (result, events) = execute(&program, &machine);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(events[2], r#"started message on - text="done""#);
+    let output = result.output.unwrap();
+    let record = output.as_record().unwrap();
+    assert_eq!(record.field("output"), Some(&Value::MISSING));
+    assert_eq!(record.field("stdout"), Some(&Value::str("done")));
 }
 
 #[test]
@@ -284,6 +434,18 @@ fn exec_on_the_local_machine() {
             "a program that is not found",
             exec(strs(&["rcl-no-such-program"]), vec![], None),
             r#"status="failed" outcome="notStarted" changed=false attempts=1 exitCode={"$missing":true} stdout={"$missing":true} stderr={"$missing":true} text={"$missing":true}"#,
+        ),
+        (
+            "env and workdir",
+            exec(
+                strs(&["sh", "-c", "printf '%s in %s' \"$RCL_TEST_VAR\" \"$PWD\""]),
+                vec![
+                    ("env", env(&[("RCL_TEST_VAR", "a value")])),
+                    ("workdir", Value::str("/")),
+                ],
+                None,
+            ),
+            r#"status="success" outcome="completed" changed=null attempts=1 exitCode=0 stdout="a value in /" stderr="" text="a value in /""#,
         ),
         (
             "a working directory that does not exist",

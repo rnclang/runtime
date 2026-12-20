@@ -17,14 +17,14 @@ use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::Value;
 use rcl_rt::{Code, EvalError, Pos};
 
-rcl_rt::result_types!(WORK_RESULT, WORK_RESULT_OUTPUT, "work", []);
+rcl_rt::result_type!(WORK_RESULT, "work", []);
 
 static WORK_INFO: OpInfo = OpInfo {
+    contract: "test",
     name: "work",
     args: &["changed"],
     host: false,
     result: &WORK_RESULT,
-    result_with_output: &WORK_RESULT_OUTPUT,
 };
 
 /// Takes a while, and changes something if its argument says so.
@@ -212,7 +212,8 @@ fn a_skipped_step_with_a_description() {
         Value::duration(0),
         Value::NULL,
     ];
-    fields.extend([Value::MISSING; 4]);
+    // `output` and the four result fields of exec are Missing.
+    fields.extend([Value::MISSING; 5]);
     let result = Value::record(&rcl_rt::op::exec::EXEC_RESULT, fields);
     let at = Position::new("deploy.rcl", 3, 5);
     let step = StepInfo {

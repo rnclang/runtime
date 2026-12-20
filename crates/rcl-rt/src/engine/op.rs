@@ -12,6 +12,8 @@ use crate::value::{RecordType, StrRef, Value};
 /// operation is the source of these facts; the engine has no list of names.
 #[derive(Debug)]
 pub struct OpInfo {
+    /// The name of the contract of the operation, such as `core`.
+    pub contract: &'static str,
     /// The name of the operation in its contract, such as `exec`.
     pub name: &'static str,
     /// The names of the arguments, in the order of the contract.
@@ -19,14 +21,19 @@ pub struct OpInfo {
     /// Whether the operation belongs to the interface `host`, so that its
     /// events name a machine.
     pub host: bool,
-    /// The type of the result of an invocation without an output.
+    /// The type of every result of the operation: the common fields, then
+    /// `output`, then the result fields of the contract. A step without an
+    /// output has Missing in `output`.
     pub result: &'static RecordType,
-    /// The type of the result of an invocation with an output: the same
-    /// fields, with `output` after `error`.
-    pub result_with_output: &'static RecordType,
 }
 
 impl OpInfo {
+    /// The name of the operation as a plan has it: the contract and the
+    /// operation, such as `core/exec`.
+    pub fn plan_name(&self) -> String {
+        format!("{}/{}", self.contract, self.name)
+    }
+
     /// The index of the argument `name` in the order of the contract.
     pub fn arg_index(&self, name: &str) -> Option<usize> {
         self.args.iter().position(|a| *a == name)
@@ -34,44 +41,29 @@ impl OpInfo {
 
     /// The number of result fields that the contract declares.
     pub fn result_fields(&self) -> usize {
-        self.result.len() - COMMON_FIELDS
+        self.result.len() - COMMON_FIELDS - 1
     }
 }
 
 /// The number of common fields of a result, from `status` to `error`.
 pub const COMMON_FIELDS: usize = 9;
 
-/// Declares the two result types of an operation: the common fields of
-/// operations.md, section 1.1, then `output` for the second one, then the
-/// result fields of the contract.
+/// Declares the result type of an operation: the common fields of
+/// operations.md, section 1.1, then `output`, then the result fields of the
+/// contract. Every result of the operation has this layout, whether its
+/// step has an output or not (design/architecture.md, section 5.7).
 ///
 /// ```
-/// rcl_rt::result_types!(EXAMPLE, EXAMPLE_OUT, "example", ["value"]);
-/// assert_eq!(EXAMPLE.len(), 10);
-/// assert_eq!(EXAMPLE_OUT.index("output"), Some(9));
-/// assert_eq!(EXAMPLE_OUT.index("value"), Some(10));
+/// rcl_rt::result_type!(EXAMPLE, "example", ["value"]);
+/// assert_eq!(EXAMPLE.len(), 11);
+/// assert_eq!(EXAMPLE.index("output"), Some(9));
+/// assert_eq!(EXAMPLE.index("value"), Some(10));
 /// ```
 #[macro_export]
-macro_rules! result_types {
-    ($plain:ident, $with_output:ident, $name:literal, [$($field:literal),* $(,)?]) => {
-        /// The result type of the operation without an output.
-        pub static $plain: $crate::value::RecordType = $crate::value::RecordType::new(
-            $name,
-            &[
-                $crate::value::StrRef::new("status"),
-                $crate::value::StrRef::new("outcome"),
-                $crate::value::StrRef::new("succeeded"),
-                $crate::value::StrRef::new("failed"),
-                $crate::value::StrRef::new("skipped"),
-                $crate::value::StrRef::new("changed"),
-                $crate::value::StrRef::new("attempts"),
-                $crate::value::StrRef::new("duration"),
-                $crate::value::StrRef::new("error"),
-                $($crate::value::StrRef::new($field),)*
-            ],
-        );
-        /// The result type of the operation with an output.
-        pub static $with_output: $crate::value::RecordType = $crate::value::RecordType::new(
+macro_rules! result_type {
+    ($ty:ident, $name:literal, [$($field:literal),* $(,)?]) => {
+        /// The result type of the operation.
+        pub static $ty: $crate::value::RecordType = $crate::value::RecordType::new(
             $name,
             &[
                 $crate::value::StrRef::new("status"),

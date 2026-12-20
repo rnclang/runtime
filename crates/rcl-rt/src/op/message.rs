@@ -5,15 +5,15 @@
 
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 
-crate::result_types!(MESSAGE_RESULT, MESSAGE_RESULT_OUTPUT, "message", []);
+crate::result_type!(MESSAGE_RESULT, "message", []);
 
 /// The facts of `message`.
 pub static MESSAGE_INFO: OpInfo = OpInfo {
+    contract: "core",
     name: "message",
     args: &["text"],
     host: false,
     result: &MESSAGE_RESULT,
-    result_with_output: &MESSAGE_RESULT_OUTPUT,
 };
 
 /// The operation `message`.
