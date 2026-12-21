@@ -7,7 +7,7 @@ use rcl_rt::engine::{Env, Expr, Invocation, Program, RunResult, Scenario, Step, 
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
-use rcl_rt::host::{Failure, Machine, Progress};
+use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, Pos, ops};
@@ -251,6 +251,21 @@ fn the_results_of_exec() {
 fn arguments_outside_their_limits() {
     let rows: Vec<(&str, Program, u32)> = vec![
         (
+            "a path cannot be empty",
+            exec(strs(&["true"]), vec![("creates", Value::str(""))], None),
+            3,
+        ),
+        (
+            "a path cannot contain U+0000",
+            exec(strs(&["true"]), vec![("removes", Value::str("a\0b"))], None),
+            3,
+        ),
+        (
+            "a path must be a string",
+            exec(strs(&["true"]), vec![("creates", Value::int(42))], None),
+            3,
+        ),
+        (
             "stdin is not bytes",
             exec(strs(&["true"]), vec![("stdin", Value::int(42))], None),
             3,
@@ -406,6 +421,147 @@ fn an_output_that_is_its_own_result() {
     let record = output.as_record().unwrap();
     assert_eq!(record.field("output"), Some(&Value::MISSING));
     assert_eq!(record.field("stdout"), Some(&Value::str("done")));
+}
+
+#[derive(Default)]
+struct Paths(std::sync::Mutex<Vec<String>>);
+
+impl Machine for Paths {
+    fn name(&self) -> &str {
+        "paths"
+    }
+
+    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+        self.0.lock().unwrap().push(path.to_owned());
+        match path {
+            "missing" => Ok(None),
+            "present" => Ok(Some(FileInfo {
+                name: path.into(),
+                path: path.into(),
+                kind: FileKind::Link,
+                size: 0,
+                modified: 0,
+                mode: 0o777,
+            })),
+            _ => Err(Failure::new(
+                Code::OPERATION_FAILED,
+                Progress::NotStarted,
+                "cannot examine the path",
+            )),
+        }
+    }
+
+    fn exec(&self, _: &ExecRequest) -> Result<ExecResult, Failure> {
+        self.0.lock().unwrap().push("exec".into());
+        Ok(ExecResult {
+            exit: Exit::Code(0),
+            stdout: vec![],
+            stderr: vec![],
+        })
+    }
+}
+
+#[test]
+fn path_checks_precede_the_first_try_and_short_circuit_in_contract_order() {
+    for (creates, removes, guard, calls) in [
+        ("present", "error", true, vec!["present"]),
+        ("missing", "missing", true, vec!["missing", "missing"]),
+        (
+            "missing",
+            "present",
+            true,
+            vec!["missing", "present", "exec"],
+        ),
+        ("error", "error", false, vec![]),
+    ] {
+        let machine = Paths::default();
+        let mut p = exec(
+            strs(&["deploy"]),
+            vec![
+                ("removes", Value::str(removes)),
+                ("creates", Value::str(creates)),
+            ],
+            Some(guard),
+        );
+        let Step::Invoke(inv) = &mut p.scenario.steps[0] else {
+            panic!()
+        };
+        inv.output = Some(lit(2, Value::str("published")));
+        let (run, events) = execute(&p, &machine);
+        assert_eq!(machine.0.into_inner().unwrap(), calls);
+        let r = run.output.unwrap();
+        if calls.contains(&"exec") {
+            assert_eq!(field(&r, "output"), Value::str("published"));
+            assert_eq!(field(&r, "attempts"), Value::int(1));
+            assert_eq!(events.len(), 3);
+        } else {
+            assert_eq!(events, ["finished exec \"skipped\"", "end success"]);
+            assert_eq!(
+                summary(&r),
+                r#"status="skipped" outcome="notStarted" changed=false attempts=0 exitCode={"$missing":true} stdout={"$missing":true} stderr={"$missing":true} text={"$missing":true}"#
+            );
+            assert!(field(&r, "output").is_missing());
+        }
+    }
+}
+
+#[test]
+fn a_failed_path_check_has_no_try_or_start_event() {
+    let machine = Paths::default();
+    let p = exec(
+        strs(&["deploy"]),
+        vec![("removes", Value::str("error"))],
+        None,
+    );
+    let (run, events) = execute(&p, &machine);
+    let error = run.error.unwrap();
+    assert_eq!(error.code, Code::OPERATION_FAILED);
+    assert_eq!(error.message, "cannot examine the path");
+    assert_eq!(events, ["finished exec \"failed\"", "end failed"]);
+    assert_eq!(machine.0.into_inner().unwrap(), ["error"]);
+    let r = result_on(&p, &Paths::default());
+    assert_eq!(field(&r, "outcome"), Value::str("notStarted"));
+    assert_eq!(field(&r, "attempts"), Value::int(0));
+    assert_eq!(field(&r, "changed"), Value::FALSE);
+}
+
+#[test]
+fn local_path_checks_count_a_dangling_link_and_leave_the_workdir_alone() {
+    let link = std::env::temp_dir().join(format!("rcl-dangling-{}", std::process::id()));
+    let path = link.to_str().unwrap();
+    let skip = exec(
+        strs(&["not-a-program"]),
+        vec![("creates", Value::str(path))],
+        None,
+    );
+    let run = exec(strs(&["true"]), vec![("removes", Value::str(path))], None);
+    std::os::unix::fs::symlink(link.with_extension("missing"), &link).unwrap();
+    let info = Local.stat(path);
+    let with_slash = Local.stat(&format!("{path}/"));
+    let skipped = result_on(&skip, &Local);
+    let executed = result_on(&run, &Local);
+    std::fs::remove_file(&link).unwrap();
+    assert_eq!(info.unwrap().unwrap().kind, FileKind::Link);
+    assert_eq!(with_slash.unwrap().unwrap().kind, FileKind::Link);
+    assert_eq!(field(&skipped, "status"), Value::str("skipped"));
+    assert_eq!(field(&executed, "status"), Value::str("success"));
+    assert_eq!(
+        field(&result_on(&run, &Local), "status"),
+        Value::str("skipped")
+    );
+
+    let p = exec(
+        strs(&["not-a-program"]),
+        vec![
+            ("workdir", Value::str("/")),
+            ("creates", Value::str("Cargo.toml")),
+        ],
+        None,
+    );
+    assert_eq!(
+        field(&result_on(&p, &Local), "status"),
+        Value::str("skipped")
+    );
 }
 
 #[test]
