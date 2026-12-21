@@ -268,7 +268,7 @@ Pass the address of the operation symbol in a step. Each result starts with `sta
 | Symbol | Operation | Arguments | Extra result fields | Meaning |
 |---|---|---|---|---|
 | `rcl_op_message` | `core/message` | `text` | | Print a message to the progress stream. |
-| `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes` | `stdout`, `stderr`, `exitCode`, `text` | Run a local program and check its exit code. |
+| `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes`, `stdin` | `stdout`, `stderr`, `exitCode`, `text` | Run a local program and check its exit code. Write the bytes of `stdin` unchanged, then close the pipe. An omitted input gives immediate EOF. |
 
 ### Tables
 

@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::thread;
 
 use super::{ExecRequest, ExecResult, Exit, Failure, Machine, Progress};
@@ -85,6 +85,47 @@ fn read_all(
     })
 }
 
+/// A native caller can leave SIGPIPE at its default disposition. On Darwin
+/// the signal can reach a different thread. Suppress it on this pipe.
+#[cfg(target_vendor = "apple")]
+fn suppress_sigpipe(pipe: &ChildStdin) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the pipe stays open for the call and the flag takes an int.
+    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Linux directs SIGPIPE to the writing thread. Block it on the dedicated
+/// input thread alone. Any pending signal is discarded when the thread exits.
+#[cfg(not(target_vendor = "apple"))]
+fn suppress_sigpipe(_pipe: &ChildStdin) -> std::io::Result<()> {
+    let mut blocked = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: sigemptyset initializes the set before either call reads it.
+    // pthread_sigmask accepts a null pointer for the previous mask.
+    unsafe {
+        if libc::sigemptyset(blocked.as_mut_ptr()) != 0
+            || libc::sigaddset(blocked.as_mut_ptr(), libc::SIGPIPE) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, blocked.as_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+    }
+    Ok(())
+}
+
+fn write_input(mut pipe: ChildStdin, data: &[u8]) -> std::io::Result<()> {
+    suppress_sigpipe(&pipe)?;
+    match pipe.write_all(data) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 impl Machine for Local {
     fn name(&self) -> &str {
         "local"
@@ -126,16 +167,12 @@ impl Machine for Local {
             _ => start_failed(format!("{name} cannot be started: {e}")),
         })?;
 
-        let input = child.stdin.take().map(|mut pipe| {
+        let input = child.stdin.take().and_then(|pipe| {
+            if request.stdin.is_empty() {
+                return None;
+            }
             let data = request.stdin.clone();
-            thread::spawn(move || {
-                // A process that ends without reading its input is not a
-                // failure, so an error of the write is dropped. Dropping the
-                // pipe closes it.
-                if !data.is_empty() {
-                    let _ = pipe.write_all(&data);
-                }
-            })
+            Some(thread::spawn(move || write_input(pipe, &data)))
         });
         let stdout = child.stdout.take().map(read_all);
         let stderr = child.stderr.take().map(read_all);
@@ -148,7 +185,15 @@ impl Machine for Local {
         let stdout = collect(stdout);
         let stderr = collect(stderr);
         if let Some(h) = input {
-            let _ = h.join();
+            h.join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("the input thread failed")))
+                .map_err(|e| {
+                    Failure::new(
+                        Code::OPERATION_FAILED,
+                        Progress::Unknown,
+                        format!("the input of {name} could not be written: {e}"),
+                    )
+                })?;
         }
         let lost = |e: std::io::Error| {
             Failure::new(

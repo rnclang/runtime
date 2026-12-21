@@ -2,8 +2,8 @@
 //!
 //! No shell is involved. The machine of the session starts the process; this
 //! operation checks the arguments, applies `okCodes` and `readOnly`, decodes
-//! the outputs and makes the result fields. `stdin`, `creates` and `removes`
-//! arrive with rnclang/runtime#21.
+//! the outputs and makes the result fields. The compiler encodes a text
+//! input as UTF-8 before the operation receives it.
 
 use crate::diag::Code;
 use crate::engine::op::ArgError;
@@ -22,12 +22,13 @@ const ENV: usize = 1;
 const WORKDIR: usize = 2;
 const READ_ONLY: usize = 3;
 const OK_CODES: usize = 4;
+const STDIN: usize = 5;
 
 /// The facts of `exec`.
 pub static EXEC_INFO: OpInfo = OpInfo {
     contract: "core",
     name: "exec",
-    args: &["cmd", "env", "workdir", "readOnly", "okCodes"],
+    args: &["cmd", "env", "workdir", "readOnly", "okCodes", "stdin"],
     host: true,
     result: &EXEC_RESULT,
 };
@@ -101,6 +102,9 @@ impl Operation for Exec {
         {
             return bad(WORKDIR, "workdir is empty or contains U+0000");
         }
+        if !matches!(args.get(STDIN).kind(), Kind::Missing | Kind::Bytes) {
+            return bad(STDIN, "stdin must be bytes");
+        }
         Ok(())
     }
 
@@ -118,7 +122,7 @@ impl Operation for Exec {
                 })
                 .unwrap_or_default(),
             workdir: args.get(WORKDIR).as_str().map(str::to_owned),
-            stdin: Vec::new(),
+            stdin: args.get(STDIN).as_bytes().unwrap_or_default().to_vec(),
         };
         let read_only = args.get(READ_ONLY).as_bool().unwrap_or(false);
         let changed = if read_only { Some(false) } else { None };
