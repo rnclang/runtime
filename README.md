@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-31 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+32 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -78,6 +78,12 @@ contract against each target's `abi.json`.
 | `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Join lists in order, including arguments spread into a command line. Each input must be a list. |
 | `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Copy alternating string keys and values into a map. Each key has a 32-bit position index. Report `RCL4007` at the later occurrence of a duplicate key. |
 | `i32 rcl_collect(ptr ctx, i32 pos, ptr parent, ptr source, ptr when, ptr key, ptr item, ptr out)` | Filter and transform a collection in a child frame. A key callback selects a map and a null source selects one iteration. |
+
+### Selection
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_match(ptr ctx, i32 pos, ptr frame, ptr subject, ptr name, i64 name_len, ptr patterns, ptr arms, i64 count, ptr fallback, ptr out)` | Evaluate the callback for the first matching constant or the fallback. Without either, report `RCL4010` at the subject. |
 
 ### Frames and records
 

@@ -21,6 +21,26 @@ use std::collections::BTreeSet;
 use crate::diag::{Code, EvalError, Pos};
 use crate::value::{Kind, Value, format_datetime, format_duration, format_float};
 
+/// Report an unmatched subject at the expression that produced it.
+/// Only the three scalar kinds accepted by match can supply a value
+/// for the message. Keep a redacted value redacted.
+pub fn no_matching_case(pos: Pos, name: &str, subject: &Value) -> EvalError {
+    let shown = if let Some(text) = subject.as_str() {
+        format!("{text:?}")
+    } else if let Some(n) = subject.as_int() {
+        n.to_string()
+    } else if let Some(b) = subject.as_bool() {
+        b.to_string()
+    } else {
+        "<redacted>".to_owned()
+    };
+    EvalError::new(
+        Code::NO_MATCHING_CASE,
+        pos,
+        format!("no case matches {name} = {shown}"),
+    )
+}
+
 fn expect_int(v: &Value, op: &str) -> i64 {
     v.as_int()
         .unwrap_or_else(|| panic!("{op} needs an int, got {:?}", v.kind()))

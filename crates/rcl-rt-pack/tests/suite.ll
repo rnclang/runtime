@@ -172,10 +172,31 @@ entry:
   i64 0, ptr @spaces, i64 2, i64 1, i64 0
 }
 
-define internal i32 @line(ptr %ctx, ptr %frame, ptr %out) {
+define internal i32 @chosen(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   call void @rcl_v_str(ptr @same, i64 4, ptr %out)
   ret i32 0
+}
+
+; Match the second pattern inside a collection callback.
+@arms = private constant [2 x ptr] [ptr @mismatch, ptr @chosen]
+
+define internal i32 @line(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %patterns = alloca [2 x %v]
+  %second = getelementptr inbounds %v, ptr %patterns, i64 1
+  %subject = alloca %v
+  store [2 x %v] zeroinitializer, ptr %patterns
+  store %v zeroinitializer, ptr %subject
+  call void @rcl_v_int(i64 1, ptr %patterns)
+  call void @rcl_v_int(i64 -1, ptr %second)
+  call void @rcl_v_int(i64 -1, ptr %subject)
+  %status = call i32 @rcl_match(ptr %ctx, i32 0, ptr %frame, ptr %subject,
+    ptr null, i64 0, ptr %patterns, ptr @arms, i64 2, ptr @mismatch, ptr %out)
+  call void @rcl_v_drop(ptr %subject)
+  call void @rcl_v_drop(ptr %second)
+  call void @rcl_v_drop(ptr %patterns)
+  ret i32 %status
 }
 
 define internal i32 @insert(ptr %ctx, ptr %frame, ptr %out) {

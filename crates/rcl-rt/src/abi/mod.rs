@@ -20,6 +20,7 @@
 
 mod collect;
 mod render;
+mod selection;
 mod suite;
 pub mod tables;
 mod types;
@@ -35,6 +36,7 @@ use crate::value::{RecordType, Value};
 
 pub use collect::{RclFragment, rcl_block_build, rcl_collect};
 pub use render::{RclBinding, RclTemplate, rcl_render};
+pub use selection::rcl_match;
 pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, RclTest, Thunk};
 pub use types::{RclMember, RclType, TYPE_KINDS};
 

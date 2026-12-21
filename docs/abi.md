@@ -59,6 +59,15 @@ For each included element evaluate the optional key and then the item.
 An error or Unknown returns its status immediately without writing a
 partial result. A repeated key gives `RCL4007` at `pos`.
 
+For `rcl_match`, evaluate the subject once before the call. Supply its
+position and a UTF-8 name for diagnostics. A null name of length zero
+selects the label `subject`. Pass one scalar constant and one callback
+per pattern in parallel arrays. Reuse a callback for alternatives of the
+same arm. A zero count permits null array pointers. Only the matching
+callback or the optional fallback runs, in the caller's frame. On an error
+or Unknown, the output slot retains its previous value. With no match
+and no fallback the runtime reports `RCL4010` at the subject position.
+
 ## Exported functions
 
 ### Program entry
@@ -89,6 +98,12 @@ partial result. A repeated key gives `RCL4007` at `pos`.
 | `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Join lists in order, including arguments spread into a command line. Each input must be a list. |
 | `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Copy alternating string keys and values into a map. Each key has a 32-bit position index. Report `RCL4007` at the later occurrence of a duplicate key. |
 | `i32 rcl_collect(ptr ctx, i32 pos, ptr parent, ptr source, ptr when, ptr key, ptr item, ptr out)` | Filter and transform a collection in a child frame. A key callback selects a map and a null source selects one iteration. |
+
+### Selection
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_match(ptr ctx, i32 pos, ptr frame, ptr subject, ptr name, i64 name_len, ptr patterns, ptr arms, i64 count, ptr fallback, ptr out)` | Evaluate the callback for the first matching constant or the fallback. Without either, report `RCL4010` at the subject. |
 
 ### Frames and records
 
