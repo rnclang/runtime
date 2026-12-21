@@ -9,12 +9,13 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::thread;
 
-use super::{ExecRequest, ExecResult, Exit, Failure, Machine, Progress};
+use super::{ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress};
 use crate::diag::Code;
 
 /// The machine that runs the program.
@@ -131,6 +132,56 @@ impl Machine for Local {
         "local"
     }
 
+    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+        // A trailing slash would make the system follow the final link.
+        // Leave the original spelling in the result and in diagnostics.
+        let entry = path.trim_end_matches('/');
+        let entry = if entry.is_empty() && !path.is_empty() {
+            "/"
+        } else {
+            entry
+        };
+        let metadata = match std::fs::symlink_metadata(entry) {
+            Ok(metadata) => metadata,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(Failure::new(
+                    Code::OPERATION_FAILED,
+                    Progress::NotStarted,
+                    format!("cannot examine {path}: {e}"),
+                ));
+            }
+        };
+        let kind = if metadata.is_file() {
+            FileKind::File
+        } else if metadata.is_dir() {
+            FileKind::Directory
+        } else if metadata.is_symlink() {
+            FileKind::Link
+        } else {
+            FileKind::Other
+        };
+        Ok(Some(FileInfo {
+            name: entry.rsplit('/').next().unwrap_or_default().to_owned(),
+            path: path.to_owned(),
+            kind,
+            size: if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            },
+            modified: metadata.mtime(),
+            mode: metadata.mode() & 0o7777,
+        }))
+    }
+
     fn exec(&self, request: &ExecRequest) -> Result<ExecResult, Failure> {
         let Some(name) = request.cmd.first() else {
             return Err(not_found("the command is empty".to_owned()));
@@ -227,6 +278,26 @@ impl Machine for Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_describes_the_entry_and_preserves_the_path() {
+        let path = "./Cargo.toml";
+        let info = Local.stat(path).unwrap().unwrap();
+        let meta = std::fs::metadata(path).unwrap();
+        assert_eq!(info.path, path);
+        assert_eq!(info.name, "Cargo.toml");
+        assert_eq!(info.kind, FileKind::File);
+        assert_eq!(info.size, meta.len());
+        assert_eq!(info.mode, meta.mode() & 0o7777);
+        assert_eq!(info.modified, meta.mtime());
+        assert_eq!(Local.stat("Cargo.toml/child").unwrap(), None);
+        let dir = Local.stat("src/").unwrap().unwrap();
+        assert_eq!(dir.name, "src");
+        assert_eq!(dir.path, "src/");
+        assert_eq!(dir.kind, FileKind::Directory);
+        assert_eq!(dir.size, 0);
+        assert_eq!(Local.stat("/").unwrap().unwrap().kind, FileKind::Directory);
+    }
 
     #[test]
     fn the_search_skips_relative_and_empty_entries() {

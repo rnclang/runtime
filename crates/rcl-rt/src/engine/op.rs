@@ -197,6 +197,12 @@ pub trait Operation: Send + Sync {
         Ok(())
     }
 
+    /// Checks the target after argument validation and before a try starts.
+    /// Returning true skips the operation without publishing a start event.
+    fn should_skip(&self, _machine: &dyn Machine, _args: &Args) -> Result<bool, Failure> {
+        Ok(false)
+    }
+
     /// Performs one try.
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome;
 }

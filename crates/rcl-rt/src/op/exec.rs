@@ -8,7 +8,7 @@
 use crate::diag::Code;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
-use crate::host::{ExecRequest, Exit, Failure, Progress};
+use crate::host::{ExecRequest, Exit, Failure, Machine, Progress};
 use crate::value::{Kind, Value};
 
 crate::result_type!(
@@ -23,12 +23,16 @@ const WORKDIR: usize = 2;
 const READ_ONLY: usize = 3;
 const OK_CODES: usize = 4;
 const STDIN: usize = 5;
+const CREATES: usize = 6;
+const REMOVES: usize = 7;
 
 /// The facts of `exec`.
 pub static EXEC_INFO: OpInfo = OpInfo {
     contract: "core",
     name: "exec",
-    args: &["cmd", "env", "workdir", "readOnly", "okCodes", "stdin"],
+    args: &[
+        "cmd", "env", "workdir", "readOnly", "okCodes", "stdin", "creates", "removes",
+    ],
     host: true,
     result: &EXEC_RESULT,
 };
@@ -105,7 +109,35 @@ impl Operation for Exec {
         if !matches!(args.get(STDIN).kind(), Kind::Missing | Kind::Bytes) {
             return bad(STDIN, "stdin must be bytes");
         }
+        for index in [CREATES, REMOVES] {
+            let path = args.get(index);
+            if !path.is_missing()
+                && !path
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && !s.contains('\0'))
+            {
+                return bad(
+                    index,
+                    format!(
+                        "{} needs a nonempty path without U+0000",
+                        EXEC_INFO.args[index]
+                    ),
+                );
+            }
+        }
         Ok(())
+    }
+
+    fn should_skip(&self, machine: &dyn Machine, args: &Args) -> Result<bool, Failure> {
+        if let Some(path) = args.get(CREATES).as_str()
+            && machine.stat(path)?.is_some()
+        {
+            return Ok(true);
+        }
+        if let Some(path) = args.get(REMOVES).as_str() {
+            return Ok(machine.stat(path)?.is_none());
+        }
+        Ok(false)
     }
 
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {

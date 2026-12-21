@@ -312,7 +312,7 @@ operation, wherever the value came from, and `abi.json` gives one list,
 | Symbol | Operation | Arguments | Extra result fields | Meaning |
 |---|---|---|---|---|
 | `rcl_op_message` | `core/message` | `text` | | Print a message to the progress stream. |
-| `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes`, `stdin` | `stdout`, `stderr`, `exitCode`, `text` | Run a local program and check its exit code. Write the bytes of `stdin` unchanged, then close the pipe. An omitted input gives immediate EOF. |
+| `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes`, `stdin`, `creates`, `removes` | `stdout`, `stderr`, `exitCode`, `text` | Run a local program and check its exit code. Write the bytes of `stdin` unchanged, then close the pipe. An omitted input gives immediate EOF. Skip the command if `creates` exists or `removes` is absent. Check `creates` first and count dangling links as present. |
 
 ## Tables
 

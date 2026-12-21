@@ -265,6 +265,27 @@ impl Engine<'_, '_> {
         });
     }
 
+    /// A false guard and a satisfied path condition publish the same result.
+    fn skip(
+        &mut self,
+        inv: &Invocation,
+        frame: &mut Frame<'_>,
+        description: Option<&str>,
+        started: i64,
+    ) {
+        let duration = self.env.clock.elapsed() - started;
+        let r = result(
+            inv.op.info(),
+            Common::skipped(duration),
+            Value::MISSING,
+            Vec::new(),
+        );
+        self.finished(inv, frame.depth(), description, 0, &r, None);
+        if let Some(slot) = inv.slot {
+            frame.set(slot, r);
+        }
+    }
+
     /// Ends an execution that failed before the operation started.
     fn not_started(
         &mut self,
@@ -294,12 +315,7 @@ impl Engine<'_, '_> {
             match self.eval(guard, frame) {
                 Ok(v) if ops::truth(&v) => {}
                 Ok(_) => {
-                    let duration = self.env.clock.elapsed() - started;
-                    let r = result(info, Common::skipped(duration), Value::MISSING, Vec::new());
-                    self.finished(inv, frame.depth(), None, 0, &r, None);
-                    if let Some(slot) = inv.slot {
-                        frame.set(slot, r);
-                    }
+                    self.skip(inv, frame, None, started);
                     return Ok(());
                 }
                 Err(e) => return self.not_started(inv, frame, None, e, started),
@@ -339,7 +355,19 @@ impl Engine<'_, '_> {
             return self.not_started(inv, frame, description, e, started);
         }
 
-        // 5. One try.
+        // 5. Check the target before the first try, even in a dry run.
+        match inv.op.should_skip(self.env.target, &args) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.skip(inv, frame, description, started);
+                return Ok(());
+            }
+            Err(failure) => {
+                let e = EvalError::new(failure.code, inv.pos, failure.message);
+                return self.not_started(inv, frame, description, e, started);
+            }
+        }
+
         match self.env.mode.action(info) {
             Action::Perform => {}
             other => panic!("the mode asked for {other:?}, which this engine does not do yet"),
