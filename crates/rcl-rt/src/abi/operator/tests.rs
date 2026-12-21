@@ -26,6 +26,30 @@ fn checked(op: Checked, left: Value, right: i64, want: Result<i64, Code>) {
 }
 
 #[test]
+fn any_view_exposes_records_as_maps() {
+    use crate::value::{RecordType, StrRef};
+    use std::ptr::null;
+
+    static FIELDS: [StrRef; 2] = [StrRef::new("missing"), StrRef::new("present")];
+    static ROW: RecordType = RecordType::new("Row", &FIELDS);
+    let ty = RclType {
+        kind: 0,
+        record: null(),
+        members: null(),
+        inner: null(),
+    };
+    let input = Value::record(&ROW, vec![Value::MISSING, Value::NULL]);
+    let mut out = Value::str("old");
+    // SAFETY: the scalar descriptor and the distinct initialized slots are live.
+    unsafe { rcl_narrow(&input, &ty, &mut out) };
+    assert_eq!(
+        out,
+        Value::map(vec![(Value::str("present"), Value::NULL)]).unwrap()
+    );
+    assert!(input.as_record().is_some());
+}
+
+#[test]
 fn predicates_borrow_a_shared_type_graph() {
     use crate::abi::RclMember;
     use crate::value::{RecordType, StrRef};

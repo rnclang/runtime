@@ -237,7 +237,8 @@ pub unsafe extern "C" fn rcl_is_type(value: *const Value, ty: *const RclType, ou
     unsafe { *out = Value::bool(ops::is_type(&*value, types::predicate(&*ty))) };
 }
 
-/// Give a guarded read its tested layout or Missing if the test fails.
+/// Use the checked layout for a read or assignment. A mismatch gives Missing.
+/// At `any` positions, records become maps of their present fields.
 ///
 /// # Safety
 ///

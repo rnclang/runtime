@@ -123,6 +123,78 @@ fn guarded_reads_match_structural_records_by_name() {
 }
 
 #[test]
+fn any_materializes_present_record_fields_recursively() {
+    let source = Value::record(&PAIR, vec![Value::MISSING, Value::NULL]);
+    let expected = map(vec![("a", Value::NULL)]);
+    let rows = |v| map(vec![("rows", Value::list(vec![Value::NULL, v]))]);
+    let data = rows(source.clone());
+    let ty = Type::Map(Box::new(Type::List(Box::new(Type::Any))));
+    for target in [&Type::Any, &ty] {
+        assert!(is_type(&data, target));
+        assert_eq!(narrow(&data, target), Some(rows(expected.clone())));
+    }
+    assert_eq!(narrow(&source, &Type::Any), Some(expected));
+    assert_eq!(data, rows(source.clone()));
+    assert_eq!(narrow(&source, &Type::Map(Box::new(Type::Any))), None);
+}
+
+#[test]
+fn a_reordered_record_view_materializes_only_the_dynamic_fields() {
+    static FIELDS: [StrRef; 2] = [StrRef::new("a"), StrRef::new("b")];
+    static SOURCE: RecordType = RecordType::new("Source", &FIELDS);
+    let child = Value::record(&PAIR, vec![Value::MISSING, Value::int(42)]);
+    let input = Value::record(&SOURCE, vec![child.clone(), child.clone()]);
+    let ty = Type::Record(&PAIR, vec![Type::Any.into(), pair().into()]);
+    let expected = Value::record(&PAIR, vec![map(vec![("a", Value::int(42))]), child]);
+    assert!(is_type(&input, &ty));
+    assert_eq!(narrow(&input, &ty), Some(expected));
+}
+
+#[test]
+fn dynamic_views_preserve_shared_subtrees() {
+    const DEPTH: usize = 30;
+    fn tree(mut leaf: Value) -> Value {
+        for _ in 0..DEPTH {
+            leaf = Value::list(vec![leaf.clone(), leaf]);
+        }
+        leaf
+    }
+
+    let record = Value::record(&PAIR, vec![Value::MISSING, Value::int(42)]);
+    let row = map(vec![("child", record.clone()), ("same", record)]);
+    let input = tree(row);
+    for ty in [Type::Any, Type::List(Box::new(Type::Any))] {
+        let result = narrow(&input, &ty).unwrap();
+        let mut node = &result;
+        for _ in 0..DEPTH - 1 {
+            let pair = node.as_list().unwrap();
+            assert!(std::ptr::eq(
+                pair[0].as_list().unwrap(),
+                pair[1].as_list().unwrap()
+            ));
+            node = &pair[0];
+        }
+        let pair = node.as_list().unwrap();
+        let entries = pair[0].as_map().unwrap();
+        assert!(std::ptr::eq(
+            entries.entries(),
+            pair[1].as_map().unwrap().entries()
+        ));
+        let child = entries.get("child").unwrap().as_map().unwrap();
+        let same = entries.get("same").unwrap().as_map().unwrap();
+        assert!(std::ptr::eq(child.entries(), same.entries()));
+        assert_eq!(child.get("a"), Some(&Value::int(42)));
+        assert_eq!(child.get("b"), None);
+    }
+    let plain = tree(Value::int(0));
+    let out = narrow(&plain, &Type::Any).unwrap();
+    assert!(std::ptr::eq(
+        plain.as_list().unwrap(),
+        out.as_list().unwrap()
+    ));
+}
+
+#[test]
 fn shared_type_children_are_visited_only_for_present_fields() {
     use rcl_value::ops::{Shape, TestType};
     use std::cell::Cell;

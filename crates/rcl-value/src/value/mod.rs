@@ -146,6 +146,10 @@ unsafe impl Send for Value {}
 // SAFETY: see `Send`. Nothing in a value can be changed through `&Value`.
 unsafe impl Sync for Value {}
 
+/// Identity of a shared container, valid only while its allocation is live.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ContainerId<'a>(u64, std::marker::PhantomData<&'a Value>);
+
 impl Value {
     /// A missing value. All bits are zero, so zeroed memory is Missing.
     pub const MISSING: Value = Value { tag: 0, payload: 0 };
@@ -430,6 +434,13 @@ impl Value {
         // and this value holds a count of it.
         let obj = unsafe { &*self.ptr::<RecordObj>() };
         Some(Record::new(obj.ty, &obj.fields))
+    }
+
+    /// Lists, maps and records each own a nonempty Arc allocation, even
+    /// when the array inside is empty. Clones have the same address.
+    pub(crate) fn container_id(&self) -> Option<ContainerId<'_>> {
+        matches!(self.kind(), Kind::List | Kind::Map | Kind::Record)
+            .then_some(ContainerId(self.payload, std::marker::PhantomData))
     }
 
     fn ptr<T>(&self) -> *const T {
