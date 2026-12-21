@@ -26,6 +26,86 @@ fn checked(op: Checked, left: Value, right: i64, want: Result<i64, Code>) {
 }
 
 #[test]
+fn literal_slots_and_negation() {
+    use crate::abi::{rcl_v_duration, rcl_v_float};
+
+    let mut ctx = Cx::new(false);
+    let mut value = Value::str("old");
+    let mut result = Value::NULL;
+    // SAFETY: all slots are initialized and each output is exclusive.
+    unsafe {
+        rcl_v_float(1.25_f64.to_bits(), &mut value);
+        assert_eq!(value.as_float(), Some(1.25));
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            rcl_v_float(n.to_bits(), &mut value);
+            assert_eq!(value.as_float(), Some(1.25));
+        }
+        rcl_float_neg(&value, &mut result);
+        assert_eq!(result.as_float(), Some(-1.25));
+        rcl_v_duration(123, &mut value);
+        assert_eq!(rcl_duration_neg(&mut ctx, 8, &value, &mut result), 0);
+        assert_eq!(result.as_duration(), Some(-123));
+        rcl_v_duration(i64::MIN, &mut value);
+        assert_eq!(rcl_duration_neg(&mut ctx, 9, &value, &mut result), 1);
+    }
+    let error = ctx.take_error().unwrap();
+    assert_eq!((error.code, error.pos), (Code::INTEGER_OVERFLOW, Pos(9)));
+    assert_eq!(result.as_duration(), Some(-123));
+}
+
+#[test]
+fn arithmetic_failures_keep_the_position_and_leave_the_destination_intact() {
+    let float = |n| Value::float(n).unwrap();
+    let failures = [
+        (
+            rcl_float_mul as Checked,
+            float(f64::MAX),
+            float(2.0),
+            Code::NOT_FINITE,
+        ),
+        (
+            rcl_float_div,
+            float(1.0),
+            float(0.0),
+            Code::DIVISION_BY_ZERO,
+        ),
+        (
+            rcl_duration_mul,
+            Value::duration(i64::MAX),
+            Value::int(2),
+            Code::INTEGER_OVERFLOW,
+        ),
+        (
+            rcl_duration_div,
+            Value::duration(1),
+            Value::int(0),
+            Code::DIVISION_BY_ZERO,
+        ),
+        (
+            rcl_duration_ratio,
+            Value::duration(1),
+            Value::duration(0),
+            Code::DIVISION_BY_ZERO,
+        ),
+        (
+            rcl_datetime_diff,
+            Value::datetime(12_000_000_000, 0).unwrap(),
+            Value::datetime(0, 0).unwrap(),
+            Code::INTEGER_OVERFLOW,
+        ),
+    ];
+    for (op, a, b, want) in failures {
+        let mut ctx = Cx::new(false);
+        let mut out = Value::str("old");
+        // SAFETY: a and b have the declared types and out is a separate slot.
+        assert_eq!(unsafe { op(&mut ctx, 3, &a, &b, &mut out) }, 1);
+        let error = ctx.take_error().unwrap();
+        assert_eq!((error.code, error.pos), (want, Pos(3)));
+        assert_eq!(out.as_str(), Some("old"));
+    }
+}
+
+#[test]
 fn signed_arithmetic_and_errors() {
     checked(rcl_int_sub, Value::int(2), 3, Ok(-1));
     checked(rcl_int_div, Value::int(-7), 3, Ok(-2));
