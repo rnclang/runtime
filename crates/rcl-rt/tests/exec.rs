@@ -250,6 +250,11 @@ fn the_results_of_exec() {
 #[test]
 fn arguments_outside_their_limits() {
     let rows: Vec<(&str, Program, u32)> = vec![
+        (
+            "stdin is not bytes",
+            exec(strs(&["true"]), vec![("stdin", Value::int(42))], None),
+            3,
+        ),
         ("an empty cmd", exec(strs(&[]), vec![], None), 2),
         ("an empty program", exec(strs(&["", "x"]), vec![], None), 2),
         ("U+0000 in cmd", exec(strs(&["a\0b"]), vec![], None), 2),
@@ -401,6 +406,31 @@ fn an_output_that_is_its_own_result() {
     let record = output.as_record().unwrap();
     assert_eq!(record.field("output"), Some(&Value::MISSING));
     assert_eq!(record.field("stdout"), Some(&Value::str("done")));
+}
+
+#[test]
+fn stdin_reaches_the_machine_byte_for_byte() {
+    for data in [b"".as_slice(), "café".as_bytes(), &[0, 0xff, 10]] {
+        let input = Value::bytes(data.to_vec());
+        let program = exec(strs(&["count"]), vec![("stdin", input)], None);
+        let machine = Scripted::new("web", vec![ExecEntry::exit(&["count"], 0, "", "")]);
+        let result = result_on(&program, &machine);
+        assert_eq!(field(&result, "status"), Value::str("success"));
+        assert_eq!(machine.calls()[0].stdin, data);
+    }
+}
+
+#[test]
+fn stdin_closes_after_the_bytes_even_when_the_child_does_not_read() {
+    let empty = result_on(&exec(strs(&["cat"]), vec![], None), &Local);
+    assert_eq!(field(&empty, "stdout"), Value::str(""));
+    let program = |cmd, data| exec(strs(&[cmd]), vec![("stdin", Value::bytes(data))], None);
+    let text = "café\0end".repeat(32_768);
+    let echo = result_on(&program("cat", text.as_bytes().to_vec()), &Local);
+    assert_eq!(field(&echo, "stdout").as_str(), Some(text.as_str()));
+    let ignored = result_on(&program("true", vec![0xff; 1 << 20]), &Local);
+    assert_eq!(field(&ignored, "status"), Value::str("success"));
+    assert_eq!(field(&ignored, "stdout"), Value::str(""));
 }
 
 #[test]

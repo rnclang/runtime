@@ -617,7 +617,7 @@ fn the_operations_name_their_arguments_and_results() {
         (
             "rcl_op_exec",
             "core/exec",
-            &["cmd", "env", "workdir", "readOnly", "okCodes"],
+            &["cmd", "env", "workdir", "readOnly", "okCodes", "stdin"],
             &["stdout", "stderr", "exitCode", "text"],
         ),
     ];
