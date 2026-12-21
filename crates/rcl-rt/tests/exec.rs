@@ -434,6 +434,44 @@ fn stdin_closes_after_the_bytes_even_when_the_child_does_not_read() {
 }
 
 #[test]
+fn closing_stdin_does_not_terminate_a_native_program() {
+    // The Rust test harness ignores SIGPIPE at startup. A native program
+    // calls the ABI directly. Reproduce its disposition in a child so it
+    // cannot affect any other test in this process.
+    const CHILD: &str = "RCL_TEST_NATIVE_STDIN";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "closing_stdin_does_not_terminate_a_native_program",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+    // SAFETY: SIG_DFL is the system handler. This isolated child runs
+    // only this test and exits without restoring the previous handler.
+    unsafe {
+        assert_ne!(libc::signal(libc::SIGPIPE, libc::SIG_DFL), libc::SIG_ERR);
+    }
+    let p = exec(
+        strs(&["true"]),
+        vec![("stdin", Value::bytes(vec![0; 1 << 20]))],
+        None,
+    );
+    assert_eq!(
+        field(&result_on(&p, &Local), "status"),
+        Value::str("success")
+    );
+    // SAFETY: setting SIG_DFL again returns the disposition after exec.
+    let disposition = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    assert_eq!(disposition, libc::SIG_DFL);
+}
+
+#[test]
 fn exec_on_the_local_machine() {
     let rows: Vec<(&str, Program, &str)> = vec![
         (
