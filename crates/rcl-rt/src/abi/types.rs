@@ -1,6 +1,8 @@
 //! Structural type descriptions used by parameter binding and generic functions.
 
 use super::tables::{items, text};
+use crate::Kind;
+use crate::ops::{Shape, TestType};
 use crate::value::{Field, RecordType, Type, notation};
 
 crate::table! {
@@ -53,6 +55,59 @@ kinds! {
     LIST = 9 as "list",
     MAP = 10 as "map",
     RECORD = 11 as "record",
+}
+
+// The constructor establishes the pointer invariants. Each child inherits
+// the descriptor lifetime. A type test never reads field defaults.
+#[derive(Clone, Copy)]
+struct Predicate<'a>(&'a RclType);
+
+/// Borrow a checked type graph without expanding shared children.
+///
+/// # Safety
+///
+/// The complete acyclic graph must remain valid for the lifetime of
+/// `row`. Record layouts and their names must have static storage.
+pub(super) unsafe fn predicate(row: &RclType) -> impl TestType + '_ {
+    Predicate(row)
+}
+
+impl TestType for Predicate<'_> {
+    fn shape(self) -> Option<Shape<Self>> {
+        Some(match self.0.kind {
+            ANY => Shape::Any,
+            BOOL => Shape::Exact(Kind::Bool),
+            INT => Shape::Exact(Kind::Int),
+            FLOAT => Shape::Exact(Kind::Float),
+            DURATION => Shape::Exact(Kind::Duration),
+            DATETIME => Shape::Exact(Kind::Datetime),
+            STRING => Shape::Exact(Kind::String),
+            BYTES => Shape::Exact(Kind::Bytes),
+            LIST | MAP | NULLABLE => {
+                // SAFETY: these descriptor kinds have a live inner node.
+                let inner = Self(unsafe { &*self.0.inner });
+                match self.0.kind {
+                    LIST => Shape::List(inner),
+                    MAP => Shape::Map(inner),
+                    _ => Shape::Nullable(inner),
+                }
+            }
+            // SAFETY: the constructor requires a static layout for each record.
+            RECORD => Shape::Record(unsafe { &*self.0.record }),
+            _ => return None,
+        })
+    }
+
+    fn member(self, index: usize) -> Option<(Self, bool)> {
+        let Shape::Record(layout) = self.shape()? else {
+            return None;
+        };
+        // SAFETY: the record has one rule per field in declaration order.
+        let rows = unsafe { items(self.0.members, layout.len()) };
+        let row = rows.get(index)?;
+        // SAFETY: each member points into the same checked graph.
+        Some((Self(unsafe { &*row.ty }), row.optional != 0))
+    }
 }
 
 /// The compiler emits finite types. Only a record's name and field names

@@ -26,6 +26,65 @@ fn checked(op: Checked, left: Value, right: i64, want: Result<i64, Code>) {
 }
 
 #[test]
+fn predicates_borrow_a_shared_type_graph() {
+    use crate::abi::RclMember;
+    use crate::value::{RecordType, StrRef};
+    use std::ptr::null;
+
+    static FIELDS: [StrRef; 2] = [StrRef::new("left"), StrRef::new("right")];
+    static NODE: RecordType = RecordType::new("Node", &FIELDS);
+
+    // Keep every level's two edges and its shared child alive until both
+    // ABI calls return. The program supplies an empty record at the root.
+    fn level(child: &RclType, depth: usize) {
+        let optional = || RclMember {
+            ty: child,
+            optional: 1,
+            default_value: null(),
+            default_len: 0,
+        };
+        let fields = [optional(), optional()];
+        let root = RclType {
+            kind: 11,
+            record: &NODE,
+            members: fields.as_ptr(),
+            inner: null(),
+        };
+        if depth > 1 {
+            return level(&root, depth - 1);
+        }
+        let empty = Value::map(Vec::new()).unwrap();
+        let mut flag = Value::str("old");
+        let mut view = Value::str("old");
+        // SAFETY: all descriptors are live, the layout is static, and
+        // both output slots are initialized and exclusive.
+        unsafe {
+            rcl_is_type(&empty, &root, &mut flag);
+            rcl_narrow(&empty, &root, &mut view);
+        }
+        assert_eq!(flag, Value::TRUE);
+        assert_eq!(
+            view,
+            Value::record(&NODE, vec![Value::MISSING, Value::MISSING])
+        );
+        // SAFETY: the same inputs and slots remain valid.
+        unsafe {
+            rcl_is_type(&Value::MISSING, &root, &mut flag);
+            rcl_narrow(&Value::MISSING, &root, &mut view);
+        }
+        assert_eq!(flag, Value::FALSE);
+        assert_eq!(view, Value::MISSING);
+    }
+    let int = RclType {
+        kind: 3,
+        inner: null(),
+        record: null(),
+        members: null(),
+    };
+    level(&int, 14);
+}
+
+#[test]
 fn literal_slots_and_negation() {
     use crate::abi::{rcl_v_duration, rcl_v_float};
 

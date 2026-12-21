@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Cx, Value, ops, position, store};
+use super::{Cx, RclType, Value, ops, position, store, types};
 
 macro_rules! checked {
     ($name:ident, $op:ident, $doc:literal) => {
@@ -223,6 +223,32 @@ infallible!(
     map_index,
     "Read the map in `a` at the string key in `b`, or return Missing."
 );
+
+/// Test an input against a checked data type without converting it.
+///
+/// # Safety
+///
+/// The descriptor and its children are valid, acyclic types with static
+/// record layouts and constants. The input and the exclusive output are
+/// distinct initialized values.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_is_type(value: *const Value, ty: *const RclType, out: *mut Value) {
+    // SAFETY: the caller supplies the checked type and distinct live slots.
+    unsafe { *out = Value::bool(ops::is_type(&*value, types::predicate(&*ty))) };
+}
+
+/// Give a guarded read its tested layout or Missing if the test fails.
+///
+/// # Safety
+///
+/// The descriptor and its children are valid, acyclic types with static
+/// record layouts and constants. The input and the exclusive output are
+/// distinct initialized values.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_narrow(value: *const Value, ty: *const RclType, out: *mut Value) {
+    // SAFETY: the caller supplies the checked type and distinct live slots.
+    unsafe { *out = ops::narrow(&*value, types::predicate(&*ty)).unwrap_or(Value::MISSING) };
+}
 
 /// Test whether a slot is Missing. An explicit null is present.
 ///

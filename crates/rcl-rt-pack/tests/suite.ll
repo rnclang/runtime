@@ -223,9 +223,18 @@ test:
   %any_field.valid = and i1 %any_field.ok, %any_field.matches
   %any_field.through = and i1 %is_missing.through, %any_field.valid
   %is_null.through = and i1 %any_field.through, %is_null.matches
+  call void @rcl_is_type(ptr %seven, ptr @int, ptr %flag)
+  %is_int.truth = call i32 @rcl_v_truth(ptr %flag)
+  %is_int.matches = icmp eq i32 %is_int.truth, 1
+  %is_int.through = and i1 %is_null.through, %is_int.matches
+  call void @rcl_narrow(ptr %seven, ptr @int, ptr %tmp)
+  call void @rcl_eq(ptr %seven, ptr %tmp, ptr %flag)
+  %narrow.truth = call i32 @rcl_v_truth(ptr %flag)
+  %narrow.matches = icmp eq i32 %narrow.truth, 1
+  %narrow.through = and i1 %is_int.through, %narrow.matches
   br label %drop
 drop:
-  %passed = phi i1 [ false, %entry ], [ %is_null.through, %test ]
+  %passed = phi i1 [ false, %entry ], [ %narrow.through, %test ]
   call void @rcl_v_drop(ptr %seven)
   call void @rcl_v_drop(ptr %two)
   call void @rcl_v_drop(ptr %zero)
