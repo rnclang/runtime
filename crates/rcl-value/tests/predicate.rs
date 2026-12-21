@@ -151,6 +151,50 @@ fn a_reordered_record_view_materializes_only_the_dynamic_fields() {
 }
 
 #[test]
+fn dynamic_views_preserve_shared_subtrees() {
+    const DEPTH: usize = 30;
+    fn tree(mut leaf: Value) -> Value {
+        for _ in 0..DEPTH {
+            leaf = Value::list(vec![leaf.clone(), leaf]);
+        }
+        leaf
+    }
+
+    let record = Value::record(&PAIR, vec![Value::MISSING, Value::int(42)]);
+    let row = map(vec![("child", record.clone()), ("same", record)]);
+    let input = tree(row);
+    for ty in [Type::Any, Type::List(Box::new(Type::Any))] {
+        let result = narrow(&input, &ty).unwrap();
+        let mut node = &result;
+        for _ in 0..DEPTH - 1 {
+            let pair = node.as_list().unwrap();
+            assert!(std::ptr::eq(
+                pair[0].as_list().unwrap(),
+                pair[1].as_list().unwrap()
+            ));
+            node = &pair[0];
+        }
+        let pair = node.as_list().unwrap();
+        let entries = pair[0].as_map().unwrap();
+        assert!(std::ptr::eq(
+            entries.entries(),
+            pair[1].as_map().unwrap().entries()
+        ));
+        let child = entries.get("child").unwrap().as_map().unwrap();
+        let same = entries.get("same").unwrap().as_map().unwrap();
+        assert!(std::ptr::eq(child.entries(), same.entries()));
+        assert_eq!(child.get("a"), Some(&Value::int(42)));
+        assert_eq!(child.get("b"), None);
+    }
+    let plain = tree(Value::int(0));
+    let out = narrow(&plain, &Type::Any).unwrap();
+    assert!(std::ptr::eq(
+        plain.as_list().unwrap(),
+        out.as_list().unwrap()
+    ));
+}
+
+#[test]
 fn shared_type_children_are_visited_only_for_present_fields() {
     use rcl_value::ops::{Shape, TestType};
     use std::cell::Cell;

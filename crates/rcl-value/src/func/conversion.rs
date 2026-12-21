@@ -1,9 +1,13 @@
 //! Scalar parsing, checked conversions and binding (values.md, section 10).
 
+use std::collections::BTreeMap;
+
 use super::document::{DecodeError, map, pointer, record};
 use crate::diag::{Code, EvalError, Pos};
 use crate::ops;
-use crate::value::{Kind, Type, Value, parse_datetime, parse_duration, parse_float, parse_int};
+use crate::value::{
+    ContainerId, Kind, Type, Value, parse_datetime, parse_duration, parse_float, parse_int,
+};
 
 /// `parse[T](text)`. Invalid text never appears in the diagnostic.
 pub fn parse(pos: Pos, text: &str, ty: &Type) -> Result<Value, EvalError> {
@@ -112,35 +116,54 @@ pub fn convert(pos: Pos, value: &Value, ty: &Type) -> Result<Value, EvalError> {
 /// Assignment to `any` drops record names and missing fields at every
 /// depth, preserving scalar kinds, including bytes, datetimes and durations.
 pub fn dynamic(value: &Value) -> Value {
-    match value.kind() {
-        Kind::Record => {
-            let r = value.as_record().expect("a record");
-            Value::map(
-                r.present()
-                    .map(|(k, v)| (Value::from_static(k), dynamic(v)))
-                    .collect(),
-            )
-            .expect("record fields have unique names")
+    Dynamic::default().value(value)
+}
+
+/// Memoize replacements within one conversion. The inputs stay alive for
+/// the entire walk, so two different objects cannot reuse a key.
+#[derive(Default)]
+pub(crate) struct Dynamic<'a> {
+    replacements: BTreeMap<ContainerId<'a>, Option<Value>>,
+}
+
+impl<'a> Dynamic<'a> {
+    /// Share a converted container, or the original if it has no records.
+    pub(crate) fn value(&mut self, input: &'a Value) -> Value {
+        self.replace(input).unwrap_or_else(|| input.clone())
+    }
+
+    fn replace(&mut self, value: &'a Value) -> Option<Value> {
+        let key = value.container_id()?;
+        if let Some(result) = self.replacements.get(&key) {
+            return result.clone();
         }
-        Kind::Map => Value::map(
-            value
-                .as_map()
-                .expect("a map")
-                .entries()
-                .iter()
-                .map(|(k, v)| (k.clone(), dynamic(v)))
-                .collect(),
-        )
-        .expect("a map has unique keys"),
-        Kind::List => Value::list(
-            value
-                .as_list()
-                .expect("a list")
-                .iter()
-                .map(dynamic)
-                .collect(),
-        ),
-        _ => value.clone(),
+        let result = if let Some(r) = value.as_record() {
+            let entries = r
+                .present()
+                .map(|(k, v)| (Value::from_static(k), self.value(v)))
+                .collect();
+            Some(Value::map(entries).expect("record fields have unique names"))
+        } else if let Some(map) = value.as_map() {
+            let entries = map.entries();
+            let mut out = None;
+            for (i, (_, child)) in entries.iter().enumerate() {
+                if let Some(new) = self.replace(child) {
+                    out.get_or_insert_with(|| entries.to_vec())[i].1 = new;
+                }
+            }
+            out.map(|rows| Value::map(rows).expect("a map has unique keys"))
+        } else {
+            let items = value.as_list()?;
+            let mut out = None;
+            for (i, child) in items.iter().enumerate() {
+                if let Some(new) = self.replace(child) {
+                    out.get_or_insert_with(|| items.to_vec())[i] = new;
+                }
+            }
+            out.map(Value::list)
+        };
+        self.replacements.insert(key, result.clone());
+        result
     }
 }
 

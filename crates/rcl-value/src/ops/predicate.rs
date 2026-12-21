@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::func::conversion::Dynamic;
 use crate::value::{Kind, Map, Record, RecordType, Type, Value};
 
 // The test and the guarded read must agree about field positions. Only a
@@ -143,22 +144,22 @@ pub fn narrow(value: &Value, ty: impl TestType) -> Option<Value> {
     if !is_type(value, ty) {
         return None;
     }
-    view(value, ty)
+    view(value, ty, &mut Dynamic::default())
 }
 
 // Paths to records can change field order. Paths to `any` can hide
 // records at any depth. Containers of exact scalars can share storage.
-fn view(value: &Value, ty: impl TestType) -> Option<Value> {
+fn view<'a>(value: &'a Value, ty: impl TestType, dynamic: &mut Dynamic<'a>) -> Option<Value> {
     if value.is_null() || !needs_view(ty) {
         return Some(value.clone());
     }
     match ty.shape()? {
-        Shape::Any => Some(crate::func::conversion::dynamic(value)),
-        Shape::Nullable(inner) => view(value, inner),
+        Shape::Any => Some(dynamic.value(value)),
+        Shape::Nullable(inner) => view(value, inner, dynamic),
         Shape::List(item) => value
             .as_list()?
             .iter()
-            .map(|v| view(v, item))
+            .map(|v| view(v, item, dynamic))
             .collect::<Option<Vec<_>>>()
             .map(Value::list),
         Shape::Map(item) => {
@@ -166,7 +167,7 @@ fn view(value: &Value, ty: impl TestType) -> Option<Value> {
                 .as_map()?
                 .entries()
                 .iter()
-                .map(|(key, v)| Some((key.clone(), view(v, item)?)))
+                .map(|(key, v)| Some((key.clone(), view(v, item, dynamic)?)))
                 .collect::<Option<Vec<_>>>()?;
             Value::map(entries).ok()
         }
@@ -175,7 +176,7 @@ fn view(value: &Value, ty: impl TestType) -> Option<Value> {
             let mut values = Vec::with_capacity(layout.len());
             for (i, key) in layout.fields().iter().enumerate() {
                 values.push(match members.get(i, key.as_str()) {
-                    Some(v) => view(v, ty.member(i)?.0)?,
+                    Some(v) => view(v, ty.member(i)?.0, dynamic)?,
                     None => Value::MISSING,
                 });
             }
