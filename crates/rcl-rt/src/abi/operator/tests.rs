@@ -109,6 +109,34 @@ fn predicates_borrow_a_shared_type_graph() {
 }
 
 #[test]
+fn datetime_literals_replace_a_live_slot_only_for_valid_instants() {
+    use crate::abi::rcl_v_datetime;
+    use crate::value::{MAX_DATETIME_SECS, MIN_DATETIME_SECS};
+
+    let mut slot = Value::str("old");
+    for (seconds, nanos) in [
+        (MIN_DATETIME_SECS - 1, 0),
+        (MAX_DATETIME_SECS + 1, 0),
+        (0, 1_000_000_000),
+        (-1, u32::MAX),
+    ] {
+        // SAFETY: slot is initialized and exclusive.
+        unsafe { rcl_v_datetime(seconds, nanos, &mut slot) };
+        assert_eq!(slot.as_str(), Some("old"));
+    }
+    for (seconds, nanos) in [
+        (MIN_DATETIME_SECS, 0),
+        (-1, 999_999_999),
+        (0, 1),
+        (MAX_DATETIME_SECS, 999_999_999),
+    ] {
+        // SAFETY: slot remains initialized and exclusive across calls.
+        unsafe { rcl_v_datetime(seconds, nanos, &mut slot) };
+        assert_eq!(slot.as_datetime(), Some((seconds, nanos)));
+    }
+}
+
+#[test]
 fn literal_slots_and_negation() {
     use crate::abi::{rcl_v_duration, rcl_v_float};
 

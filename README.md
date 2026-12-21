@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-126 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+127 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -66,6 +66,7 @@ contract against each target's `abi.json`.
 | `void rcl_v_bool(i32 b, ptr out)` | Write `false` for zero and `true` for every other value. |
 | `void rcl_v_int(i64 n, ptr out)` | Write a signed integer. |
 | `void rcl_v_duration(i64 nanos, ptr out)` | Write a signed interval in nanoseconds. |
+| `void rcl_v_datetime(i64 seconds, i32 nanos, ptr out)` | Write an instant from Unix seconds in years 0001 through 9999 UTC and 0 through 999,999,999 nanoseconds within that second. An invalid pair leaves the output unchanged. |
 | `void rcl_v_float(i64 bits, ptr out)` | Write a finite IEEE 754 binary64 value from its bits. A non-finite bit pattern leaves the output unchanged. |
 | `void rcl_v_str(ptr bytes, i64 len, ptr out)` | Borrow a UTF-8 constant for the lifetime of the program. |
 | `void rcl_v_bytes(ptr bytes, i64 len, ptr out)` | Borrow a binary constant. The pointer may be null for length zero. |

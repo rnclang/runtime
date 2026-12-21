@@ -303,6 +303,46 @@ entry:
 @numeric.instant = private constant [20 x i8] c"2000-01-01T00:00:00Z"
 @numeric.datetime = private constant { i64, ptr, ptr, ptr } { i64 6, ptr null, ptr null, ptr null }
 
+@instant.min = private constant [20 x i8] c"0001-01-01T00:00:00Z"
+@instant.before = private constant [30 x i8] c"1969-12-31T23:59:59.999999999Z"
+@instant.max = private constant [30 x i8] c"9999-12-31T23:59:59.999999999Z"
+
+; Invalid inputs preserve a live list. A valid instant replaces it.
+define internal i1 @literal_date(ptr %ctx, ptr %text, i64 %len, i64 %seconds, i32 %nanos) {
+entry:
+  %arg = alloca %v
+  %live = alloca %v
+  %expected = alloca %v
+  %flag = alloca %v
+  store %v zeroinitializer, ptr %arg
+  store %v zeroinitializer, ptr %live
+  store %v zeroinitializer, ptr %expected
+  store %v zeroinitializer, ptr %flag
+  call void @rcl_v_str(ptr %text, i64 %len, ptr %arg)
+  call void @rcl_list_new(ptr %arg, i64 1, ptr %live)
+  call void @rcl_list_new(ptr %arg, i64 1, ptr %expected)
+  call void @rcl_v_datetime(i64 -62135596801, i32 0, ptr %live)
+  call void @rcl_v_datetime(i64 253402300800, i32 0, ptr %live)
+  call void @rcl_v_datetime(i64 0, i32 1000000000, ptr %live)
+  call void @rcl_v_datetime(i64 0, i32 -1, ptr %live)
+  call void @rcl_eq(ptr %live, ptr %expected, ptr %flag)
+  %kept = call i32 @rcl_v_truth(ptr %flag)
+  %unchanged = icmp eq i32 %kept, 1
+  call void @rcl_v_datetime(i64 %seconds, i32 %nanos, ptr %live)
+  %status = call i32 @rcl_fn_parse(ptr %ctx, i32 2, ptr @numeric.datetime, ptr %arg, i64 1, ptr %expected)
+  %parsed = icmp eq i32 %status, 0
+  call void @rcl_eq(ptr %live, ptr %expected, ptr %flag)
+  %same = call i32 @rcl_v_truth(ptr %flag)
+  %matches = icmp eq i32 %same, 1
+  %valid = and i1 %parsed, %matches
+  %ok = and i1 %unchanged, %valid
+  call void @rcl_v_drop(ptr %arg)
+  call void @rcl_v_drop(ptr %live)
+  call void @rcl_v_drop(ptr %expected)
+  call void @rcl_v_drop(ptr %flag)
+  ret i1 %ok
+}
+
 ; Check scalar results in the same initialized slots used by generated code.
 define internal i1 @numbers(ptr %ctx) {
 entry:
@@ -435,8 +475,20 @@ verify:
   %seven = call i32 @rcl_v_truth(ptr %flag)
   %correct = icmp eq i32 %seven, 1
   %diff.valid = and i1 %diff.ok, %correct
-  %datetime.valid = and i1 %sub.valid, %diff.valid
-  %all = and i1 %duration_neg.through, %datetime.valid
+  ; The parsed instant plus seven nanoseconds must match a literal.
+  call void @rcl_v_datetime(i64 946684800, i32 7, ptr %expected)
+  call void @rcl_eq(ptr %shifted, ptr %expected, ptr %flag)
+  %instant.truth = call i32 @rcl_v_truth(ptr %flag)
+  %instant.valid = icmp eq i32 %instant.truth, 1
+  %datetime.ops = and i1 %sub.valid, %diff.valid
+  %datetime.valid = and i1 %datetime.ops, %instant.valid
+  %first = call i1 @literal_date(ptr %ctx, ptr @instant.min, i64 20, i64 -62135596800, i32 0)
+  %before = call i1 @literal_date(ptr %ctx, ptr @instant.before, i64 30, i64 -1, i32 999999999)
+  %last = call i1 @literal_date(ptr %ctx, ptr @instant.max, i64 30, i64 253402300799, i32 999999999)
+  %ends = and i1 %first, %last
+  %dates = and i1 %ends, %before
+  %numeric = and i1 %duration_neg.through, %datetime.valid
+  %all = and i1 %numeric, %dates
   br label %drop
 drop:
   %passed = phi i1 [ false, %entry ], [ false, %shift ], [ %all, %verify ]

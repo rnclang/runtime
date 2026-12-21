@@ -179,6 +179,20 @@ pub unsafe extern "C" fn rcl_v_duration(nanos: i64, out: *mut Value) {
     unsafe { *out = Value::duration(nanos) };
 }
 
+/// Writes a datetime from Unix seconds and the nanoseconds within
+/// that second. An invalid pair leaves the slot unchanged.
+///
+/// # Safety
+///
+/// `out` points to an initialized value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_v_datetime(seconds: i64, nanos: u32, out: *mut Value) {
+    if let Some(value) = Value::datetime(seconds, nanos) {
+        // SAFETY: the caller provides a live, exclusive slot.
+        unsafe { *out = value };
+    }
+}
+
 /// Writes a finite binary64 literal from its bits. A non-finite bit
 /// pattern leaves the slot unchanged.
 ///
