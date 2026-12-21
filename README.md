@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-124 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+126 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -115,6 +115,8 @@ contract against each target's `abi.json`.
 | `void rcl_ge(ptr a, ptr b, ptr out)` | Return whether `a >= b` for two values of the same ordered type. |
 | `void rcl_is_missing(ptr value, ptr out)` | Test for Missing. An explicit null is present. |
 | `void rcl_is_null(ptr value, ptr out)` | Test for null. A missing value gives false. |
+| `void rcl_is_type(ptr value, ptr ty, ptr out)` | Check the complete value against an `rcl_type`. Missing gives false. The test requires all nonoptional fields, rejects extra keys and leaves the input unchanged. |
+| `void rcl_narrow(ptr value, ptr ty, ptr out)` | Give a guarded read its tested layout, including nested records in field order. Missing and mismatches give Missing. No conversion or default is applied. |
 | `void rcl_not(ptr a, ptr out)` | Negate a Boolean value. |
 
 ### Arithmetic and text

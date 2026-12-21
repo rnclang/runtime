@@ -15,6 +15,10 @@
 //! they are branches of the caller, not functions here. `truth` gives the
 //! value that such a branch tests.
 
+mod predicate;
+
+pub use predicate::{is_type, narrow};
+
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 

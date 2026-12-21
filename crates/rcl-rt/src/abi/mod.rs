@@ -43,8 +43,8 @@ pub use operator::{
     rcl_duration_add, rcl_duration_div, rcl_duration_mul, rcl_duration_neg, rcl_duration_ratio,
     rcl_duration_sub, rcl_float_add, rcl_float_div, rcl_float_mul, rcl_float_neg, rcl_float_sub,
     rcl_ge, rcl_gt, rcl_in_list, rcl_in_map, rcl_int_add, rcl_int_div, rcl_int_mul, rcl_int_neg,
-    rcl_int_rem, rcl_int_sub, rcl_is_missing, rcl_is_null, rcl_le, rcl_list_index, rcl_lt,
-    rcl_map_index,
+    rcl_int_rem, rcl_int_sub, rcl_is_missing, rcl_is_null, rcl_is_type, rcl_le, rcl_list_index,
+    rcl_lt, rcl_map_index, rcl_narrow,
 };
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use selection::rcl_match;
