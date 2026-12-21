@@ -312,6 +312,11 @@ fn link(
     run(Command::new(bin.join("rust-lld"))
         .args(["-flavor", flavor])
         .args(&args))?;
+    if cfg!(target_os = "macos") && flavor == "darwin" {
+        run(Command::new("codesign")
+            .args(["--verify", "--strict"])
+            .arg(&program))?;
+    }
     Ok(program)
 }
 

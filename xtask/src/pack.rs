@@ -697,6 +697,7 @@ fn link(target: &Target, module: &Module) -> Result<Value> {
             Some((arch, version)) => vec![
                 "-arch", arch,
                 "-platform_version", "macos", version, version,
+                "-adhoc_codesign",
                 "-dead_strip",
                 "--lto-O1",
                 "-u", "_rust_eh_personality",

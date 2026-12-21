@@ -95,6 +95,11 @@ does not reach (`--gc-sections`, `-dead_strip`). The arguments keep
 `libcompiler_builtins.a` that the link pulls in after the optimization refer
 to it.
 
+For both macOS architectures the pack asks the linker to add an ad hoc
+code signature in each link mode. On macOS, `cargo xtask abi-test` runs
+`codesign --verify --strict` on each linked program, including Intel
+programs built on Apple silicon.
+
 ## Paths of the build machine
 
 A pack holds no path of the machine that built it. A pack built from the
