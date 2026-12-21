@@ -435,7 +435,13 @@ verify:
   %seven = call i32 @rcl_v_truth(ptr %flag)
   %correct = icmp eq i32 %seven, 1
   %diff.valid = and i1 %diff.ok, %correct
-  %datetime.valid = and i1 %sub.valid, %diff.valid
+  ; The parsed instant plus seven nanoseconds must match a literal.
+  call void @rcl_v_datetime(i64 946684800, i32 7, ptr %expected)
+  call void @rcl_eq(ptr %shifted, ptr %expected, ptr %flag)
+  %instant.truth = call i32 @rcl_v_truth(ptr %flag)
+  %instant.valid = icmp eq i32 %instant.truth, 1
+  %datetime.ops = and i1 %sub.valid, %diff.valid
+  %datetime.valid = and i1 %datetime.ops, %instant.valid
   %all = and i1 %duration_neg.through, %datetime.valid
   br label %drop
 drop:
