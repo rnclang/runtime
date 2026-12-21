@@ -162,6 +162,56 @@ fn ordered_comparisons_and_membership() {
 }
 
 #[test]
+fn dynamic_reads_distinguish_absence_null_and_wrong_containers() {
+    let list = Value::list(vec![Value::int(42)]);
+    let map = Value::map(vec![(Value::str("a"), Value::NULL)]).unwrap();
+    let mut ctx = Cx::new(false);
+    let mut out = Value::str("old");
+    for (op, value, key, want) in [
+        (
+            rcl_any_index as Checked,
+            &list,
+            Value::int(0),
+            Value::int(42),
+        ),
+        (rcl_any_index, &list, Value::int(-1), Value::MISSING),
+        (rcl_any_index, &list, Value::int(1), Value::MISSING),
+        (rcl_any_index, &Value::NULL, Value::int(0), Value::MISSING),
+        (
+            rcl_any_index,
+            &Value::MISSING,
+            Value::int(0),
+            Value::MISSING,
+        ),
+        (rcl_any_field, &map, Value::str("a"), Value::NULL),
+        (rcl_any_field, &map, Value::str("b"), Value::MISSING),
+        (rcl_any_field, &Value::NULL, Value::str("a"), Value::MISSING),
+        (
+            rcl_any_field,
+            &Value::MISSING,
+            Value::str("a"),
+            Value::MISSING,
+        ),
+    ] {
+        // SAFETY: operands have the required types and out is exclusive.
+        assert_eq!(unsafe { op(&mut ctx, 3, value, &key, &mut out) }, 0);
+        assert_eq!(out, want);
+        assert!(ctx.take_error().is_none());
+    }
+    checked(rcl_any_index, map, 0, Err(Code::DYNAMIC_TYPE_MISMATCH));
+    out = Value::str("old");
+    // SAFETY: the left operand can be any value and the key is a string.
+    let status = unsafe { rcl_any_field(&mut ctx, 9, &list, &Value::str("x"), &mut out) };
+    assert_eq!(status, 1);
+    let error = ctx.take_error().unwrap();
+    assert_eq!(
+        (error.code, error.pos),
+        (Code::DYNAMIC_TYPE_MISMATCH, Pos(9))
+    );
+    assert_eq!(out.as_str(), Some("old"));
+}
+
+#[test]
 fn indexes_and_absence_distinguish_null_from_missing() {
     let items = || Value::list(vec![Value::int(9)]);
     checked(rcl_list_index, items(), 0, Ok(9));
