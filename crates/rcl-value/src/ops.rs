@@ -17,7 +17,7 @@
 
 mod predicate;
 
-pub use predicate::{is_type, narrow};
+pub use predicate::{Shape, TestType, is_type, narrow};
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;

@@ -234,7 +234,7 @@ infallible!(
 #[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_is_type(value: *const Value, ty: *const RclType, out: *mut Value) {
     // SAFETY: the caller supplies the checked type and distinct live slots.
-    unsafe { *out = Value::bool(ops::is_type(&*value, &types::decode(ty))) };
+    unsafe { *out = Value::bool(ops::is_type(&*value, types::predicate(&*ty))) };
 }
 
 /// Give a guarded read its tested layout or Missing if the test fails.
@@ -247,7 +247,7 @@ pub unsafe extern "C" fn rcl_is_type(value: *const Value, ty: *const RclType, ou
 #[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_narrow(value: *const Value, ty: *const RclType, out: *mut Value) {
     // SAFETY: the caller supplies the checked type and distinct live slots.
-    unsafe { *out = ops::narrow(&*value, &types::decode(ty)).unwrap_or(Value::MISSING) };
+    unsafe { *out = ops::narrow(&*value, types::predicate(&*ty)).unwrap_or(Value::MISSING) };
 }
 
 /// Test whether a slot is Missing. An explicit null is present.

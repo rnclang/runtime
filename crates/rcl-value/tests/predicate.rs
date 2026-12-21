@@ -107,6 +107,65 @@ fn record_tests_require_exact_keys_and_do_not_apply_defaults() {
 }
 
 #[test]
+fn guarded_reads_match_structural_records_by_name() {
+    static SOURCE_FIELDS: [StrRef; 3] = [StrRef::new("a"), StrRef::new("b"), StrRef::new("tag")];
+    static SOURCE: RecordType = RecordType::new("Source", &SOURCE_FIELDS);
+    let b = Value::list(vec![Value::str("x")]);
+    let input = |tag| Value::record(&SOURCE, vec![Value::int(9), b.clone(), tag]);
+    let v = input(Value::MISSING);
+    assert!(is_type(&v, &pair()));
+    assert_eq!(
+        narrow(&v, &pair()),
+        Some(Value::record(&PAIR, vec![b.clone(), Value::int(9)]))
+    );
+    assert!(!is_type(&input(Value::NULL), &pair()));
+    assert_eq!(narrow(&input(Value::str("extra")), &pair()), None);
+}
+
+#[test]
+fn shared_type_children_are_visited_only_for_present_fields() {
+    use rcl_value::ops::{Shape, TestType};
+    use std::cell::Cell;
+
+    // Both fields lead to the same next level. Count visited nodes so
+    // this check is independent of CPU speed and memory limits.
+    #[derive(Clone, Copy)]
+    struct Node<'a>(u32, &'a Cell<usize>);
+    impl TestType for Node<'_> {
+        fn shape(self) -> Option<Shape<Self>> {
+            self.1.set(self.1.get() + 1);
+            Some(if self.0 == 0 {
+                Shape::Any
+            } else {
+                Shape::Record(&PAIR)
+            })
+        }
+
+        fn member(self, index: usize) -> Option<(Self, bool)> {
+            assert!(index < 2);
+            Some((Node(self.0 - 1, self.1), true))
+        }
+    }
+
+    let visits = Cell::new(0);
+    let root = Node(24, &visits);
+    assert!(!is_type(&Value::MISSING, root));
+    assert_eq!(narrow(&Value::MISSING, root), None);
+    assert_eq!(visits.get(), 0);
+    let empty = map(vec![]);
+    assert!(is_type(&empty, root));
+    assert_eq!(visits.replace(0), 1);
+    let got = narrow(&empty, root).unwrap();
+    assert_eq!(
+        got,
+        Value::record(&PAIR, vec![Value::MISSING, Value::MISSING])
+    );
+    assert!(visits.replace(0) <= 3);
+    assert!(is_type(&map(vec![("a", empty)]), root));
+    assert_eq!(visits.get(), 2);
+}
+
+#[test]
 fn nested_reads_follow_the_declaration_and_leave_the_map_unchanged() {
     let b = Value::list(vec![Value::str("x"), Value::NULL]);
     let row = map(vec![("a", Value::int(42)), ("b", b.clone())]);
