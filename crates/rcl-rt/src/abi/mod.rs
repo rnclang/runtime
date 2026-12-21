@@ -37,9 +37,11 @@ use crate::value::{RecordType, Value};
 
 pub use collect::{RclFragment, rcl_block_build, rcl_collect};
 pub use operator::{
-    rcl_ge, rcl_gt, rcl_in_list, rcl_in_map, rcl_int_add, rcl_int_div, rcl_int_mul, rcl_int_neg,
-    rcl_int_rem, rcl_int_sub, rcl_is_missing, rcl_is_null, rcl_le, rcl_list_index, rcl_lt,
-    rcl_map_index,
+    rcl_datetime_add, rcl_datetime_diff, rcl_datetime_sub, rcl_duration_add, rcl_duration_div,
+    rcl_duration_mul, rcl_duration_neg, rcl_duration_ratio, rcl_duration_sub, rcl_float_add,
+    rcl_float_div, rcl_float_mul, rcl_float_neg, rcl_float_sub, rcl_ge, rcl_gt, rcl_in_list,
+    rcl_in_map, rcl_int_add, rcl_int_div, rcl_int_mul, rcl_int_neg, rcl_int_rem, rcl_int_sub,
+    rcl_is_missing, rcl_is_null, rcl_le, rcl_list_index, rcl_lt, rcl_map_index,
 };
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use selection::rcl_match;
@@ -161,6 +163,31 @@ pub unsafe extern "C" fn rcl_v_bool(b: i32, out: *mut Value) {
 pub unsafe extern "C" fn rcl_v_int(n: i64, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = Value::int(n) };
+}
+
+/// Writes a duration in signed nanoseconds.
+///
+/// # Safety
+///
+/// `out` points to an initialized value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_v_duration(nanos: i64, out: *mut Value) {
+    // SAFETY: the caller provides a live, exclusive slot.
+    unsafe { *out = Value::duration(nanos) };
+}
+
+/// Writes a finite binary64 literal from its bits. A non-finite bit
+/// pattern leaves the slot unchanged.
+///
+/// # Safety
+///
+/// `out` points to an initialized value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_v_float(bits: u64, out: *mut Value) {
+    if let Some(value) = Value::float(f64::from_bits(bits)) {
+        // SAFETY: the caller provides a live, exclusive slot.
+        unsafe { *out = value };
+    }
 }
 
 /// Writes a string that points to `len` bytes at `bytes` and copies

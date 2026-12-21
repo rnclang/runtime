@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-46 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+62 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -65,6 +65,8 @@ contract against each target's `abi.json`.
 | `void rcl_v_null(ptr out)` | Write null. |
 | `void rcl_v_bool(i32 b, ptr out)` | Write `false` for zero and `true` for every other value. |
 | `void rcl_v_int(i64 n, ptr out)` | Write a signed integer. |
+| `void rcl_v_duration(i64 nanos, ptr out)` | Write a signed interval in nanoseconds. |
+| `void rcl_v_float(i64 bits, ptr out)` | Write a finite IEEE 754 binary64 value from its bits. A non-finite bit pattern leaves the output unchanged. |
 | `void rcl_v_str(ptr bytes, i64 len, ptr out)` | Borrow a UTF-8 constant for the lifetime of the program. |
 | `void rcl_v_bytes(ptr bytes, i64 len, ptr out)` | Borrow a binary constant. The pointer may be null for length zero. |
 | `void rcl_v_copy(ptr src, ptr out)` | Copy a value into `out`. |
@@ -123,6 +125,20 @@ contract against each target's `abi.json`.
 | `i32 rcl_int_div(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Divide integers toward zero. Report `RCL4002` for a zero divisor or `RCL4001` on overflow. |
 | `i32 rcl_int_rem(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Take the remainder with the sign of the dividend. Report `RCL4002` for a zero divisor. |
 | `i32 rcl_int_mul(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Multiply integers. Report `RCL4001` at `pos` on overflow. |
+| `i32 rcl_float_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Add finite binary64 numbers and check the result. |
+| `i32 rcl_float_sub(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Subtract finite binary64 numbers and check the result. |
+| `i32 rcl_float_mul(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Multiply finite binary64 numbers and check the result. |
+| `i32 rcl_float_div(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Divide finite binary64 numbers and check the divisor and result. |
+| `i32 rcl_duration_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Add two signed nanosecond intervals and check for overflow. |
+| `i32 rcl_duration_sub(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Subtract signed nanosecond intervals and check for overflow. |
+| `i32 rcl_duration_mul(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Scale a duration by an integer factor and check for overflow. |
+| `i32 rcl_duration_div(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Divide a duration by an integer, rounding toward zero. |
+| `i32 rcl_duration_ratio(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Divide two durations and return an integer rounded toward zero. |
+| `i32 rcl_datetime_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Move an instant forward by a signed duration. |
+| `i32 rcl_datetime_sub(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Move an instant back by a signed duration. |
+| `i32 rcl_datetime_diff(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Return the signed duration between two instants and check for overflow. |
+| `i32 rcl_duration_neg(ptr ctx, i32 pos, ptr a, ptr out)` | Negate a duration. Report `RCL4001` for the minimum duration. |
+| `void rcl_float_neg(ptr a, ptr out)` | Negate a finite binary64 number. |
 | `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
 | `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
 

@@ -54,6 +54,66 @@ checked!(
     "Take the signed remainder of two integers, checking a zero divisor."
 );
 checked!(
+    rcl_float_add,
+    float_add,
+    "Add finite binary64 numbers and check the result."
+);
+checked!(
+    rcl_float_sub,
+    float_sub,
+    "Subtract finite binary64 numbers and check the result."
+);
+checked!(
+    rcl_float_mul,
+    float_mul,
+    "Multiply finite binary64 numbers and check the result."
+);
+checked!(
+    rcl_float_div,
+    float_div,
+    "Divide finite binary64 numbers and check the divisor and result."
+);
+checked!(
+    rcl_duration_add,
+    duration_add,
+    "Add two signed nanosecond intervals and check for overflow."
+);
+checked!(
+    rcl_duration_sub,
+    duration_sub,
+    "Subtract signed nanosecond intervals and check for overflow."
+);
+checked!(
+    rcl_duration_mul,
+    duration_mul,
+    "Scale a duration by an integer factor and check for overflow."
+);
+checked!(
+    rcl_duration_div,
+    duration_div,
+    "Divide a duration by an integer, rounding toward zero."
+);
+checked!(
+    rcl_duration_ratio,
+    duration_ratio,
+    "Divide two durations and return an integer rounded toward zero."
+);
+checked!(
+    rcl_datetime_add,
+    datetime_add,
+    "Move an instant forward by a signed duration."
+);
+checked!(
+    rcl_datetime_sub,
+    datetime_sub,
+    "Move an instant back by a signed duration."
+);
+checked!(
+    rcl_datetime_diff,
+    datetime_diff,
+    "Return the signed duration between two instants and check for overflow."
+);
+checked!(
     rcl_list_index,
     list_index,
     "Read an element of a list at an integer index."
@@ -73,6 +133,33 @@ pub unsafe extern "C" fn rcl_int_neg(
 ) -> i32 {
     // SAFETY: the caller keeps the integer and context live and the output exclusive.
     unsafe { store(ctx, ops::int_neg(position(pos), &*a), out) }
+}
+
+/// Negate a signed nanosecond interval. The minimum reports RCL4001.
+///
+/// # Safety
+///
+/// `ctx` is live, `a` holds a duration and `out` is a distinct initialized slot.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_duration_neg(
+    ctx: *mut Cx,
+    pos: i32,
+    a: *const Value,
+    out: *mut Value,
+) -> i32 {
+    // SAFETY: the caller provides distinct live slots and a context.
+    unsafe { store(ctx, ops::duration_neg(position(pos), &*a), out) }
+}
+
+/// Negate a finite binary64 number.
+///
+/// # Safety
+///
+/// `a` holds a float and `out` is a distinct initialized slot.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_float_neg(a: *const Value, out: *mut Value) {
+    // SAFETY: the caller supplies distinct live slots.
+    unsafe { *out = ops::float_neg(&*a) };
 }
 
 macro_rules! infallible {

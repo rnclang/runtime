@@ -224,6 +224,157 @@ drop:
   ret i1 %passed
 }
 
+@numeric.instant = private constant [20 x i8] c"2000-01-01T00:00:00Z"
+@numeric.datetime = private constant { i64, ptr, ptr, ptr } { i64 6, ptr null, ptr null, ptr null }
+
+; Check scalar results in the same initialized slots used by generated code.
+define internal i1 @numbers(ptr %ctx) {
+entry:
+  %a = alloca %v
+  store %v zeroinitializer, ptr %a
+  %b = alloca %v
+  store %v zeroinitializer, ptr %b
+  %n = alloca %v
+  store %v zeroinitializer, ptr %n
+  %tmp = alloca %v
+  store %v zeroinitializer, ptr %tmp
+  %expected = alloca %v
+  store %v zeroinitializer, ptr %expected
+  %flag = alloca %v
+  store %v zeroinitializer, ptr %flag
+  %stamp = alloca %v
+  store %v zeroinitializer, ptr %stamp
+  %shifted = alloca %v
+  store %v zeroinitializer, ptr %shifted
+  call void @rcl_v_float(i64 4618441417868443648, ptr %a) ; 6.0
+  call void @rcl_v_float(i64 4611686018427387904, ptr %b) ; 2.0
+  call void @rcl_v_int(i64 2, ptr %n)
+  %float_add.status = call i32 @rcl_float_add(ptr %ctx, i32 2, ptr %a, ptr %b, ptr %tmp)
+  %float_add.ok = icmp eq i32 %float_add.status, 0
+  call void @rcl_v_float(i64 4620693217682128896, ptr %expected) ; 8.0
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %float_add.truth = call i32 @rcl_v_truth(ptr %flag)
+  %float_add.matches = icmp eq i32 %float_add.truth, 1
+  %float_add.valid = and i1 %float_add.ok, %float_add.matches
+  %float_add.through = and i1 true, %float_add.valid
+  %float_sub.status = call i32 @rcl_float_sub(ptr %ctx, i32 2, ptr %a, ptr %b, ptr %tmp)
+  %float_sub.ok = icmp eq i32 %float_sub.status, 0
+  call void @rcl_v_float(i64 4616189618054758400, ptr %expected) ; 4.0
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %float_sub.truth = call i32 @rcl_v_truth(ptr %flag)
+  %float_sub.matches = icmp eq i32 %float_sub.truth, 1
+  %float_sub.valid = and i1 %float_sub.ok, %float_sub.matches
+  %float_sub.through = and i1 %float_add.through, %float_sub.valid
+  %float_mul.status = call i32 @rcl_float_mul(ptr %ctx, i32 2, ptr %a, ptr %b, ptr %tmp)
+  %float_mul.ok = icmp eq i32 %float_mul.status, 0
+  call void @rcl_v_float(i64 4622945017495814144, ptr %expected) ; 12.0
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %float_mul.truth = call i32 @rcl_v_truth(ptr %flag)
+  %float_mul.matches = icmp eq i32 %float_mul.truth, 1
+  %float_mul.valid = and i1 %float_mul.ok, %float_mul.matches
+  %float_mul.through = and i1 %float_sub.through, %float_mul.valid
+  %float_div.status = call i32 @rcl_float_div(ptr %ctx, i32 2, ptr %a, ptr %b, ptr %tmp)
+  %float_div.ok = icmp eq i32 %float_div.status, 0
+  call void @rcl_v_float(i64 4613937818241073152, ptr %expected) ; 3.0
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %float_div.truth = call i32 @rcl_v_truth(ptr %flag)
+  %float_div.matches = icmp eq i32 %float_div.truth, 1
+  %float_div.valid = and i1 %float_div.ok, %float_div.matches
+  %float_div.through = and i1 %float_mul.through, %float_div.valid
+  call void @rcl_float_neg(ptr %a, ptr %tmp)
+  call void @rcl_v_float(i64 -4604930618986332160, ptr %expected) ; -6.0
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %float_neg.truth = call i32 @rcl_v_truth(ptr %flag)
+  %float_neg.matches = icmp eq i32 %float_neg.truth, 1
+  %float_neg.valid = and i1 true, %float_neg.matches
+  %float_neg.through = and i1 %float_div.through, %float_neg.valid
+  call void @rcl_v_duration(i64 7, ptr %a)
+  call void @rcl_v_duration(i64 2, ptr %b)
+  %duration_add.status = call i32 @rcl_duration_add(ptr %ctx, i32 2, ptr %a, ptr %b, ptr %tmp)
+  %duration_add.ok = icmp eq i32 %duration_add.status, 0
+  call void @rcl_v_duration(i64 9, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %duration_add.truth = call i32 @rcl_v_truth(ptr %flag)
+  %duration_add.matches = icmp eq i32 %duration_add.truth, 1
+  %duration_add.valid = and i1 %duration_add.ok, %duration_add.matches
+  %duration_add.through = and i1 %float_neg.through, %duration_add.valid
+  %duration_sub.status = call i32 @rcl_duration_sub(ptr %ctx, i32 2, ptr %a, ptr %b, ptr %tmp)
+  %duration_sub.ok = icmp eq i32 %duration_sub.status, 0
+  call void @rcl_v_duration(i64 5, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %duration_sub.truth = call i32 @rcl_v_truth(ptr %flag)
+  %duration_sub.matches = icmp eq i32 %duration_sub.truth, 1
+  %duration_sub.valid = and i1 %duration_sub.ok, %duration_sub.matches
+  %duration_sub.through = and i1 %duration_add.through, %duration_sub.valid
+  %duration_mul.status = call i32 @rcl_duration_mul(ptr %ctx, i32 2, ptr %a, ptr %n, ptr %tmp)
+  %duration_mul.ok = icmp eq i32 %duration_mul.status, 0
+  call void @rcl_v_duration(i64 14, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %duration_mul.truth = call i32 @rcl_v_truth(ptr %flag)
+  %duration_mul.matches = icmp eq i32 %duration_mul.truth, 1
+  %duration_mul.valid = and i1 %duration_mul.ok, %duration_mul.matches
+  %duration_mul.through = and i1 %duration_sub.through, %duration_mul.valid
+  %duration_div.status = call i32 @rcl_duration_div(ptr %ctx, i32 2, ptr %a, ptr %n, ptr %tmp)
+  %duration_div.ok = icmp eq i32 %duration_div.status, 0
+  call void @rcl_v_duration(i64 3, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %duration_div.truth = call i32 @rcl_v_truth(ptr %flag)
+  %duration_div.matches = icmp eq i32 %duration_div.truth, 1
+  %duration_div.valid = and i1 %duration_div.ok, %duration_div.matches
+  %duration_div.through = and i1 %duration_mul.through, %duration_div.valid
+  %duration_ratio.status = call i32 @rcl_duration_ratio(ptr %ctx, i32 2, ptr %a, ptr %b, ptr %tmp)
+  %duration_ratio.ok = icmp eq i32 %duration_ratio.status, 0
+  call void @rcl_v_int(i64 3, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %duration_ratio.truth = call i32 @rcl_v_truth(ptr %flag)
+  %duration_ratio.matches = icmp eq i32 %duration_ratio.truth, 1
+  %duration_ratio.valid = and i1 %duration_ratio.ok, %duration_ratio.matches
+  %duration_ratio.through = and i1 %duration_div.through, %duration_ratio.valid
+  %duration_neg.status = call i32 @rcl_duration_neg(ptr %ctx, i32 2, ptr %a, ptr %tmp)
+  %duration_neg.ok = icmp eq i32 %duration_neg.status, 0
+  call void @rcl_v_duration(i64 -7, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %duration_neg.truth = call i32 @rcl_v_truth(ptr %flag)
+  %duration_neg.matches = icmp eq i32 %duration_neg.truth, 1
+  %duration_neg.valid = and i1 %duration_neg.ok, %duration_neg.matches
+  %duration_neg.through = and i1 %duration_ratio.through, %duration_neg.valid
+  call void @rcl_v_str(ptr @numeric.instant, i64 20, ptr %b)
+  %parse.status = call i32 @rcl_fn_parse(ptr %ctx, i32 2, ptr @numeric.datetime, ptr %b, i64 1, ptr %stamp)
+  %parsed = icmp eq i32 %parse.status, 0
+  br i1 %parsed, label %shift, label %drop
+shift:
+  %add = call i32 @rcl_datetime_add(ptr %ctx, i32 2, ptr %stamp, ptr %a, ptr %shifted)
+  %added = icmp eq i32 %add, 0
+  br i1 %added, label %verify, label %drop
+verify:
+  %sub = call i32 @rcl_datetime_sub(ptr %ctx, i32 2, ptr %shifted, ptr %a, ptr %tmp)
+  %sub.ok = icmp eq i32 %sub, 0
+  call void @rcl_eq(ptr %tmp, ptr %stamp, ptr %flag)
+  %same = call i32 @rcl_v_truth(ptr %flag)
+  %restored = icmp eq i32 %same, 1
+  %sub.valid = and i1 %sub.ok, %restored
+  %diff = call i32 @rcl_datetime_diff(ptr %ctx, i32 2, ptr %shifted, ptr %stamp, ptr %tmp)
+  %diff.ok = icmp eq i32 %diff, 0
+  call void @rcl_eq(ptr %tmp, ptr %a, ptr %flag)
+  %seven = call i32 @rcl_v_truth(ptr %flag)
+  %correct = icmp eq i32 %seven, 1
+  %diff.valid = and i1 %diff.ok, %correct
+  %datetime.valid = and i1 %sub.valid, %diff.valid
+  %all = and i1 %duration_neg.through, %datetime.valid
+  br label %drop
+drop:
+  %passed = phi i1 [ false, %entry ], [ false, %shift ], [ %all, %verify ]
+  call void @rcl_v_drop(ptr %a)
+  call void @rcl_v_drop(ptr %b)
+  call void @rcl_v_drop(ptr %n)
+  call void @rcl_v_drop(ptr %tmp)
+  call void @rcl_v_drop(ptr %expected)
+  call void @rcl_v_drop(ptr %flag)
+  call void @rcl_v_drop(ptr %stamp)
+  call void @rcl_v_drop(ptr %shifted)
+  ret i1 %passed
+}
+
 define internal i32 @pass(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   %arg = alloca %v
@@ -236,7 +387,9 @@ entry:
   %ok = icmp eq i32 %status, 0
   br i1 %ok, label %compare, label %done
 compare:
-  %checks = call i1 @operators(ptr %ctx)
+  %ops = call i1 @operators(ptr %ctx)
+  %numbers.ok = call i1 @numbers(ptr %ctx)
+  %checks = and i1 %ops, %numbers.ok
   br i1 %checks, label %equal, label %failed
 failed:
   call void @rcl_v_bool(i32 0, ptr %out)
