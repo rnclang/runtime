@@ -105,6 +105,125 @@ entry:
   ret i32 0
 }
 
+; Exercise the exported operator signatures with the same slots as a compiled
+; expression. A failed check makes the passing template test fail.
+define internal i1 @operators(ptr %ctx) {
+entry:
+  %seven = alloca %v
+  store %v zeroinitializer, ptr %seven
+  %two = alloca %v
+  store %v zeroinitializer, ptr %two
+  %zero = alloca %v
+  store %v zeroinitializer, ptr %zero
+  %tmp = alloca %v
+  store %v zeroinitializer, ptr %tmp
+  %expected = alloca %v
+  store %v zeroinitializer, ptr %expected
+  %flag = alloca %v
+  store %v zeroinitializer, ptr %flag
+  %list = alloca %v
+  store %v zeroinitializer, ptr %list
+  %map = alloca %v
+  store %v zeroinitializer, ptr %map
+  %key = alloca %v
+  store %v zeroinitializer, ptr %key
+  call void @rcl_v_int(i64 7, ptr %seven)
+  call void @rcl_v_int(i64 2, ptr %two)
+  call void @rcl_v_int(i64 0, ptr %zero)
+  call void @rcl_v_str(ptr @same, i64 4, ptr %key)
+  call void @rcl_list_new(ptr %seven, i64 1, ptr %list)
+  %made = call i32 @rcl_map_new(ptr %ctx, ptr null, ptr null, i64 0, ptr %map)
+  %ready = icmp eq i32 %made, 0
+  br i1 %ready, label %test, label %drop
+test:
+  %int_sub.code = call i32 @rcl_int_sub(ptr %ctx, i32 2, ptr %seven, ptr %two, ptr %tmp)
+  %int_sub.ok = icmp eq i32 %int_sub.code, 0
+  call void @rcl_v_int(i64 5, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %int_sub.truth = call i32 @rcl_v_truth(ptr %flag)
+  %int_sub.matches = icmp eq i32 %int_sub.truth, 1
+  %int_sub.valid = and i1 %int_sub.ok, %int_sub.matches
+  %int_div.code = call i32 @rcl_int_div(ptr %ctx, i32 2, ptr %seven, ptr %two, ptr %tmp)
+  %int_div.ok = icmp eq i32 %int_div.code, 0
+  call void @rcl_v_int(i64 3, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %int_div.truth = call i32 @rcl_v_truth(ptr %flag)
+  %int_div.matches = icmp eq i32 %int_div.truth, 1
+  %int_div.valid = and i1 %int_div.ok, %int_div.matches
+  %int_div.through = and i1 %int_sub.valid, %int_div.valid
+  %int_rem.code = call i32 @rcl_int_rem(ptr %ctx, i32 2, ptr %seven, ptr %two, ptr %tmp)
+  %int_rem.ok = icmp eq i32 %int_rem.code, 0
+  call void @rcl_v_int(i64 1, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %int_rem.truth = call i32 @rcl_v_truth(ptr %flag)
+  %int_rem.matches = icmp eq i32 %int_rem.truth, 1
+  %int_rem.valid = and i1 %int_rem.ok, %int_rem.matches
+  %int_rem.through = and i1 %int_div.through, %int_rem.valid
+  %int_neg.code = call i32 @rcl_int_neg(ptr %ctx, i32 2, ptr %seven, ptr %tmp)
+  %int_neg.ok = icmp eq i32 %int_neg.code, 0
+  call void @rcl_v_int(i64 -7, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %int_neg.truth = call i32 @rcl_v_truth(ptr %flag)
+  %int_neg.matches = icmp eq i32 %int_neg.truth, 1
+  %int_neg.valid = and i1 %int_neg.ok, %int_neg.matches
+  %int_neg.through = and i1 %int_rem.through, %int_neg.valid
+  %list_index.code = call i32 @rcl_list_index(ptr %ctx, i32 2, ptr %list, ptr %zero, ptr %tmp)
+  %list_index.ok = icmp eq i32 %list_index.code, 0
+  call void @rcl_v_int(i64 7, ptr %expected)
+  call void @rcl_eq(ptr %tmp, ptr %expected, ptr %flag)
+  %list_index.truth = call i32 @rcl_v_truth(ptr %flag)
+  %list_index.matches = icmp eq i32 %list_index.truth, 1
+  %list_index.valid = and i1 %list_index.ok, %list_index.matches
+  %list_index.through = and i1 %int_neg.through, %list_index.valid
+  call void @rcl_lt(ptr %two, ptr %seven, ptr %flag)
+  %lt.truth = call i32 @rcl_v_truth(ptr %flag)
+  %lt.matches = icmp eq i32 %lt.truth, 1
+  %lt.through = and i1 %list_index.through, %lt.matches
+  call void @rcl_le(ptr %seven, ptr %seven, ptr %flag)
+  %le.truth = call i32 @rcl_v_truth(ptr %flag)
+  %le.matches = icmp eq i32 %le.truth, 1
+  %le.through = and i1 %lt.through, %le.matches
+  call void @rcl_gt(ptr %seven, ptr %two, ptr %flag)
+  %gt.truth = call i32 @rcl_v_truth(ptr %flag)
+  %gt.matches = icmp eq i32 %gt.truth, 1
+  %gt.through = and i1 %le.through, %gt.matches
+  call void @rcl_ge(ptr %two, ptr %two, ptr %flag)
+  %ge.truth = call i32 @rcl_v_truth(ptr %flag)
+  %ge.matches = icmp eq i32 %ge.truth, 1
+  %ge.through = and i1 %gt.through, %ge.matches
+  call void @rcl_in_list(ptr %seven, ptr %list, ptr %flag)
+  %in_list.truth = call i32 @rcl_v_truth(ptr %flag)
+  %in_list.matches = icmp eq i32 %in_list.truth, 1
+  %in_list.through = and i1 %ge.through, %in_list.matches
+  call void @rcl_in_map(ptr %key, ptr %map, ptr %flag)
+  %in_map.truth = call i32 @rcl_v_truth(ptr %flag)
+  %in_map.matches = icmp eq i32 %in_map.truth, 0
+  %in_map.through = and i1 %in_list.through, %in_map.matches
+  call void @rcl_map_index(ptr %map, ptr %key, ptr %tmp)
+  call void @rcl_is_missing(ptr %tmp, ptr %flag)
+  %is_missing.truth = call i32 @rcl_v_truth(ptr %flag)
+  %is_missing.matches = icmp eq i32 %is_missing.truth, 1
+  %is_missing.through = and i1 %in_map.through, %is_missing.matches
+  call void @rcl_v_null(ptr %tmp)
+  call void @rcl_is_null(ptr %tmp, ptr %flag)
+  %is_null.truth = call i32 @rcl_v_truth(ptr %flag)
+  %is_null.matches = icmp eq i32 %is_null.truth, 1
+  %is_null.through = and i1 %is_missing.through, %is_null.matches
+  br label %drop
+drop:
+  %passed = phi i1 [ false, %entry ], [ %is_null.through, %test ]
+  call void @rcl_v_drop(ptr %seven)
+  call void @rcl_v_drop(ptr %two)
+  call void @rcl_v_drop(ptr %zero)
+  call void @rcl_v_drop(ptr %tmp)
+  call void @rcl_v_drop(ptr %expected)
+  call void @rcl_v_drop(ptr %flag)
+  call void @rcl_v_drop(ptr %list)
+  call void @rcl_v_drop(ptr %map)
+  call void @rcl_v_drop(ptr %key)
+  ret i1 %passed
+}
+
 define internal i32 @pass(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   %arg = alloca %v
@@ -117,6 +236,12 @@ entry:
   %ok = icmp eq i32 %status, 0
   br i1 %ok, label %compare, label %done
 compare:
+  %checks = call i1 @operators(ptr %ctx)
+  br i1 %checks, label %equal, label %failed
+failed:
+  call void @rcl_v_bool(i32 0, ptr %out)
+  br label %done
+equal:
   call void @rcl_v_int(i64 42, ptr %want)
   call void @rcl_eq(ptr %got, ptr %want, ptr %out)
   br label %done
