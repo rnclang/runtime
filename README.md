@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-122 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+124 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -79,6 +79,8 @@ contract against each target's `abi.json`.
 | `void rcl_list_new(ptr items, i64 count, ptr out)` | Copy `count` consecutive values into a list. |
 | `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Join lists in order, including arguments spread into a command line. Each input must be a list. |
 | `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Copy alternating string keys and values into a map. Each key has a 32-bit position index. Report `RCL4007` at the later occurrence of a duplicate key. |
+| `i32 rcl_any_field(ptr ctx, i32 pos, ptr value, ptr key, ptr out)` | Read a dynamic map by string key. A missing or null container or absent key gives Missing. A different container reports `RCL4009` at the dot or opening bracket. |
+| `i32 rcl_any_index(ptr ctx, i32 pos, ptr value, ptr index, ptr out)` | Read a dynamic list by integer index. A missing or null container or an index outside the list gives Missing. A different container reports `RCL4009` at the opening bracket. |
 | `i32 rcl_list_index(ptr ctx, i32 pos, ptr list, ptr index, ptr out)` | Read a zero-based integer index. Report `RCL4004` at the opening bracket if the index is negative or beyond the last element. |
 | `void rcl_map_index(ptr map, ptr key, ptr out)` | Copy the value at a string key, or write Missing if the key is absent. |
 | `void rcl_in_list(ptr value, ptr list, ptr out)` | Test whether any element equals the value. |

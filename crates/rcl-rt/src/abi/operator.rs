@@ -114,6 +114,16 @@ checked!(
     "Return the signed duration between two instants and check for overflow."
 );
 checked!(
+    rcl_any_field,
+    any_field,
+    "Read a dynamic map by string key, propagating absence."
+);
+checked!(
+    rcl_any_index,
+    any_index,
+    "Read a dynamic list by index, propagating absence."
+);
+checked!(
     rcl_list_index,
     list_index,
     "Read an element of a list at an integer index."

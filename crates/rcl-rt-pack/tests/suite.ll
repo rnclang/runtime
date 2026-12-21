@@ -178,7 +178,14 @@ test:
   call void @rcl_lt(ptr %two, ptr %seven, ptr %flag)
   %lt.truth = call i32 @rcl_v_truth(ptr %flag)
   %lt.matches = icmp eq i32 %lt.truth, 1
-  %lt.through = and i1 %list_index.through, %lt.matches
+  %any_index.code = call i32 @rcl_any_index(ptr %ctx, i32 2, ptr %list, ptr %zero, ptr %tmp)
+  %any_index.ok = icmp eq i32 %any_index.code, 0
+  call void @rcl_eq(ptr %tmp, ptr %seven, ptr %flag)
+  %any_index.truth = call i32 @rcl_v_truth(ptr %flag)
+  %any_index.matches = icmp eq i32 %any_index.truth, 1
+  %any_index.valid = and i1 %any_index.ok, %any_index.matches
+  %any_index.through = and i1 %list_index.through, %any_index.valid
+  %lt.through = and i1 %any_index.through, %lt.matches
   call void @rcl_le(ptr %seven, ptr %seven, ptr %flag)
   %le.truth = call i32 @rcl_v_truth(ptr %flag)
   %le.matches = icmp eq i32 %le.truth, 1
@@ -208,7 +215,14 @@ test:
   call void @rcl_is_null(ptr %tmp, ptr %flag)
   %is_null.truth = call i32 @rcl_v_truth(ptr %flag)
   %is_null.matches = icmp eq i32 %is_null.truth, 1
-  %is_null.through = and i1 %is_missing.through, %is_null.matches
+  %any_field.code = call i32 @rcl_any_field(ptr %ctx, i32 2, ptr %map, ptr %key, ptr %tmp)
+  %any_field.ok = icmp eq i32 %any_field.code, 0
+  call void @rcl_is_missing(ptr %tmp, ptr %flag)
+  %any_field.truth = call i32 @rcl_v_truth(ptr %flag)
+  %any_field.matches = icmp eq i32 %any_field.truth, 1
+  %any_field.valid = and i1 %any_field.ok, %any_field.matches
+  %any_field.through = and i1 %is_missing.through, %any_field.valid
+  %is_null.through = and i1 %any_field.through, %is_null.matches
   br label %drop
 drop:
   %passed = phi i1 [ false, %entry ], [ %is_null.through, %test ]

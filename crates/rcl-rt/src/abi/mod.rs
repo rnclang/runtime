@@ -39,11 +39,12 @@ use crate::value::{RecordType, Value};
 pub use collect::{RclFragment, rcl_block_build, rcl_collect};
 pub use function::*;
 pub use operator::{
-    rcl_datetime_add, rcl_datetime_diff, rcl_datetime_sub, rcl_duration_add, rcl_duration_div,
-    rcl_duration_mul, rcl_duration_neg, rcl_duration_ratio, rcl_duration_sub, rcl_float_add,
-    rcl_float_div, rcl_float_mul, rcl_float_neg, rcl_float_sub, rcl_ge, rcl_gt, rcl_in_list,
-    rcl_in_map, rcl_int_add, rcl_int_div, rcl_int_mul, rcl_int_neg, rcl_int_rem, rcl_int_sub,
-    rcl_is_missing, rcl_is_null, rcl_le, rcl_list_index, rcl_lt, rcl_map_index,
+    rcl_any_field, rcl_any_index, rcl_datetime_add, rcl_datetime_diff, rcl_datetime_sub,
+    rcl_duration_add, rcl_duration_div, rcl_duration_mul, rcl_duration_neg, rcl_duration_ratio,
+    rcl_duration_sub, rcl_float_add, rcl_float_div, rcl_float_mul, rcl_float_neg, rcl_float_sub,
+    rcl_ge, rcl_gt, rcl_in_list, rcl_in_map, rcl_int_add, rcl_int_div, rcl_int_mul, rcl_int_neg,
+    rcl_int_rem, rcl_int_sub, rcl_is_missing, rcl_is_null, rcl_le, rcl_list_index, rcl_lt,
+    rcl_map_index,
 };
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use selection::rcl_match;
