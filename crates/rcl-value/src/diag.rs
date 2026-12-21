@@ -31,6 +31,8 @@ impl Code {
     /// `RCL4009`: a value of the type `any` does not have the type that an
     /// access needs.
     pub const DYNAMIC_TYPE_MISMATCH: Code = Code(4009);
+    /// `RCL4010`: the match has no fitting case and no fallback.
+    pub const NO_MATCHING_CASE: Code = Code(4010);
     /// `RCL4011`: a computed regular expression is not valid.
     pub const INVALID_COMPUTED_PATTERN: Code = Code(4011);
     /// `RCL4012`: a value or a computation exceeds a limit of the runtime.
