@@ -1,4 +1,4 @@
-//! Exact runtime type tests and the record view used by a guarded read.
+//! Exact runtime type tests and record layouts for guarded reads and assignments.
 //! A test never parses, converts numbers or supplies a field default.
 
 use std::collections::BTreeMap;
@@ -136,7 +136,8 @@ pub fn is_type(value: &Value, ty: impl TestType) -> bool {
     }
 }
 
-/// Return a value with the tested layout for use in a guarded branch.
+/// Return a value with the tested layout. At each `any` position, expose
+/// records as maps of present fields, including records in containers.
 /// The input remains unchanged. A mismatch gives `None`.
 pub fn narrow(value: &Value, ty: impl TestType) -> Option<Value> {
     if !is_type(value, ty) {
@@ -145,13 +146,14 @@ pub fn narrow(value: &Value, ty: impl TestType) -> Option<Value> {
     view(value, ty)
 }
 
-// Scalars and containers without record members already have the correct
-// representation. Only rebuild paths from a container to a record.
+// Paths to records can change field order. Paths to `any` can hide
+// records at any depth. Containers of exact scalars can share storage.
 fn view(value: &Value, ty: impl TestType) -> Option<Value> {
-    if value.is_null() || !has_record(ty) {
+    if value.is_null() || !needs_view(ty) {
         return Some(value.clone());
     }
     match ty.shape()? {
+        Shape::Any => Some(crate::func::conversion::dynamic(value)),
         Shape::Nullable(inner) => view(value, inner),
         Shape::List(item) => value
             .as_list()?
@@ -183,11 +185,11 @@ fn view(value: &Value, ty: impl TestType) -> Option<Value> {
     }
 }
 
-fn has_record(mut ty: impl TestType) -> bool {
+fn needs_view(mut ty: impl TestType) -> bool {
     loop {
         match ty.shape() {
             Some(Shape::List(inner) | Shape::Map(inner) | Shape::Nullable(inner)) => ty = inner,
-            Some(Shape::Record(_)) => return true,
+            Some(Shape::Record(_) | Shape::Any) => return true,
             _ => return false,
         }
     }

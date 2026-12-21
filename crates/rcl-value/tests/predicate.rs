@@ -123,6 +123,34 @@ fn guarded_reads_match_structural_records_by_name() {
 }
 
 #[test]
+fn any_materializes_present_record_fields_recursively() {
+    let source = Value::record(&PAIR, vec![Value::MISSING, Value::NULL]);
+    let expected = map(vec![("a", Value::NULL)]);
+    let rows = |v| map(vec![("rows", Value::list(vec![Value::NULL, v]))]);
+    let data = rows(source.clone());
+    let ty = Type::Map(Box::new(Type::List(Box::new(Type::Any))));
+    for target in [&Type::Any, &ty] {
+        assert!(is_type(&data, target));
+        assert_eq!(narrow(&data, target), Some(rows(expected.clone())));
+    }
+    assert_eq!(narrow(&source, &Type::Any), Some(expected));
+    assert_eq!(data, rows(source.clone()));
+    assert_eq!(narrow(&source, &Type::Map(Box::new(Type::Any))), None);
+}
+
+#[test]
+fn a_reordered_record_view_materializes_only_the_dynamic_fields() {
+    static FIELDS: [StrRef; 2] = [StrRef::new("a"), StrRef::new("b")];
+    static SOURCE: RecordType = RecordType::new("Source", &FIELDS);
+    let child = Value::record(&PAIR, vec![Value::MISSING, Value::int(42)]);
+    let input = Value::record(&SOURCE, vec![child.clone(), child.clone()]);
+    let ty = Type::Record(&PAIR, vec![Type::Any.into(), pair().into()]);
+    let expected = Value::record(&PAIR, vec![map(vec![("a", Value::int(42))]), child]);
+    assert!(is_type(&input, &ty));
+    assert_eq!(narrow(&input, &ty), Some(expected));
+}
+
+#[test]
 fn shared_type_children_are_visited_only_for_present_fields() {
     use rcl_value::ops::{Shape, TestType};
     use std::cell::Cell;
