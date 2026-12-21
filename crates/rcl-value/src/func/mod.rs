@@ -3,6 +3,7 @@
 //!
 //! These include conversion and documents (values.md, sections 10 to 13).
 
+pub mod checked;
 pub mod collections;
 pub mod conversion;
 pub mod document;

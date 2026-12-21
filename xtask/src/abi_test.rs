@@ -119,6 +119,29 @@ pub fn abi_test(triple: &str) -> Result<()> {
                 "{mode}: a message, test or record program holds symbols of exec {unused:?}"
             ));
         }
+        // A shared dispatcher would retain every implementation in a
+        // program that calls only a few standard functions.
+        for path in [&lean, &suite] {
+            let unexpected = symbols_matching(&bin, path, |s| {
+                [
+                    "rcl_fn_regex_",
+                    "rcl_fn_sha256",
+                    "rcl_fn_version_",
+                    "rcl_value::func::checked::lookup",
+                    "rcl_value::func::regex::",
+                    "rcl_value::func::encoding::",
+                    "rcl_value::func::version::",
+                ]
+                .iter()
+                .any(|name| s.contains(name))
+            })?;
+            if !unexpected.is_empty() {
+                return Err(format!(
+                    "{mode}: {} retains unused standard functions {unexpected:?}",
+                    path.display()
+                ));
+            }
+        }
         println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
         programs.push((mode, program, lean, suite, record));
     }
@@ -323,12 +346,22 @@ fn link(
 /// The symbols of a program that belong to the operation `exec`: its data
 /// symbol and the Rust items of `rcl_rt::op::exec`.
 fn exec_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
+    symbols_matching(bin, program, |s| {
+        s.contains("rcl_op_exec") || s.contains("rcl_rt::op::exec")
+    })
+}
+
+fn symbols_matching(
+    bin: &Path,
+    program: &Path,
+    select: impl Fn(&str) -> bool,
+) -> Result<Vec<String>> {
     let text = run(Command::new(bin.join("llvm-nm"))
         .arg("--demangle")
         .arg(program))?;
     Ok(text
         .lines()
-        .filter(|l| l.contains("rcl_op_exec") || l.contains("rcl_rt::op::exec"))
+        .filter(|s| select(s))
         .map(str::to_owned)
         .collect())
 }
