@@ -204,6 +204,16 @@ fn errors_keep_the_destination_and_the_call_position() {
         ),
         Err(Code::INVALID_EXTERNAL_DATA)
     );
+    for decode in [rcl_fn_json_decode as Export, rcl_fn_yaml_decode] {
+        assert_eq!(
+            invoke(decode, &[s("{}"), s("/missing/~2")], Some(&int)),
+            Err(Code::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            invoke(decode, &[s("{}"), s("/missing/~0")], Some(&int)),
+            Err(Code::PATH_NOT_FOUND)
+        );
+    }
     assert_eq!(
         invoke(rcl_fn_hex_decode, &[s("x")], None),
         Err(Code::CONVERSION_FAILED)
