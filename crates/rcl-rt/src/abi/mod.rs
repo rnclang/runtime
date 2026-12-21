@@ -19,6 +19,7 @@
 //! That is why most of them are `unsafe`.
 
 mod collect;
+mod operator;
 mod render;
 mod selection;
 mod suite;
@@ -35,6 +36,11 @@ use crate::ops;
 use crate::value::{RecordType, Value};
 
 pub use collect::{RclFragment, rcl_block_build, rcl_collect};
+pub use operator::{
+    rcl_ge, rcl_gt, rcl_in_list, rcl_in_map, rcl_int_add, rcl_int_div, rcl_int_mul, rcl_int_neg,
+    rcl_int_rem, rcl_int_sub, rcl_is_missing, rcl_is_null, rcl_le, rcl_list_index, rcl_lt,
+    rcl_map_index,
+};
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use selection::rcl_match;
 pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, RclTest, Thunk};
@@ -363,46 +369,6 @@ pub unsafe extern "C" fn rcl_ne(a: *const Value, b: *const Value, out: *mut Valu
 pub unsafe extern "C" fn rcl_not(a: *const Value, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = ops::not(&*a) };
-}
-
-/// `a + b` for two ints. An overflow is `RCL4001` at `pos`.
-///
-/// # Safety
-///
-/// `ctx` is the context that the engine passed. `a`, `b` and `out` point
-/// to valid values.
-#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
-pub unsafe extern "C" fn rcl_int_add(
-    ctx: *mut Cx,
-    pos: i32,
-    a: *const Value,
-    b: *const Value,
-    out: *mut Value,
-) -> i32 {
-    // SAFETY: by the contract of the function.
-    let result = ops::int_add(position(pos), unsafe { &*a }, unsafe { &*b });
-    // SAFETY: by the contract of the function.
-    unsafe { store(ctx, result, out) }
-}
-
-/// `a * b` for two ints. An overflow is `RCL4001` at `pos`.
-///
-/// # Safety
-///
-/// `ctx` is the current context. Both operands point to integers and
-/// `out` points to a valid value.
-#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
-pub unsafe extern "C" fn rcl_int_mul(
-    ctx: *mut Cx,
-    pos: i32,
-    a: *const Value,
-    b: *const Value,
-    out: *mut Value,
-) -> i32 {
-    // SAFETY: by the contract of the function.
-    let result = ops::int_mul(position(pos), unsafe { &*a }, unsafe { &*b });
-    // SAFETY: by the contract of the function.
-    unsafe { store(ctx, result, out) }
 }
 
 /// Count the code points, octets, elements or entries of a value.

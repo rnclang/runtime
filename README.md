@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-32 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+46 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -77,6 +77,10 @@ contract against each target's `abi.json`.
 | `void rcl_list_new(ptr items, i64 count, ptr out)` | Copy `count` consecutive values into a list. |
 | `void rcl_list_concat(ptr lists, i64 count, ptr out)` | Join lists in order, including arguments spread into a command line. Each input must be a list. |
 | `i32 rcl_map_new(ptr ctx, ptr positions, ptr entries, i64 count, ptr out)` | Copy alternating string keys and values into a map. Each key has a 32-bit position index. Report `RCL4007` at the later occurrence of a duplicate key. |
+| `i32 rcl_list_index(ptr ctx, i32 pos, ptr list, ptr index, ptr out)` | Read a zero-based integer index. Report `RCL4004` at the opening bracket if the index is negative or beyond the last element. |
+| `void rcl_map_index(ptr map, ptr key, ptr out)` | Copy the value at a string key, or write Missing if the key is absent. |
+| `void rcl_in_list(ptr value, ptr list, ptr out)` | Test whether any element equals the value. |
+| `void rcl_in_map(ptr key, ptr map, ptr out)` | Test whether the string key exists, including a key with a null value. |
 | `i32 rcl_collect(ptr ctx, i32 pos, ptr parent, ptr source, ptr when, ptr key, ptr item, ptr out)` | Filter and transform a collection in a child frame. A key callback selects a map and a null source selects one iteration. |
 
 ### Selection
@@ -101,6 +105,12 @@ contract against each target's `abi.json`.
 | `i32 rcl_v_truth(ptr v)` | Return 1 for `true` and 0 otherwise so generated code can branch. |
 | `void rcl_eq(ptr a, ptr b, ptr out)` | Compare two values for equality. |
 | `void rcl_ne(ptr a, ptr b, ptr out)` | Compare two values for inequality. |
+| `void rcl_lt(ptr a, ptr b, ptr out)` | Return whether `a < b`. Both values must have the same ordered type. |
+| `void rcl_le(ptr a, ptr b, ptr out)` | Return whether `a <= b` for two values of the same ordered type. |
+| `void rcl_gt(ptr a, ptr b, ptr out)` | Return whether `a > b` for two values of the same ordered type. |
+| `void rcl_ge(ptr a, ptr b, ptr out)` | Return whether `a >= b` for two values of the same ordered type. |
+| `void rcl_is_missing(ptr value, ptr out)` | Test for Missing. An explicit null is present. |
+| `void rcl_is_null(ptr value, ptr out)` | Test for null. A missing value gives false. |
 | `void rcl_not(ptr a, ptr out)` | Negate a Boolean value. |
 
 ### Arithmetic and text
@@ -108,6 +118,10 @@ contract against each target's `abi.json`.
 | Function | Meaning |
 |---|---|
 | `i32 rcl_int_add(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Add integers. Report `RCL4001` at `pos` on overflow. |
+| `i32 rcl_int_sub(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Subtract integers. Report `RCL4001` at `pos` on overflow. |
+| `i32 rcl_int_neg(ptr ctx, i32 pos, ptr a, ptr out)` | Negate an integer. The smallest integer reports `RCL4001`. |
+| `i32 rcl_int_div(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Divide integers toward zero. Report `RCL4002` for a zero divisor or `RCL4001` on overflow. |
+| `i32 rcl_int_rem(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Take the remainder with the sign of the dividend. Report `RCL4002` for a zero divisor. |
 | `i32 rcl_int_mul(ptr ctx, i32 pos, ptr a, ptr b, ptr out)` | Multiply integers. Report `RCL4001` at `pos` on overflow. |
 | `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
 | `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
