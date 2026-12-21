@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-62 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+122 functions, 2 operation symbols and 13 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -142,13 +142,113 @@ contract against each target's `abi.json`.
 | `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
 | `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
 
-### Standard functions
+### Standard functions and text
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_trim(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Remove whitespace at both ends of a string. |
+| `i32 rcl_fn_lower(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Convert text to lowercase. |
+| `i32 rcl_fn_upper(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Convert text to uppercase. |
+| `i32 rcl_fn_split(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Split a string at a nonempty separator. |
+| `i32 rcl_fn_join(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Join a list of strings with the separator. |
+| `i32 rcl_fn_lines(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Split a string into lines and keep their order. |
+| `i32 rcl_fn_replace(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Replace each occurrence of a nonempty string. |
+| `i32 rcl_fn_startsWith(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether the text starts with a prefix. |
+| `i32 rcl_fn_endsWith(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether the text ends with a suffix. |
+| `i32 rcl_fn_contains(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether the text contains a substring. |
+
+### Regular expressions
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_regex_matches(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether a regular expression matches the text. |
+| `i32 rcl_fn_regex_find(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Find the first match or return a missing value. |
+| `i32 rcl_fn_regex_findAll(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return the nonoverlapping matches in order. |
+| `i32 rcl_fn_regex_replace(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Replace matches using the supplied capture references. |
+| `i32 rcl_fn_regex_split(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Split text at matches of the pattern. |
+| `i32 rcl_fn_regex_escape(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Quote text for literal use in a regular expression. |
+
+### Collections
 
 | Function | Meaning |
 |---|---|
 | `i32 rcl_fn_len(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Count string code points, binary octets, list elements or map entries. |
-| `i32 rcl_fn_trim(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Remove whitespace at both ends of a string. |
+| `i32 rcl_fn_at(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Read a list index or map key and return missing if absent. |
+| `i32 rcl_fn_first(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return the first list element or missing. |
+| `i32 rcl_fn_last(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return the last list element or missing. |
+| `i32 rcl_fn_flatten(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Flatten one level of nested lists. |
+| `i32 rcl_fn_concat(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Append the elements of two or more lists in argument order. |
+| `i32 rcl_fn_unique(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Keep the first occurrence of each element. |
+| `i32 rcl_fn_reverse(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return the list in reverse order. |
+| `i32 rcl_fn_take(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Keep the first count elements. A negative count is invalid. |
+| `i32 rcl_fn_drop(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Skip the first count elements. A negative count is invalid. |
+| `i32 rcl_fn_chunk(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Split a list into groups of a positive size. |
+| `i32 rcl_fn_keys(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return map keys in key order. |
+| `i32 rcl_fn_values(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return map values in key order. |
+| `i32 rcl_fn_merge(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Merge maps in argument order. A later value replaces an earlier one. |
+| `i32 rcl_fn_pick(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Keep entries whose keys are in the list. |
+| `i32 rcl_fn_omit(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Remove entries whose keys are in the list. |
+| `i32 rcl_fn_emptyMap(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return a map with no entries. Pass count zero. |
+
+### Ordering and numbers
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_sort(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Sort a list in ascending order. |
+| `i32 rcl_fn_sortBy(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Sort records stably by the named field. Pass the element type in `types`. |
+| `i32 rcl_fn_min(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return the least value of a list or of the arguments. |
+| `i32 rcl_fn_max(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return the greatest value of a list or of the arguments. |
+| `i32 rcl_fn_floor(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Round down to an integer and check its range. |
+| `i32 rcl_fn_ceil(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Round up to an integer and check its range. |
+| `i32 rcl_fn_round(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Round to the nearest integer and check its range. |
+
+### Conversion and documents
+
+| Function | Meaning |
+|---|---|
 | `i32 rcl_fn_parse(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Parse one string as the scalar type in `types`. Report `RCL4006` at `pos` without exposing invalid text. |
+| `i32 rcl_fn_convert(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Convert a value to the target type in `types`. |
+| `i32 rcl_fn_bind(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Bind data to the target type in `types` and retain the failing data path. |
+| `i32 rcl_fn_json(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Encode a value with an indentation width from 0 to 16. |
+| `i32 rcl_fn_yaml(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Encode a value as YAML. |
+| `i32 rcl_fn_json_decode(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Read JSON at a JSON Pointer using the target type in `types`. |
+| `i32 rcl_fn_yaml_decode(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Read YAML at a JSON Pointer using the target type in `types`. |
+
+### Quoting and escaping
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_quote_rcl(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Quote a string for Runcil source. |
+| `i32 rcl_fn_quote_sh(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Quote a string as one shell word. Reject a NUL character. |
+| `i32 rcl_fn_escape_html(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Escape a string for HTML. |
+| `i32 rcl_fn_escape_xml(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Escape a string for XML. |
+| `i32 rcl_fn_escape_url(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Escape a URL component. |
+
+### Version comparison
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_version_lt(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether the first version is less than the second. |
+| `i32 rcl_fn_version_le(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether the first version is less than or equal to the second. |
+| `i32 rcl_fn_version_eq(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether the first version is equal to the second. |
+| `i32 rcl_fn_version_ge(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether the first version is greater than or equal to the second. |
+| `i32 rcl_fn_version_gt(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Test whether the first version is greater than the second. |
+
+### Encoding and digests
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_base64_encode(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Encode bytes as base64. |
+| `i32 rcl_fn_base64_decode(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Decode base64 text into bytes. |
+| `i32 rcl_fn_hex_encode(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Encode bytes as hexadecimal text. |
+| `i32 rcl_fn_hex_decode(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Decode hexadecimal text into bytes. |
+| `i32 rcl_fn_sha256(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return the SHA-256 digest of a string or bytes as hexadecimal text. |
+
+### Sensitivity
+
+| Function | Meaning |
+|---|---|
+| `i32 rcl_fn_expose(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Copy the value. The compiler tracks the exposure in source metadata. |
 
 ### Templates
 

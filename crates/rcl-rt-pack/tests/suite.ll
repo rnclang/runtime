@@ -224,6 +224,59 @@ drop:
   ret i1 %passed
 }
 
+@document = private constant [7 x i8] c"{\22x\22:7}"
+@pointer = private constant [2 x i8] c"/x"
+
+; Probe a dotted name, a typed target, a variadic call, a camel-case
+; symbol and a zero-argument call from the same argument array.
+define internal i1 @functions(ptr %ctx) {
+entry:
+  %args = alloca [2 x %v]
+  store [2 x %v] zeroinitializer, ptr %args
+  %second = getelementptr %v, ptr %args, i64 1
+  %result = alloca %v
+  store %v zeroinitializer, ptr %result
+  %expected = alloca %v
+  store %v zeroinitializer, ptr %expected
+  %flag = alloca %v
+  store %v zeroinitializer, ptr %flag
+  call void @rcl_v_str(ptr @document, i64 7, ptr %args)
+  call void @rcl_v_str(ptr @pointer, i64 2, ptr %second)
+  %decoded = call i32 @rcl_fn_json_decode(ptr %ctx, i32 2, ptr @int, ptr %args, i64 2, ptr %result)
+  %decoded.ok = icmp eq i32 %decoded, 0
+  call void @rcl_v_int(i64 7, ptr %expected)
+  call void @rcl_eq(ptr %result, ptr %expected, ptr %flag)
+  %seven = call i32 @rcl_v_truth(ptr %flag)
+  %is.seven = icmp eq i32 %seven, 1
+  %first = and i1 %decoded.ok, %is.seven
+  call void @rcl_v_copy(ptr %result, ptr %args)
+  call void @rcl_v_int(i64 3, ptr %second)
+  %largest = call i32 @rcl_fn_max(ptr %ctx, i32 2, ptr null, ptr %args, i64 2, ptr %result)
+  %largest.ok = icmp eq i32 %largest, 0
+  call void @rcl_eq(ptr %result, ptr %expected, ptr %flag)
+  %maximum = call i32 @rcl_v_truth(ptr %flag)
+  %is.max = icmp eq i32 %maximum, 1
+  %next = and i1 %largest.ok, %is.max
+  %empty = call i32 @rcl_fn_emptyMap(ptr %ctx, i32 2, ptr null, ptr null, i64 0, ptr %args)
+  %empty.ok = icmp eq i32 %empty, 0
+  %length = call i32 @rcl_fn_len(ptr %ctx, i32 2, ptr null, ptr %args, i64 1, ptr %result)
+  %length.ok = icmp eq i32 %length, 0
+  call void @rcl_v_int(i64 0, ptr %expected)
+  call void @rcl_eq(ptr %result, ptr %expected, ptr %flag)
+  %zero = call i32 @rcl_v_truth(ptr %flag)
+  %is.zero = icmp eq i32 %zero, 1
+  %map = and i1 %empty.ok, %length.ok
+  %last = and i1 %map, %is.zero
+  %both = and i1 %first, %next
+  %ok = and i1 %both, %last
+  call void @rcl_v_drop(ptr %args)
+  call void @rcl_v_drop(ptr %second)
+  call void @rcl_v_drop(ptr %result)
+  call void @rcl_v_drop(ptr %expected)
+  call void @rcl_v_drop(ptr %flag)
+  ret i1 %ok
+}
+
 @numeric.instant = private constant [20 x i8] c"2000-01-01T00:00:00Z"
 @numeric.datetime = private constant { i64, ptr, ptr, ptr } { i64 6, ptr null, ptr null, ptr null }
 
@@ -389,7 +442,9 @@ entry:
 compare:
   %ops = call i1 @operators(ptr %ctx)
   %numbers.ok = call i1 @numbers(ptr %ctx)
-  %checks = and i1 %ops, %numbers.ok
+  %arith = and i1 %ops, %numbers.ok
+  %functions.ok = call i1 @functions(ptr %ctx)
+  %checks = and i1 %arith, %functions.ok
   br i1 %checks, label %equal, label %failed
 failed:
   call void @rcl_v_bool(i32 0, ptr %out)

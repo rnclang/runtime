@@ -19,6 +19,7 @@
 //! That is why most of them are `unsafe`.
 
 mod collect;
+mod function;
 mod operator;
 mod render;
 mod selection;
@@ -36,6 +37,7 @@ use crate::ops;
 use crate::value::{RecordType, Value};
 
 pub use collect::{RclFragment, rcl_block_build, rcl_collect};
+pub use function::*;
 pub use operator::{
     rcl_datetime_add, rcl_datetime_diff, rcl_datetime_sub, rcl_duration_add, rcl_duration_div,
     rcl_duration_mul, rcl_duration_neg, rcl_duration_ratio, rcl_duration_sub, rcl_float_add,
@@ -396,79 +398,6 @@ pub unsafe extern "C" fn rcl_ne(a: *const Value, b: *const Value, out: *mut Valu
 pub unsafe extern "C" fn rcl_not(a: *const Value, out: *mut Value) {
     // SAFETY: by the contract of the function.
     unsafe { *out = ops::not(&*a) };
-}
-
-/// Count the code points, octets, elements or entries of a value.
-///
-/// # Safety
-///
-/// `args` points to one string, bytes, list or map. `out` points to a valid value.
-#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
-pub unsafe extern "C" fn rcl_fn_len(
-    _ctx: *mut Cx,
-    _pos: i32,
-    _types: *const RclType,
-    args: *const Value,
-    count: i64,
-    out: *mut Value,
-) -> i32 {
-    // SAFETY: the module supplies one value of a checked type.
-    let [arg] = (unsafe { slice(args, count) }) else {
-        unreachable!("len has one argument")
-    };
-    // SAFETY: by the contract of the function.
-    unsafe { *out = crate::func::collections::len(arg) };
-    0
-}
-
-/// Trim whitespace from both ends of a string.
-///
-/// # Safety
-///
-/// `args` points to one string and `out` to a valid value.
-#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
-pub unsafe extern "C" fn rcl_fn_trim(
-    _ctx: *mut Cx,
-    _pos: i32,
-    _types: *const RclType,
-    args: *const Value,
-    count: i64,
-    out: *mut Value,
-) -> i32 {
-    // SAFETY: the module supplies one string.
-    let [arg] = (unsafe { slice(args, count) }) else {
-        unreachable!("trim has one argument")
-    };
-    // SAFETY: by the contract of the function.
-    unsafe { *out = crate::func::text::trim(arg) };
-    0
-}
-
-/// `parse[T](text)`. Invalid text never appears in the error.
-///
-/// # Safety
-///
-/// `ctx` is the current context. `types` points to one checked type
-/// description, `args` to one valid string and `out` to a valid value.
-#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
-pub unsafe extern "C" fn rcl_fn_parse(
-    ctx: *mut Cx,
-    pos: i32,
-    types: *const RclType,
-    args: *const Value,
-    count: i64,
-    out: *mut Value,
-) -> i32 {
-    // SAFETY: the module supplies one scalar type and one string.
-    let ty = unsafe { types::decode(types) };
-    // SAFETY: args points to count values and may be null only for zero.
-    let [arg] = (unsafe { slice(args, count) }) else {
-        unreachable!("parse has one argument")
-    };
-    let text = arg.as_str().expect("parse takes a string");
-    let result = crate::func::conversion::parse(position(pos), text, &ty);
-    // SAFETY: by the contract of the function.
-    unsafe { store(ctx, result, out) }
 }
 
 /// `a + b` for two strings.
