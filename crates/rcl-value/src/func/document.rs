@@ -208,6 +208,17 @@ fn plain_int(text: &str) -> Option<i64> {
     text.parse().ok()
 }
 
+/// Whether the whole string is a JSON Pointer (RFC 6901). A valid
+/// reference token need not select a key or be a valid array index.
+pub fn valid_pointer(at: &str) -> bool {
+    at.is_empty()
+        || at.starts_with('/')
+            && at
+                .split('~')
+                .skip(1)
+                .all(|suffix| suffix.starts_with(['0', '1']))
+}
+
 fn token(raw: &str) -> Option<String> {
     let mut text = String::with_capacity(raw.len());
     let mut chars = raw.chars();
@@ -247,6 +258,14 @@ fn select<'a>(mut node: &'a Node, at: &str) -> Option<&'a Node> {
 /// Selection happens after parsing the whole document, including the
 /// duplicate key checks, and before applying the target type.
 pub(super) fn decode_at(root: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> {
+    // A missing key must not hide a malformed escape in a later token.
+    if !valid_pointer(at) {
+        return Err(DecodeError::new(
+            Code::INVALID_ARGUMENT,
+            at,
+            "invalid JSON Pointer",
+        ));
+    }
     let node = select(root, at).ok_or_else(|| {
         DecodeError::new(Code::PATH_NOT_FOUND, at, "the pointer selects no value")
     })?;

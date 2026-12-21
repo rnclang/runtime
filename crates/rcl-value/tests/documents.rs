@@ -316,6 +316,14 @@ fn pointers_select_after_parsing_and_keep_the_original_path_on_error() {
             "no slash",
             "/~2",
             "/~",
+            "/unknown/a~",
+            "/a~1b/0/~9",
+            "/~00/~x",
+        ] {
+            let e = decode(source, &Type::Any, path).unwrap_err();
+            assert_eq!((e.code, e.at.as_str()), (Code::INVALID_ARGUMENT, path));
+        }
+        for path in [
             "/a~1b/",
             "/a~1b/-",
             "/a~1b/01",
@@ -323,6 +331,9 @@ fn pointers_select_after_parsing_and_keep_the_original_path_on_error() {
             "/a~1b/0/key",
             "/a~1b/2",
             "/unknown",
+            "/unknown/~01",
+            "/unknown//",
+            "/~0~1",
             "/a~1b/9999999999999999999999",
         ] {
             let e = decode(source, &Type::Any, path).unwrap_err();
@@ -334,6 +345,8 @@ fn pointers_select_after_parsing_and_keep_the_original_path_on_error() {
             (Code::INVALID_EXTERNAL_DATA, "/a~1b/1/m~0n")
         );
         assert!(e.message.contains("bool"), "{e}");
+        let e = decode(r#"{"x":1,"others":{"a":1,"a":2}}"#, &Type::Int, "/~bad").unwrap_err();
+        assert_eq!(e.code, Code::DUPLICATE_DOCUMENT_KEY);
         let e = decode(r#"{"x":1,"others":{"a":1,"a":2}}"#, &Type::Int, "/x").unwrap_err();
         assert_eq!(e.code, Code::DUPLICATE_DOCUMENT_KEY);
         let e = decode(r#"{"z":true,"a":"x"}"#, &ty("map[int]"), "").unwrap_err();
