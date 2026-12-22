@@ -3,10 +3,15 @@
 //! the engine waits.
 //!
 //! A cancellation happens at a moment of the clock of the run: a scripted
-//! clock can be told the moment (conformance/README.md, "Cancellation"). A
-//! wait that would pass it stops there.
+//! clock can be told the moment (conformance/README.md, "Cancellation"),
+//! and the clock of the system takes the requests of the signal thread. A
+//! wait that would pass it stops there. The steps of the cleanup that the
+//! cancellation started wait on [`InCleanup`], which only an abort stops
+//! (execution.md, section 8).
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A moment on the wall clock: seconds and nanoseconds since 1970 in UTC.
@@ -16,6 +21,30 @@ pub struct Timestamp {
     pub secs: i64,
     /// Nanoseconds within the second, below 1,000,000,000.
     pub nanos: u32,
+}
+
+/// The state of the cancellation of a run (execution.md, section 8;
+/// design/runtime.md, section 13.8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cancellation {
+    /// The run was not canceled.
+    Running,
+    /// The run was canceled at this moment of [`Clock::elapsed`].
+    Canceled(i64),
+    /// A second request came after the one at this moment: every cleanup
+    /// ends at once.
+    Aborted(i64),
+}
+
+impl Cancellation {
+    /// The moment of the first request, or `None` if the run was not
+    /// canceled.
+    pub fn moment(self) -> Option<i64> {
+        match self {
+            Cancellation::Running => None,
+            Cancellation::Canceled(at) | Cancellation::Aborted(at) => Some(at),
+        }
+    }
 }
 
 /// A source of time.
@@ -38,6 +67,32 @@ pub trait Clock: Send + Sync {
         false
     }
 
+    /// The state of the cancellation of the run. A clock that knows only
+    /// [`Clock::canceled`] gives the current moment as the moment of the
+    /// cancellation.
+    fn cancellation(&self) -> Cancellation {
+        if self.canceled() {
+            Cancellation::Canceled(self.elapsed())
+        } else {
+            Cancellation::Running
+        }
+    }
+
+    /// Waits as [`Clock::sleep`] does, for a step of the cleanup that the
+    /// cancellation started: only an abort ends the wait early, and the
+    /// result is false then.
+    fn sleep_in_cleanup(&self, nanos: i64) -> bool {
+        self.sleep(nanos)
+    }
+
+    /// Keeps a thread that ends a process group after `SIGTERM`. The
+    /// program waits for it before it exits, so that a process that
+    /// ignores `SIGTERM` still gets `SIGKILL`. A clock without a program
+    /// lets the thread run on its own.
+    fn outlive(&self, ender: JoinHandle<()>) {
+        drop(ender);
+    }
+
     /// A worker thread of the run starts (`true`) or ends (`false`). A
     /// scripted clock moves only when no thread of the run can go on, so it
     /// counts the threads (design/runtime.md, section 13.7). The thread that
@@ -54,17 +109,107 @@ pub trait Clock: Send + Sync {
     }
 }
 
+/// The requests to cancel a run on the clock of the system: the first
+/// cancels the run, the second aborts the cleanup. The signal thread makes
+/// them, and every wait on the clock wakes up.
+#[derive(Debug)]
+pub struct Canceler {
+    start: Instant,
+    state: Mutex<Cancellation>,
+    changed: Condvar,
+    /// The threads that end process groups.
+    enders: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Canceler {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cancellation> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Requests the cancellation of the run, or the abort of its cleanup if
+    /// the run was canceled already.
+    pub fn request(&self) {
+        let mut state = self.lock();
+        *state = match *state {
+            Cancellation::Running => Cancellation::Canceled(elapsed_since(self.start)),
+            Cancellation::Canceled(at) | Cancellation::Aborted(at) => Cancellation::Aborted(at),
+        };
+        self.changed.notify_all();
+    }
+
+    /// The state of the cancellation.
+    pub fn state(&self) -> Cancellation {
+        *self.lock()
+    }
+
+    /// Waits for `nanos` nanoseconds, or until `stops` holds for the state.
+    /// Returns false if it did.
+    fn wait(&self, nanos: i64, stops: fn(Cancellation) -> bool) -> bool {
+        let Ok(nanos) = u64::try_from(nanos) else {
+            return !stops(self.state());
+        };
+        let end = Instant::now() + Duration::from_nanos(nanos);
+        let mut state = self.lock();
+        loop {
+            if stops(*state) {
+                return false;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+fn elapsed_since(start: Instant) -> i64 {
+    i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX)
+}
+
 /// The clock of the operating system.
 #[derive(Debug)]
 pub struct SystemClock {
     start: Instant,
+    canceler: Arc<Canceler>,
 }
 
 impl SystemClock {
     /// A clock whose `elapsed` starts at zero now.
     pub fn new() -> SystemClock {
+        let start = Instant::now();
         SystemClock {
-            start: Instant::now(),
+            start,
+            canceler: Arc::new(Canceler {
+                start,
+                state: Mutex::new(Cancellation::Running),
+                changed: Condvar::new(),
+                enders: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// What takes the requests to cancel the run.
+    pub fn canceler(&self) -> Arc<Canceler> {
+        Arc::clone(&self.canceler)
+    }
+
+    /// Waits for the threads that end process groups: until every group
+    /// that got `SIGTERM` has ended or got `SIGKILL`.
+    pub fn finish(&self) {
+        let enders = std::mem::take(
+            &mut *self
+                .canceler
+                .enders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for ender in enders {
+            let _ = ender.join();
         }
     }
 }
@@ -77,7 +222,7 @@ impl Default for SystemClock {
 
 impl Clock for SystemClock {
     fn elapsed(&self) -> i64 {
-        i64::try_from(self.start.elapsed().as_nanos()).unwrap_or(i64::MAX)
+        elapsed_since(self.start)
     }
 
     fn now(&self) -> Timestamp {
@@ -91,10 +236,29 @@ impl Clock for SystemClock {
     }
 
     fn sleep(&self, nanos: i64) -> bool {
-        if let Ok(nanos) = u64::try_from(nanos) {
-            std::thread::sleep(Duration::from_nanos(nanos));
-        }
-        true
+        self.canceler
+            .wait(nanos, |state| state != Cancellation::Running)
+    }
+
+    fn canceled(&self) -> bool {
+        self.canceler.state() != Cancellation::Running
+    }
+
+    fn cancellation(&self) -> Cancellation {
+        self.canceler.state()
+    }
+
+    fn sleep_in_cleanup(&self, nanos: i64) -> bool {
+        self.canceler
+            .wait(nanos, |state| matches!(state, Cancellation::Aborted(_)))
+    }
+
+    fn outlive(&self, ender: JoinHandle<()>) {
+        self.canceler
+            .enders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ender);
     }
 }
 
@@ -161,6 +325,65 @@ impl Clock for ManualClock {
 
     fn canceled(&self) -> bool {
         self.cancel_at.is_some_and(|at| self.elapsed() >= at)
+    }
+
+    fn cancellation(&self) -> Cancellation {
+        match self.cancel_at {
+            Some(at) if self.elapsed() >= at => Cancellation::Canceled(at),
+            _ => Cancellation::Running,
+        }
+    }
+
+    fn sleep_in_cleanup(&self, nanos: i64) -> bool {
+        self.advance(nanos.max(0));
+        true
+    }
+}
+
+/// The clock of the steps in the cleanup that a cancellation started. It
+/// is the clock of the run, except that the cancellation no longer stops a
+/// wait; an abort still does (execution.md, section 8).
+#[derive(Clone, Copy)]
+pub struct InCleanup<'a>(pub &'a dyn Clock);
+
+impl Clock for InCleanup<'_> {
+    fn elapsed(&self) -> i64 {
+        self.0.elapsed()
+    }
+
+    fn now(&self) -> Timestamp {
+        self.0.now()
+    }
+
+    fn sleep(&self, nanos: i64) -> bool {
+        self.0.sleep_in_cleanup(nanos)
+    }
+
+    fn canceled(&self) -> bool {
+        matches!(self.0.cancellation(), Cancellation::Aborted(_))
+    }
+
+    fn cancellation(&self) -> Cancellation {
+        match self.0.cancellation() {
+            Cancellation::Aborted(at) => Cancellation::Aborted(at),
+            _ => Cancellation::Running,
+        }
+    }
+
+    fn sleep_in_cleanup(&self, nanos: i64) -> bool {
+        self.0.sleep_in_cleanup(nanos)
+    }
+
+    fn outlive(&self, ender: JoinHandle<()>) {
+        self.0.outlive(ender);
+    }
+
+    fn worker(&self, started: bool) {
+        self.0.worker(started);
+    }
+
+    fn waiting(&self, waiting: bool) {
+        self.0.waiting(waiting);
     }
 }
 

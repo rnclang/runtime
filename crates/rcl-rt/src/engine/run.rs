@@ -346,6 +346,11 @@ impl Engine<'_, '_> {
         self.env.clock.elapsed()
     }
 
+    /// The code of the stop of `control` now, if it is stopped.
+    pub(super) fn stop_of(&self, control: &Control) -> Option<Code> {
+        control.stopped(self.now(), self.env.clock.cancellation())
+    }
+
     pub(super) fn position(&self, pos: Pos) -> &Position {
         self.env
             .program
@@ -591,7 +596,7 @@ impl Engine<'_, '_> {
     /// whose next step cannot start fails at that step (design/runtime.md,
     /// section 13.8).
     pub(super) fn start(&self, pos: Pos, control: &Control) -> Result<(), Fault> {
-        match control.stopped(self.now()) {
+        match self.stop_of(control) {
             None => Ok(()),
             Some(code) => {
                 let message = if code == Code::TIMEOUT {

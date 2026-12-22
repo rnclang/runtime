@@ -144,11 +144,12 @@ fn the_deadline_ends_the_group_and_keeps_what_was_read() {
     /// exit, the standard output.
     type Row = (&'static str, i64, Option<Code>, Exit, &'static [u8]);
     let rows: [Row; 4] = [
+        // The group gets SIGTERM first (design/runtime.md, section 5).
         (
             "printf early; sleep 30 & wait",
             SECOND / 3,
             Some(Code::TIMEOUT),
-            Exit::Signal(9),
+            Exit::Signal(15),
             b"early",
         ),
         // The shell ended, and its child holds the pipe.

@@ -20,6 +20,7 @@
 //! runs.
 
 mod help;
+mod signals;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -610,10 +611,15 @@ pub fn arguments(
 /// arguments, runs with progress for a person on standard error, and writes
 /// the output as JSON on standard output. Gives the exit status.
 ///
-/// Every built program ends here.
+/// Every built program ends here. A signal cancels the run (tool.md,
+/// "Cancellation"), and the program exits when every process that it
+/// ended is gone.
 pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &[OsString]) -> i32 {
+    let clock = SystemClock::new();
+    signals::watch(clock.canceler());
     let mut stderr = std::io::stderr();
-    run_with(
+    let status = run_on(
+        &clock,
         program_name,
         program,
         params,
@@ -622,7 +628,9 @@ pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &
         &mut std::io::stdout(),
         &mut stderr,
         Style::for_stderr(),
-    )
+    );
+    clock.finish();
+    status
 }
 
 /// [`main`] with the machine, the outputs and the style of the progress
@@ -638,11 +646,38 @@ pub fn run_with(
     stderr: &mut (dyn Write + Send),
     style: Style,
 ) -> i32 {
+    let clock = SystemClock::new();
+    let status = run_on(
+        &clock,
+        program_name,
+        program,
+        params,
+        argv,
+        target,
+        stdout,
+        stderr,
+        style,
+    );
+    clock.finish();
+    status
+}
+
+#[allow(clippy::too_many_arguments)] // The parameters of run_with and the clock.
+fn run_on(
+    clock: &SystemClock,
+    program_name: &str,
+    program: &Program,
+    params: &[Parameter],
+    argv: &[OsString],
+    target: &dyn Machine,
+    stdout: &mut dyn Write,
+    stderr: &mut (dyn Write + Send),
+    style: Style,
+) -> i32 {
     let (args, options) = match arguments(program_name, params, argv, stdout, stderr) {
         Ok(bound) => bound,
         Err(status) => return status,
     };
-    let clock = SystemClock::new();
     let mut text;
     let mut stream;
     let sink: &mut dyn Sink = match options.events {
@@ -659,7 +694,7 @@ pub fn run_with(
         run_handlers: options.run_handlers,
         ..Settings::default()
     };
-    let result = run_beating(program, args, &clock, sink, target, settings);
+    let result = run_beating(program, args, clock, sink, target, settings);
     match result.status {
         RunStatus::Success => {
             if let Some(output) = &result.output {
