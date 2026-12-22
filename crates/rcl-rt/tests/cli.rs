@@ -97,7 +97,7 @@ fn run(argv: &[&str]) -> Result<Bound, Vec<ArgError>> {
 /// the command line gives. `-` stands for "the default".
 fn bound(argv: &[&str]) -> String {
     match run(argv) {
-        Ok(Bound::Run(values)) => params()
+        Ok(Bound::Run(values, _)) => params()
             .iter()
             .zip(values)
             .filter_map(|(p, v)| v.map(|v| format!("{}={}", p.name, notation::write(&v))))
@@ -252,6 +252,11 @@ fn errors_of_options() {
             "error: the option --version takes no value",
         ),
         (
+            "--verbose with a value",
+            &["r", "--verbose=yes"],
+            "error: the option --verbose takes no value",
+        ),
+        (
             "a missing required parameter",
             &["--keep=1"],
             "error: the parameter release is required: give it with --release or the positional argument",
@@ -351,7 +356,7 @@ fn a_list_as_the_primary_parameter() {
     }];
     let argv: Vec<OsString> = ["a", "--", "-b", "c"].iter().map(OsString::from).collect();
     let read = |_: &str| -> std::io::Result<String> { unreachable!() };
-    let Ok(Bound::Run(values)) = bind(&params, &argv, &read) else {
+    let Ok(Bound::Run(values, _)) = bind(&params, &argv, &read) else {
         panic!("not bound");
     };
     assert_eq!(
@@ -518,6 +523,7 @@ Parameters:
 Options:
   --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json
   -h, --help          Print this help
+  --verbose           Show the output of processes
   --version           Print the program name and runtime version
 ";
     assert_eq!(cli::help("deploy", &params()), want);
@@ -636,6 +642,21 @@ fn exit_statuses() {
         }
         if *status == exit::FAILED {
             assert!(err.contains("it broke"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn verbose_is_an_option_of_the_tool() {
+    let rows: [(&[&str], bool); 3] = [
+        (&["r"], false),
+        (&["r", "--verbose"], true),
+        (&["--verbose", "r", "--keep=1"], true),
+    ];
+    for (argv, verbose) in rows {
+        match run(argv) {
+            Ok(Bound::Run(_, options)) => assert_eq!(options.verbose, verbose, "{argv:?}"),
+            other => panic!("{argv:?}: {other:?}"),
         }
     }
 }

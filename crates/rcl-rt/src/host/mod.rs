@@ -121,6 +121,25 @@ pub struct ExecResult {
     pub stopped: Option<Code>,
 }
 
+/// A standard output of a process.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stream {
+    /// The standard output.
+    Stdout,
+    /// The standard error.
+    Stderr,
+}
+
+impl Stream {
+    /// The name of the stream in events: `stdout` or `stderr`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stream::Stdout => "stdout",
+            Stream::Stderr => "stderr",
+        }
+    }
+}
+
 /// The kind of an entry of a file system.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileKind {
@@ -183,12 +202,19 @@ pub trait Machine: Send + Sync {
     fn name(&self) -> &str;
 
     /// Starts a program and waits for it, or ends it when the deadline of
-    /// `watch` passes (operations.md, section 3.5).
+    /// `watch` passes (operations.md, section 3.5). Each piece of an output
+    /// goes to `output` as it is read, in its order; the result still holds
+    /// both outputs complete.
     ///
     /// A program that is not found is `RCL5102`; a program or a working
     /// directory that cannot be used is `RCL5103`. Both have the progress
     /// `NotStarted`.
-    fn exec(&self, request: &ExecRequest, watch: &Watch<'_>) -> Result<ExecResult, Failure>;
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure>;
 
     /// Describes a path, or gives `None` if nothing is there.
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {

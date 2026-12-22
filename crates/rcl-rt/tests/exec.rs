@@ -7,7 +7,9 @@ use rcl_rt::engine::{Env, Expr, Invocation, Program, RunResult, Scenario, Step, 
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
-use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress};
+use rcl_rt::host::{
+    ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress, Stream,
+};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, Pos, ops};
@@ -451,7 +453,12 @@ impl Machine for Paths {
         }
     }
 
-    fn exec(&self, _: &ExecRequest, _: &Watch<'_>) -> Result<ExecResult, Failure> {
+    fn exec(
+        &self,
+        _: &ExecRequest,
+        _: &Watch<'_>,
+        _: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
         self.0.lock().unwrap().push("exec".into());
         Ok(ExecResult {
             exit: Exit::Code(0),

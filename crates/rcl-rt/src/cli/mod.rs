@@ -158,12 +158,19 @@ impl fmt::Display for ArgError {
     }
 }
 
+/// The options of the tool that a run uses (tool.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// `--verbose`: show the output of processes.
+    pub verbose: bool,
+}
+
 /// What the arguments ask for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Bound {
     /// A run, with one entry for each parameter: its value, or `None` for
-    /// its default.
-    Run(Vec<Option<Value>>),
+    /// its default, and the options of the tool.
+    Run(Vec<Option<Value>>, Options),
     /// The help text.
     Help,
     /// The program name and runtime version.
@@ -253,6 +260,7 @@ pub fn bind(
     let mut given: Vec<Given> = params.iter().map(|_| Given::default()).collect();
     let mut positional = Vec::new();
     let mut args_file: Option<String> = None;
+    let mut options = Options::default();
     let primary = params.iter().position(|p| p.primary);
 
     let args: Vec<String> = argv
@@ -299,7 +307,8 @@ pub fn bind(
             match name {
                 "help" if inline.is_none() => return Ok(Bound::Help),
                 "version" if inline.is_none() => return Ok(Bound::Version),
-                "help" | "version" => {
+                "verbose" if inline.is_none() => options.verbose = true,
+                "help" | "version" | "verbose" => {
                     errors.push(ArgError::new(format!("the option --{name} takes no value")))
                 }
                 "args-file" => {
@@ -451,7 +460,7 @@ pub fn bind(
     }
 
     if errors.is_empty() {
-        Ok(Bound::Run(values))
+        Ok(Bound::Run(values, options))
     } else {
         Err(errors)
     }
@@ -521,17 +530,17 @@ fn read_args_file(
 }
 
 /// Binds arguments or prints help, the version or errors. Gives the arguments
-/// for a run, or the exit status if nothing runs.
+/// and the options for a run, or the exit status if nothing runs.
 pub fn arguments(
     program: &str,
     params: &[Parameter],
     argv: &[OsString],
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
-) -> Result<Vec<Option<Value>>, i32> {
+) -> Result<(Vec<Option<Value>>, Options), i32> {
     let read = |path: &str| std::fs::read_to_string(path);
     match bind(params, argv, &read) {
-        Ok(Bound::Run(values)) => Ok(values),
+        Ok(Bound::Run(values, options)) => Ok((values, options)),
         Ok(Bound::Version) => {
             let _ = writeln!(
                 stdout,
@@ -586,12 +595,12 @@ pub fn run_with(
     stderr: &mut (dyn Write + Send),
     style: Style,
 ) -> i32 {
-    let args = match arguments(program_name, params, argv, stdout, stderr) {
-        Ok(args) => args,
+    let (args, options) = match arguments(program_name, params, argv, stdout, stderr) {
+        Ok(bound) => bound,
         Err(status) => return status,
     };
     let clock = SystemClock::new();
-    let mut sink = Text::new(stderr, style);
+    let mut sink = Text::new(stderr, style).verbose(options.verbose);
     let mut env = Env {
         clock: &clock,
         sink: &mut sink,

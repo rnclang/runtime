@@ -15,7 +15,7 @@ fn parse(ty: &str, argv: &[&str]) -> Result<Value, String> {
         Ok("label: {file: old, env: dev}\n".to_owned())
     };
     match bind(&[parameter(ty)], &args, &read) {
-        Ok(Bound::Run(mut bound)) => Ok(bound.remove(0).expect("a supplied value")),
+        Ok(Bound::Run(mut bound, _)) => Ok(bound.remove(0).expect("a supplied value")),
         Err(errors) => Err(errors
             .iter()
             .map(ToString::to_string)

@@ -13,7 +13,7 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
-use rcl_rt::host::{ExecRequest, ExecResult, FileInfo, FileKind, Machine};
+use rcl_rt::host::{ExecRequest, ExecResult, FileInfo, FileKind, Machine, Stream};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, EvalError, Pos};
@@ -99,8 +99,13 @@ impl Machine for World {
         "local"
     }
 
-    fn exec(&self, request: &ExecRequest, watch: &Watch<'_>) -> Result<ExecResult, Failure> {
-        self.script.exec(request, watch)
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        self.script.exec(request, watch, output)
     }
 
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {

@@ -5,8 +5,9 @@ use crate::clock::{Clock, Watch};
 use crate::diag::{Code, EvalError};
 use crate::engine::mode::{Action, Mode};
 use crate::engine::op::{self, Args, Failure, OpCx, OpInfo, Outcome, Progress};
+use crate::engine::output::Pieces;
 use crate::engine::{Cx, Expr, Frame, Invocation, Policy, Program, Step, Stop};
-use crate::event::{Event, Position, RunError, RunStatus, Sink, StepInfo};
+use crate::event::{Event, Position, RunError, RunStatus, Sink, StepInfo, Stream};
 use crate::host::Machine;
 use crate::ops;
 use crate::value::Value;
@@ -473,12 +474,28 @@ impl Engine<'_, '_> {
                         attempt: tries,
                         args: &named,
                     });
+                    let clock = self.env.clock;
+                    let mut pieces = self
+                        .env
+                        .sink
+                        .wants_output()
+                        .then(|| Pieces::new(&mut *self.env.sink, clock, step, tries));
+                    let mut output = |stream: Stream, bytes: &[u8]| {
+                        if let Some(p) = &mut pieces {
+                            p.take(stream, bytes);
+                        }
+                    };
                     let mut cx = OpCx {
-                        clock: self.env.clock,
+                        clock,
                         machine: self.env.target,
                         deadline: bound.deadline,
+                        output: &mut output,
                     };
-                    inv.op.perform(&mut cx, &args)
+                    let outcome = inv.op.perform(&mut cx, &args);
+                    if let Some(p) = pieces {
+                        p.finish();
+                    }
+                    outcome
                 }
                 Ok(true) if last.is_none() => {
                     self.skip(inv, frame, title, started);
