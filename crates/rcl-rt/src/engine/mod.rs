@@ -281,6 +281,9 @@ impl Module {
 pub struct Param {
     /// The name, for messages and events.
     pub name: String,
+    /// Whether it is a secret (secrets.md, section 1). The value of a
+    /// secret of a module is redacted in the event of the invocation.
+    pub secret: bool,
     /// The slot of the frame of the scenario that holds its value.
     pub slot: usize,
     /// The default, evaluated when the caller gives no value.
@@ -296,9 +299,18 @@ impl Param {
     pub fn new(name: &str, slot: usize) -> Param {
         Param {
             name: name.to_owned(),
+            secret: false,
             slot,
             default: None,
             reads: Vec::new(),
+        }
+    }
+
+    /// A secret: a parameter without a default whose value is never shown.
+    pub fn secret(name: &str, slot: usize) -> Param {
+        Param {
+            secret: true,
+            ..Param::new(name, slot)
         }
     }
 
@@ -315,8 +327,42 @@ impl Param {
 pub struct Expr {
     /// The position of the expression.
     pub pos: Pos,
+    /// Whether its value can be shown (secrets.md, section 2).
+    pub level: Level,
     /// Its function.
     pub thunk: Thunk,
+}
+
+/// Whether a value can be shown (secrets.md, section 2). The checker gives
+/// every expression a level; the engine redacts a value that is not public
+/// and keeps it out of the messages of errors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// The value can be shown.
+    #[default]
+    Public,
+    /// The value is sensitive, and the author allowed it in an exposing
+    /// sink with `expose`.
+    Marked,
+    /// The value must not be shown.
+    Sensitive,
+}
+
+impl Level {
+    /// Whether the value can be shown.
+    pub fn is_public(self) -> bool {
+        self == Level::Public
+    }
+}
+
+/// A part of an argument that is a list or a block written in place, and
+/// whose value is not public (secrets.md, section 7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The element of a list at this index.
+    Index(usize),
+    /// The value of a map or a block at this key.
+    Key(String),
 }
 
 impl Expr {
@@ -327,8 +373,16 @@ impl Expr {
     ) -> Expr {
         Expr {
             pos,
+            level: Level::Public,
             thunk: Box::new(thunk),
         }
+    }
+
+    /// Sets the level of the value.
+    #[must_use]
+    pub fn level(mut self, level: Level) -> Expr {
+        self.level = level;
+        self
     }
 }
 
@@ -341,6 +395,9 @@ impl fmt::Debug for Expr {
 }
 
 /// A step of a sequence.
+// The steps are built once when a program loads and live in vectors of a
+// few rows; a box around the invocation would only add an indirection.
+#[allow(clippy::large_enum_variant)]
 pub enum Step {
     /// One entry of a `values` block: the value of the expression goes into
     /// the slot of the frame of the sequence.
@@ -413,6 +470,10 @@ pub struct Invocation {
     /// `maxFailures`: after how many failures no further iteration or step
     /// starts.
     pub max_failures: Option<Expr>,
+    /// The fields of the result that are sensitive (secrets.md, section
+    /// 3): no piece of the output of a process is reported for such a
+    /// field, and the event `finished` redacts it.
+    pub sensitive: Vec<String>,
 }
 
 /// A policy of an invocation (execution.md, section 3.1).
@@ -440,6 +501,54 @@ pub struct Arg {
     /// The expression. Its position is the position of the value, where an
     /// argument outside its limits is reported.
     pub expr: Expr,
+    /// The parts that are not public, for a list or a block written in
+    /// place whose expression is not public. Empty: the whole value is
+    /// redacted.
+    pub parts: Vec<Part>,
+}
+
+impl Arg {
+    /// The value as an event shows it: redacted as a whole, or part by
+    /// part (secrets.md, section 7).
+    pub fn shown(&self, value: &Value) -> Value {
+        if self.expr.level.is_public() {
+            return value.clone();
+        }
+        if self.parts.is_empty() {
+            return Value::NOT_KEPT;
+        }
+        if let Some(items) = value.as_list() {
+            let items = items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if self.parts.contains(&Part::Index(i)) {
+                        Value::NOT_KEPT
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
+            return Value::list(items);
+        }
+        if let Some(map) = value.as_map() {
+            let entries: Vec<(Value, Value)> = map
+                .iter()
+                .map(|(k, v)| {
+                    let hidden = self
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, Part::Key(key) if key == k));
+                    let v = if hidden { Value::NOT_KEPT } else { v.clone() };
+                    (Value::str(k), v)
+                })
+                .collect();
+            if let Ok(map) = Value::map(entries) {
+                return map;
+            }
+        }
+        Value::NOT_KEPT
+    }
 }
 
 /// An argument name that the contract of the operation, or the module,
@@ -498,6 +607,7 @@ impl Invocation {
             each: None,
             concurrency: None,
             max_failures: None,
+            sensitive: Vec::new(),
         }
     }
 
@@ -512,8 +622,28 @@ impl Invocation {
             operation,
             name: name.to_owned(),
         })?;
-        self.args.push(Arg { index, expr });
+        self.args.push(Arg {
+            index,
+            expr,
+            parts: Vec::new(),
+        });
         Ok(self)
+    }
+
+    /// Sets the parts of the argument added last that are not public.
+    #[must_use]
+    pub fn parts(mut self, parts: Vec<Part>) -> Invocation {
+        if let Some(arg) = self.args.last_mut() {
+            arg.parts = parts;
+        }
+        self
+    }
+
+    /// Sets the fields of the result that are sensitive.
+    #[must_use]
+    pub fn sensitive(mut self, fields: Vec<String>) -> Invocation {
+        self.sensitive = fields;
+        self
     }
 
     /// Sets the guard.

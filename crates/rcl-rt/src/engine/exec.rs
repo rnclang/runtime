@@ -708,8 +708,11 @@ impl Engine<'_, '_> {
                     let value = self
                         .eval(&arg.expr, step)
                         .map_err(|e| not_started(self, e))?;
-                    args.set(arg.index, value.clone());
-                    named.push((info.args[arg.index], value));
+                    named.push((info.args[arg.index], arg.shown(&value)));
+                    args.set(arg.index, value);
+                    if !arg.expr.level.is_public() {
+                        args.hide(arg.index);
+                    }
                 }
                 if let Err(bad) = op.check(&args) {
                     let pos = inv
@@ -750,11 +753,17 @@ impl Engine<'_, '_> {
                     let fault = not_started(self, e);
                     self.leave(inv, fault)
                 })?;
-                named.extend(
-                    m.params
-                        .iter()
-                        .map(|p| (p.name.as_str(), frame.get(0, p.slot).clone())),
-                );
+                // A secret of the module is never shown, whatever the caller
+                // bound (secrets.md, section 6).
+                named.extend(m.params.iter().map(|p| {
+                    let value = frame.get(0, p.slot);
+                    let shown = if p.secret && !value.is_missing() {
+                        Value::NOT_KEPT
+                    } else {
+                        value.clone()
+                    };
+                    (p.name.as_str(), shown)
+                }));
                 Bind::Module(frame)
             }
             // A group without `each` evaluates `concurrency` and
@@ -882,8 +891,24 @@ impl Engine<'_, '_> {
                 let mut sink = self.env.locked();
                 let mut pieces = (!control.quiet && sink.wants_output())
                     .then(|| Pieces::new(&mut sink, clock, info, attempt));
+                // No piece of a stream whose field is sensitive is reported
+                // (secrets.md, section 7).
+                let hidden = |stream: Stream| {
+                    let field = match stream {
+                        Stream::Stdout => "stdout",
+                        Stream::Stderr => "stderr",
+                    };
+                    inv.sensitive.iter().any(|f| f == field)
+                };
+                let (hide_stdout, hide_stderr) = (hidden(Stream::Stdout), hidden(Stream::Stderr));
                 let mut output = |stream: Stream, bytes: &[u8]| {
-                    if let Some(p) = &mut pieces {
+                    let hide = match stream {
+                        Stream::Stdout => hide_stdout,
+                        Stream::Stderr => hide_stderr,
+                    };
+                    if let Some(p) = &mut pieces
+                        && !hide
+                    {
                         p.take(stream, bytes);
                     }
                 };
@@ -1063,14 +1088,39 @@ impl Engine<'_, '_> {
         let time = self.env.clock.now();
         let at = self.position(inv.pos).clone();
         let target = self.env.target;
+        let shown = redact_fields(result, &inv.sensitive);
         self.env.event(&Event::Finished {
             time,
             step: step_info(shape, &at, control, target, title),
             attempt,
-            result,
+            result: shown.as_ref().unwrap_or(result),
             error_at: fault.and_then(|f| f.at.as_ref()),
         });
     }
+}
+
+/// The result as the event `finished` shows it: each sensitive field that
+/// holds a value is redacted (secrets.md, sections 3 and 7). `None` if no
+/// field changes.
+fn redact_fields(result: &Value, sensitive: &[String]) -> Option<Value> {
+    if sensitive.is_empty() {
+        return None;
+    }
+    let record = result.as_record()?;
+    let ty = record.ty();
+    let fields: Vec<Value> = ty
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, name)| match record.get(i) {
+            Some(v) if !v.is_missing() && sensitive.iter().any(|f| f == name.as_str()) => {
+                Value::NOT_KEPT
+            }
+            Some(v) => v.clone(),
+            None => Value::MISSING,
+        })
+        .collect();
+    Some(Value::record(ty, fields))
 }
 
 /// The fields of the events of an execution.

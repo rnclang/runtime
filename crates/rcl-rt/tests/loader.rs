@@ -76,6 +76,7 @@ fn with(name: &str, thunk: Thunk) -> RclProp {
         pos: 0,
         thunk: Some(thunk),
         seq: null(),
+        level: 0,
     }
 }
 
@@ -93,6 +94,7 @@ fn changed_when() -> RclProp {
         pos: 0,
         thunk: Some(yes),
         seq: null(),
+        level: 0,
     }
 }
 
@@ -103,6 +105,9 @@ fn exec(thunk: Thunk, line: usize, props: Vec<RclProp>) -> RclStep {
         name_len: CMD.len(),
         pos: line - 1,
         thunk,
+        level: 0,
+        parts: null(),
+        part_count: 0,
     }]);
     let props = leak(props);
     RclStep {
@@ -116,6 +121,9 @@ fn exec(thunk: Thunk, line: usize, props: Vec<RclProp>) -> RclStep {
         prop_count: props.len(),
         expr: None,
         module: null(),
+        level: 0,
+        sensitive: null(),
+        sensitive_count: 0,
     }
 }
 
@@ -133,6 +141,9 @@ fn group(line: usize, props: Vec<RclProp>) -> RclStep {
         prop_count: props.len(),
         expr: None,
         module: null(),
+        level: 0,
+        sensitive: null(),
+        sensitive_count: 0,
     }
 }
 
@@ -143,6 +154,7 @@ fn names(name: &str, seq: *const RclSeq) -> RclProp {
         pos: 0,
         thunk: None,
         seq,
+        level: 0,
     }
 }
 
@@ -156,6 +168,7 @@ fn sequence(steps: Vec<RclStep>, handlers: Vec<RclHandler>) -> *const RclSeq {
         handlers: handlers.as_ptr(),
         handler_count: handlers.len(),
         output: None,
+        output_level: 0,
     }))
 }
 
@@ -311,6 +324,9 @@ fn a_table_named_twice_is_loaded_once() {
         prop_count: 0,
         expr: None,
         module,
+        level: 0,
+        sensitive: null(),
+        sensitive_count: 0,
     };
     let table = program(
         vec![invoke(1), invoke(2), group(3, vec![names("steps", body)])],
@@ -451,6 +467,9 @@ fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
                     prop_count: 0,
                     expr: None,
                     module: module(inner),
+                    level: 0,
+                    sensitive: null(),
+                    sensitive_count: 0,
                 };
                 program(vec![step], vec![handler("r", 8, r)])
             }),

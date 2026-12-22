@@ -32,3 +32,10 @@ rcl-spec = { path = "../rcl-spec" }
 [[test]]
 name = "signals"
 harness = false
+
+# The test runs itself as a program that gets a secret through a file
+# descriptor and changes its own environment, which needs a process with
+# one thread.
+[[test]]
+name = "secret_sources"
+harness = false

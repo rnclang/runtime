@@ -9,8 +9,8 @@
 ; before it, as for abi.ll of this directory.
 
 %pos = type { ptr, i64, i64, i64 }
-%arg = type { ptr, i64, i64, ptr }
-%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr }
+%arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
@@ -23,11 +23,11 @@
 ]
 
 @args.message = private constant [1 x %arg] [
-  %arg { ptr @s.text, i64 4, i64 1, ptr @arg.text }
+  %arg { ptr @s.text, i64 4, i64 1, ptr @arg.text, i64 0, ptr null, i64 0 }
 ]
 
 @steps = private constant [1 x %step] [
-  %step { i64 1, ptr @rcl_op_message, i64 0, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null, ptr null }
+  %step { i64 1, ptr @rcl_op_message, i64 0, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0 }
 ]
 
 @program = private constant %program {

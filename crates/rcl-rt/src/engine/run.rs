@@ -391,6 +391,12 @@ impl Engine<'_, '_> {
     pub(super) fn eval(&mut self, expr: &Expr, frame: &Frame<'_>) -> Result<Value, EvalError> {
         match (expr.thunk)(&mut self.cx, frame) {
             Ok(v) => Ok(v),
+            // An error of a value that is not public quotes nothing
+            // (secrets.md, section 7). Its code and position stay.
+            Err(Stop::Error(mut e)) if !expr.level.is_public() => {
+                e.message = "the evaluation of a value that is not public failed".to_owned();
+                Err(e)
+            }
             Err(Stop::Error(e)) => Err(e),
             Err(Stop::Unknown) => panic!("an expression read an unknown value outside a dry run"),
         }

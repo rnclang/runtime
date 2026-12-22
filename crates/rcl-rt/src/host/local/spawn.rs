@@ -88,6 +88,7 @@ impl Transport for Spawn {
             ));
         };
         let mut cmd = Command::new(program);
+        super::without_secrets(&mut cmd);
         cmd.args(&command[1..])
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())

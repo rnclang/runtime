@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use crate::cli::Parameter;
 use crate::engine::{
-    self, Cx, Expr, Frame, Invocation, Match, Module, Notify, Policy, Program, Scenario, Sequence,
-    Step, Stop,
+    self, Cx, Expr, Frame, Invocation, Level, Match, Module, Notify, Part, Policy, Program,
+    Scenario, Sequence, Step, Stop,
 };
 use crate::event::Position;
 use crate::value::{RecordType, StrRef, Value};
@@ -161,6 +161,26 @@ crate::table! {
         pub pos: usize,
         /// The function of the value.
         pub thunk: Thunk,
+        /// The level of the value: 0 public, 1 marked, 2 sensitive.
+        optional level: usize,
+        /// The parts that are not public of a list or a block written in
+        /// place, or null to redact the whole value.
+        optional parts: *const RclPart,
+        /// The number of parts.
+        optional part_count: usize,
+    }
+}
+
+crate::table! {
+    /// A part of an argument whose value is not public: an element of a
+    /// list by its index, or a value of a block or a map by its key.
+    pub struct RclPart as rcl_part {
+        /// The index of the element of a list. Ignored with a key.
+        pub index: usize,
+        /// The bytes of the key, or null for an element of a list.
+        optional key: *const u8,
+        /// The length of the key.
+        optional key_len: usize,
     }
 }
 
@@ -178,6 +198,9 @@ crate::table! {
         /// The sequence: the steps of a group, a hook or a case, or the
         /// table of the handler that `notify` names.
         optional seq: *const RclSeq,
+        /// The level of the value of the function: 0 public, 1 marked, 2
+        /// sensitive.
+        optional level: usize,
     }
 }
 
@@ -207,6 +230,14 @@ crate::table! {
         optional expr: Option<Thunk>,
         /// An invocation of a module: its table. Otherwise null.
         optional module: *const RclModule,
+        /// An entry of `values`: the level of its expression, 0 public, 1
+        /// marked, 2 sensitive.
+        optional level: usize,
+        /// An invocation: the names of the fields of the result that are
+        /// sensitive.
+        optional sensitive: *const StrRef,
+        /// The number of such fields.
+        optional sensitive_count: usize,
     }
 }
 
@@ -249,6 +280,10 @@ crate::table! {
         optional reads: *const usize,
         /// The number of such parameters.
         optional read_count: usize,
+        /// 1 for a secret, 0 otherwise. A secret has no default. The entry
+        /// scenario gets its value from the sources of the program, a
+        /// module from an argument of the invocation.
+        optional secret: usize,
     }
 }
 
@@ -296,6 +331,8 @@ crate::table! {
         optional handler_count: usize,
         /// The output, called with the frame of the sequence, or null.
         optional output: Option<Thunk>,
+        /// The level of the output: 0 public, 1 marked, 2 sensitive.
+        optional output_level: usize,
     }
 }
 
@@ -446,16 +483,27 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
             let name = text(p.name, p.name_len).expect("a parameter has a name");
             let display_type = text(p.ty, p.ty_len).expect("a parameter has a display type");
             assert!(!p.type_ref.is_null(), "a parameter has a type");
+            let secret = p.secret != 0;
+            assert!(
+                !secret || (p.default.is_none() && p.primary == 0),
+                "the secret {name} has no default and is not primary"
+            );
+            let option = if secret {
+                String::new()
+            } else {
+                text(p.option, p.option_len)
+                    .expect("a parameter has an option")
+                    .to_owned()
+            };
             cli.push(Parameter {
                 name: name.to_owned(),
-                option: text(p.option, p.option_len)
-                    .expect("a parameter has an option")
-                    .to_owned(),
+                option,
                 ty: types::decode(p.type_ref),
                 display_type: display_type.to_owned(),
                 default: text(p.default_text, p.default_len).map(str::to_owned),
                 doc: text(p.doc, p.doc_len).map(str::to_owned),
                 primary: p.primary != 0,
+                secret,
             });
         }
         let mut loader = Loader::default();
@@ -464,6 +512,7 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
             items(table.steps, table.step_count),
             items(table.handlers, table.handler_count),
             table.output,
+            0,
             &mut Vec::new(),
         );
         let program = Program {
@@ -498,6 +547,7 @@ unsafe fn params(rows: &[RclParam]) -> Vec<engine::Param> {
             );
             engine::Param {
                 name: name.to_owned(),
+                secret: p.secret != 0,
                 slot: p.slot,
                 default: p.default.map(|f| wrap(0, f)),
                 reads: reads.to_vec(),
@@ -532,6 +582,7 @@ impl Loader {
         steps: &'static [RclStep],
         handlers: &'static [RclHandler],
         output: Option<Thunk>,
+        output_level: usize,
         around: &mut Around,
     ) -> Sequence {
         around.push(handlers);
@@ -555,7 +606,7 @@ impl Loader {
             let step = unsafe { self.step(s, around) };
             seq.steps.push(step);
         }
-        seq.output = output.map(|f| wrap(0, f));
+        seq.output = output.map(|f| wrap(0, f).level(level(output_level)));
         around.pop();
         seq
     }
@@ -578,6 +629,7 @@ impl Loader {
                 items(t.steps, t.step_count),
                 items(t.handlers, t.handler_count),
                 t.output,
+                t.output_level,
                 around,
             ))
         };
@@ -631,7 +683,8 @@ impl Loader {
             );
             return Step::Value {
                 slot: s.slot,
-                expr: wrap(s.pos, s.expr.expect("an entry of values has an expression")),
+                expr: wrap(s.pos, s.expr.expect("an entry of values has an expression"))
+                    .level(level(s.level)),
             };
         }
         assert!(
@@ -688,7 +741,7 @@ impl Loader {
             let mut otherwise = None;
             for p in props {
                 if p.key == PROP_SUBJECT {
-                    subject = p.thunk.map(|f| wrap(p.pos, f));
+                    subject = p.thunk.map(|f| wrap(p.pos, f).level(level(p.level)));
                     continue;
                 }
                 // SAFETY: by the contract of the function.
@@ -751,15 +804,41 @@ impl Loader {
             let mut inv = inv;
             for a in args {
                 // SAFETY: by the contract of the function.
-                let name = unsafe { text(a.name, a.name_len) }.expect("an argument has a name");
+                let (name, parts) = unsafe {
+                    (
+                        text(a.name, a.name_len).expect("an argument has a name"),
+                        items(a.parts, a.part_count),
+                    )
+                };
+                let parts = parts
+                    .iter()
+                    .map(|p| {
+                        // SAFETY: by the contract of the function.
+                        match unsafe { text(p.key, p.key_len) } {
+                            Some(key) => Part::Key(key.to_owned()),
+                            None => Part::Index(p.index),
+                        }
+                    })
+                    .collect();
                 inv = inv
-                    .arg(name, wrap(a.pos, a.thunk))
-                    .unwrap_or_else(|e| panic!("{e}"));
+                    .arg(name, wrap(a.pos, a.thunk).level(level(a.level)))
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .parts(parts);
             }
             inv
         };
+        // SAFETY: by the contract of the function.
+        let sensitive = unsafe { items(s.sensitive, s.sensitive_count) };
+        if !sensitive.is_empty() {
+            assert!(
+                s.kind == KIND_INVOCATION,
+                "only an invocation has sensitive fields"
+            );
+            inv = inv.sensitive(sensitive.iter().map(|f| f.as_str().to_owned()).collect());
+        }
         for p in props {
-            let expr = || wrap(p.pos, p.thunk.expect("the property has a function"));
+            let expr =
+                || wrap(p.pos, p.thunk.expect("the property has a function")).level(level(p.level));
             inv = match p.key {
                 PROP_WHEN => inv.guard(expr()),
                 PROP_TITLE => inv.title(expr()),
@@ -791,6 +870,16 @@ impl Loader {
     }
 }
 
+/// The level of a value from its number in a table.
+fn level(n: usize) -> Level {
+    match n {
+        0 => Level::Public,
+        1 => Level::Marked,
+        2 => Level::Sensitive,
+        _ => panic!("a level is 0, 1 or 2, not {n}"),
+    }
+}
+
 /// The handler whose table is `seq`, among the handlers of the sequences
 /// around a step, from the innermost outward.
 fn resolve(around: &Around, seq: *const RclSeq) -> Notify {
@@ -803,9 +892,10 @@ fn resolve(around: &Around, seq: *const RclSeq) -> Notify {
 }
 
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 17] = [
+pub const TABLES: [Table; 18] = [
     RclPosition::TABLE,
     RclArg::TABLE,
+    RclPart::TABLE,
     RclProp::TABLE,
     RclStep::TABLE,
     RclParam::TABLE,
@@ -835,6 +925,11 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclArg::TABLE.name,
             RclArg::WORDS,
             RclArg::fields_not_words(),
+        ),
+        (
+            RclPart::TABLE.name,
+            RclPart::WORDS,
+            RclPart::fields_not_words(),
         ),
         (
             RclProp::TABLE.name,

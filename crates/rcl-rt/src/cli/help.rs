@@ -3,7 +3,9 @@
 //! It prints what the declarations say, and nothing that the author did not
 //! write: for every parameter its option, its type, whether it is required,
 //! its default as the source writes it, and its documentation comment. The
-//! primary parameter is marked as the positional argument.
+//! primary parameter is marked as the positional argument. The secrets
+//! are listed with their types and documentation comments, without a
+//! value and without a length (secrets.md, section 7).
 
 use std::fmt::Write;
 
@@ -26,6 +28,8 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     }
     out.push('\n');
 
+    let (secrets, params): (Vec<&Parameter>, Vec<&Parameter>) =
+        params.iter().partition(|p| p.secret);
     if !params.is_empty() {
         out.push_str("\nParameters:\n");
     }
@@ -61,11 +65,31 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         }
     }
 
+    if !secrets.is_empty() {
+        out.push_str("\nSecrets:\n");
+    }
+    for p in &secrets {
+        let _ = writeln!(out, "  {} <{}>", p.name, p.display_type);
+        if let Some(doc) = &p.doc {
+            for line in doc.lines() {
+                let _ = writeln!(out, "      {line}");
+            }
+        }
+    }
+
     out.push_str("\nOptions:\n");
     out.push_str("  --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json\n");
     out.push_str("  --events <format>   Report the run as text, or as JSON lines with json\n");
     out.push_str("  -h, --help          Print this help\n");
     out.push_str("  --run-handlers      Make every handler of the run count as notified\n");
+    if !secrets.is_empty() {
+        out.push_str("  --secret-env <name>=<variable>\n");
+        out.push_str("                      Take the secret from an environment variable\n");
+        out.push_str("  --secret-fd <name>=<n>\n");
+        out.push_str("                      Read the secret from the open file descriptor n\n");
+        out.push_str("  --secret-file <name>=<path>\n");
+        out.push_str("                      Read the secret from a file\n");
+    }
     out.push_str("  --verbose           Show the output of processes\n");
     out.push_str("  --version           Print the program name and runtime version\n");
     out
