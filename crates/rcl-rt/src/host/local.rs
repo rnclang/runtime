@@ -4,8 +4,10 @@
 //! searches `PATH` itself, in the environment that the process gets, as
 //! operations.md, section 3.1, requires. The process leads a new process
 //! group. Two threads read its standard output and standard error to their
-//! ends; a third writes its input, if there is one, and closes the pipe.
-//! When the deadline of the execution passes, the process group gets
+//! ends, a third waits for the process, and a fourth writes its input, if
+//! there is one, and closes the pipe. The calling thread collects what they
+//! report. When the deadline of the execution passes before the process
+//! ended and both outputs reached their ends, the process group gets
 //! `SIGKILL`, and the call gives what was read until then.
 
 use std::ffi::{CString, OsStr, OsString};
@@ -14,12 +16,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
 use super::{ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress};
+
+/// How long the outputs may stay open after the process group got
+/// `SIGKILL`. Only a process that left the group can hold them longer; the
+/// call then gives what was read.
+const DRAIN: Duration = Duration::from_secs(1);
 use crate::clock::Watch;
 use crate::diag::Code;
 
@@ -82,13 +89,44 @@ fn find_program(name: &str, path: Option<&OsStr>, workdir: &Path) -> Result<Path
     Err(not_found(format!("no program {name} in PATH")))
 }
 
-fn read_all(
-    mut source: impl Read + Send + 'static,
-) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
+/// The two outputs of a process.
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// What the threads of a process tell the thread that waits for it.
+enum Report {
+    /// A piece of an output, in its order.
+    Piece(Stream, Vec<u8>),
+    /// An output reached its end, or could not be read further.
+    End(Stream, std::io::Result<()>),
+    /// The process ended.
+    Exited(std::io::Result<ExitStatus>),
+}
+
+/// The size of one read from a pipe.
+const PIECE: usize = 64 * 1024;
+
+/// Reads an output to its end on a thread of its own, piece by piece, so
+/// that what was read is kept when the process is ended.
+fn read_pieces(stream: Stream, mut source: impl Read + Send + 'static, to: Sender<Report>) {
     thread::spawn(move || {
-        let mut buf = Vec::new();
-        source.read_to_end(&mut buf).map(|_| buf)
-    })
+        let mut buf = vec![0; PIECE];
+        loop {
+            let report = match source.read(&mut buf) {
+                Ok(0) => Report::End(stream, Ok(())),
+                Ok(n) => Report::Piece(stream, buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => Report::End(stream, Err(e)),
+            };
+            let last = matches!(report, Report::End(..));
+            if to.send(report).is_err() || last {
+                return;
+            }
+        }
+    });
 }
 
 /// A native caller can leave SIGPIPE at its default disposition. On Darwin
@@ -132,42 +170,85 @@ fn write_input(mut pipe: ChildStdin, data: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// Waits for the child. If the deadline of `watch` passes first, sends
-/// `SIGKILL` to its process group, waits for it, and gives `RCL5003` with
-/// its status.
-fn wait(mut child: Child, watch: &Watch<'_>) -> (std::io::Result<ExitStatus>, Option<Code>) {
-    if watch.deadline.is_none() {
-        return (child.wait(), None);
+/// Both outputs and the status of a process.
+struct Collected {
+    stdout: std::io::Result<Vec<u8>>,
+    stderr: std::io::Result<Vec<u8>>,
+    /// Which outputs reached their ends.
+    ended: [bool; 2],
+    status: Option<std::io::Result<ExitStatus>>,
+    stopped: Option<Code>,
+}
+
+impl Collected {
+    fn done(&self) -> bool {
+        self.ended == [true, true] && self.status.is_some()
     }
-    let group = libc::pid_t::try_from(child.id()).unwrap_or(libc::pid_t::MAX);
-    let (done, ended) = mpsc::channel();
-    let waiter = thread::spawn(move || {
-        let status = child.wait();
-        let _ = done.send(());
-        status
-    });
-    let mut stopped = None;
-    loop {
-        let left = u64::try_from(watch.remaining().unwrap_or(0)).unwrap_or(0);
-        match ended.recv_timeout(Duration::from_nanos(left)) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+
+    fn output(&mut self, stream: Stream) -> (&mut std::io::Result<Vec<u8>>, &mut bool) {
+        match stream {
+            Stream::Stdout => (&mut self.stdout, &mut self.ended[0]),
+            Stream::Stderr => (&mut self.stderr, &mut self.ended[1]),
+        }
+    }
+}
+
+/// Takes the reports of a process until it ended and both outputs reached
+/// their ends. If the deadline of `watch` passes first, sends `SIGKILL` to
+/// the process group and waits [`DRAIN`] at most for the rest.
+fn collect(group: libc::pid_t, reports: &Receiver<Report>, watch: &Watch<'_>) -> Collected {
+    let mut got = Collected {
+        stdout: Ok(Vec::new()),
+        stderr: Ok(Vec::new()),
+        ended: [false, false],
+        status: None,
+        stopped: None,
+    };
+    let mut killed = None;
+    while !got.done() {
+        let report = match (killed, watch.remaining()) {
+            (Some(at), _) => {
+                let left = DRAIN.saturating_sub(std::time::Instant::elapsed(&at));
+                if left.is_zero() {
+                    break;
+                }
+                reports.recv_timeout(left)
+            }
+            (None, None) => reports.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            (None, Some(left)) => {
+                reports.recv_timeout(Duration::from_nanos(u64::try_from(left).unwrap_or(0)))
+            }
+        };
+        match report {
+            Ok(Report::Piece(stream, bytes)) => {
+                if let (Ok(buffer), _) = got.output(stream) {
+                    buffer.extend_from_slice(&bytes);
+                }
+            }
+            Ok(Report::End(stream, end)) => {
+                let (buffer, ended) = got.output(stream);
+                *ended = true;
+                if let Err(e) = end {
+                    *buffer = Err(e);
+                }
+            }
+            Ok(Report::Exited(status)) => got.status = Some(status),
+            // Every thread ended without its report.
+            Err(RecvTimeoutError::Disconnected) => break,
             // The clock of the watch decides, not the timer of the channel.
-            Err(RecvTimeoutError::Timeout) if !watch.passed() => {}
+            Err(RecvTimeoutError::Timeout) if killed.is_some() || !watch.passed() => {}
             Err(RecvTimeoutError::Timeout) => {
                 // SAFETY: kill(2) takes plain integers and touches no
-                // memory of this process. The child leads its own process
-                // group; if it ended a moment ago, the signal reaches the
-                // rest of the group or no process.
+                // memory of this process. The group keeps its id while a
+                // process of it lives, so the signal reaches the group of
+                // the child or no process.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
-                stopped = Some(Code::TIMEOUT);
-                break;
+                got.stopped = Some(Code::TIMEOUT);
+                killed = Some(std::time::Instant::now());
             }
         }
     }
-    let status = waiter
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("the waiting thread failed")));
-    (status, stopped)
+    got
 }
 
 impl Machine for Local {
@@ -268,17 +349,26 @@ impl Machine for Local {
             let data = request.stdin.clone();
             Some(thread::spawn(move || write_input(pipe, &data)))
         });
-        let stdout = child.stdout.take().map(read_all);
-        let stderr = child.stderr.take().map(read_all);
-
-        let (status, stopped) = wait(child, watch);
-        let collect = |h: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>| match h {
-            Some(h) => h.join().unwrap_or_else(|_| Ok(Vec::new())),
-            None => Ok(Vec::new()),
-        };
-        let stdout = collect(stdout);
-        let stderr = collect(stderr);
-        if let Some(h) = input {
+        let (to, reports) = mpsc::channel();
+        if let Some(pipe) = child.stdout.take() {
+            read_pieces(Stream::Stdout, pipe, to.clone());
+        }
+        if let Some(pipe) = child.stderr.take() {
+            read_pieces(Stream::Stderr, pipe, to.clone());
+        }
+        let group = libc::pid_t::try_from(child.id()).unwrap_or(libc::pid_t::MAX);
+        thread::spawn(move || {
+            let _ = to.send(Report::Exited(child.wait()));
+        });
+        let got = collect(group, &reports, watch);
+        let stopped = got.stopped;
+        let (stdout, stderr) = (got.stdout, got.stderr);
+        let status = got
+            .status
+            .unwrap_or_else(|| Err(std::io::Error::other("the waiting thread failed")));
+        // After SIGKILL the input thread is left to end by itself: a process
+        // outside the group could keep the pipe open.
+        if let Some(h) = input.filter(|_| stopped.is_none()) {
             h.join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("the input thread failed")))
                 .map_err(|e| {

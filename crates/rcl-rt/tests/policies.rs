@@ -80,6 +80,8 @@ fn summary(result: &Value) -> String {
 struct World {
     script: Scripted,
     absent: Mutex<usize>,
+    /// A check of the path takes this long on this clock.
+    check: Option<(&'static ManualClock, i64)>,
 }
 
 impl World {
@@ -87,6 +89,7 @@ impl World {
         World {
             script: Scripted::new("local", script),
             absent: Mutex::new(absent),
+            check: None,
         }
     }
 }
@@ -101,6 +104,9 @@ impl Machine for World {
     }
 
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+        if let Some((clock, nanos)) = self.check {
+            clock.advance(nanos);
+        }
         let mut absent = self.absent.lock().unwrap();
         if *absent > 0 {
             *absent -= 1;
@@ -766,4 +772,42 @@ fn an_operation_with_timeout_none_has_a_deadline_only_from_its_step() {
         assert_eq!(result.error.map(|e| e.code), code, "{name}");
         assert_eq!(clock.elapsed(), elapsed, "{name}");
     }
+}
+
+#[test]
+fn the_deadline_covers_the_check_of_a_path() {
+    let clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(Timestamp::default())));
+    let machine = World {
+        check: Some((clock, 40 * SECOND)),
+        ..World::new(vec![not_started("app-start", Code::PROGRAM_NOT_FOUND)], 2)
+    };
+    let program = program(
+        "app-start",
+        vec![("creates", Value::str("/srv/ready"))],
+        vec![
+            (Policy::Timeout, lit(2, Value::duration(MINUTE))),
+            (Policy::Attempts, lit(3, Value::int(2))),
+        ],
+    );
+    let mut sink = Recorder::default();
+    let result = run(
+        &program,
+        &mut Env {
+            clock,
+            sink: &mut sink,
+            mode: &Run,
+            target: &machine,
+        },
+        vec![],
+    );
+    assert_eq!(result.error.map(|e| e.code), Some(Code::TIMEOUT));
+    assert_eq!(
+        sink.lines,
+        [
+            "40s started exec try 1",
+            "80s finished exec failed notStarted changed=false attempts=1",
+            "80s end failed",
+        ]
+    );
+    assert_eq!(machine.script.calls().len(), 1);
 }

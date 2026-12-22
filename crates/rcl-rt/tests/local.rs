@@ -138,28 +138,47 @@ fn the_process_leads_a_new_group() {
 
 #[test]
 fn the_deadline_ends_the_group_and_keeps_what_was_read() {
-    let clock = SystemClock::new();
-    let rows: [(&str, i64, Option<Code>, &[u8]); 2] = [
-        // The child of the shell holds the pipe: it must end too.
+    const SECOND: i64 = 1_000_000_000;
+    /// A script, its deadline, and what the call gives: the failure, the
+    /// exit, the standard output.
+    type Row = (&'static str, i64, Option<Code>, Exit, &'static [u8]);
+    let rows: [Row; 4] = [
         (
             "printf early; sleep 30 & wait",
-            300_000_000,
+            SECOND / 3,
             Some(Code::TIMEOUT),
+            Exit::Signal(9),
             b"early",
         ),
-        ("printf done", 30_000_000_000, None, b"done"),
+        // The shell ended, and its child holds the pipe.
+        (
+            "printf early; sleep 30 &",
+            SECOND / 3,
+            Some(Code::TIMEOUT),
+            Exit::Code(0),
+            b"early",
+        ),
+        // A child that left the group holds the pipe: the call waits a
+        // limited time after the signal and keeps what it read.
+        (
+            "printf early; perl -e 'use POSIX; setsid(); sleep 5' &",
+            SECOND / 3,
+            Some(Code::TIMEOUT),
+            Exit::Code(0),
+            b"early",
+        ),
+        ("printf done", 30 * SECOND, None, Exit::Code(0), b"done"),
     ];
-    for (script, nanos, stopped, stdout) in rows {
+    for (script, nanos, stopped, exit, stdout) in rows {
+        let clock = SystemClock::new();
         let watch = Watch {
             clock: &clock,
             deadline: Some(clock.elapsed() + nanos),
         };
         let r = Local.exec(&request(&["sh", "-c", script]), &watch).unwrap();
         assert_eq!(r.stopped, stopped, "{script}");
+        assert_eq!(r.exit, exit, "{script}");
         assert_eq!(r.stdout, stdout, "{script}");
-        if stopped.is_some() {
-            assert_eq!(r.exit, Exit::Signal(9), "{script}");
-            assert!(clock.elapsed() < 10_000_000_000, "{script} took too long");
-        }
+        assert!(clock.elapsed() < 3 * SECOND, "{script} took too long");
     }
 }

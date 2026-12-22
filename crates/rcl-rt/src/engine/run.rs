@@ -462,8 +462,14 @@ impl Engine<'_, '_> {
             }
             // The paths of the contract are checked before each try
             // (operations.md, section 3.6). A check that fails starts no
-            // try, and its failure ends the execution.
-            let outcome = match inv.op.should_skip(self.env.target, &args) {
+            // try, and its failure ends the execution. The deadline also
+            // covers the check.
+            let check = inv.op.should_skip(self.env.target, &args);
+            if matches!(check, Ok(false)) && watch.passed() {
+                last = Some(expired(last));
+                break;
+            }
+            let outcome = match check {
                 Ok(false) => {
                     tries += 1;
                     let time = self.env.clock.now();
