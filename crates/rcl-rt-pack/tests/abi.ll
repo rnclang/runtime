@@ -15,7 +15,7 @@
 ;
 ;   exec "sh -c 'printf \"%s %s\" \"$$GREETING\" \"$$*\"' sh $words three" as shown:
 ;       when: not (count + 1 == 4) and count != 0
-;       description: "Print $(name)"
+;       title: "Print $(name)"
 ;       env:
 ;           GREETING: greeting
 ;       readOnly: true
@@ -28,7 +28,7 @@
 ; The command line spreads `words` into two words, so `cmd` joins three
 ; lists: the plain words before it, `words`, and the plain word after it.
 ; Every result of `exec` has `output` after the common fields, so `text` is
-; the field 13 and `exitCode` the field 12. The guard, the description and
+; the field 13 and `exitCode` the field 12. The guard, the title and
 ; the policies are properties of the step; `failedWhen` reads the result of
 ; each try in the slot of `shown`, so the name `nobody` fails both tries.
 ;
@@ -121,11 +121,11 @@
   %arg { ptr @s.readOnly, i64 8, i64 5, ptr @arg.readOnly }
 ]
 
-; The keys come from `properties` of abi.json: when = 0, description = 1,
+; The keys come from `properties` of abi.json: when = 0, title = 1,
 ; policy.attempts = 4, policy.failedWhen = 8.
 @props.exec = private constant [4 x %prop] [
   %prop { i64 0, i64 3, ptr @guard },
-  %prop { i64 1, i64 2, ptr @description },
+  %prop { i64 1, i64 2, ptr @title },
   %prop { i64 4, i64 10, ptr @policy.attempts },
   %prop { i64 8, i64 11, ptr @policy.failedWhen }
 ]
@@ -333,7 +333,7 @@ entry:
 }
 
 ; "Print $(name)"
-define internal i32 @description(ptr %ctx, ptr %frame, ptr %out) {
+define internal i32 @title(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   %parts = alloca [2 x %v]
   store [2 x %v] zeroinitializer, ptr %parts

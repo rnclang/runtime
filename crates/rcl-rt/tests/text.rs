@@ -70,15 +70,15 @@ fn every_status(clock: &'static ManualClock) -> Program {
         Invocation::new(work(2_500_000_000), Pos(1))
             .arg("changed", lit(1, Value::TRUE))
             .unwrap()
-            .description(text("Install the package")),
+            .title(text("Install the package")),
         Invocation::new(work(300_000_000), Pos(2))
             .arg("changed", lit(2, Value::FALSE))
             .unwrap()
-            .description(text("Check the configuration")),
+            .title(text("Check the configuration")),
         Invocation::new(work(0), Pos(3)),
         Invocation::new(work(0), Pos(4))
             .guard(lit(4, Value::FALSE))
-            .description(text("Restart the service")),
+            .title(text("Restart the service")),
         Invocation::new(&EXEC, Pos(5))
             .arg(
                 "cmd",
@@ -88,7 +88,7 @@ fn every_status(clock: &'static ManualClock) -> Program {
                 ),
             )
             .unwrap()
-            .description(text("Run the migrations")),
+            .title(text("Run the migrations")),
     ];
     Program {
         positions: positions(),
@@ -243,8 +243,8 @@ fn a_step_reports_an_expression_error_once_at_the_expression() {
 }
 
 #[test]
-fn a_skipped_step_with_a_description() {
-    // An operation can skip itself after its description was evaluated, as
+fn a_skipped_step_with_a_title() {
+    // An operation can skip itself after its title was evaluated, as
     // exec does with `creates`.
     let mut fields = vec![
         Value::from_static("skipped"),
@@ -262,7 +262,7 @@ fn a_skipped_step_with_a_description() {
     let result = Value::record(&rcl_rt::op::exec::EXEC_RESULT, fields);
     let at = Position::new("deploy.rcl", 3, 5);
     let step = StepInfo {
-        description: Some("Unpack the archive"),
+        title: Some("Unpack the archive"),
         ..StepInfo::new(&at, "exec", 1)
     };
     let mut sink = Text::new(Vec::new(), Style::default());

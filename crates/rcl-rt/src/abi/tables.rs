@@ -40,7 +40,7 @@ pub const KIND_INVOCATION: usize = 1;
 /// invocation, as the source spells them.
 pub const PROPERTIES: [(&str, usize); 9] = [
     ("when", PROP_WHEN),
-    ("description", PROP_DESCRIPTION),
+    ("title", PROP_TITLE),
     ("output", PROP_OUTPUT),
     ("policy.timeout", PROP_TIMEOUT),
     ("policy.attempts", PROP_ATTEMPTS),
@@ -51,7 +51,7 @@ pub const PROPERTIES: [(&str, usize); 9] = [
 ];
 
 const PROP_WHEN: usize = 0;
-const PROP_DESCRIPTION: usize = 1;
+const PROP_TITLE: usize = 1;
 const PROP_OUTPUT: usize = 2;
 const PROP_TIMEOUT: usize = 3;
 const PROP_ATTEMPTS: usize = 4;
@@ -344,7 +344,7 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
                         let expr = wrap(p.pos, p.thunk);
                         inv = match p.key {
                             PROP_WHEN => inv.guard(expr),
-                            PROP_DESCRIPTION => inv.description(expr),
+                            PROP_TITLE => inv.title(expr),
                             PROP_OUTPUT => inv.output(expr),
                             PROP_TIMEOUT => inv.policy(Policy::Timeout, expr),
                             PROP_ATTEMPTS => inv.policy(Policy::Attempts, expr),

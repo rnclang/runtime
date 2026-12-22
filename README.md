@@ -279,7 +279,7 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 |---|---|---|
 | `rcl_position` | Map a position index to a source file, line and column. | `file`, `file_len`, `line`, `column` |
 | `rcl_arg` | Pass a named argument and its expression to an invocation. | `name`, `name_len`, `pos`, `thunk` |
-| `rcl_prop` | Give an invocation one of its optional parts: a guard, a description, an output or a policy. | `key`, `pos`, `thunk` |
+| `rcl_prop` | Give an invocation one of its optional parts: a guard, a title, an output or a policy. | `key`, `pos`, `thunk` |
 | `rcl_step` | Evaluate a value or invoke an operation and store its result. | `kind`, `op?`, `pos`, `slot`, `args?`, `arg_count?`, `props?`, `prop_count?`, `expr?` |
 | `rcl_param` | Describe a command-line parameter, its type and its default. | `name`, `name_len`, `option`, `option_len`, `type_ref`, `ty`, `ty_len`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?` |
 | `rcl_program` | Locate the entry frame, its steps, parameters and output. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?` |
@@ -294,7 +294,7 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 
 Step kinds in `rcl_step.kind` are `invocation = 1`, `value = 0`.
 
-Property keys in `rcl_prop.key` are `description = 1`, `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `when = 0`.
+Property keys in `rcl_prop.key` are `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `title = 1`, `when = 0`.
 
 Type kinds in `rcl_type.kind` are `any = 0`, `bool = 2`, `bytes = 8`, `datetime = 6`, `duration = 5`, `float = 4`, `int = 3`, `list = 9`, `map = 10`, `nullable = 1`, `record = 11`, `string = 7`.
 

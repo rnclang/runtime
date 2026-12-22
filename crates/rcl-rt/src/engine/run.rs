@@ -243,7 +243,7 @@ impl Engine<'_, '_> {
         &mut self,
         inv: &Invocation,
         depth: usize,
-        description: Option<&str>,
+        title: Option<&str>,
         attempt: u32,
         result: &Value,
         error_at: Option<&Position>,
@@ -255,7 +255,7 @@ impl Engine<'_, '_> {
         self.env.sink.event(&Event::Finished {
             time,
             step: StepInfo {
-                description,
+                title,
                 machine: machine.as_deref(),
                 ..StepInfo::new(&at, info.name, depth)
             },
@@ -266,13 +266,7 @@ impl Engine<'_, '_> {
     }
 
     /// A false guard and a satisfied path condition publish the same result.
-    fn skip(
-        &mut self,
-        inv: &Invocation,
-        frame: &mut Frame<'_>,
-        description: Option<&str>,
-        started: i64,
-    ) {
+    fn skip(&mut self, inv: &Invocation, frame: &mut Frame<'_>, title: Option<&str>, started: i64) {
         let duration = self.env.clock.elapsed() - started;
         let r = result(
             inv.op.info(),
@@ -280,7 +274,7 @@ impl Engine<'_, '_> {
             Value::MISSING,
             Vec::new(),
         );
-        self.finished(inv, frame.depth(), description, 0, &r, None);
+        self.finished(inv, frame.depth(), title, 0, &r, None);
         if let Some(slot) = inv.slot {
             frame.set(slot, r);
         }
@@ -291,7 +285,7 @@ impl Engine<'_, '_> {
         &mut self,
         inv: &Invocation,
         frame: &mut Frame<'_>,
-        description: Option<&str>,
+        title: Option<&str>,
         error: EvalError,
         started: i64,
     ) -> Result<(), RunError> {
@@ -299,7 +293,7 @@ impl Engine<'_, '_> {
         let common = Common::not_started(&error, duration);
         let r = result(inv.op.info(), common, Value::MISSING, Vec::new());
         let error = self.run_error(error);
-        self.finished(inv, frame.depth(), description, 0, &r, error.at.as_ref());
+        self.finished(inv, frame.depth(), title, 0, &r, error.at.as_ref());
         if let Some(slot) = inv.slot {
             frame.set(slot, r);
         }
@@ -394,20 +388,20 @@ impl Engine<'_, '_> {
         }
         let found = self.env.clock.elapsed();
 
-        // 2. The description.
-        let description = match &inv.description {
+        // 2. The title.
+        let title = match &inv.title {
             None => None,
             Some(expr) => match self.eval(expr, frame) {
-                Ok(v) => Some(v.as_str().expect("a description is a string").to_owned()),
+                Ok(v) => Some(v.as_str().expect("a title is a string").to_owned()),
                 Err(e) => return self.not_started(inv, frame, None, e, started),
             },
         };
-        let description = description.as_deref();
+        let title = title.as_deref();
 
         // 3. The policies.
         let bound = match self.policies(inv, frame, found) {
             Ok(bound) => bound,
-            Err(e) => return self.not_started(inv, frame, description, e, started),
+            Err(e) => return self.not_started(inv, frame, title, e, started),
         };
 
         // 4. The arguments, in the order of the source, and the limits of
@@ -420,7 +414,7 @@ impl Engine<'_, '_> {
                     args.set(arg.index, v.clone());
                     named.push((info.args[arg.index], v));
                 }
-                Err(e) => return self.not_started(inv, frame, description, e, started),
+                Err(e) => return self.not_started(inv, frame, title, e, started),
             }
         }
         if let Err(bad) = inv.op.check(&args) {
@@ -430,7 +424,7 @@ impl Engine<'_, '_> {
                 .find(|a| a.index == bad.index)
                 .map_or(inv.pos, |a| a.expr.pos);
             let e = EvalError::new(Code::INVALID_ARGUMENT, pos, bad.message);
-            return self.not_started(inv, frame, description, e, started);
+            return self.not_started(inv, frame, title, e, started);
         }
         match self.env.mode.action(info) {
             Action::Perform => {}
@@ -441,7 +435,7 @@ impl Engine<'_, '_> {
         let at = self.position(inv.pos).clone();
         let machine = info.host.then(|| self.env.target.name().to_owned());
         let step = StepInfo {
-            description,
+            title,
             machine: machine.as_deref(),
             ..StepInfo::new(&at, info.name, frame.depth())
         };
@@ -487,7 +481,7 @@ impl Engine<'_, '_> {
                     inv.op.perform(&mut cx, &args)
                 }
                 Ok(true) if last.is_none() => {
-                    self.skip(inv, frame, description, started);
+                    self.skip(inv, frame, title, started);
                     return Ok(());
                 }
                 Ok(true) => break,
@@ -635,7 +629,7 @@ impl Engine<'_, '_> {
         self.finished(
             inv,
             frame.depth(),
-            description,
+            title,
             tries,
             &r,
             failure.as_ref().and_then(|e| e.at.as_ref()),

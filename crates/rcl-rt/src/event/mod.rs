@@ -58,8 +58,8 @@ pub struct StepInfo<'a> {
     pub group: bool,
     /// The number of groups, module invocations and hooks around the step.
     pub depth: usize,
-    /// The description of the step, if it has one.
-    pub description: Option<&'a str>,
+    /// The title of the step, if it has one.
+    pub title: Option<&'a str>,
     /// For an iteration: its place in the collection, from 0.
     pub index: Option<usize>,
     /// For an iteration over a map: its key.
@@ -70,7 +70,7 @@ pub struct StepInfo<'a> {
 
 impl<'a> StepInfo<'a> {
     /// The step of the operation `operation` at `at`, at `depth`, without
-    /// description and machine.
+    /// title and machine.
     pub fn new(at: &'a Position, operation: &'a str, depth: usize) -> StepInfo<'a> {
         StepInfo {
             at,
@@ -78,7 +78,7 @@ impl<'a> StepInfo<'a> {
             module: None,
             group: false,
             depth,
-            description: None,
+            title: None,
             index: None,
             key: None,
             machine: None,

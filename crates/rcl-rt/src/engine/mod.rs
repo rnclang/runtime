@@ -12,7 +12,7 @@
 //!
 //! This part of the engine runs a sequence of `values` entries and
 //! invocations. An invocation is executed by the steps of execution.md,
-//! section 2, without hooks and repetition: the guard, the description, the
+//! section 2, without hooks and repetition: the guard, the title, the
 //! policies, the arguments, the tries with their waits, deadline and
 //! `failedWhen`, then `changedWhen` and the output, and the publication. The
 //! first failure that `allowFail` does not tolerate ends the run.
@@ -96,7 +96,7 @@ impl Cx {
     }
 }
 
-/// The function of one expression: a guard, a description, a policy, an
+/// The function of one expression: a guard, a title, a policy, an
 /// argument, an output, a default, or an entry of `values`. It reads variables from the
 /// frame and gives a value, an error, or Unknown.
 pub type Thunk = Box<dyn Fn(&mut Cx, &Frame<'_>) -> Result<Value, Stop> + Send + Sync>;
@@ -191,8 +191,8 @@ pub struct Invocation {
     pub pos: Pos,
     /// The guard, `when`.
     pub guard: Option<Expr>,
-    /// The description.
-    pub description: Option<Expr>,
+    /// The title.
+    pub title: Option<Expr>,
     /// The arguments that the invocation gives, in the order of the source.
     pub args: Vec<Arg>,
     /// The output of the invocation.
@@ -253,14 +253,14 @@ impl fmt::Display for UnknownArg {
 impl std::error::Error for UnknownArg {}
 
 impl Invocation {
-    /// An invocation of `op` at `pos` without guard, description,
+    /// An invocation of `op` at `pos` without guard, title,
     /// arguments, output or slot.
     pub fn new(op: &'static dyn Operation, pos: Pos) -> Invocation {
         Invocation {
             op,
             pos,
             guard: None,
-            description: None,
+            title: None,
             args: Vec::new(),
             output: None,
             policies: Vec::new(),
@@ -285,9 +285,9 @@ impl Invocation {
         self
     }
 
-    /// Sets the description.
-    pub fn description(mut self, expr: Expr) -> Invocation {
-        self.description = Some(expr);
+    /// Sets the title.
+    pub fn title(mut self, expr: Expr) -> Invocation {
+        self.title = Some(expr);
         self
     }
 

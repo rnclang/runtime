@@ -2,11 +2,11 @@
 //!
 //! It writes, on standard error by default:
 //!
-//! - one line for each step that has a description, when it ends: its status
-//!   (`ok`, `changed`, `skipped`, `failed`), the description, and the
-//!   duration if it is above one second. A step whose guard is false has no
-//!   description, because the description is evaluated after the guard
-//!   (execution.md, section 2); it is only counted;
+//! - one line for each step that has a title, when it ends: its status
+//!   (`ok`, `changed`, `skipped`, `failed`), the title, and the duration if
+//!   it is above one second. A step whose guard is false has no title,
+//!   because the title is evaluated after the guard (execution.md, section
+//!   2); it is only counted;
 //! - the text of `message`, as it is;
 //! - for a failed step, a block with the code, the position, the message and
 //!   the end of the standard error of a process;
@@ -193,7 +193,7 @@ impl<W: Write + Send> Text<W> {
             return Ok(());
         }
         if self.style.terminal
-            && let Some(description) = step.description
+            && let Some(title) = step.title
         {
             let word = self.status("running", "2");
             let tries = if attempt > 1 {
@@ -201,7 +201,7 @@ impl<W: Write + Send> Text<W> {
             } else {
                 String::new()
             };
-            write!(self.out, "{indent}{word}{description}{tries}")?;
+            write!(self.out, "{indent}{word}{title}{tries}")?;
             self.pending = true;
         }
         self.out.flush()
@@ -223,7 +223,7 @@ impl<W: Write + Send> Text<W> {
             .and_then(Value::as_duration)
             .unwrap_or(0);
         let failed = matches!(status, Status::Failed);
-        let label = match step.description {
+        let label = match step.title {
             Some(d) => d,
             None if failed => step.operation,
             None => return self.out.flush(),
