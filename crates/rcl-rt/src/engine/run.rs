@@ -8,6 +8,7 @@ use crate::diag::{Code, EvalError, Pos};
 use crate::engine::control::Control;
 use crate::engine::mode::Mode;
 use crate::engine::op::{self, Progress};
+use crate::engine::repeat::Limits;
 use crate::engine::{
     Cx, Expr, Frame, Handler, Match, Notify, Param, Program, STEP_SLOTS, Sequence, Step, Stop,
     sequence_result,
@@ -82,12 +83,16 @@ pub struct RunResult {
 /// neither a value nor a default. The caller checks both before a run.
 pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> RunResult {
     let start = env.clock.elapsed();
-    let mut engine = Engine {
+    let shared = Shared {
         program,
-        cx: Cx::new(env.mode.dry_run()),
-        env,
+        clock: env.clock,
+        mode: env.mode,
+        target: env.target,
+        settings: env.settings,
+        sink: Mutex::new(&mut *env.sink),
         unknown_position: Position::new("", 0, 0),
     };
+    let mut engine = Engine::new(&shared);
     let scenario = &program.scenario;
     assert_eq!(
         args.len(),
@@ -110,7 +115,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         Err(error) => (RunStatus::Failed, Some(error), None),
     };
     let time = engine.env.clock.now();
-    engine.env.sink.event(&Event::End {
+    engine.env.event(&Event::End {
         time,
         status,
         duration,
@@ -124,11 +129,68 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
     }
 }
 
-pub(super) struct Engine<'r, 'e> {
-    pub(super) program: &'r Program,
-    pub(super) env: &'r mut Env<'e>,
+/// What the threads of a run share. Everything here is read only, except
+/// the sink, which takes one event at a time.
+pub(super) struct Shared<'r> {
+    pub program: &'r Program,
+    pub clock: &'r dyn Clock,
+    pub mode: &'r dyn Mode,
+    pub target: &'r dyn Machine,
+    pub settings: Settings,
+    sink: Mutex<&'r mut dyn Sink>,
+    pub unknown_position: Position,
+}
+
+impl<'r> Shared<'r> {
+    /// Passes an event to the sink. The lock keeps the events of each
+    /// frame in their order (events.md).
+    pub fn event(&self, event: &Event<'_>) {
+        self.sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .event(event);
+    }
+
+    /// The sink as a sink of its own, which takes the lock for each event.
+    pub fn locked(&self) -> Locked<'_, 'r> {
+        Locked(&self.sink)
+    }
+}
+
+/// The sink of a run behind its lock.
+pub(super) struct Locked<'s, 'r>(&'s Mutex<&'r mut dyn Sink>);
+
+impl Sink for Locked<'_, '_> {
+    fn event(&mut self, event: &Event<'_>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .event(event);
+    }
+
+    fn wants_output(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wants_output()
+    }
+}
+
+/// The engine on one thread: what the run shares, and a context of its
+/// own for the errors of evaluation.
+pub(super) struct Engine<'s, 'r> {
+    pub(super) env: &'s Shared<'r>,
     pub(super) cx: Cx,
-    pub(super) unknown_position: Position,
+}
+
+impl<'s, 'r> Engine<'s, 'r> {
+    /// An engine for a thread of the run.
+    pub fn new(env: &'s Shared<'r>) -> Engine<'s, 'r> {
+        Engine {
+            env,
+            cx: Cx::new(env.mode.dry_run()),
+        }
+    }
 }
 
 /// A failure on its way outward: what the error of the run and the result
@@ -285,15 +347,18 @@ impl Engine<'_, '_> {
     }
 
     pub(super) fn position(&self, pos: Pos) -> &Position {
-        self.program.position(pos).unwrap_or(&self.unknown_position)
+        self.env
+            .program
+            .position(pos)
+            .unwrap_or(&self.env.unknown_position)
     }
 
     /// The failure of an evaluation, as it leaves the expression.
     pub(super) fn fault(&self, e: EvalError, progress: Progress) -> Fault {
         Fault {
             code: e.code,
-            at: self.program.position(e.pos).cloned(),
-            message: super::error_message(e, &self.program.positions),
+            at: self.env.program.position(e.pos).cloned(),
+            message: super::error_message(e, &self.env.program.positions),
             frames: Vec::new(),
             progress,
             cleanup: None,
@@ -385,9 +450,22 @@ impl Engine<'_, '_> {
         parent: Option<&Scope<'_>>,
         control: &Control,
     ) -> SeqEnd {
+        self.sequence_with(seq, frame, parent, control, Limits::ONE)
+    }
+
+    /// Runs a sequence whose steps run by `limits`: the sequence of a group
+    /// with `concurrency`.
+    pub(super) fn sequence_with(
+        &mut self,
+        seq: &Sequence,
+        frame: &mut Frame<'_>,
+        parent: Option<&Scope<'_>>,
+        control: &Control,
+        limits: Limits,
+    ) -> SeqEnd {
         let scope = Scope::new(seq, parent, self.env.settings.run_handlers);
         let mut tally = Tally::new();
-        let mut result = self.steps(&seq.steps, frame, &scope, control, &mut tally);
+        let mut result = self.steps(&seq.steps, frame, &scope, control, &mut tally, limits);
         // The number of handlers of the list that ran or run.
         let mut next = 0;
         if result.is_ok() {
@@ -438,7 +516,7 @@ impl Engine<'_, '_> {
         let time = self.env.clock.now();
         let at = self.position(handler.pos).clone();
         let machine = self.env.target.name().to_owned();
-        self.env.sink.event(&Event::Handler {
+        self.env.event(&Event::Handler {
             time,
             at: &at,
             name: &handler.name,
@@ -447,6 +525,9 @@ impl Engine<'_, '_> {
         });
     }
 
+    /// The steps of a sequence in their order. With `concurrency` above 1,
+    /// the steps between two `value` rows are a batch that runs at the same
+    /// time (execution.md, section 6.1).
     fn steps(
         &mut self,
         steps: &[Step],
@@ -454,7 +535,28 @@ impl Engine<'_, '_> {
         scope: &Scope<'_>,
         control: &Control,
         tally: &mut Tally,
+        limits: Limits,
     ) -> Result<(), Fault> {
+        if limits.concurrency > 1 {
+            let mut rest = steps;
+            while let Some(step) = rest.first() {
+                if let Step::Value { slot, expr } = step {
+                    let value = self
+                        .eval(expr, frame)
+                        .map_err(|e| self.fault(e, Progress::NotStarted))?;
+                    frame.set(*slot, value);
+                    rest = &rest[1..];
+                    continue;
+                }
+                let end = rest
+                    .iter()
+                    .position(|s| matches!(s, Step::Value { .. }))
+                    .unwrap_or(rest.len());
+                self.batch(&rest[..end], frame, scope, control, tally, limits)?;
+                rest = &rest[end..];
+            }
+            return Ok(());
+        }
         for step in steps {
             match step {
                 Step::Value { slot, expr } => {
@@ -488,7 +590,7 @@ impl Engine<'_, '_> {
     /// A step starts only under a control that is not stopped. A sequence
     /// whose next step cannot start fails at that step (design/runtime.md,
     /// section 13.8).
-    fn start(&self, pos: Pos, control: &Control) -> Result<(), Fault> {
+    pub(super) fn start(&self, pos: Pos, control: &Control) -> Result<(), Fault> {
         match control.stopped(self.now()) {
             None => Ok(()),
             Some(code) => {
@@ -505,7 +607,7 @@ impl Engine<'_, '_> {
     /// A `match` step (execution.md, section 7): the subject, the first
     /// case that fits, and its sequence in a frame inside the frame of the
     /// step. Gives the result of the layout `sequence`.
-    fn select(
+    pub(super) fn select(
         &mut self,
         m: &Match,
         frame: &Frame<'_>,

@@ -56,7 +56,7 @@ pub const KIND_MATCH: usize = 3;
 /// The keys of [`RclProp::key`] by name: the optional parts of a step, as
 /// the source spells them, and the sequences that a step holds
 /// (design/runtime.md, section 13.2).
-pub const PROPERTIES: [(&str, usize); 16] = [
+pub const PROPERTIES: [(&str, usize); 19] = [
     ("when", PROP_WHEN),
     ("title", PROP_TITLE),
     ("output", PROP_OUTPUT),
@@ -73,6 +73,9 @@ pub const PROPERTIES: [(&str, usize); 16] = [
     ("case", PROP_CASE),
     ("else", PROP_ELSE),
     ("notify", PROP_NOTIFY),
+    ("each", PROP_EACH),
+    ("concurrency", PROP_CONCURRENCY),
+    ("maxFailures", PROP_MAX_FAILURES),
 ];
 
 const PROP_WHEN: usize = 0;
@@ -91,6 +94,9 @@ const PROP_SUBJECT: usize = 12;
 const PROP_CASE: usize = 13;
 const PROP_ELSE: usize = 14;
 const PROP_NOTIFY: usize = 15;
+const PROP_EACH: usize = 16;
+const PROP_CONCURRENCY: usize = 17;
+const PROP_MAX_FAILURES: usize = 18;
 
 /// The keys that a step of each kind can have.
 fn allowed(kind: usize) -> &'static [usize] {
@@ -108,6 +114,9 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_ON_FAILURE,
             PROP_ALWAYS,
             PROP_NOTIFY,
+            PROP_EACH,
+            PROP_CONCURRENCY,
+            PROP_MAX_FAILURES,
         ],
         KIND_GROUP => &[
             PROP_WHEN,
@@ -117,6 +126,9 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_STEPS,
             PROP_ON_FAILURE,
             PROP_ALWAYS,
+            PROP_EACH,
+            PROP_CONCURRENCY,
+            PROP_MAX_FAILURES,
         ],
         KIND_MATCH => &[PROP_SUBJECT, PROP_CASE, PROP_ELSE],
         _ => &[],
@@ -710,6 +722,15 @@ impl Loader {
                 s.op.is_null() != s.module.is_null(),
                 "an invocation names an operation or a module"
             );
+            // Without `each`, only a group has steps that the limits are
+            // about (execution.md, section 10).
+            assert!(
+                props.iter().any(|p| p.key == PROP_EACH)
+                    || props
+                        .iter()
+                        .all(|p| !matches!(p.key, PROP_CONCURRENCY | PROP_MAX_FAILURES)),
+                "an invocation without each has no concurrency and no maxFailures"
+            );
             let inv = if s.module.is_null() {
                 // SAFETY: by the contract of the function.
                 Invocation::new(unsafe { *s.op }, pos)
@@ -749,6 +770,9 @@ impl Loader {
                 PROP_ALLOW_FAIL => inv.policy(Policy::AllowFail, expr()),
                 PROP_CHANGED_WHEN => inv.policy(Policy::ChangedWhen, expr()),
                 PROP_FAILED_WHEN => inv.policy(Policy::FailedWhen, expr()),
+                PROP_EACH => inv.each(expr()),
+                PROP_CONCURRENCY => inv.concurrency(expr()),
+                PROP_MAX_FAILURES => inv.max_failures(expr()),
                 // SAFETY: by the contract of the function.
                 PROP_ON_FAILURE => inv.on_failure(unsafe { self.seq(p.seq, around) }),
                 // SAFETY: by the contract of the function.

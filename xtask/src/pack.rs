@@ -515,7 +515,10 @@ impl Module {
             "properties": describe::kinds(&rcl_rt::abi::tables::PROPERTIES),
             "type_kinds": describe::kinds(rcl_rt::abi::TYPE_KINDS),
             "operations": describe::operations(&rcl_rt::abi::operations()),
-            "results": describe::results(&[("sequence", rcl_rt::engine::sequence_result())]),
+            "results": describe::results(&[
+                ("sequence", rcl_rt::engine::sequence_result()),
+                ("repeated", rcl_rt::engine::repeated_result()),
+            ]),
             "step_frame": describe::kinds(&rcl_rt::engine::STEP_FRAME),
         })
     }

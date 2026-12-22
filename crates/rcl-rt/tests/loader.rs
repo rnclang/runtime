@@ -14,7 +14,7 @@ use rcl_rt::abi::tables::{
 use rcl_rt::abi::*;
 use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
-use rcl_rt::engine::{Body, Cx, Env, Frame, Program, Settings, Step, run};
+use rcl_rt::engine::{Body, Cx, ELEMENT_SLOT, Env, Frame, Program, Settings, Step, run};
 use rcl_rt::event::{Discard, RunStatus};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::value::Value;
@@ -48,6 +48,36 @@ command!(cmd_inner, "inner");
 command!(cmd_after, "after");
 command!(cmd_restart, "restart");
 command!(cmd_hook, "hook");
+
+/// `[element]`: the element of the iteration, in the frame of the step.
+unsafe extern "C" fn cmd_element(_: *mut Cx, frame: *const Frame<'_>, out: *mut Value) -> i32 {
+    // SAFETY: the engine passes a valid frame and a valid value.
+    unsafe { *out = Value::list(vec![(*frame).get(0, ELEMENT_SLOT).clone()]) };
+    0
+}
+
+unsafe extern "C" fn servers(_: *mut Cx, _: *const Frame<'_>, out: *mut Value) -> i32 {
+    let names = ["a", "b", "c"].map(Value::str).to_vec();
+    // SAFETY: the engine passes a valid value.
+    unsafe { *out = Value::list(names) };
+    0
+}
+
+unsafe extern "C" fn two(_: *mut Cx, _: *const Frame<'_>, out: *mut Value) -> i32 {
+    // SAFETY: the engine passes a valid value.
+    unsafe { *out = Value::int(2) };
+    0
+}
+
+/// A property with a function.
+fn with(name: &str, thunk: Thunk) -> RclProp {
+    RclProp {
+        key: key(name),
+        pos: 0,
+        thunk: Some(thunk),
+        seq: null(),
+    }
+}
 
 // policy.changedWhen: true. The result of exec has an unknown `changed`,
 // and a step notifies only when it is true.
@@ -222,6 +252,39 @@ fn a_step_in_a_group_notifies_a_handler_of_the_file() {
     assert_eq!(calls, ["inner", "after", "restart"]);
 }
 
+/// A repeated step through tables: `each` and `concurrency` are functions
+/// of the frame of the step, and every iteration reads its element there.
+#[test]
+fn a_repeated_step_with_workers() {
+    let step = exec(
+        cmd_element,
+        2,
+        vec![with("each", servers), with("concurrency", two)],
+    );
+    let program = load(program(vec![step], vec![]));
+    let machine = Scripted::new(
+        "local",
+        ["a", "b", "c"]
+            .iter()
+            .map(|name| ExecEntry::exit(&[name], 0, "", ""))
+            .collect(),
+    );
+    let clock = ManualClock::new(Timestamp::default());
+    let mut sink = Discard;
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &Run,
+        target: &machine,
+        settings: Settings::default(),
+    };
+    let result = run(&program, &mut env, vec![]);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let mut calls: Vec<String> = machine.calls().iter().map(|c| c.cmd.join(" ")).collect();
+    calls.sort();
+    assert_eq!(calls, ["a", "b", "c"]);
+}
+
 /// A sequence and a module are loaded once, by the address of their table.
 #[test]
 fn a_table_named_twice_is_loaded_once() {
@@ -336,6 +399,15 @@ fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
                 step.module = module(restart());
                 step.arg_count = 0;
                 program(vec![step], vec![])
+            }),
+        ),
+        (
+            "concurrency on an invocation without each",
+            Box::new(|| {
+                program(
+                    vec![exec(cmd_inner, 1, vec![with("concurrency", two)])],
+                    vec![],
+                )
             }),
         ),
         (

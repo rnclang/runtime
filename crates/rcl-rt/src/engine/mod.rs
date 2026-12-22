@@ -31,6 +31,7 @@ mod frame;
 pub mod mode;
 pub mod op;
 mod output;
+mod repeat;
 mod run;
 
 use std::fmt;
@@ -43,7 +44,7 @@ pub use run::{CLEANUP_LIMIT, Env, RunResult, Settings, run};
 
 use crate::diag::{EvalError, Pos};
 use crate::event::Position;
-use crate::value::{RecordType, Value};
+use crate::value::{RecordType, StrRef, Value};
 
 /// Format a template call chain only when reporting the error. The
 /// diagnostic keeps its original position inside the template.
@@ -135,6 +136,29 @@ pub const RESULT_SLOT: usize = 2;
 pub const STEP_SLOTS: usize = 3;
 
 crate::result_type!(SEQUENCE_RESULT, "sequence", []);
+
+static REPEATED_FIELDS: [StrRef; op::COMMON_FIELDS + 2] = [
+    StrRef::new("status"),
+    StrRef::new("outcome"),
+    StrRef::new("succeeded"),
+    StrRef::new("failed"),
+    StrRef::new("skipped"),
+    StrRef::new("changed"),
+    StrRef::new("attempts"),
+    StrRef::new("duration"),
+    StrRef::new("error"),
+    StrRef::new("items"),
+    StrRef::new("iterations"),
+];
+
+static REPEATED_RESULT: RecordType = RecordType::new("repeated", &REPEATED_FIELDS);
+
+/// The result of a repeated step: the common fields, `items` and
+/// `iterations`, and no `output` (execution.md, section 5.3). It is
+/// `results.repeated` of `abi.json`.
+pub fn repeated_result() -> &'static RecordType {
+    &REPEATED_RESULT
+}
 
 /// The layout of the result of a group, of a `match` step and of a module
 /// invocation: the common fields and `output` (design/runtime.md, section
@@ -378,6 +402,14 @@ pub struct Invocation {
     pub always: Option<Arc<Sequence>>,
     /// The handlers that the step notifies.
     pub notify: Vec<Notify>,
+    /// The collection of `each`: the step is repeated for every element.
+    pub each: Option<Expr>,
+    /// `concurrency`: how many iterations, or steps of a group without
+    /// `each`, run at the same time.
+    pub concurrency: Option<Expr>,
+    /// `maxFailures`: after how many failures no further iteration or step
+    /// starts.
+    pub max_failures: Option<Expr>,
 }
 
 /// A policy of an invocation (execution.md, section 3.1).
@@ -460,6 +492,9 @@ impl Invocation {
             on_failure: None,
             always: None,
             notify: Vec::new(),
+            each: None,
+            concurrency: None,
+            max_failures: None,
         }
     }
 
@@ -532,6 +567,28 @@ impl Invocation {
     #[must_use]
     pub fn notify(mut self, outward: usize, index: usize) -> Invocation {
         self.notify.push(Notify { outward, index });
+        self
+    }
+
+    /// Repeats the step for every element of the collection.
+    #[must_use]
+    pub fn each(mut self, collection: Expr) -> Invocation {
+        self.each = Some(collection);
+        self
+    }
+
+    /// Sets `concurrency`: of the iterations, or of the steps of a group
+    /// without `each`.
+    #[must_use]
+    pub fn concurrency(mut self, expr: Expr) -> Invocation {
+        self.concurrency = Some(expr);
+        self
+    }
+
+    /// Sets `maxFailures`.
+    #[must_use]
+    pub fn max_failures(mut self, expr: Expr) -> Invocation {
+        self.max_failures = Some(expr);
         self
     }
 }

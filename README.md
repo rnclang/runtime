@@ -276,11 +276,12 @@ Pass the address of the operation symbol in a step. Each result starts with `sta
 
 ### Results without an operation
 
-These results have the same leading fields. `abi.json` gives them under `results`.
+These results start with the common fields. `abi.json` gives them under `results`.
 
 | Name | Extra result fields | Meaning |
 |---|---|---|
-| `sequence` | | The result of a group, a `match` step and a module invocation. `output` is the output of the sequence that ran, or Missing |
+| `sequence` | `output` | The result of a group, a `match` step and a module invocation. `output` is the output of the sequence that ran, or Missing |
+| `repeated` | `items`, `iterations` | The result of a step with `each`. `items` holds the outputs of the iterations that succeeded, in the order of the collection, and is Missing if the step has no output. `iterations` holds the result of every iteration that was reached |
 
 ### Tables
 
@@ -308,7 +309,7 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 
 Step kinds in `rcl_step.kind` are `group = 2`, `invocation = 1`, `match = 3`, `value = 0`.
 
-Property keys in `rcl_prop.key` are `always = 11`, `case = 13`, `else = 14`, `notify = 15`, `on failure = 10`, `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `steps = 9`, `subject = 12`, `title = 1`, `when = 0`.
+Property keys in `rcl_prop.key` are `always = 11`, `case = 13`, `concurrency = 17`, `each = 16`, `else = 14`, `maxFailures = 18`, `notify = 15`, `on failure = 10`, `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `steps = 9`, `subject = 12`, `title = 1`, `when = 0`.
 
 Type kinds in `rcl_type.kind` are `any = 0`, `bool = 2`, `bytes = 8`, `datetime = 6`, `duration = 5`, `float = 4`, `int = 3`, `list = 9`, `map = 10`, `nullable = 1`, `record = 11`, `string = 7`.
 
@@ -335,6 +336,9 @@ The default of a parameter, an entry of `values` and the output of a
 sequence (`output` of `rcl_program` and `rcl_seq`) receive the frame of the
 sequence. An argument and a property, also a subject and a pattern,
 receive the frame of the step: a name of the sequence is at depth 1 there.
+A repeated step has one frame of the step for its collection and its
+limits, with the three slots Missing, and one for every iteration, with
+`first` and `element` set.
 `timeout` of `rcl_module` reads no variable.
 
 Version 1 of the interface changed once without a new number, with groups,

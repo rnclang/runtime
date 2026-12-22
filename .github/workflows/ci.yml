@@ -67,6 +67,37 @@ jobs:
             exit 1
           fi
 
+  tsan:
+    name: Thread sanitizer
+    # The sanitizer needs a nightly toolchain, which can break on its own.
+    # A failure is a warning until the job has proved stable.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Install a nightly toolchain with the sources of std
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+
+      - name: Fetch the pinned files of the specification
+        run: cargo xtask spec
+
+      # The sanitizer cannot map its shadow memory with the address
+      # randomization of current kernels; setarch turns it off for the run.
+      - name: Run the tests with threads under the sanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+          CARGO_TARGET_DIR: target/tsan
+        run: >-
+          setarch x86_64 -R
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p rcl-rt --test concurrency --test repetition
+
   deny:
     name: Licenses and advisories
     runs-on: ubuntu-latest
