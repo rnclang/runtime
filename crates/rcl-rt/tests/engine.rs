@@ -106,7 +106,7 @@ impl Sink for Recorder {
                     step.operation,
                     step.at,
                     args.join(" "),
-                    step.description
+                    step.title
                 )
             }
             Event::Finished {
@@ -196,7 +196,7 @@ fn publishes_values_and_results() {
         .unwrap()
         .arg("n", lit(Value::int(2)))
         .unwrap()
-        .description(lit(Value::from_static("Echo the greeting")))
+        .title(lit(Value::from_static("Echo the greeting")))
         .slot(2);
     let output = Expr::new(Pos(4), |_, f| {
         Ok(Value::list(vec![f.get(0, 1).clone(), f.get(0, 2).clone()]))
@@ -317,8 +317,8 @@ fn errors_before_the_try_leave_the_operation_not_started() {
             8,
         ),
         (
-            "description",
-            Invocation::new(&ECHO, Pos(1)).description(overflow(9)),
+            "title",
+            Invocation::new(&ECHO, Pos(1)).title(overflow(9)),
             Code::INTEGER_OVERFLOW,
             10,
         ),

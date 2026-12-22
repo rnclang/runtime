@@ -38,8 +38,8 @@ The compiler lowers lazy `default` to branches and uses `rcl_render` for templat
 
 ## Functions of the module
 
-A module defines one function for each expression: a guard, a description,
-a policy, an argument, an output, a default, an entry of `values`.
+A module defines one function for each expression: a guard, a title, a
+policy, an argument, an output, a default, an entry of `values`.
 
 ```text
 i32 thunk(ptr ctx, ptr frame, ptr out)
@@ -356,18 +356,18 @@ Pass a named argument and its expression to an invocation.
 
 ### `rcl_prop`
 
-Give an invocation one of its optional parts: a guard, a description, an output or a policy.
+Give an invocation one of its optional parts: a guard, a title, an output or a policy.
 
 `properties` in `abi.json` gives the number of each key. A step lists its
 properties in the order of the source, each key once. The engine evaluates
-the guard first and the description second, then the policies in the
+the guard first and the title second, then the policies in the
 order of the list, except `policy.changedWhen` and `policy.failedWhen`
 (execution.md, section 2).
 
 | Key | Value | When the engine evaluates it |
 |---|---|---|
 | `when` | `bool` | First. False skips the step |
-| `description` | `string` | After the guard |
+| `title` | `string` | After the guard, once for all tries. The events of the step carry it |
 | `output` | The output | After a success and `policy.changedWhen` |
 | `policy.timeout` | `duration` above `0s` | With the policies. It replaces the default deadline of the contract |
 | `policy.attempts` | `int` of at least 1 | With the policies |
