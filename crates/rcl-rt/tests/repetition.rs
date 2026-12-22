@@ -196,6 +196,10 @@ fn every_element_skipped() {
     let r = result.output.expect("an output");
     assert_eq!(text(get(&r, "status")), r#""skipped""#);
     assert_eq!(text(get(&r, "outcome")), r#""notStarted""#);
+    // One of the three flags is true, by the status.
+    assert_eq!(text(get(&r, "succeeded")), "false");
+    assert_eq!(text(get(&r, "failed")), "false");
+    assert_eq!(text(get(&r, "skipped")), "true");
     assert_eq!(get(&r, "iterations").as_list().unwrap().len(), 3);
     assert_eq!(text(get(&r, "attempts")), "0");
     // A step without an output has no items.
@@ -572,4 +576,33 @@ fn iterations_at_the_same_time_notify_a_handler_once() {
     assert_eq!(sorted(calls[..3].to_vec()), ["ping a", "ping b", "ping c"]);
     assert_eq!(calls[3..], ["ping restart"]);
     assert!(started_at(&events, 1, "restart"), "{events:#?}");
+}
+
+/// A worker that panics still tells the clock that it ended, so a sibling
+/// that sleeps on the virtual clock goes on and the panic reaches the
+/// caller.
+#[test]
+fn a_worker_that_panics() {
+    let step = ping_each(
+        at(1),
+        0,
+        |_| 10,
+        |s| {
+            assert_ne!(s, "boom", "the element boom");
+            false
+        },
+    )
+    .each(lit(at(2), strs(&["slow", "boom"])))
+    .concurrency(lit(at(3), Value::int(2)));
+    let p = program(seq(0, vec![step]));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&p)));
+        let _ = sender.send(ended.is_err());
+    });
+    assert_eq!(
+        receiver.recv_timeout(std::time::Duration::from_secs(10)),
+        Ok(true),
+        "the run did not end with the panic of its worker"
+    );
 }

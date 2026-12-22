@@ -11,6 +11,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
+use crate::clock::Clock;
 use crate::diag::{Code, EvalError, Pos};
 use crate::engine::control::Control;
 use crate::engine::op::{self, Progress};
@@ -239,10 +240,17 @@ impl Engine<'_, '_> {
         let slots: Vec<Mutex<Option<Done>>> = (0..count).map(|_| Mutex::new(None)).collect();
         let env = self.env;
         let workers = limits.concurrency.min(count);
-        std::thread::scope(|s| {
+        // The thread waits for its workers until the scope has joined them,
+        // also when one of them panicked.
+        let waiting = std::thread::scope(|s| {
+            // The workers move their notification in and share the rest.
+            let (pos, piece, queue, slots) = (&pos, &piece, &queue, &slots);
             for _ in 0..workers {
-                env.clock.worker(true);
-                s.spawn(|| {
+                let worker = Notified::worker(env.clock);
+                s.spawn(move || {
+                    // The clock learns that the worker ended also when it
+                    // unwinds, so a sleeping sibling can go on.
+                    let _worker = worker;
                     let mut engine = Engine::new(env);
                     loop {
                         let i = {
@@ -269,12 +277,11 @@ impl Engine<'_, '_> {
                         }
                         *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(d);
                     }
-                    env.clock.worker(false);
                 });
             }
-            env.clock.waiting(true);
+            Notified::waiting(env.clock)
         });
-        env.clock.waiting(false);
+        drop(waiting);
         let done = slots
             .into_iter()
             .map_while(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
@@ -409,7 +416,7 @@ impl Engine<'_, '_> {
             vec![
                 Value::from_static(status),
                 Value::from_static(progress.as_str()),
-                Value::bool(status != "failed"),
+                Value::bool(status == "success"),
                 Value::bool(status == "failed"),
                 Value::bool(status == "skipped"),
                 changes.changed.map_or(Value::NULL, Value::bool),
@@ -420,6 +427,42 @@ impl Engine<'_, '_> {
                 Value::list(done.iter().map(|d| d.result.clone()).collect()),
             ],
         )
+    }
+}
+
+/// A notification of the clock that is taken back when it is dropped, also
+/// by an unwinding thread: a worker that runs, or a thread that waits for
+/// its workers.
+struct Notified<'c> {
+    clock: &'c dyn Clock,
+    worker: bool,
+}
+
+impl<'c> Notified<'c> {
+    fn worker(clock: &'c dyn Clock) -> Notified<'c> {
+        clock.worker(true);
+        Notified {
+            clock,
+            worker: true,
+        }
+    }
+
+    fn waiting(clock: &'c dyn Clock) -> Notified<'c> {
+        clock.waiting(true);
+        Notified {
+            clock,
+            worker: false,
+        }
+    }
+}
+
+impl Drop for Notified<'_> {
+    fn drop(&mut self) {
+        if self.worker {
+            self.clock.worker(false);
+        } else {
+            self.clock.waiting(false);
+        }
     }
 }
 
