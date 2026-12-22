@@ -175,6 +175,18 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 ));
             }
         }
+        // No program here opens an ssh session, so none may hold the
+        // client: its crates and their C code stay out of a program that
+        // does not use them.
+        for path in [&program, &lean, &suite, &record, &functions, &cases] {
+            let client = symbols_matching(&bin, path, ssh_symbol)?;
+            if !client.is_empty() {
+                return Err(format!(
+                    "{mode}: {} holds symbols of the ssh client {client:?}",
+                    path.display()
+                ));
+            }
+        }
         println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
         programs.push((mode, program, lean, suite, record, functions, cases, world));
     }
@@ -543,6 +555,27 @@ fn exec_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
     })
 }
 
+/// Whether a demangled symbol belongs to the ssh client: to the crates
+/// `russh`, `tokio` or `ring`, or to the C code of `ring`.
+fn ssh_symbol(symbol: &str) -> bool {
+    symbol.contains("ring_core_")
+        || ["russh", "tokio", "ring"]
+            .iter()
+            .any(|name| names_crate(symbol, name))
+}
+
+/// Whether `symbol` names a path in the crate `name`, as `name::` or
+/// `name_` after a character that cannot be part of a name, so that
+/// `string::` is not taken for `ring::`.
+fn names_crate(symbol: &str, name: &str) -> bool {
+    symbol.match_indices(name).any(|(at, _)| {
+        let before = symbol[..at].chars().next_back();
+        let after = &symbol[at + name.len()..];
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && (after.starts_with("::") || after.starts_with('_') || after.starts_with('['))
+    })
+}
+
 fn symbols_matching(
     bin: &Path,
     program: &Path,
@@ -651,7 +684,7 @@ fn expand(template: &str, vars: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand, names};
+    use super::{expand, names, ssh_symbol};
 
     #[test]
     fn names_matches_whole_symbols() {
@@ -660,6 +693,23 @@ mod tests {
         assert!(!names(text, "rcl_fn_regex_find"));
         assert!(names(text, "rcl_fn_sort"));
         assert!(!names(text, "rcl_fn_sortBy"));
+    }
+
+    #[test]
+    fn ssh_symbols_are_told_from_others() {
+        for (symbol, want) in [
+            ("t ring::digest::digest", true),
+            ("t <ring::aead::Key>::new", true),
+            ("T _ring_core_0_17_14__x25519_ge_scalarmult_base", true),
+            ("t tokio::runtime::park::Inner::park", true),
+            ("t russh::client::connect", true),
+            ("t russh_cryptovec::CryptoVec::new", true),
+            ("t alloc::string::String::push", false),
+            ("t core::str::<impl str>::to_string", false),
+            ("t rcl_rt::host::Spring::new", false),
+        ] {
+            assert_eq!(ssh_symbol(symbol), want, "{symbol}");
+        }
     }
 
     #[test]

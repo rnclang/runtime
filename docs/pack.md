@@ -28,7 +28,8 @@ because a pack records the pinned commit of the specification.
 | File | Linux | macOS | What it is |
 |---|---|---|---|
 | `rt.bc` | Yes | Yes | The bitcode of `rcl-rt-pack` as a static library, built with the profile `pack` (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`). It holds the runtime, its crates and the parts of the Rust standard library that they reach |
-| `rt.a` | Yes | Yes | The same runtime from the same compilation as a static library of native objects, for the link mode `objects`. It also holds the objects of `compiler_builtins` |
+| `rt.a` | Yes | Yes | The same runtime from the same compilation as a static library of native objects, for the link mode `objects`. It also holds the objects of `compiler_builtins`, but not those of `rt-native.a` |
+| `rt-native.a` | Yes | Yes | The objects that the build scripts of crates compile from C and assembly, such as the cryptography of `ring`, see below. `rt.bc` refers to them, and both link modes name the file |
 | `libcompiler_builtins.a` | Yes | Yes | Native code of the Rust release, which Rust keeps out of link-time optimization |
 | `crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libunwind.a` | Yes | | musl 1.2.5 and the unwinder, from `self-contained` of the Rust release |
 | `libSystem.tbd` | | Yes | A stub of the system library in the TBD format, version 4 |
@@ -75,7 +76,7 @@ the release before.
 | `spec.commit` | The commit of `spec.lock` |
 | `spec.contracts` | The SHA-256 of every file under `rnclang/spec/contracts/`, by its path |
 | `link.flavor` | The flavor of `rust-lld`: `gnu` or `darwin` |
-| `link.merged` | The arguments of `rust-lld -flavor <flavor>` for the link mode `merged`, which names `rt.bc` |
+| `link.merged` | The arguments of `rust-lld -flavor <flavor>` for the link mode `merged`, which names `rt.bc` and `rt-native.a` |
 | `link.objects` | The arguments for the link mode `objects`, which names `rt.a` in the place of `rt.bc` |
 | `files` | The SHA-256 of every other file of the pack, by its path |
 
@@ -99,6 +100,40 @@ For both macOS architectures the pack asks the linker to add an ad hoc
 code signature in each link mode. On macOS, `cargo xtask abi-test` runs
 `codesign --verify --strict` on each linked program, including Intel
 programs built on Apple silicon.
+
+## C and assembly
+
+Some crates of the runtime compile C and assembly in their build scripts
+with the crate `cc`: `ring`, which `russh` uses for its cryptography, is one.
+Such a script links a static library (`cargo:rustc-link-lib=static=…`).
+`rt.bc` refers to its functions but does not hold them, and `rt.a` holds a
+copy of its objects. The task reads the libraries from the messages of
+cargo, puts their objects into `rt-native.a` with `llvm-ar` and takes them
+out of `rt.a`, so the pack holds each object once. A library of another
+kind, such as a shared one, fails the build. Without such crates
+`rt-native.a` is an empty archive.
+
+The task passes `-g0` and `-ffile-prefix-map` for each path of the table
+in the next section to the C compiler, through `CFLAGS_<target>`. `cc`
+puts these flags after those of the build script, so the objects carry no
+debug information, like the Rust code of the profile `pack`, though `ring`
+asks for it. `cc` splits the variable at white space, so a path with a
+space fails the build. For macOS
+it sets `MACOSX_DEPLOYMENT_TARGET`, when it is not set, to the default of
+rustc for the target (11.0 for arm64, 10.12 for Intel): the C compiler
+would otherwise take the version of the SDK and make objects that ask for a
+newer system than the rest of the program.
+
+Each target needs a C compiler for it:
+
+| Target | C compiler |
+|---|---|
+| `aarch64-apple-darwin`, `x86_64-apple-darwin` | `cc` of Xcode or of its Command Line Tools, which builds for both processors |
+| `x86_64-unknown-linux-musl` | `musl-gcc` (the package `musl-tools` of Debian and Ubuntu) or `x86_64-linux-musl-gcc`; `cc` finds either in `PATH` |
+| `aarch64-unknown-linux-musl` | `musl-gcc` on an arm64 machine with `CC_aarch64_unknown_linux_musl=musl-gcc`, because `cc` looks for `aarch64-linux-musl-gcc` by default |
+
+The workflow `Packs` installs `musl-tools` on the Linux runners and sets
+that variable for arm64.
 
 ## Paths of the build machine
 
@@ -136,7 +171,11 @@ the Rust release), the notice of musl for Linux (`musl/COPYRIGHT`, kept in
 `xtask/licenses/` because the Rust release does not carry it), and the
 license files of every crate that the runtime links
 (`crates/<name>-<version>/`). A crate without a license file fails the
-build.
+build, unless `CRATE_LICENSES` of `xtask/src/pack.rs` names the license of
+the repository that publishes it, kept in `xtask/licenses/`. `russh`,
+`russh-cryptovec` and `russh-util` publish none; their repository has
+`LICENSE.txt` (Apache-2.0), copied from the tag `v0.66.2` to
+`xtask/licenses/russh/`.
 
 ## The variant `test`
 
@@ -173,8 +212,8 @@ can see such code.
 
 `cargo xtask abi-test --target <triple>` builds the pack, links modules
 written in IR against it in both link modes, checks that a program holds no
-symbol of an operation that it does not use, and runs the programs where
-the machine can (docs/abi.md, section Tests).
+symbol of an operation that it does not use and none of the ssh client,
+and runs the programs where the machine can (docs/abi.md, section Tests).
 
 `cargo xtask abi-test --target <triple> --variant test` does the same with
 the test pack, and runs every program again, without `RUNCIL_WORLD`. It also

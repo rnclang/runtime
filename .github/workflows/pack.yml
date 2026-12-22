@@ -47,6 +47,17 @@ jobs:
             if command -v brew; then brew install zstd; else sudo apt-get install -y zstd; fi
           fi
 
+      # ring compiles C and assembly for the target (docs/pack.md, section
+      # C and assembly). cc finds musl-gcc for x86_64 by itself.
+      - name: Install a C compiler for musl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          if [ "${{ matrix.target }}" = aarch64-unknown-linux-musl ]; then
+            echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+          fi
+
       - name: Cache
         uses: Swatinem/rust-cache@v2
         with:

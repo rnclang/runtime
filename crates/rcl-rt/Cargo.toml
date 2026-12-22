@@ -19,8 +19,13 @@ pack-exports = []
 world = []
 
 [dependencies]
+data-encoding = "2"
 libc = { version = "0.2.191", default-features = false }
 rcl-value = { path = "../rcl-value" }
+ring = "0.17"
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
+zeroize = "1"
 
 [build-dependencies]
 rcl-spec = { path = "../rcl-spec" }

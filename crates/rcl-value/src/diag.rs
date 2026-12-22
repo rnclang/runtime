@@ -86,7 +86,7 @@ impl Code {
     /// `RCL5305`: `sudo` refused to run the operation as the other user.
     pub const ELEVATION_FAILED: Code = Code(5305);
     /// `RCL5307`: the system of the machine is not that of the profile of
-    /// its session.
+    /// the session, or the machine does not name its system.
     pub const SYSTEM_MISMATCH: Code = Code(5307);
     /// `RCL6101`: a document is not valid JSON or YAML.
     pub const MALFORMED_DOCUMENT: Code = Code(6101);
