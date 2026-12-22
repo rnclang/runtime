@@ -34,15 +34,19 @@ fn logged(log: &Log, name: &'static str, pos: u32, value: Option<Value>) -> Expr
 }
 
 /// `exec "make"` at line 1 with a guard at line 2, a title at line 3, the
-/// policy `attempts` at line 4 and the argument `cmd` at line 5. A title of
-/// `None` cannot be evaluated.
-fn program(log: &Log, guard: bool, title: Option<&str>, attempts: i64) -> Program {
+/// policies `attempts` and `delay` at line 4 and the argument `cmd` at line
+/// 5. A title of `None` cannot be evaluated.
+fn program(log: &Log, guard: bool, title: Option<&str>, attempts: i64, delay: i64) -> Program {
     let inv = Invocation::new(&EXEC, Pos(0))
         .guard(logged(log, "when", 1, Some(Value::bool(guard))))
         .title(logged(log, "title", 2, title.map(Value::str)))
         .policy(
             Policy::Attempts,
             logged(log, "policy.attempts", 3, Some(Value::int(attempts))),
+        )
+        .policy(
+            Policy::Delay,
+            logged(log, "policy.delay", 3, Some(Value::duration(delay))),
         )
         .arg(
             "cmd",
@@ -72,16 +76,22 @@ impl Sink for Recorder {
             Event::Started { step, attempt, .. } => {
                 format!("started try {attempt} {:?}", step.title)
             }
+            Event::Waiting { step, attempt, .. } => {
+                format!("waiting after try {attempt} {:?}", step.title)
+            }
             Event::Finished {
                 step,
                 attempt,
                 result,
                 ..
             } => {
-                let status = result.as_record().unwrap().field("status").unwrap();
+                let record = result.as_record().unwrap();
+                let status = record.field("status").unwrap();
+                let attempts = record.field("attempts").unwrap();
                 format!(
-                    "finished {} try {attempt} {:?}",
+                    "finished {} try {attempt} attempts={} {:?}",
                     status.as_str().unwrap(),
+                    attempts.as_int().unwrap(),
                     step.title
                 )
             }
@@ -97,6 +107,8 @@ struct Row {
     guard: bool,
     title: Option<&'static str>,
     attempts: i64,
+    /// The policy `delay`, in seconds.
+    delay: i64,
     script: Vec<ExecEntry>,
     /// The expressions that are evaluated, in their order.
     evaluated: &'static [&'static str],
@@ -113,22 +125,24 @@ fn the_title_is_evaluated_once_after_the_guard_and_carried_by_every_event() {
             guard: false,
             title: Some("Building"),
             attempts: 1,
+            delay: 0,
             script: vec![],
             evaluated: &["when"],
             error: None,
-            events: &["finished skipped try 0 None", "end success"],
+            events: &["finished skipped try 0 attempts=0 None", "end success"],
         },
         Row {
             name: "a step that succeeds reports its title when it starts and ends",
             guard: true,
             title: Some("Building"),
             attempts: 1,
+            delay: 0,
             script: vec![ExecEntry::exit(&["make"], 0, "", "")],
-            evaluated: &["when", "title", "policy.attempts", "cmd"],
+            evaluated: &["when", "title", "policy.attempts", "policy.delay", "cmd"],
             error: None,
             events: &[
                 r#"started try 1 Some("Building")"#,
-                r#"finished success try 1 Some("Building")"#,
+                r#"finished success try 1 attempts=1 Some("Building")"#,
                 "end success",
             ],
         },
@@ -137,12 +151,13 @@ fn the_title_is_evaluated_once_after_the_guard_and_carried_by_every_event() {
             guard: true,
             title: Some("Building"),
             attempts: 1,
+            delay: 0,
             script: vec![ExecEntry::exit(&["make"], 2, "", "")],
-            evaluated: &["when", "title", "policy.attempts", "cmd"],
+            evaluated: &["when", "title", "policy.attempts", "policy.delay", "cmd"],
             error: Some((Code::UNACCEPTED_EXIT_CODE, 1)),
             events: &[
                 r#"started try 1 Some("Building")"#,
-                r#"finished failed try 1 Some("Building")"#,
+                r#"finished failed try 1 attempts=1 Some("Building")"#,
                 "end failed",
             ],
         },
@@ -151,16 +166,18 @@ fn the_title_is_evaluated_once_after_the_guard_and_carried_by_every_event() {
             guard: true,
             title: Some("Waiting for web"),
             attempts: 2,
+            delay: 5,
             script: vec![
                 ExecEntry::exit(&["make"], 1, "", ""),
                 ExecEntry::exit(&["make"], 0, "", ""),
             ],
-            evaluated: &["when", "title", "policy.attempts", "cmd"],
+            evaluated: &["when", "title", "policy.attempts", "policy.delay", "cmd"],
             error: None,
             events: &[
                 r#"started try 1 Some("Waiting for web")"#,
+                r#"waiting after try 1 Some("Waiting for web")"#,
                 r#"started try 2 Some("Waiting for web")"#,
-                r#"finished success try 2 Some("Waiting for web")"#,
+                r#"finished success try 2 attempts=2 Some("Waiting for web")"#,
                 "end success",
             ],
         },
@@ -169,15 +186,22 @@ fn the_title_is_evaluated_once_after_the_guard_and_carried_by_every_event() {
             guard: true,
             title: None,
             attempts: 3,
+            delay: 0,
             script: vec![],
             evaluated: &["when", "title"],
             error: Some((Code::CONVERSION_FAILED, 3)),
-            events: &["finished failed try 0 None", "end failed"],
+            events: &["finished failed try 0 attempts=0 None", "end failed"],
         },
     ];
     for row in rows {
         let log = Log::default();
-        let program = program(&log, row.guard, row.title, row.attempts);
+        let program = program(
+            &log,
+            row.guard,
+            row.title,
+            row.attempts,
+            row.delay * 1_000_000_000,
+        );
         let machine = Scripted::new("local", row.script);
         let clock = ManualClock::new(Timestamp::default());
         let mut sink = Recorder::default();
@@ -202,7 +226,7 @@ fn the_title_is_evaluated_once_after_the_guard_and_carried_by_every_event() {
 #[test]
 fn a_title_that_fails_is_reported_once_at_its_position() {
     let log = Log::default();
-    let program = program(&log, true, None, 3);
+    let program = program(&log, true, None, 3, 0);
     let machine = Scripted::new("local", vec![]);
     let clock = ManualClock::new(Timestamp::default());
     let mut sink = Text::new(Vec::new(), Style::default());
