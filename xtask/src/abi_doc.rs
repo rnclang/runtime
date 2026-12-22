@@ -103,7 +103,7 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
          Pass the address of the operation symbol in a step. Each result starts with {}. \
          Operation-specific fields follow in the order shown.\n\n| Symbol |{}\n\n\
          ### Results without an operation\n\n\
-         These results have the same leading fields. `abi.json` gives them under `results`.\n\n\
+         These results start with the common fields. `abi.json` gives them under `results`.\n\n\
          | Name |{}\n\n\
          ### Tables\n\n\
          Each field takes one pointer-sized word. The first word has index 0. \
@@ -300,19 +300,20 @@ fn operations(abi: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The results of `abi.json` that belong to no operation, as `sequence ->
-/// items, iterations`: the fields after the leading ones.
+/// The results of `abi.json` that belong to no operation, as `repeated ->
+/// items, iterations`: the fields after the common ones.
 fn results(abi: &Value) -> Result<Vec<String>> {
     let map = abi["results"]
         .as_object()
         .ok_or("abi.json has no results")?;
+    let common = &LEADING_FIELDS[..LEADING_FIELDS.len() - 1];
     let mut out = Vec::new();
     for (name, fields) in map {
         let fields = strings(fields);
-        let head = fields.len().min(LEADING_FIELDS.len());
-        if fields[..head] != LEADING_FIELDS {
+        let head = fields.len().min(common.len());
+        if fields[..head] != *common {
             return Err(format!(
-                "abi.json: the result {name} does not start with {LEADING_FIELDS:?}: {fields:?}"
+                "abi.json: the result {name} does not start with {common:?}: {fields:?}"
             ));
         }
         out.push(format!("{name} -> {}", fields[head..].join(", ")));

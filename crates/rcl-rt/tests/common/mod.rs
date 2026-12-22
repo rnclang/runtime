@@ -1,0 +1,404 @@
+//! What the tests of repetition and of steps at the same time share: a
+//! clock that moves when no thread of the run can go on, an operation that
+//! takes time, and a sink that records the events as short lines.
+
+// Each test file uses a part of this module.
+#![allow(dead_code)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+
+use rcl_rt::clock::{Clock, Timestamp, Waited};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::{
+    Args, ELEMENT_SLOT, Env, Expr, FIRST_SLOT, Failure, Invocation, OpCx, OpInfo, Operation,
+    Outcome, Program, Progress, RESULT_SLOT, RunResult, Scenario, Sequence, Settings, Step, Stop,
+};
+use rcl_rt::event::{Event, Position, Sink};
+use rcl_rt::host::scripted::Scripted;
+use rcl_rt::value::{Value, notation};
+use rcl_rt::{Code, EvalError, Pos};
+
+pub const SECOND: i64 = 1_000_000_000;
+
+/// A clock of virtual time for runs with threads. A thread that sleeps
+/// waits until the clock reaches the end of its sleep. The clock moves to
+/// the earliest end when no thread of the run can go on: every thread
+/// sleeps, waits for its workers, or has ended (design/runtime.md, section
+/// 13.7).
+pub struct Virtual {
+    state: Mutex<State>,
+    moved: Condvar,
+}
+
+struct State {
+    now: i64,
+    /// The threads of the run that can go on. The thread of the run counts
+    /// from the start.
+    running: usize,
+    /// The ends of the sleeps that are not over.
+    sleepers: Vec<i64>,
+}
+
+impl Virtual {
+    pub fn new() -> Virtual {
+        Virtual {
+            state: Mutex::new(State {
+                now: 0,
+                running: 1,
+                sleepers: Vec::new(),
+            }),
+            moved: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Moves the clock while no thread can go on and a sleep is not over.
+    fn settle(&self, state: &mut State) {
+        while state.running == 0 {
+            let Some(&next) = state.sleepers.iter().min() else {
+                break;
+            };
+            state.now = next;
+            let before = state.sleepers.len();
+            state.sleepers.retain(|&end| end > next);
+            state.running += before - state.sleepers.len();
+            self.moved.notify_all();
+        }
+    }
+}
+
+impl Clock for Virtual {
+    fn elapsed(&self) -> i64 {
+        self.lock().now
+    }
+
+    fn now(&self) -> Timestamp {
+        let now = self.lock().now;
+        Timestamp {
+            secs: now.div_euclid(SECOND),
+            nanos: u32::try_from(now.rem_euclid(SECOND)).unwrap(),
+        }
+    }
+
+    fn sleep(&self, nanos: i64) -> bool {
+        if nanos <= 0 {
+            return true;
+        }
+        let mut state = self.lock();
+        let end = state.now + nanos;
+        state.sleepers.push(end);
+        state.running -= 1;
+        self.settle(&mut state);
+        while state.now < end {
+            state = self
+                .moved
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        true
+    }
+
+    fn worker(&self, started: bool) {
+        let mut state = self.lock();
+        if started {
+            state.running += 1;
+        } else {
+            state.running -= 1;
+            self.settle(&mut state);
+        }
+    }
+
+    fn waiting(&self, waiting: bool) {
+        let mut state = self.lock();
+        if waiting {
+            state.running -= 1;
+            self.settle(&mut state);
+        } else {
+            state.running += 1;
+        }
+    }
+}
+
+rcl_rt::result_type!(PING_RESULT, "ping", ["text"]);
+
+/// Takes the time of its argument `time`, then succeeds with its argument
+/// `name` as the result field `text`, or fails with RCL5101 if its argument
+/// `fail` is true. Its argument `changed` gives `changed`. A deadline ends
+/// it with RCL5003.
+pub struct Ping;
+
+pub static PING: Ping = Ping;
+
+static PING_INFO: OpInfo = OpInfo {
+    contract: "test",
+    name: "ping",
+    args: &["name", "time", "fail", "changed"],
+    host: false,
+    result: &PING_RESULT,
+    timeout: None,
+    reconciliation: false,
+    form_of: None,
+};
+
+/// The pings that run now, and the most that ran at the same time.
+pub static RUNNING: AtomicUsize = AtomicUsize::new(0);
+pub static MOST: AtomicUsize = AtomicUsize::new(0);
+
+impl Operation for Ping {
+    fn info(&self) -> &'static OpInfo {
+        &PING_INFO
+    }
+
+    fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
+        let now = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+        MOST.fetch_max(now, Ordering::SeqCst);
+        let waited = cx.watch().wait(args.get(1).as_duration().unwrap_or(0));
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+        let changed = Some(args.get(3).as_bool().unwrap_or(false));
+        if waited != Waited::Done {
+            return Outcome::failure(
+                Failure::new(Code::TIMEOUT, Progress::Unknown, "ended at the deadline"),
+                changed,
+            );
+        }
+        if args.get(2).as_bool() == Some(true) {
+            return Outcome::failure(
+                Failure::new(
+                    Code::UNACCEPTED_EXIT_CODE,
+                    Progress::Completed,
+                    "exit code 1",
+                ),
+                changed,
+            );
+        }
+        Outcome::success(changed, vec![args.get(0).clone()])
+    }
+}
+
+/// Records the start and the end of every execution as a short line.
+#[derive(Default)]
+pub struct Recorder {
+    pub lines: Vec<String>,
+}
+
+fn place(index: Option<usize>, key: Option<&str>) -> String {
+    match (index, key) {
+        (Some(i), Some(k)) => format!(" #{i}:{k}"),
+        (Some(i), None) => format!(" #{i}"),
+        _ => String::new(),
+    }
+}
+
+impl Sink for Recorder {
+    fn event(&mut self, event: &Event<'_>) {
+        let line = match event {
+            Event::Started {
+                time, step, args, ..
+            } => {
+                let args: Vec<String> = args
+                    .iter()
+                    .filter(|(_, v)| !v.is_missing())
+                    .map(|(n, v)| format!("{n}={}", notation::write(v)))
+                    .collect();
+                format!(
+                    "{}s started {} {}{} [{}]",
+                    time.secs,
+                    step.operation,
+                    step.at,
+                    place(step.index, step.key),
+                    args.join(" ")
+                )
+            }
+            Event::Finished {
+                time, step, result, ..
+            } => {
+                let status = result
+                    .as_record()
+                    .and_then(|r| r.field("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                format!(
+                    "{}s finished {} {}{} {status}",
+                    time.secs,
+                    step.operation,
+                    step.at,
+                    place(step.index, step.key),
+                )
+            }
+            _ => return,
+        };
+        self.lines.push(line);
+    }
+}
+
+/// The names of the pings and the texts of the notes that started, in
+/// their order: `ping a`.
+pub fn calls(events: &[String]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| {
+            let (_, rest) = e.split_once(" started ")?;
+            let (op, rest) = rest.split_once(' ')?;
+            let name = rest.split_once("name=\"").or(rest.split_once("text=\""))?.1;
+            Some(format!(
+                "{op} {}",
+                name.split('"').next().unwrap_or_default()
+            ))
+        })
+        .collect()
+}
+
+/// The position of a line of main.rcl.
+pub fn at(line: u32) -> Pos {
+    Pos(line - 1)
+}
+
+pub fn lit(pos: Pos, v: Value) -> Expr {
+    Expr::new(pos, move |_, _| Ok(v.clone()))
+}
+
+/// A variable at a depth and a slot.
+pub fn var(pos: Pos, depth: usize, slot: usize) -> Expr {
+    Expr::new(pos, move |_, f| Ok(f.get(depth, slot).clone()))
+}
+
+/// The element of the iteration, read with the frame of its step.
+pub fn element(pos: Pos) -> Expr {
+    var(pos, 0, ELEMENT_SLOT)
+}
+
+/// The index or the key of the iteration.
+pub fn first(pos: Pos) -> Expr {
+    var(pos, 0, FIRST_SLOT)
+}
+
+/// A field of `result` in a property of the step.
+pub fn result_field(pos: Pos, name: &'static str) -> Expr {
+    Expr::new(pos, move |_, f| {
+        Ok(f.get(0, RESULT_SLOT)
+            .as_record()
+            .and_then(|r| r.field(name).cloned())
+            .unwrap_or(Value::MISSING))
+    })
+}
+
+/// An expression that fails with RCL4005 at `pos` when `when` holds for
+/// the element of the iteration.
+pub fn broken_for(pos: Pos, when: &'static str) -> Expr {
+    Expr::new(pos, move |_, f| {
+        if f.get(0, ELEMENT_SLOT).as_str() == Some(when) {
+            Err(Stop::Error(EvalError::new(
+                Code::INVALID_ARGUMENT,
+                pos,
+                "broken",
+            )))
+        } else {
+            Ok(Value::TRUE)
+        }
+    })
+}
+
+pub fn strs(items: &[&str]) -> Value {
+    Value::list(items.iter().map(|s| Value::str(s)).collect())
+}
+
+/// `ping name` that takes `secs` seconds and fails if `fail` holds.
+pub fn ping(pos: Pos, name: Expr, secs: i64, fail: bool) -> Invocation {
+    Invocation::new(&PING, pos)
+        .arg("name", name)
+        .unwrap()
+        .arg("time", lit(pos, Value::duration(secs * SECOND)))
+        .unwrap()
+        .arg("fail", lit(pos, Value::bool(fail)))
+        .unwrap()
+}
+
+/// `ping element` for every element, where the element is `depth` frames
+/// out: 0 for a repeated operation, 2 for a step of a repeated group. The
+/// element takes `secs(element)` seconds and fails if `fail(element)`.
+pub fn ping_each(
+    pos: Pos,
+    depth: usize,
+    secs: fn(&str) -> i64,
+    fail: fn(&str) -> bool,
+) -> Invocation {
+    let name = var(pos, depth, ELEMENT_SLOT);
+    let time = Expr::new(pos, move |_, f| {
+        let name = f.get(depth, ELEMENT_SLOT).as_str().unwrap_or_default();
+        Ok(Value::duration(secs(name) * SECOND))
+    });
+    let failed = Expr::new(pos, move |_, f| {
+        let name = f.get(depth, ELEMENT_SLOT).as_str().unwrap_or_default();
+        Ok(Value::bool(fail(name)))
+    });
+    Invocation::new(&PING, pos)
+        .arg("name", name)
+        .unwrap()
+        .arg("time", time)
+        .unwrap()
+        .arg("fail", failed)
+        .unwrap()
+}
+
+/// `ping` with a name made from the element `depth` frames out.
+pub fn say(pos: Pos, depth: usize, make: fn(&str) -> String) -> Invocation {
+    let name = Expr::new(pos, move |_, f| {
+        let element = f.get(depth, ELEMENT_SLOT);
+        let element = match element.as_str() {
+            Some(s) => s.to_owned(),
+            None => notation::write(element),
+        };
+        Ok(Value::str(&make(&element)))
+    });
+    Invocation::new(&PING, pos).arg("name", name).unwrap()
+}
+
+pub fn seq(slots: usize, steps: Vec<Invocation>) -> Sequence {
+    Sequence::new(slots, steps.into_iter().map(Step::Invoke).collect())
+}
+
+pub fn program(seq: Sequence) -> Program {
+    Program {
+        positions: (1..=30).map(|l| Position::new("main.rcl", l, 1)).collect(),
+        scenario: Scenario {
+            params: vec![],
+            seq,
+        },
+    }
+}
+
+/// Runs `p` with a virtual clock. Gives the result and the events.
+pub fn execute(p: &Program) -> (RunResult, Vec<String>) {
+    let target = Scripted::new("web", vec![]);
+    let clock = Virtual::new();
+    let mut sink = Recorder::default();
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &Run,
+        target: &target,
+        settings: Settings::default(),
+    };
+    let result = run(p, &mut env);
+    (result, sink.lines)
+}
+
+fn run(p: &Program, env: &mut Env<'_>) -> RunResult {
+    rcl_rt::engine::run(p, env, vec![None; p.scenario.params.len()])
+}
+
+/// A field of a record.
+pub fn get<'v>(v: &'v Value, name: &str) -> &'v Value {
+    v.as_record()
+        .and_then(|r| r.field(name))
+        .unwrap_or_else(|| panic!("no field {name} in {}", notation::write(v)))
+}
+
+pub fn text(v: &Value) -> String {
+    notation::write(v)
+}

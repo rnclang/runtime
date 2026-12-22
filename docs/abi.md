@@ -327,14 +327,15 @@ of the script after them.
 
 ## Results without an operation
 
-A group, a `match` step and a module invocation have a result that belongs
-to no operation. It has one layout, as the result of an operation has: the
-common fields and `output`, then the fields below. `abi.json` gives every
-such layout under `results`, with all fields in their order.
+A group, a `match` step, a module invocation and a repeated step have a
+result that belongs to no operation. Each has one layout, as the result of
+an operation has: the common fields, then the fields below. `abi.json`
+gives every such layout under `results`, with all fields in their order.
 
 | Name | Extra result fields | Meaning |
 |---|---|---|
-| `sequence` | | The result of a group, a `match` step and a module invocation. `output` is the output of the sequence that ran, or Missing |
+| `sequence` | `output` | The result of a group, a `match` step and a module invocation. `output` is the output of the sequence that ran, or Missing |
+| `repeated` | `items`, `iterations` | The result of a step with `each`. `items` holds the outputs of the iterations that succeeded, in the order of the collection, and is Missing if the step has no output. `iterations` holds the result of every iteration that was reached |
 
 ## Frames
 
@@ -359,6 +360,9 @@ The default of a parameter, an entry of `values` and the output of a
 sequence (`output` of `rcl_program` and `rcl_seq`) receive the frame of the
 sequence. An argument and a property, also a subject and a pattern,
 receive the frame of the step: a name of the sequence is at depth 1 there.
+A repeated step has one frame of the step for its collection and its
+limits, with the three slots Missing, and one for every iteration, with
+`first` and `element` set.
 `timeout` of `rcl_module` reads no variable.
 
 Version 1 of the interface changed once without a new number, with groups,
@@ -388,8 +392,9 @@ the generator writes these tables as constants with a significant address,
 without `unnamed_addr`. The loader refuses a table that the generator does
 not write: a key that the kind of the step does not have or that stands
 twice, a group without `steps`, an invocation with both or neither of `op`
-and `module`, a `notify` that names no handler of a sequence around the
-step, two handlers with one table.
+and `module`, `concurrency` or `maxFailures` on an invocation without
+`each`, a `notify` that names no handler of a sequence around the step, two
+handlers with one table.
 
 ### `rcl_position`
 
@@ -441,6 +446,9 @@ the policies in the order of the list, except `policy.changedWhen` and
 | `case` | One pattern: a function that gives the constant | The steps of the case | After the subject, in the order of the list. One row for each pattern; the alternatives of one case name the same table |
 | `else` | | The steps of the case | When no pattern fits |
 | `notify` | | The table of the handler | After the step succeeded with `changed` true. One row for each handler that the step names |
+| `each` | The collection, a list or a map | | First, with the frame of the step whose three slots are Missing. The step is repeated for every element |
+| `concurrency` | `int` of at least 1 | | After `each`. Of the iterations; for a group without `each`, of its steps, after its policies |
+| `maxFailures` | `int` of at least 1 | | With `concurrency`. After so many failures no further iteration or step starts |
 
 A policy value outside its limits fails the step with `RCL4005` at the
 position of the property. `output`, `policy.changedWhen` and
@@ -462,9 +470,9 @@ Evaluate a value, invoke an operation or a module, run a group or select a case,
 
 The entries in the `kind` row come from `kinds` in `abi.json`. An
 invocation names exactly one of an operation and a module. A group takes
-the keys `when`, `title`, `policy.timeout`, `policy.allowFail`, `steps`,
-`on failure` and `always`; a `match` step takes `subject`, `case` and
-`else`. A module invocation takes the policies `timeout` and `allowFail`
+the keys `when`, `title`, `policy.timeout`, `policy.allowFail`, `each`,
+`concurrency`, `maxFailures`, `steps`, `on failure` and `always`; a
+`match` step takes `subject`, `case` and `else`. A module invocation takes the policies `timeout` and `allowFail`
 only, unless the module is an operation. Its arguments are named by the
 parameters of the module.
 

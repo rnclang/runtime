@@ -16,9 +16,10 @@ use crate::engine::op::{
     self, Args, COMMON_FIELDS, DEFAULT_TIMEOUT, Failure, OpCx, Outcome, Progress,
 };
 use crate::engine::output::Pieces;
+use crate::engine::repeat::{Limits, Place};
 use crate::engine::run::{Engine, Fault, Scope, SeqEnd, Tally, aggregate};
 use crate::engine::{Body, Frame, Invocation, Policy, RESULT_SLOT, STEP_SLOTS, sequence_result};
-use crate::event::{Event, Position, StepInfo, Stream};
+use crate::event::{Event, Position, Sink, StepInfo, Stream};
 use crate::host::Machine;
 use crate::ops;
 use crate::value::{RecordType, Value};
@@ -124,6 +125,10 @@ struct Shape<'p> {
     /// Whether the policies decide its tries. A group and a module that is
     /// not an operation are tried once.
     tries: bool,
+    /// For an iteration: its index in the collection.
+    index: Option<usize>,
+    /// For an iteration of a map: its key.
+    key: Option<&'p str>,
 }
 
 fn shape(body: &Body) -> Shape<'_> {
@@ -137,6 +142,8 @@ fn shape(body: &Body) -> Shape<'_> {
                 group: false,
                 host: info.host,
                 tries: true,
+                index: None,
+                key: None,
             }
         }
         Body::Module(m) => Shape {
@@ -146,6 +153,8 @@ fn shape(body: &Body) -> Shape<'_> {
             group: false,
             host: false,
             tries: m.operation,
+            index: None,
+            key: None,
         },
         Body::Group(_) => Shape {
             ty: sequence_result(),
@@ -154,6 +163,8 @@ fn shape(body: &Body) -> Shape<'_> {
             group: true,
             host: false,
             tries: false,
+            index: None,
+            key: None,
         },
     }
 }
@@ -175,8 +186,8 @@ enum Bind {
     /// The frame of a module with its parameters bound. Every try runs the
     /// sequence of the module in a copy of it.
     Module(Frame<'static>),
-    /// A group has no arguments.
-    Group,
+    /// A group has no arguments, and the limits of its steps.
+    Group(Limits),
 }
 
 /// What one try gave.
@@ -265,11 +276,11 @@ fn expired(last: Option<TryEnd>, code: Code) -> TryEnd {
 }
 
 impl Engine<'_, '_> {
-    /// Performs one execution of `inv` in a new frame of the step inside
-    /// `frame`. Gives the result to publish, and whether the sequence goes
-    /// on: an error for a failure that `allowFail` does not cover, or for a
-    /// hook step that failed. Adds the result and what its hooks did to
-    /// `tally`.
+    /// Performs the step `inv` of the sequence whose frame is `frame`: one
+    /// execution, or one for every element of `each`. Gives the result to
+    /// publish, and whether the sequence goes on: an error for a failure
+    /// that `allowFail` does not cover, or for a hook step that failed.
+    /// Adds the results and what their hooks did to `tally`.
     pub(super) fn execute(
         &mut self,
         inv: &Invocation,
@@ -278,9 +289,28 @@ impl Engine<'_, '_> {
         control: &Control,
         tally: &mut Tally,
     ) -> (Value, Result<(), Fault>) {
+        if inv.each.is_some() {
+            return self.repeat(inv, frame, scope, control, tally);
+        }
+        let step = Frame::child(frame, STEP_SLOTS);
+        self.once(inv, step, Place::default(), scope, control, tally)
+    }
+
+    /// One execution of `inv` with `step`, the frame of the step, at
+    /// `place` in a collection (execution.md, section 2).
+    pub(super) fn once(
+        &mut self,
+        inv: &Invocation,
+        mut step: Frame<'_>,
+        place: Place<'_>,
+        scope: &Scope<'_>,
+        control: &Control,
+        tally: &mut Tally,
+    ) -> (Value, Result<(), Fault>) {
         let started = self.now();
-        let shape = shape(&inv.body);
-        let mut step = Frame::child(frame, STEP_SLOTS);
+        let mut shape = shape(&inv.body);
+        shape.index = place.index;
+        shape.key = place.key;
 
         // 1. The guard. A false guard and a guard that cannot be evaluated
         // run no hook.
@@ -445,7 +475,7 @@ impl Engine<'_, '_> {
                     let at = self.position(inv.pos).clone();
                     let target = self.env.target;
                     let time = self.env.clock.now();
-                    self.env.sink.event(&Event::Waiting {
+                    self.env.event(&Event::Waiting {
                         time,
                         step: step_info(&shape, &at, control, target, title),
                         attempt: tries,
@@ -690,7 +720,10 @@ impl Engine<'_, '_> {
                 );
                 Bind::Module(frame)
             }
-            Body::Group(_) => Bind::Group,
+            // A group without `each` evaluates `concurrency` and
+            // `maxFailures` for its steps, after its policies.
+            Body::Group(_) if inv.each.is_none() => Bind::Group(self.limits(inv, step)?),
+            Body::Group(_) => Bind::Group(Limits::ONE),
         };
         Ok((bound, bind, named))
     }
@@ -799,7 +832,7 @@ impl Engine<'_, '_> {
         let info = step_info(shape, &at, control, self.env.target, title);
         if !control.quiet {
             let time = self.env.clock.now();
-            self.env.sink.event(&Event::Started {
+            self.env.event(&Event::Started {
                 time,
                 step: info,
                 attempt,
@@ -809,8 +842,9 @@ impl Engine<'_, '_> {
         match (&inv.body, bind) {
             (Body::Op(op), Bind::Op(args)) => {
                 let clock = self.env.clock;
-                let mut pieces = (!control.quiet && self.env.sink.wants_output())
-                    .then(|| Pieces::new(&mut *self.env.sink, clock, info, attempt));
+                let mut sink = self.env.locked();
+                let mut pieces = (!control.quiet && sink.wants_output())
+                    .then(|| Pieces::new(&mut sink, clock, info, attempt));
                 let mut output = |stream: Stream, bytes: &[u8]| {
                     if let Some(p) = &mut pieces {
                         p.take(stream, bytes);
@@ -849,10 +883,10 @@ impl Engine<'_, '_> {
                 // that ended, as every operation does.
                 self.ended(end, bound.deadline.filter(|_| !m.operation))
             }
-            (Body::Group(seq), Bind::Group) => {
+            (Body::Group(seq), Bind::Group(limits)) => {
                 let mut frame = Frame::child(step, seq.slots);
                 let inner = control.deeper().with_deadline(bound.deadline);
-                let end = self.sequence(seq, &mut frame, Some(scope), &inner);
+                let end = self.sequence_with(seq, &mut frame, Some(scope), &inner, *limits);
                 self.ended(end, bound.deadline)
             }
             _ => unreachable!("the binding fits the body"),
@@ -966,7 +1000,7 @@ impl Engine<'_, '_> {
         let time = self.env.clock.now();
         let at = self.position(inv.pos).clone();
         let target = self.env.target;
-        self.env.sink.event(&Event::Finished {
+        self.env.event(&Event::Finished {
             time,
             step: step_info(shape, &at, control, target, title),
             attempt,
@@ -989,6 +1023,8 @@ fn step_info<'a>(
         group: shape.group,
         title,
         machine: shape.host.then(|| target.name()),
+        index: shape.index,
+        key: shape.key,
         ..StepInfo::new(at, shape.operation, control.depth)
     }
 }

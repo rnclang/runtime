@@ -37,6 +37,21 @@ pub trait Clock: Send + Sync {
     fn canceled(&self) -> bool {
         false
     }
+
+    /// A worker thread of the run starts (`true`) or ends (`false`). A
+    /// scripted clock moves only when no thread of the run can go on, so it
+    /// counts the threads (design/runtime.md, section 13.7). The thread that
+    /// starts a worker calls this before the worker runs, and the worker
+    /// calls it when it ends.
+    fn worker(&self, started: bool) {
+        let _ = started;
+    }
+
+    /// A thread of the run waits for its workers (`true`) or goes on after
+    /// them (`false`).
+    fn waiting(&self, waiting: bool) {
+        let _ = waiting;
+    }
 }
 
 /// The clock of the operating system.

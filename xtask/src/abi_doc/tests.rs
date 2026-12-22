@@ -26,7 +26,7 @@ The common fields are `status`, `outcome`, `succeeded`, `failed`, `skipped`,
 
 | Name | Extra result fields | Meaning |
 |---|---|---|
-| `sequence` | | The result of a group. |
+| `sequence` | `output` | The result of a group. |
 
 ## Frames
 
@@ -82,7 +82,7 @@ fn the_readme_lists_named_parameters_operations_and_word_offsets() {
         "`invocation = 1`",
         "Property keys in `rcl_prop.key` are `policy.attempts = 4`, `when = 0`.",
         "Type kinds in `rcl_type.kind` are `int = 3`, `list = 9`.",
-        "| `sequence` | | The result of a group. |",
+        "| `sequence` | `output` | The result of a group. |",
         "### Frames\n\nA step has its own frame.",
         "| 2 | `result` | The result. |",
     ] {
