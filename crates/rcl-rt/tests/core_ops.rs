@@ -251,6 +251,7 @@ fn sleep_waits_on_the_clock_of_the_run() {
 struct FailRow {
     name: &'static str,
     code: Option<&'static str>,
+    failed_when: Option<bool>,
     dry_run: bool,
     error: (Code, u32),
     message: &'static str,
@@ -263,6 +264,7 @@ fn fail_fails_with_its_text_and_is_never_tried_again() {
         FailRow {
             name: "without code: RCL5001 with the text as the message",
             code: None,
+            failed_when: None,
             dry_run: false,
             error: (Code::EXPLICIT_FAILURE, 1),
             message: "no host selected",
@@ -271,6 +273,7 @@ fn fail_fails_with_its_text_and_is_never_tried_again() {
         FailRow {
             name: "the code of a module of std/ gives that code and its name",
             code: Some("RCL5006"),
+            failed_when: None,
             dry_run: false,
             error: (Code::OPERATION_FAILED, 1),
             message: "no host selected",
@@ -279,14 +282,34 @@ fn fail_fails_with_its_text_and_is_never_tried_again() {
         FailRow {
             name: "a code of evaluation is allowed too",
             code: Some("RCL4005"),
+            failed_when: None,
             dry_run: false,
             error: (Code::INVALID_ARGUMENT, 1),
             message: "no host selected",
             result: r#"status="failed" outcome="completed" changed=false attempts=1 error={"code":"RCL4005","name":"InvalidArgument","message":"no host selected"}"#,
         },
         FailRow {
+            name: "failedWhen does not judge fail with the code of an exit code",
+            code: Some("RCL5101"),
+            failed_when: Some(false),
+            dry_run: false,
+            error: (Code::UNACCEPTED_EXIT_CODE, 1),
+            message: "no host selected",
+            result: r#"status="failed" outcome="completed" changed=false attempts=1 error={"code":"RCL5101","name":"UnacceptedExitCode","message":"no host selected"}"#,
+        },
+        FailRow {
+            name: "a failedWhen that is true does not let fail be tried again",
+            code: Some("RCL5101"),
+            failed_when: Some(true),
+            dry_run: false,
+            error: (Code::UNACCEPTED_EXIT_CODE, 1),
+            message: "no host selected",
+            result: r#"status="failed" outcome="completed" changed=false attempts=1 error={"code":"RCL5101","name":"UnacceptedExitCode","message":"no host selected"}"#,
+        },
+        FailRow {
             name: "a dry run fails too",
             code: None,
+            failed_when: None,
             dry_run: true,
             error: (Code::EXPLICIT_FAILURE, 1),
             message: "no host selected",
@@ -295,16 +318,18 @@ fn fail_fails_with_its_text_and_is_never_tried_again() {
         FailRow {
             name: "a code outside RCL4xxx and RCL5xxx is RCL4005 at the value",
             code: Some("RCL6101"),
+            failed_when: None,
             dry_run: false,
-            error: (Code::INVALID_ARGUMENT, 3),
+            error: (Code::INVALID_ARGUMENT, 4),
             message: "code must name a code RCL4xxx or RCL5xxx of the language",
             result: r#"status="failed" outcome="notStarted" changed=false attempts=0"#,
         },
         FailRow {
             name: "a code that the language does not have is RCL4005 at the value",
             code: Some("RCL5999"),
+            failed_when: None,
             dry_run: false,
-            error: (Code::INVALID_ARGUMENT, 3),
+            error: (Code::INVALID_ARGUMENT, 4),
             message: "code must name a code RCL4xxx or RCL5xxx of the language",
             result: r#"status="failed" outcome="notStarted" changed=false attempts=0"#,
         },
@@ -315,7 +340,10 @@ fn fail_fails_with_its_text_and_is_never_tried_again() {
             .unwrap()
             .policy(Policy::Attempts, lit(2, Value::int(3)));
         if let Some(code) = row.code {
-            inv = inv.arg("code", lit(2, Value::str(code))).unwrap();
+            inv = inv.arg("code", lit(3, Value::str(code))).unwrap();
+        }
+        if let Some(condition) = row.failed_when {
+            inv = inv.policy(Policy::FailedWhen, lit(2, Value::bool(condition)));
         }
         let clock = ManualClock::new(Timestamp::default());
         let mode: &dyn Mode = if row.dry_run { &Dry } else { &Run };

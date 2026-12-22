@@ -517,11 +517,12 @@ impl Engine<'_, '_> {
 
             // `failedWhen` judges a try that did its work: a success, or a
             // process whose exit code is not accepted (execution.md,
-            // section 3.3).
+            // section 3.3). `fail` with the code of that failure is not a
+            // process.
             let did_work = outcome
                 .failure
                 .as_ref()
-                .is_none_or(|f| f.code == Code::UNACCEPTED_EXIT_CODE);
+                .is_none_or(|f| f.code == Code::UNACCEPTED_EXIT_CODE && !f.explicit);
             let mut outcome = outcome;
             if did_work {
                 let duration = self.env.clock.elapsed() - started;
