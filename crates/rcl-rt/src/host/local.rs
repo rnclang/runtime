@@ -1,4 +1,4 @@
-//! The machine of the program (design/runtime.md, sections 4.2 and 5).
+//! The machine of the program (design/runtime.md, sections 4.2, 5 and 6).
 //!
 //! A process is started without a shell and without a terminal. The runtime
 //! searches `PATH` itself, in the environment that the process gets, as
@@ -9,11 +9,13 @@
 //! report and hands each piece of an output on as it arrives. When the deadline of the execution passes before the process
 //! ended and both outputs reached their ends, the process group gets
 //! `SIGKILL`, and the call gives what was read until then.
+//!
+//! The calls on files are in the module `files`, and the lookup of owners
+//! and groups by name in `ids`.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
@@ -22,8 +24,14 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress, Stream,
+    DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo, Machine, Progress, Removal,
+    Stream, WriteRequest, Written,
 };
+
+mod files;
+mod ids;
+
+pub use files::{Os, Step, System};
 
 /// How long the outputs may stay open after the process group got
 /// `SIGKILL`. Only a process that left the group can hold them longer; the
@@ -35,6 +43,55 @@ use crate::diag::Code;
 /// The machine that runs the program.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Local;
+
+/// The machine that runs the program, with another [`System`] for its
+/// writes: a test watches the steps, makes one fail, or stands in for
+/// SELinux.
+#[derive(Clone, Copy)]
+pub struct Traced<'a>(pub &'a dyn System);
+
+impl Machine for Traced<'_> {
+    fn name(&self) -> &str {
+        Local.name()
+    }
+
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        Local.exec(request, watch, output)
+    }
+
+    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+        Local.stat(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
+        Local.list(path)
+    }
+
+    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+        Local.read(path)
+    }
+
+    fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        files::write(self.0, request, watch)
+    }
+
+    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
+        Local.directory(request)
+    }
+
+    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+        Local.remove(path, removal)
+    }
+
+    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
+        Local.link(path, target)
+    }
+}
 
 impl Local {
     /// The local machine.
@@ -259,53 +316,31 @@ impl Machine for Local {
     }
 
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
-        // A trailing slash would make the system follow the final link.
-        // Leave the original spelling in the result and in diagnostics.
-        let entry = path.trim_end_matches('/');
-        let entry = if entry.is_empty() && !path.is_empty() {
-            "/"
-        } else {
-            entry
-        };
-        let metadata = match std::fs::symlink_metadata(entry) {
-            Ok(metadata) => metadata,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(e) => {
-                return Err(Failure::new(
-                    Code::OPERATION_FAILED,
-                    Progress::NotStarted,
-                    format!("cannot examine {path}: {e}"),
-                ));
-            }
-        };
-        let kind = if metadata.is_file() {
-            FileKind::File
-        } else if metadata.is_dir() {
-            FileKind::Directory
-        } else if metadata.is_symlink() {
-            FileKind::Link
-        } else {
-            FileKind::Other
-        };
-        Ok(Some(FileInfo {
-            name: entry.rsplit('/').next().unwrap_or_default().to_owned(),
-            path: path.to_owned(),
-            kind,
-            size: if metadata.is_file() {
-                metadata.len()
-            } else {
-                0
-            },
-            modified: metadata.mtime(),
-            mode: metadata.mode() & 0o7777,
-        }))
+        files::stat(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
+        files::list(path)
+    }
+
+    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+        files::read(path)
+    }
+
+    fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        files::write(&Os, request, watch)
+    }
+
+    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
+        files::directory(request)
+    }
+
+    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+        files::remove(path, removal)
+    }
+
+    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
+        files::link(path, target)
     }
 
     fn exec(
@@ -418,7 +453,10 @@ impl Machine for Local {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
+    use crate::host::FileKind;
 
     #[test]
     fn stat_describes_the_entry_and_preserves_the_path() {

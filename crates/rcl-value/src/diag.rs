@@ -58,6 +58,19 @@ impl Code {
     pub const START_FAILED: Code = Code(5103);
     /// `RCL5104`: a process was ended by a signal.
     pub const ENDED_BY_SIGNAL: Code = Code(5104);
+    /// `RCL5201`: nothing has the path, or the directory of a new entry is
+    /// missing.
+    pub const FILE_NOT_FOUND: Code = Code(5201);
+    /// `RCL5202`: the system does not allow the operation on a path.
+    pub const PERMISSION_DENIED: Code = Code(5202);
+    /// `RCL5203`: the entry at a path is of another kind.
+    pub const WRONG_FILE_KIND: Code = Code(5203);
+    /// `RCL5204`: another failure of the file system.
+    pub const FILE_ERROR: Code = Code(5204);
+    /// `RCL5205`: content or a name is not valid UTF-8.
+    pub const NOT_TEXT: Code = Code(5205);
+    /// `RCL5206`: the command of `validate` refused a new file.
+    pub const VALIDATION_FAILED: Code = Code(5206);
     /// `RCL6101`: a document is not valid JSON or YAML.
     pub const MALFORMED_DOCUMENT: Code = Code(6101);
     /// `RCL6102`: a mapping in a document has the same key twice.

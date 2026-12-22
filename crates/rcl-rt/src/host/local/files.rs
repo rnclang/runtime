@@ -1,0 +1,1014 @@
+//! The calls on files of `local` (design/runtime.md, section 6, and
+//! operations.md, chapter 4).
+//!
+//! `write` replaces a file by its steps, in this order: compare; a new file
+//! next to the target that only the user of the session can read; the
+//! content; the owner and the group; the final mode; the SELinux label;
+//! the command of `validate`; a flush of the new file; the copy for
+//! `backup`; the rename over the target. The rename is the point of
+//! success. Every failure comes before it and removes the new file, so the
+//! target stays as it was. After it, `restorecon` for a path that had no
+//! file and the flush of the directory can only add warnings.
+//!
+//! A [`System`] answers the questions that depend on the machine, and is
+//! asked before each step. Tests give their own to watch the steps, to make
+//! one of them fail, and to stand in for SELinux.
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use super::{Local, ids};
+use crate::clock::Watch;
+use crate::diag::Code;
+use crate::host::{
+    DirectoryRequest, ExecRequest, Exit, Failure, FileInfo, FileKind, Machine, Progress, Removal,
+    WriteRequest, Written,
+};
+
+/// The most symbolic links that `write` follows, as `SYMLOOP_MAX` of Linux.
+const LINKS: usize = 40;
+
+/// How much of the standard error of `validate` its failure shows.
+const TAIL: usize = 2048;
+
+/// A step of `write`, in its order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// The new file is created; only the user of the session can read it.
+    Create,
+    /// It gets the content.
+    Content,
+    /// It gets the owner and the group.
+    Owner,
+    /// It gets the final mode.
+    Mode,
+    /// It gets the SELinux label of the file that it replaces.
+    Label,
+    /// The command of `validate` checks it.
+    Validate,
+    /// It is flushed to permanent storage.
+    FlushFile,
+    /// The old content is copied to `backup`, as a write of its own.
+    Backup,
+    /// It takes the place of the target.
+    Rename,
+    /// A path that had no file gets the label of the policy.
+    Restorecon,
+    /// The directory of the target is flushed.
+    FlushDirectory,
+}
+
+/// What `write` asks the machine.
+pub trait System: Send + Sync {
+    /// Called before each step with the path of the file that the step
+    /// works on: the new file, or the target for the last two steps. An
+    /// error fails the step as if the system had given it.
+    fn before(&self, step: Step, path: &Path) -> io::Result<()> {
+        let _ = (step, path);
+        Ok(())
+    }
+
+    /// Whether the machine has SELinux.
+    fn selinux(&self) -> bool;
+
+    /// The SELinux label of a file, or `None` if it has none.
+    fn label(&self, path: &Path) -> io::Result<Option<Vec<u8>>>;
+
+    /// Gives an open file a SELinux label.
+    fn set_label(&self, file: &File, label: &[u8]) -> io::Result<()>;
+
+    /// Gives a path the label that the policy has for it.
+    fn restorecon(&self, path: &Path) -> io::Result<()>;
+}
+
+/// The operating system: SELinux where `/sys/fs/selinux` exists, labels as
+/// the extended attribute `security.selinux`, and `restorecon`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Os;
+
+impl System for Os {
+    fn selinux(&self) -> bool {
+        cfg!(target_os = "linux") && Path::new("/sys/fs/selinux").is_dir()
+    }
+
+    fn label(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        label::get(path)
+    }
+
+    fn set_label(&self, file: &File, label: &[u8]) -> io::Result<()> {
+        label::set(file, label)
+    }
+
+    fn restorecon(&self, path: &Path) -> io::Result<()> {
+        let status = Command::new("restorecon")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("restorecon ended with {status}")))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod label {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const NAME: &std::ffi::CStr = c"security.selinux";
+
+    pub(super) fn get(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let mut buf = vec![0u8; 256];
+        loop {
+            // SAFETY: both names are valid C strings and `buf` has the
+            // length that is given.
+            let n = unsafe {
+                libc::lgetxattr(
+                    c.as_ptr(),
+                    NAME.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if let Ok(n) = usize::try_from(n) {
+                buf.truncate(n);
+                return Ok(Some(buf));
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::ENODATA | libc::ENOTSUP) => return Ok(None),
+                Some(libc::ERANGE) if buf.len() < 64 * 1024 => buf.resize(buf.len() * 4, 0),
+                _ => return Err(e),
+            }
+        }
+    }
+
+    pub(super) fn set(file: &File, label: &[u8]) -> io::Result<()> {
+        // SAFETY: the name is a valid C string and `label` has the length
+        // that is given.
+        let rc = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                NAME.as_ptr(),
+                label.as_ptr().cast(),
+                label.len(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod label {
+    use std::fs::File;
+    use std::io;
+    use std::path::Path;
+
+    pub(super) fn get(_: &Path) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    pub(super) fn set(_: &File, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+fn fail(code: Code, message: String) -> Failure {
+    Failure::new(code, Progress::Completed, message)
+}
+
+/// A failure of the system: `RCL5202` if it does not allow the call,
+/// otherwise `RCL5204`.
+fn system(e: &io::Error, what: &str, path: &Path) -> Failure {
+    let code = match e.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM) => Code::PERMISSION_DENIED,
+        _ => Code::FILE_ERROR,
+    };
+    fail(code, format!("cannot {what} {}: {e}", path.display()))
+}
+
+fn missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn not_found(path: &Path) -> Failure {
+    fail(
+        Code::FILE_NOT_FOUND,
+        format!("nothing has the path {}", path.display()),
+    )
+}
+
+fn no_directory(path: &Path) -> Failure {
+    fail(
+        Code::FILE_NOT_FOUND,
+        format!("the directory of {} does not exist", path.display()),
+    )
+}
+
+fn kind_of(metadata: &Metadata) -> FileKind {
+    let t = metadata.file_type();
+    if t.is_file() {
+        FileKind::File
+    } else if t.is_dir() {
+        FileKind::Directory
+    } else if t.is_symlink() {
+        FileKind::Link
+    } else {
+        FileKind::Other
+    }
+}
+
+fn kind_name(metadata: &Metadata) -> &'static str {
+    match kind_of(metadata) {
+        FileKind::File => "a regular file",
+        FileKind::Directory => "a directory",
+        FileKind::Link => "a symbolic link",
+        FileKind::Other => "neither a file nor a directory",
+    }
+}
+
+fn wrong_kind(path: &Path, metadata: &Metadata, wanted: &str) -> Failure {
+    fail(
+        Code::WRONG_FILE_KIND,
+        format!(
+            "{} is {}, not {wanted}",
+            path.display(),
+            kind_name(metadata)
+        ),
+    )
+}
+
+fn describe(name: &str, path: String, metadata: &Metadata) -> FileInfo {
+    FileInfo {
+        name: name.to_owned(),
+        path,
+        kind: kind_of(metadata),
+        size: if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        },
+        modified: metadata.mtime(),
+        mode: metadata.mode() & 0o7777,
+    }
+}
+
+/// The directory of a path: `.` for a bare name.
+fn parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+pub(super) fn stat(path: &str) -> Result<Option<FileInfo>, Failure> {
+    // A trailing slash would make the system follow the final link.
+    // Leave the original spelling in the result and in diagnostics.
+    let entry = path.trim_end_matches('/');
+    let entry = if entry.is_empty() && !path.is_empty() {
+        "/"
+    } else {
+        entry
+    };
+    match fs::symlink_metadata(entry) {
+        Ok(metadata) => {
+            let name = entry.rsplit('/').next().unwrap_or_default();
+            Ok(Some(describe(name, path.to_owned(), &metadata)))
+        }
+        Err(e) if missing(&e) => Ok(None),
+        Err(e) => Err(system(&e, "examine", Path::new(path))),
+    }
+}
+
+pub(super) fn list(path: &str) -> Result<Vec<FileInfo>, Failure> {
+    let dir = Path::new(path);
+    let entries = fs::read_dir(dir).map_err(|e| match fs::metadata(dir) {
+        Ok(metadata) if !metadata.is_dir() => wrong_kind(dir, &metadata, "a directory"),
+        Err(m) if missing(&m) => not_found(dir),
+        _ => system(&e, "list", dir),
+    })?;
+    let mut infos = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| system(&e, "list", dir))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(fail(
+                Code::NOT_TEXT,
+                format!(
+                    "{path} holds a name that is not valid UTF-8: {}",
+                    name.to_string_lossy()
+                ),
+            ));
+        };
+        // The entry itself: a link is not followed.
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(system(&e, "examine", &entry.path())),
+        };
+        let full = if path.ends_with('/') {
+            format!("{path}{name}")
+        } else {
+            format!("{path}/{name}")
+        };
+        infos.push(describe(name, full, &metadata));
+    }
+    infos.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(infos)
+}
+
+pub(super) fn read(path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+    let p = Path::new(path);
+    let opened = |e: io::Error| {
+        if missing(&e) {
+            not_found(p)
+        } else {
+            system(&e, "read", p)
+        }
+    };
+    // Look before opening: opening a pipe or a device can wait or act.
+    let metadata = fs::metadata(p).map_err(opened)?;
+    if !metadata.is_file() {
+        return Err(wrong_kind(p, &metadata, "a regular file"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(p)
+        .map_err(opened)?;
+    // The entry can have changed between the two calls.
+    let metadata = file.metadata().map_err(|e| system(&e, "read", p))?;
+    if !metadata.is_file() {
+        return Err(wrong_kind(p, &metadata, "a regular file"));
+    }
+    blocking(&file).map_err(|e| system(&e, "read", p))?;
+    Ok(Box::new(file))
+}
+
+/// Clears `O_NONBLOCK`.
+fn blocking(file: &File) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is open for the call; F_GETFL and F_SETFL take and give
+    // plain integers.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Follows the symbolic links at the end of a path. Gives the path of the
+/// entry that is not a link, or of nothing, and whether a link was
+/// followed.
+fn follow(path: &str) -> Result<(PathBuf, bool), Failure> {
+    let mut p = PathBuf::from(path);
+    let mut linked = false;
+    for _ in 0..LINKS {
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = fs::read_link(&p).map_err(|e| system(&e, "read the link", &p))?;
+                p = if to.is_absolute() {
+                    to
+                } else {
+                    parent(&p).join(to)
+                };
+                linked = true;
+            }
+            _ => return Ok((p, linked)),
+        }
+    }
+    Err(fail(
+        Code::FILE_ERROR,
+        format!("{path} passes through more than {LINKS} symbolic links"),
+    ))
+}
+
+/// The owner, the group and the mode that a call asks for, as IDs.
+struct Wanted {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: Option<u32>,
+}
+
+impl Wanted {
+    fn resolve(
+        owner: Option<&str>,
+        group: Option<&str>,
+        mode: Option<u32>,
+    ) -> Result<Wanted, Failure> {
+        Ok(Wanted {
+            uid: owner.map(ids::user).transpose()?,
+            gid: group.map(ids::group).transpose()?,
+            mode,
+        })
+    }
+}
+
+/// Sets the owner and the group of an entry that exists, then its mode,
+/// where they differ. `bits` are the bits of the mode that count. Changing
+/// the owner can clear the set-user-ID and set-group-ID bits, so the mode
+/// is compared again after it.
+fn set_attributes(
+    path: &Path,
+    metadata: &Metadata,
+    wanted: &Wanted,
+    bits: u32,
+    compare: bool,
+) -> Result<bool, Failure> {
+    let uid = wanted.uid.filter(|u| *u != metadata.uid());
+    let gid = wanted.gid.filter(|g| *g != metadata.gid());
+    let old = metadata.mode() & bits;
+    let mode = wanted.mode.unwrap_or(old);
+    if uid.is_none() && gid.is_none() && mode == old {
+        return Ok(false);
+    }
+    if compare {
+        return Ok(true);
+    }
+    let mut changed = false;
+    let mut now = metadata.mode();
+    if uid.is_some() || gid.is_some() {
+        std::os::unix::fs::chown(path, uid, gid)
+            .map_err(|e| system(&e, "change the owner or the group of", path))?;
+        changed = true;
+        now = fs::symlink_metadata(path)
+            .map_err(|e| system(&e, "examine", path).after_change(true))?
+            .mode();
+    }
+    if now & bits != mode {
+        let full = (now & 0o7777 & !bits) | mode;
+        fs::set_permissions(path, fs::Permissions::from_mode(full))
+            .map_err(|e| system(&e, "change the mode of", path).after_change(changed))?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+pub(super) fn write(
+    sys: &dyn System,
+    request: &WriteRequest,
+    watch: &Watch<'_>,
+) -> Result<Written, Failure> {
+    let (target, linked) = follow(&request.path)?;
+    let old = match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(metadata) => return Err(wrong_kind(&target, &metadata, "a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Err(no_directory(&target)),
+        Err(e) => return Err(system(&e, "examine", &target)),
+    };
+    let wanted = Wanted::resolve(
+        request.owner.as_deref(),
+        request.group.as_deref(),
+        request.mode,
+    )?;
+    let Some(old) = old else {
+        let dir = parent(&target);
+        match fs::metadata(dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(no_directory(&target)),
+            Err(e) if missing(&e) => return Err(no_directory(&target)),
+            Err(e) => return Err(system(&e, "examine", dir)),
+        }
+        let Some(content) = &request.content else {
+            return Err(not_found(Path::new(&request.path)));
+        };
+        if request.compare {
+            return Ok(Written {
+                changed: true,
+                warnings: Vec::new(),
+            });
+        }
+        let new = New {
+            target: &target,
+            old: None,
+            uid: wanted.uid,
+            gid: wanted.gid,
+            mode: wanted
+                .mode
+                .unwrap_or(if request.sensitive { 0o600 } else { 0o644 }),
+        };
+        return new.write(sys, &mut content.as_slice(), request, None, watch);
+    };
+    let Some(content) = &request.content else {
+        let changed = set_attributes(&target, &old, &wanted, 0o7777, request.compare)?;
+        return Ok(Written {
+            changed,
+            warnings: Vec::new(),
+        });
+    };
+    if same_content(&target, &old, content)? {
+        let changed = set_attributes(&target, &old, &wanted, 0o7777, request.compare)?;
+        return Ok(Written {
+            changed,
+            warnings: Vec::new(),
+        });
+    }
+    if request.compare {
+        return Ok(Written {
+            changed: true,
+            warnings: Vec::new(),
+        });
+    }
+    let new = New {
+        target: &target,
+        old: Some(&old),
+        uid: wanted.uid.or(Some(old.uid())),
+        gid: wanted.gid.or(Some(old.gid())),
+        mode: wanted.mode.unwrap_or(old.mode() & 0o7777),
+    };
+    let backup = request.backup.as_deref().map(|path| Backup {
+        path,
+        mode: if linked { 0o600 } else { old.mode() & 0o7777 },
+    });
+    new.write(sys, &mut content.as_slice(), request, backup, watch)
+}
+
+/// Reads a file that exists and compares it with `content`. The file is
+/// opened whatever its size is: a file that may not be read is `RCL5202`.
+fn same_content(path: &Path, metadata: &Metadata, content: &[u8]) -> Result<bool, Failure> {
+    let mut file = File::open(path).map_err(|e| system(&e, "read", path))?;
+    if metadata.len() != content.len() as u64 {
+        return Ok(false);
+    }
+    let mut rest = content;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| system(&e, "read", path))?;
+        if n == 0 {
+            return Ok(rest.is_empty());
+        }
+        if n > rest.len() || buf[..n] != rest[..n] {
+            return Ok(false);
+        }
+        rest = &rest[n..];
+    }
+}
+
+/// A copy of the old content for `backup`.
+struct Backup<'a> {
+    path: &'a str,
+    mode: u32,
+}
+
+/// A file that takes the place of `target`.
+struct New<'a> {
+    target: &'a Path,
+    old: Option<&'a Metadata>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mode: u32,
+}
+
+impl New<'_> {
+    fn write(
+        &self,
+        sys: &dyn System,
+        content: &mut dyn Read,
+        request: &WriteRequest,
+        backup: Option<Backup<'_>>,
+        watch: &Watch<'_>,
+    ) -> Result<Written, Failure> {
+        let target = self.target;
+        let dir = parent(target);
+        let mut temp = Temp::create(sys, dir, target)?;
+        let step = |step: Step, temp: &Temp| sys.before(step, &temp.path);
+
+        step(Step::Content, &temp)
+            .and_then(|()| io::copy(content, &mut temp.file).map(drop))
+            .map_err(|e| system(&e, "write", &temp.path))?;
+
+        step(Step::Owner, &temp)
+            .and_then(|()| {
+                let now = temp.file.metadata()?;
+                let uid = self.uid.filter(|u| *u != now.uid());
+                let gid = self.gid.filter(|g| *g != now.gid());
+                if uid.is_some() || gid.is_some() {
+                    std::os::unix::fs::fchown(&temp.file, uid, gid)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                system(
+                    &e,
+                    "give the owner and the group of the target to",
+                    &temp.path,
+                )
+            })?;
+
+        step(Step::Mode, &temp)
+            .and_then(|()| {
+                temp.file
+                    .set_permissions(fs::Permissions::from_mode(self.mode))
+            })
+            .map_err(|e| system(&e, "change the mode of", &temp.path))?;
+
+        if sys.selinux()
+            && let Some(_) = self.old
+        {
+            step(Step::Label, &temp)
+                .and_then(|()| match sys.label(target)? {
+                    Some(label) => sys.set_label(&temp.file, &label),
+                    None => Ok(()),
+                })
+                .map_err(|e| {
+                    system(
+                        &e,
+                        &format!("give the label of {} to", target.display()),
+                        &temp.path,
+                    )
+                })?;
+        }
+
+        if let Some(cmd) = &request.validate {
+            step(Step::Validate, &temp).map_err(|e| system(&e, "validate", &temp.path))?;
+            validate(cmd, &temp.path, watch)?;
+        }
+
+        step(Step::FlushFile, &temp)
+            .and_then(|()| flush(&temp.file))
+            .map_err(|e| system(&e, "flush", &temp.path))?;
+
+        let mut warnings = Vec::new();
+        if let (Some(backup), Some(old)) = (backup, self.old) {
+            step(Step::Backup, &temp).map_err(|e| system(&e, "copy", target))?;
+            warnings.extend(copy(sys, target, old, &backup, watch)?);
+        }
+
+        step(Step::Rename, &temp)
+            .and_then(|()| fs::rename(&temp.path, target))
+            .map_err(|e| system(&e, "replace", target))?;
+        temp.keep = true;
+
+        // The rename was the point of success: what follows only warns.
+        if self.old.is_none()
+            && sys.selinux()
+            && let Err(e) = sys
+                .before(Step::Restorecon, target)
+                .and_then(|()| sys.restorecon(target))
+        {
+            warnings.push(format!(
+                "{} did not get the SELinux label of its path: {e}",
+                target.display()
+            ));
+        }
+        if let Err(e) = sys
+            .before(Step::FlushDirectory, target)
+            .and_then(|()| flush_directory(dir))
+            && !cannot_flush_directory(&e)
+        {
+            warnings.push(format!(
+                "the directory {} of {} was not flushed: {e}",
+                dir.display(),
+                target.display()
+            ));
+        }
+        Ok(Written {
+            changed: true,
+            warnings,
+        })
+    }
+}
+
+/// Copies the old content of `target` to `backup.path`, as a write of its
+/// own: a new file next to it, flushed, then renamed. A path that is a
+/// link or another kind of entry is not written through.
+fn copy(
+    sys: &dyn System,
+    target: &Path,
+    metadata: &Metadata,
+    backup: &Backup<'_>,
+    watch: &Watch<'_>,
+) -> Result<Vec<String>, Failure> {
+    let path = Path::new(backup.path);
+    let old = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Some(m),
+        Ok(m) => return Err(wrong_kind(path, &m, "a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Err(no_directory(path)),
+        Err(e) => return Err(system(&e, "examine", path)),
+    };
+    if old.is_none() {
+        match fs::metadata(parent(path)) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(no_directory(path)),
+            Err(e) if missing(&e) => return Err(no_directory(path)),
+            Err(e) => return Err(system(&e, "examine", parent(path))),
+        }
+    }
+    let mut source = File::open(target).map_err(|e| system(&e, "read", target))?;
+    if source.metadata().map(|m| m.len()).ok() != Some(metadata.len()) {
+        return Err(fail(
+            Code::FILE_ERROR,
+            format!("{} changed while it was copied", target.display()),
+        ));
+    }
+    let new = New {
+        target: path,
+        old: old.as_ref(),
+        uid: old.as_ref().map(MetadataExt::uid),
+        gid: old.as_ref().map(MetadataExt::gid),
+        mode: backup.mode,
+    };
+    let plain = WriteRequest::default();
+    new.write(sys, &mut source, &plain, None, watch)
+        .map(|written| written.warnings)
+}
+
+/// Runs the command of `validate` with the path of the new file as its
+/// last argument (operations.md, section 4.2).
+fn validate(cmd: &[String], path: &Path, watch: &Watch<'_>) -> Result<(), Failure> {
+    let Some(file) = path.to_str() else {
+        return Err(fail(
+            Code::FILE_ERROR,
+            format!(
+                "the path {} cannot be given to validate: it is not valid UTF-8",
+                path.display()
+            ),
+        ));
+    };
+    let mut argv = cmd.to_vec();
+    argv.push(file.to_owned());
+    let program = cmd.first().map_or("validate", String::as_str);
+    let request = ExecRequest {
+        cmd: argv,
+        ..ExecRequest::default()
+    };
+    let result = Local.exec(&request, watch, &mut |_, _| {}).map_err(|f| {
+        fail(
+            Code::VALIDATION_FAILED,
+            format!("the command of validate cannot run: {}", f.message),
+        )
+    })?;
+    if let Some(code) = result.stopped {
+        return Err(fail(
+            code,
+            format!("{program} did not end before the deadline; the target is unchanged"),
+        ));
+    }
+    let how = match result.exit {
+        Exit::Code(0) => return Ok(()),
+        Exit::Code(n) => format!("ended with the exit code {n}"),
+        Exit::Signal(n) => format!("was ended by the signal {n}"),
+    };
+    let tail = tail(&result.stderr);
+    let message = if tail.is_empty() {
+        format!("{program} refused the new file: it {how}")
+    } else {
+        format!("{program} refused the new file: it {how}: {tail}")
+    };
+    Err(fail(Code::VALIDATION_FAILED, message))
+}
+
+/// The end of an output, as text.
+fn tail(bytes: &[u8]) -> String {
+    let start = bytes.len().saturating_sub(TAIL);
+    String::from_utf8_lossy(&bytes[start..]).trim().to_owned()
+}
+
+/// Flushes a file to permanent storage. On macOS `sync_all` asks the drive
+/// to write its cache with `F_FULLFSYNC`; a file system that does not have
+/// that call gets `fsync`.
+fn flush(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if cfg!(target_vendor = "apple") && unsupported(&e) => {
+            // SAFETY: the descriptor is open for the call.
+            if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY)
+    )
+}
+
+fn flush_directory(dir: &Path) -> io::Result<()> {
+    flush(&File::open(dir)?)
+}
+
+/// A file system that cannot flush a directory at all.
+fn cannot_flush_directory(e: &io::Error) -> bool {
+    unsupported(e) || e.raw_os_error() == Some(libc::EBADF)
+}
+
+/// Names for a new entry next to `target`: hidden, with the process and a
+/// number. The caller creates the entry only if nothing has the name, and
+/// takes the next name otherwise. The numbers start at the nanoseconds of
+/// the clock, so that writes at the same time seldom try the same name.
+fn temp_names(dir: &Path, target: &Path) -> impl Iterator<Item = PathBuf> {
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    (0..).map(move |i: u32| temp_name(dir, target, start.wrapping_add(i)))
+}
+
+fn temp_name(dir: &Path, target: &Path, n: u32) -> PathBuf {
+    let base = target.file_name().map_or(&[][..], OsStrExt::as_bytes);
+    // Keep the name under the limit of 255 bytes.
+    let base = &base[..base.len().min(200)];
+    let mut name = b".".to_vec();
+    name.extend_from_slice(base);
+    name.extend_from_slice(format!(".rcl{}.{n}", std::process::id()).as_bytes());
+    dir.join(OsString::from_vec(name))
+}
+
+/// The new file of a write. It is removed when it is dropped, unless it
+/// took the place of the target.
+struct Temp {
+    path: PathBuf,
+    file: File,
+    keep: bool,
+}
+
+impl Temp {
+    fn create(sys: &dyn System, dir: &Path, target: &Path) -> Result<Temp, Failure> {
+        for path in temp_names(dir, target) {
+            sys.before(Step::Create, &path)
+                .map_err(|e| system(&e, "create a file next to", target))?;
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Temp {
+                        path,
+                        file,
+                        keep: false,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(system(&e, "create a file next to", target)),
+            }
+        }
+        unreachable!("the names do not end")
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(super) fn directory(request: &DirectoryRequest) -> Result<bool, Failure> {
+    let path = Path::new(&request.path);
+    let wanted = Wanted::resolve(
+        request.owner.as_deref(),
+        request.group.as_deref(),
+        request.mode,
+    )?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => set_attributes(path, &metadata, &wanted, 0o777, false),
+        Ok(metadata) => Err(wrong_kind(path, &metadata, "a directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_directory(path, &wanted),
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Err(file_on_the_way(path)),
+        Err(e) => Err(system(&e, "examine", path)),
+    }
+}
+
+fn file_on_the_way(path: &Path) -> Failure {
+    fail(
+        Code::WRONG_FILE_KIND,
+        format!(
+            "something on the way to {} is not a directory",
+            path.display()
+        ),
+    )
+}
+
+/// Creates a directory and those on the way. The directory itself is
+/// created so that only the user of the session can use it, then gets its
+/// owner and group, then its mode.
+fn create_directory(path: &Path, wanted: &Wanted) -> Result<bool, Failure> {
+    let dir = parent(path);
+    let had_parent = dir.is_dir();
+    if !had_parent {
+        fs::create_dir_all(dir).map_err(|e| match e.kind() {
+            io::ErrorKind::NotADirectory | io::ErrorKind::AlreadyExists => file_on_the_way(path),
+            _ => system(&e, "create", dir),
+        })?;
+    }
+    let changed = !had_parent;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotADirectory => file_on_the_way(path),
+            _ => system(&e, "create", path).after_change(changed),
+        })?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| system(&e, "examine", path).after_change(true))?;
+    let wanted = Wanted {
+        mode: Some(wanted.mode.unwrap_or(0o755)),
+        ..*wanted
+    };
+    set_attributes(path, &metadata, &wanted, 0o777, false).map_err(|f| f.after_change(true))?;
+    Ok(true)
+}
+
+pub(super) fn remove(path: &str, removal: Removal) -> Result<bool, Failure> {
+    let p = Path::new(path);
+    let metadata = match fs::symlink_metadata(p) {
+        Ok(metadata) => metadata,
+        Err(e) if missing(&e) => return Ok(false),
+        Err(e) => return Err(system(&e, "examine", p)),
+    };
+    let kind = kind_of(&metadata);
+    let removed = match (removal, kind) {
+        (Removal::File, FileKind::File | FileKind::Link) => fs::remove_file(p),
+        (Removal::File, _) => return Err(wrong_kind(p, &metadata, "a file or a link")),
+        (Removal::Directory, FileKind::Directory) => fs::remove_dir(p),
+        (Removal::Directory, _) => return Err(wrong_kind(p, &metadata, "a directory")),
+    };
+    match removed {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Err(fail(
+            Code::FILE_ERROR,
+            format!("the directory {path} is not empty"),
+        )),
+        Err(e) => Err(system(&e, "remove", p)),
+    }
+}
+
+pub(super) fn link(path: &str, to: &str) -> Result<bool, Failure> {
+    let p = Path::new(path);
+    match fs::symlink_metadata(p) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let now = fs::read_link(p).map_err(|e| system(&e, "read the link", p))?;
+            if now.as_os_str().as_bytes() == to.as_bytes() {
+                return Ok(false);
+            }
+            replace_link(p, to)?;
+            Ok(true)
+        }
+        Ok(metadata) => Err(wrong_kind(p, &metadata, "a symbolic link")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(to, p).map_err(|e| {
+                if missing(&e) {
+                    no_directory(p)
+                } else {
+                    system(&e, "create the link", p)
+                }
+            })?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Err(no_directory(p)),
+        Err(e) => Err(system(&e, "examine", p)),
+    }
+}
+
+/// Makes a new link next to `path` and renames it over the old one, so
+/// that the path always names a link.
+fn replace_link(path: &Path, to: &str) -> Result<(), Failure> {
+    let dir = parent(path);
+    for temp in temp_names(dir, path) {
+        match std::os::unix::fs::symlink(to, &temp) {
+            Ok(()) => {
+                return fs::rename(&temp, path).map_err(|e| {
+                    let _ = fs::remove_file(&temp);
+                    system(&e, "replace the link", path)
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(system(&e, "create a link next to", path)),
+        }
+    }
+    unreachable!("the names do not end")
+}

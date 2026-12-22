@@ -10,13 +10,17 @@
 //! | `exec` | Starts a program with arguments, environment, working directory and input. Gives the exit code or the signal, and the two outputs. Ends the process when its deadline passes |
 //! | `stat`, `list` | Describe a path or the entries of a directory |
 //! | `read` | Opens a file and gives a reader |
-//! | `write` | Makes a file have a content, owner, group and mode, replacing it in one step. Says whether it changed anything. Can only compare |
+//! | `write` | Makes a file have a content, owner, group and mode, replacing it in one step. Says whether it changed anything, and returns warnings. Can only compare |
+//! | `directory` | Makes a directory exist with an owner, group and mode |
 //! | `remove`, `link` | Remove a path; make a symbolic link |
 //! | `name` | The name of the machine for events |
 //!
-//! This part implements `exec` and `name`. The calls on files have their
-//! types here and a default that fails with `RCL5006`; rnclang/runtime#24
-//! implements them for `local`.
+//! The calls on files follow operations.md, chapter 4: each one checks the
+//! kind of the entry at its path and fails with the codes of that chapter,
+//! so an operation adds only its arguments and its result. `directory` is
+//! a call of its own because the other calls cannot create a directory
+//! with its owner and mode in the order of operations.md, section 4.7. A
+//! machine that does not have a call fails with `RCL5006`.
 
 pub mod local;
 pub mod scripted;
@@ -62,6 +66,9 @@ pub struct Failure {
     /// Whether this is the failure of the operation `fail`, which is never
     /// tried again, whatever its code (execution.md, section 3.2).
     pub explicit: bool,
+    /// Whether a change was made before the failure (operations.md,
+    /// chapter 4): the field `changed` of the result.
+    pub changed: bool,
 }
 
 impl Failure {
@@ -72,6 +79,7 @@ impl Failure {
             message: message.into(),
             progress,
             explicit: false,
+            changed: false,
         }
     }
 
@@ -79,6 +87,13 @@ impl Failure {
     #[must_use]
     pub fn explicit(mut self) -> Failure {
         self.explicit = true;
+        self
+    }
+
+    /// The failure, after a change was made.
+    #[must_use]
+    pub fn after_change(mut self, changed: bool) -> Failure {
+        self.changed |= changed;
         self
     }
 }
@@ -181,22 +196,69 @@ pub struct FileInfo {
     pub mode: u32,
 }
 
-/// What `write` makes a file hold.
+/// What `write` makes a file have (operations.md, section 4.2).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct WriteRequest {
-    /// The path of the file.
+    /// The path of the file. A symbolic link is followed, and the file
+    /// that it points to is written.
     pub path: String,
-    /// The content.
-    pub content: Vec<u8>,
-    /// The owner, a name or a number, if it is set.
+    /// The content, or `None` to keep the content and set only the owner,
+    /// the group and the mode of a file that exists.
+    pub content: Option<Vec<u8>>,
+    /// The owner, a name or an ID in decimal digits. Without it, a file
+    /// that is replaced keeps its owner, and a new file belongs to the user
+    /// of the session.
     pub owner: Option<String>,
-    /// The group, a name or a number, if it is set.
+    /// The group, in the same way.
     pub group: Option<String>,
-    /// The permissions, if they are set.
+    /// The permission bits. Without them, a file that is replaced keeps its
+    /// mode, and a new file gets `0o644`, or `0o600` if `sensitive`.
     pub mode: Option<u32>,
+    /// The content is sensitive (language.md, section 24.4).
+    pub sensitive: bool,
+    /// A command that checks the new file, with its path as the last
+    /// argument, before it takes the place of the target.
+    pub validate: Option<Vec<String>>,
+    /// A path for a copy of the old content, made only when the content
+    /// changes.
+    pub backup: Option<String>,
     /// Only compare: say whether a write would change the file, and change
     /// nothing.
     pub compare: bool,
+}
+
+/// What `write` did.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Written {
+    /// Whether it changed anything.
+    pub changed: bool,
+    /// Problems after the new file took the place of the target, which do
+    /// not fail the call: a label or a flush of the directory. A tool
+    /// prints each one as a warning.
+    pub warnings: Vec<String>,
+}
+
+/// What `directory` makes a directory have (operations.md, section 4.7).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct DirectoryRequest {
+    /// The path of the directory. A symbolic link is not followed.
+    pub path: String,
+    /// The owner, a name or an ID in decimal digits, if it is set.
+    pub owner: Option<String>,
+    /// The group, in the same way.
+    pub group: Option<String>,
+    /// The lowest nine permission bits, if they are set. A new directory
+    /// gets `0o755`.
+    pub mode: Option<u32>,
+}
+
+/// What `remove` may remove.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Removal {
+    /// A regular file or a symbolic link, which is removed itself.
+    File,
+    /// An empty directory.
+    Directory,
 }
 
 fn unsupported(machine: &str, call: &str) -> Failure {
@@ -227,39 +289,51 @@ pub trait Machine: Send + Sync {
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure>;
 
-    /// Describes a path, or gives `None` if nothing is there.
+    /// Describes a path without following a link at its end, or gives
+    /// `None` if nothing is there or the path passes through something that
+    /// is not a directory.
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
         let _ = path;
         Err(unsupported(self.name(), "stat"))
     }
 
-    /// Describes the entries of a directory.
+    /// Describes the entries of a directory, which a link can name, in
+    /// the order of their names. A link among them is not followed.
     fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
         let _ = path;
         Err(unsupported(self.name(), "list"))
     }
 
-    /// Opens a file for reading.
+    /// Opens a regular file for reading. A link is followed.
     fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
         let _ = path;
         Err(unsupported(self.name(), "read"))
     }
 
-    /// Makes a file hold a content, owner, group and mode, replacing it in
-    /// one step. Says whether it changed anything.
-    fn write(&self, request: &WriteRequest) -> Result<bool, Failure> {
-        let _ = request;
+    /// Makes a file have a content, owner, group and mode, replacing it in
+    /// one step (operations.md, section 4.2). The command of `validate`
+    /// runs within the deadline of `watch`.
+    fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        let _ = (request, watch);
         Err(unsupported(self.name(), "write"))
     }
 
-    /// Removes a path. Says whether it was there.
-    fn remove(&self, path: &str) -> Result<bool, Failure> {
-        let _ = path;
+    /// Makes a directory exist with an owner, group and mode, creating the
+    /// directories on the way. Says whether it changed anything.
+    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
+        let _ = request;
+        Err(unsupported(self.name(), "directory"))
+    }
+
+    /// Removes the entry at a path if it is of the kind that `removal`
+    /// allows. Says whether something was there.
+    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+        let _ = (path, removal);
         Err(unsupported(self.name(), "remove"))
     }
 
-    /// Makes `path` a symbolic link to `target`. Says whether it changed
-    /// anything.
+    /// Makes `path` a symbolic link to `target`, replacing a link that
+    /// points elsewhere in one step. Says whether it changed anything.
     fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
         let _ = (path, target);
         Err(unsupported(self.name(), "link"))
