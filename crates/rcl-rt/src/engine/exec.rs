@@ -8,7 +8,7 @@
 //! output of the invocation, the hooks, `notify` and the publication are
 //! the same code for all of them.
 
-use crate::clock::{Waited, Watch};
+use crate::clock::{Cancellation, Clock, InCleanup, Waited, Watch};
 use crate::diag::{Code, EvalError};
 use crate::engine::control::Control;
 use crate::engine::mode::Action;
@@ -347,10 +347,11 @@ impl Engine<'_, '_> {
                     Vec::new(),
                 );
                 // The execution failed and is not tolerated, so the run ends
-                // with its error, whatever the hooks do (section 4).
-                let (_, cleanup) =
+                // with its error, whatever the hooks do (section 4), unless
+                // the cancellation ended a hook step.
+                let (hook, cleanup) =
                     self.hooks(inv, &mut step, &r, true, None, scope, control, tally);
-                let mut fault = fault;
+                let mut fault = self.canceled_hook(hook).unwrap_or(fault);
                 fault.cleanup = cleanup;
                 self.finished(inv, &shape, control, title.as_deref(), 0, &r, Some(&fault));
                 tally.add(&r);
@@ -366,12 +367,19 @@ impl Engine<'_, '_> {
             .into_iter()
             .flatten()
             .min();
+        // The steps of the cleanup that the cancellation started wait on a
+        // clock that the cancellation no longer stops.
+        let cleanup_clock = InCleanup(self.env.clock);
+        let clock: &dyn Clock = if control.after_cancel() {
+            &cleanup_clock
+        } else {
+            self.env.clock
+        };
         let watch = Watch {
-            clock: self.env.clock,
+            clock,
             deadline: limit,
         };
-        let stop_code =
-            |engine: &Engine<'_, '_>| control.stopped(engine.now()).unwrap_or(Code::TIMEOUT);
+        let stop_code = |engine: &Engine<'_, '_>| engine.stop_of(control).unwrap_or(Code::TIMEOUT);
         let mut tries: u32 = 0;
         // `changed` over the tries before the last one.
         let mut before = Some(false);
@@ -379,7 +387,9 @@ impl Engine<'_, '_> {
         // An error of evaluation after a try: it has its own position.
         let mut cause: Option<EvalError> = None;
         loop {
-            if watch.passed() {
+            // A try starts only under a control that is not stopped, also
+            // by the cancellation, which is no deadline of the watch.
+            if watch.passed() || self.stop_of(control).is_some() {
                 last = Some(expired(last, stop_code(self)));
                 break;
             }
@@ -389,7 +399,9 @@ impl Engine<'_, '_> {
             // covers the check.
             if let (Body::Op(op), Bind::Op(args)) = (&inv.body, &bind) {
                 match op.should_skip(self.env.target, args) {
-                    Ok(false) if watch.passed() => {
+                    // The check can take time: a stop during it starts no
+                    // try either.
+                    Ok(false) if watch.passed() || self.stop_of(control).is_some() => {
                         last = Some(expired(last, stop_code(self)));
                         break;
                     }
@@ -466,7 +478,9 @@ impl Engine<'_, '_> {
             if !again {
                 break;
             }
-            if watch.passed() {
+            // A try starts only under a control that is not stopped, also
+            // by the cancellation, which is no deadline of the watch.
+            if watch.passed() || self.stop_of(control).is_some() {
                 last = Some(expired(last, stop_code(self)));
                 break;
             }
@@ -561,7 +575,7 @@ impl Engine<'_, '_> {
         // The stop of the control decides whether `allowFail` covers a
         // failure: it is judged when the failure happened, before the
         // hooks.
-        let stopped = control.stopped(self.now()).is_some();
+        let stopped = self.stop_of(control).is_some();
 
         // `notify`, after the output and before `always`.
         if fault.is_none() && changed == Some(true) {
@@ -591,7 +605,12 @@ impl Engine<'_, '_> {
         // 9. The publication.
         self.finished(inv, &shape, control, title, tries, &r, fault.as_ref());
         tally.add(&r);
+        // The failure that leaves carries the end of the cleanups that ran,
+        // also when it is the failure of a hook step.
         let end = match fault {
+            Some(f) if f.code != Code::CANCELED && self.canceled_hook(hook.clone()).is_some() => {
+                Err(hook.expect("a hook step failed"))
+            }
             Some(f)
                 if !bound.allow_fail
                     || f.code == Code::CANCELED
@@ -600,8 +619,22 @@ impl Engine<'_, '_> {
                 Err(f)
             }
             _ => hook.map_or(Ok(()), Err),
-        };
+        }
+        .map_err(|mut f| {
+            f.cleanup = cleanup;
+            f
+        });
         (r, end)
+    }
+
+    /// The failure of a hook step that the cancellation of the run ended.
+    /// It is the error of the run, also after another failure of the
+    /// execution (execution.md, section 8): the position of `RCL5004` is
+    /// the operation that the cancellation ended.
+    fn canceled_hook(&self, hook: Option<Fault>) -> Option<Fault> {
+        hook.filter(|f| {
+            f.code == Code::CANCELED && self.env.clock.cancellation() != Cancellation::Running
+        })
     }
 
     /// Publishes the result of a skipped execution: a false guard, or a
@@ -850,8 +883,13 @@ impl Engine<'_, '_> {
                         p.take(stream, bytes);
                     }
                 };
+                let cleanup_clock = InCleanup(clock);
                 let mut cx = OpCx {
-                    clock,
+                    clock: if control.after_cancel() {
+                        &cleanup_clock
+                    } else {
+                        clock
+                    },
                     machine: self.env.target,
                     deadline: limit,
                     output: &mut output,
@@ -865,7 +903,7 @@ impl Engine<'_, '_> {
                 // code of that stop.
                 if let Some(f) = &mut outcome.failure
                     && f.code == Code::TIMEOUT
-                    && let Some(code) = control.stopped(self.now())
+                    && let Some(code) = self.stop_of(control)
                 {
                     f.code = code;
                 }
@@ -965,8 +1003,13 @@ impl Engine<'_, '_> {
         let mut first = None;
         for seq in [on_failure, inv.always.as_ref()].into_iter().flatten() {
             let now = self.now();
-            let hook = match control.stopped(now) {
-                Some(_) => control.for_cleanup(now, self.env.settings.cleanup, ran),
+            let hook = match self.stop_of(control) {
+                Some(_) => control.for_cleanup(
+                    now,
+                    self.env.settings.cleanup,
+                    ran,
+                    self.env.clock.cancellation(),
+                ),
                 None => control.clone(),
             }
             .deeper();
@@ -976,7 +1019,14 @@ impl Engine<'_, '_> {
             tally.merge(end.tally);
             if let Err(fault) = end.result {
                 ran = earliest(ran, fault.cleanup);
-                first.get_or_insert(fault);
+                // A hook step that the cancellation ended gives the error
+                // of the run, also after an earlier failure of a hook.
+                if first.is_none()
+                    || (self.canceled_hook(Some(fault.clone())).is_some()
+                        && self.canceled_hook(first.clone()).is_none())
+                {
+                    first = Some(fault);
+                }
             }
         }
         (first, ran)

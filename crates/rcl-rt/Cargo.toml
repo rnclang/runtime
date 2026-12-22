@@ -24,3 +24,9 @@ rcl-spec = { path = "../rcl-spec" }
 
 [dev-dependencies]
 rcl-spec = { path = "../rcl-spec" }
+
+# The test runs itself as a program that installs the signal thread, which
+# needs a process with one thread.
+[[test]]
+name = "signals"
+harness = false

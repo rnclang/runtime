@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use rcl_rt::clock::{Clock, Timestamp, Waited};
+use rcl_rt::clock::{Cancellation, Clock, Timestamp, Waited};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     Args, ELEMENT_SLOT, Env, Expr, FIRST_SLOT, Failure, Invocation, OpCx, OpInfo, Operation,
@@ -29,6 +29,8 @@ pub const SECOND: i64 = 1_000_000_000;
 pub struct Virtual {
     state: Mutex<State>,
     moved: Condvar,
+    /// The moment of the cancellation of the run, or `None`.
+    cancel_at: Option<i64>,
 }
 
 struct State {
@@ -49,6 +51,30 @@ impl Virtual {
                 sleepers: Vec::new(),
             }),
             moved: Condvar::new(),
+            cancel_at: None,
+        }
+    }
+
+    /// The same clock, on which the run is canceled at `nanos`.
+    pub fn canceling_at(mut self, nanos: i64) -> Virtual {
+        self.cancel_at = Some(nanos);
+        self
+    }
+
+    /// Waits until the clock reaches `end`.
+    fn wait_until(&self, end: i64) {
+        let mut state = self.lock();
+        if end <= state.now {
+            return;
+        }
+        state.sleepers.push(end);
+        state.running -= 1;
+        self.settle(&mut state);
+        while state.now < end {
+            state = self
+                .moved
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -85,21 +111,37 @@ impl Clock for Virtual {
     }
 
     fn sleep(&self, nanos: i64) -> bool {
-        if nanos <= 0 {
-            return true;
+        let now = self.elapsed();
+        let end = now + nanos.max(0);
+        match self.cancel_at {
+            // A wait that ends at the moment of the cancellation keeps its
+            // result.
+            Some(at) if at < end => {
+                self.wait_until(at);
+                false
+            }
+            _ => {
+                self.wait_until(end);
+                true
+            }
         }
-        let mut state = self.lock();
-        let end = state.now + nanos;
-        state.sleepers.push(end);
-        state.running -= 1;
-        self.settle(&mut state);
-        while state.now < end {
-            state = self
-                .moved
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+    }
+
+    fn sleep_in_cleanup(&self, nanos: i64) -> bool {
+        let now = self.elapsed();
+        self.wait_until(now + nanos.max(0));
         true
+    }
+
+    fn canceled(&self) -> bool {
+        self.cancellation() != Cancellation::Running
+    }
+
+    fn cancellation(&self) -> Cancellation {
+        match self.cancel_at {
+            Some(at) if self.elapsed() >= at => Cancellation::Canceled(at),
+            _ => Cancellation::Running,
+        }
     }
 
     fn worker(&self, started: bool) {
@@ -159,9 +201,14 @@ impl Operation for Ping {
         let waited = cx.watch().wait(args.get(1).as_duration().unwrap_or(0));
         RUNNING.fetch_sub(1, Ordering::SeqCst);
         let changed = Some(args.get(3).as_bool().unwrap_or(false));
-        if waited != Waited::Done {
+        let stop = match waited {
+            Waited::Done => None,
+            Waited::Deadline => Some(Code::TIMEOUT),
+            Waited::Canceled => Some(Code::CANCELED),
+        };
+        if let Some(code) = stop {
             return Outcome::failure(
-                Failure::new(Code::TIMEOUT, Progress::Unknown, "ended at the deadline"),
+                Failure::new(code, Progress::Unknown, "ended before its time passed"),
                 changed,
             );
         }
@@ -374,11 +421,15 @@ pub fn program(seq: Sequence) -> Program {
 
 /// Runs `p` with a virtual clock. Gives the result and the events.
 pub fn execute(p: &Program) -> (RunResult, Vec<String>) {
+    execute_on(p, &Virtual::new())
+}
+
+/// Runs `p` with `clock`.
+pub fn execute_on(p: &Program, clock: &dyn Clock) -> (RunResult, Vec<String>) {
     let target = Scripted::new("web", vec![]);
-    let clock = Virtual::new();
     let mut sink = Recorder::default();
     let mut env = Env {
-        clock: &clock,
+        clock,
         sink: &mut sink,
         mode: &Run,
         target: &target,

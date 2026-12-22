@@ -144,11 +144,12 @@ fn the_deadline_ends_the_group_and_keeps_what_was_read() {
     /// exit, the standard output.
     type Row = (&'static str, i64, Option<Code>, Exit, &'static [u8]);
     let rows: [Row; 4] = [
+        // The group gets SIGTERM first (design/runtime.md, section 5).
         (
             "printf early; sleep 30 & wait",
             SECOND / 3,
             Some(Code::TIMEOUT),
-            Exit::Signal(9),
+            Exit::Signal(15),
             b"early",
         ),
         // The shell ended, and its child holds the pipe.
@@ -184,4 +185,54 @@ fn the_deadline_ends_the_group_and_keeps_what_was_read() {
         assert_eq!(r.stdout, stdout, "{script}");
         assert!(clock.elapsed() < 3 * SECOND, "{script} took too long");
     }
+}
+
+/// A process that writes without a pause, to a sink that is slower than
+/// the process, still ends at its deadline: the call checks the deadline
+/// before it takes each piece.
+#[test]
+fn the_deadline_ends_a_process_that_writes_without_a_pause() {
+    const SECOND: i64 = 1_000_000_000;
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: Some(clock.elapsed() + SECOND / 3),
+    };
+    let r = Local
+        .exec(
+            &request(&["head", "-c", "100000000", "/dev/zero"]),
+            &watch,
+            &mut |_, _| std::thread::sleep(std::time::Duration::from_millis(5)),
+        )
+        .unwrap();
+    assert_eq!(r.stopped, Some(Code::TIMEOUT));
+    assert!(clock.elapsed() < 3 * SECOND, "the call took too long");
+    clock.finish();
+}
+
+/// A process that ignores SIGTERM has not ended when the call returns, so
+/// the call does not say how it ended. The program waits for its SIGKILL.
+#[test]
+fn a_process_that_ignores_sigterm_has_no_known_exit() {
+    const SECOND: i64 = 1_000_000_000;
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: Some(clock.elapsed() + SECOND / 3),
+    };
+    let r = Local
+        .exec(
+            &request(&["sh", "-c", "trap '' TERM; while :; do sleep 1; done"]),
+            &watch,
+            &mut |_, _| {},
+        )
+        .unwrap();
+    assert_eq!(r.stopped, Some(Code::TIMEOUT));
+    assert_eq!(r.exit, Exit::Unknown);
+    assert!(clock.elapsed() < 3 * SECOND, "the call waited for SIGKILL");
+    clock.finish();
+    assert!(
+        clock.elapsed() >= 5 * SECOND,
+        "SIGKILL came before the grace"
+    );
 }

@@ -6,9 +6,12 @@
 //! group. Two threads read its standard output and standard error to their
 //! ends, a third waits for the process, and a fourth writes its input, if
 //! there is one, and closes the pipe. The calling thread collects what they
-//! report and hands each piece of an output on as it arrives. When the deadline of the execution passes before the process
-//! ended and both outputs reached their ends, the process group gets
-//! `SIGKILL`, and the call gives what was read until then.
+//! report and hands each piece of an output on as it arrives. When the
+//! run is canceled or the deadline of the execution passes before the
+//! process ended and both outputs reached their ends, the process group
+//! gets `SIGTERM`, and the call gives what was read until then. A thread
+//! that the clock keeps sends `SIGKILL` to the group if it is still there
+//! five seconds later (design/runtime.md, section 5).
 //!
 //! The calls on files are in the module `files`, and the lookup of owners
 //! and groups by name in `ids`.
@@ -34,10 +37,15 @@ mod ids;
 pub use files::{Os, Step, System};
 
 /// How long the outputs may stay open after the process group got
-/// `SIGKILL`. Only a process that left the group can hold them longer; the
-/// call then gives what was read.
+/// `SIGTERM`. A process that ignores the signal or left the group can hold
+/// them longer; the call then gives what was read.
 const DRAIN: Duration = Duration::from_secs(1);
-use crate::clock::Watch;
+/// How often the collection of a process looks at the cancellation of the
+/// run.
+const POLL: Duration = Duration::from_millis(20);
+/// How long a process group has after `SIGTERM` before it gets `SIGKILL`.
+const GRACE: Duration = Duration::from_secs(5);
+use crate::clock::{Clock, Watch};
 use crate::diag::Code;
 
 /// The machine that runs the program.
@@ -245,10 +253,43 @@ impl Collected {
     }
 }
 
+/// Sends `SIGTERM` to a process group, and `SIGKILL` [`GRACE`] later if a
+/// process of it is still there. The clock keeps the thread that waits.
+fn end_group(group: libc::pid_t, clock: &dyn Clock) {
+    // SAFETY: kill(2) takes plain integers and touches no memory of this
+    // process. The group keeps its id while a process of it lives, so the
+    // signal reaches the group of the child or no process.
+    unsafe { libc::kill(-group, libc::SIGTERM) };
+    let ender = thread::spawn(move || {
+        let start = std::time::Instant::now();
+        loop {
+            // SAFETY: as above; the signal 0 only asks whether the group
+            // still has a process.
+            if unsafe { libc::kill(-group, 0) } != 0 {
+                return;
+            }
+            if start.elapsed() >= GRACE {
+                break;
+            }
+            thread::sleep(POLL);
+        }
+        // SAFETY: as above.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        // The group is gone when its processes have been waited for: the
+        // leader by the thread that waits for it.
+        let killed = std::time::Instant::now();
+        // SAFETY: as above.
+        while unsafe { libc::kill(-group, 0) } == 0 && killed.elapsed() < DRAIN {
+            thread::sleep(POLL);
+        }
+    });
+    clock.outlive(ender);
+}
+
 /// Takes the reports of a process until it ended and both outputs reached
-/// their ends, and gives each piece to `output` as it arrives. If the
-/// deadline of `watch` passes first, sends `SIGKILL` to the process group
-/// and waits [`DRAIN`] at most for the rest.
+/// their ends, and gives each piece to `output` as it arrives. If the run
+/// is canceled or the deadline of `watch` passes first, ends the process
+/// group and waits [`DRAIN`] at most for the rest.
 fn collect(
     group: libc::pid_t,
     reports: &Receiver<Report>,
@@ -264,6 +305,24 @@ fn collect(
     };
     let mut killed = None;
     while !got.done() {
+        // The clock of the watch decides, not the timer of the channel, and
+        // a cancellation wins over a deadline at the same moment. The stop
+        // is checked before every receive: a process that writes without a
+        // pause keeps the channel full.
+        if killed.is_none() {
+            let stop = if watch.clock.canceled() {
+                Some(Code::CANCELED)
+            } else if watch.passed() {
+                Some(Code::TIMEOUT)
+            } else {
+                None
+            };
+            if let Some(stop) = stop {
+                end_group(group, watch.clock);
+                got.stopped = Some(stop);
+                killed = Some(std::time::Instant::now());
+            }
+        }
         let report = match (killed, watch.remaining()) {
             (Some(at), _) => {
                 let left = DRAIN.saturating_sub(std::time::Instant::elapsed(&at));
@@ -272,10 +331,10 @@ fn collect(
                 }
                 reports.recv_timeout(left)
             }
-            (None, None) => reports.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            (None, Some(left)) => {
-                reports.recv_timeout(Duration::from_nanos(u64::try_from(left).unwrap_or(0)))
-            }
+            // The cancellation has no channel: look at it now and then.
+            (None, None) => reports.recv_timeout(POLL),
+            (None, Some(left)) => reports
+                .recv_timeout(Duration::from_nanos(u64::try_from(left).unwrap_or(0)).min(POLL)),
         };
         match report {
             Ok(Report::Piece(stream, bytes)) => {
@@ -294,17 +353,7 @@ fn collect(
             Ok(Report::Exited(status)) => got.status = Some(status),
             // Every thread ended without its report.
             Err(RecvTimeoutError::Disconnected) => break,
-            // The clock of the watch decides, not the timer of the channel.
-            Err(RecvTimeoutError::Timeout) if killed.is_some() || !watch.passed() => {}
-            Err(RecvTimeoutError::Timeout) => {
-                // SAFETY: kill(2) takes plain integers and touches no
-                // memory of this process. The group keeps its id while a
-                // process of it lives, so the signal reaches the group of
-                // the child or no process.
-                unsafe { libc::kill(-group, libc::SIGKILL) };
-                got.stopped = Some(Code::TIMEOUT);
-                killed = Some(std::time::Instant::now());
-            }
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
     got
@@ -379,6 +428,23 @@ impl Machine for Local {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        // The signal thread of a program blocks the signals that cancel a
+        // run, and a child inherits the mask. Give the process an empty
+        // one, so that SIGTERM ends it.
+        // SAFETY: the function runs in the child between fork and exec, and
+        // calls only sigemptyset(3) and sigprocmask(2), which are
+        // async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                let mut empty: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut empty);
+                if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut child = command.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => not_found(format!("{name}: {e}")),
             _ => start_failed(format!("{name} cannot be started: {e}")),
@@ -405,9 +471,13 @@ impl Machine for Local {
         let got = collect(group, &reports, watch, output);
         let stopped = got.stopped;
         let (stdout, stderr) = (got.stdout, got.stderr);
-        let status = got
-            .status
-            .unwrap_or_else(|| Err(std::io::Error::other("the waiting thread failed")));
+        let status = match (got.status, stopped) {
+            (Some(status), _) => Some(status),
+            // The group got SIGTERM and did not end in time. The thread
+            // that the clock keeps ends it, and the call cannot say how.
+            (None, Some(_)) => None,
+            (None, None) => Some(Err(std::io::Error::other("the waiting thread failed"))),
+        };
         // After SIGKILL the input thread is left to end by itself: a process
         // outside the group could keep the pipe open.
         if let Some(h) = input.filter(|_| stopped.is_none()) {
@@ -428,13 +498,14 @@ impl Machine for Local {
                 format!("the output of {name} could not be read: {e}"),
             )
         };
-        let status = status.map_err(lost)?;
+        let status = status.transpose().map_err(lost)?;
         let stdout = stdout.map_err(lost)?;
         let stderr = stderr.map_err(lost)?;
-        let exit = match (status.code(), status.signal()) {
-            (Some(code), _) => Exit::Code(code),
-            (None, Some(signal)) => Exit::Signal(signal),
-            (None, None) => {
+        let exit = match status.map(|s| (s.code(), s.signal())) {
+            None => Exit::Unknown,
+            Some((Some(code), _)) => Exit::Code(code),
+            Some((None, Some(signal))) => Exit::Signal(signal),
+            Some((None, None)) => {
                 return Err(Failure::new(
                     Code::OPERATION_FAILED,
                     Progress::Unknown,

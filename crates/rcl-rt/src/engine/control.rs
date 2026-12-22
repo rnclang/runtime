@@ -4,10 +4,15 @@
 //! A control holds the depth for events, whether the sequence is inside an
 //! operation that is a module, the deadlines of the groups and module
 //! invocations around, and the end of a cleanup. A control is stopped when
-//! one of its deadlines or its cleanup has passed. A step, an iteration
-//! and a try start only under a control that is not stopped, and a try runs
-//! until the earliest moment of its control.
+//! the run is canceled, or one of its deadlines or its cleanup has passed.
+//! A step, an iteration and a try start only under a control that is not
+//! stopped, and a try runs until the earliest moment of its control.
+//!
+//! A cleanup control that starts after the cancellation is not stopped by
+//! it: the cancellation does not end the cleanup that it started. An abort
+//! stops every control.
 
+use crate::clock::Cancellation;
 use crate::diag::Code;
 
 /// The control of a run of a sequence.
@@ -25,6 +30,9 @@ pub(super) struct Control {
     /// The moment until which a cleanup may run, or `None` outside a
     /// cleanup.
     cleanup: Option<i64>,
+    /// The control is a cleanup control that started after the
+    /// cancellation of the run.
+    after_cancel: bool,
 }
 
 impl Control {
@@ -58,11 +66,17 @@ impl Control {
         self.deadlines.iter().copied().chain(self.cleanup).min()
     }
 
-    /// The code of the stop if the control is stopped at `now`: `RCL5004`
-    /// when the cleanup has passed, `RCL5003` when a deadline has passed.
-    /// A cancellation wins if both hold.
-    pub fn stopped(&self, now: i64) -> Option<Code> {
-        if self.cleanup.is_some_and(|c| c <= now) {
+    /// The code of the stop if the control is stopped at `now`, when the
+    /// cancellation of the run is `run`: `RCL5004` when the run is canceled
+    /// or the cleanup has passed, `RCL5003` when a deadline has passed. A
+    /// cancellation wins if both hold.
+    pub fn stopped(&self, now: i64, run: Cancellation) -> Option<Code> {
+        let canceled = match run {
+            Cancellation::Running => false,
+            Cancellation::Canceled(_) => !self.after_cancel,
+            Cancellation::Aborted(_) => true,
+        };
+        if canceled || self.cleanup.is_some_and(|c| c <= now) {
             Some(Code::CANCELED)
         } else if self.deadlines.iter().any(|&d| d <= now) {
             Some(Code::TIMEOUT)
@@ -76,6 +90,13 @@ impl Control {
         self.cleanup
     }
 
+    /// Whether the control is a cleanup control that started after the
+    /// cancellation: its blocking calls wait on
+    /// [`InCleanup`](crate::clock::InCleanup).
+    pub fn after_cancel(&self) -> bool {
+        self.after_cancel
+    }
+
     /// The control for the hooks of an execution whose control is stopped
     /// at `now`: the deadlines that passed no longer count, and the cleanup
     /// ends `limit` after the stop. A cleanup that runs already keeps its
@@ -83,9 +104,18 @@ impl Control {
     /// time (execution.md, section 8). `ran` is the end of a cleanup that
     /// ran inside the execution: if the stop came before that end, the stop
     /// came during that cleanup, and its end holds too.
-    pub fn for_cleanup(&self, now: i64, limit: i64, ran: Option<i64>) -> Control {
+    ///
+    /// A cancellation that stops the control is a stop at its moment.
+    pub fn for_cleanup(
+        &self,
+        now: i64,
+        limit: i64,
+        ran: Option<i64>,
+        run: Cancellation,
+    ) -> Control {
         let passed = self.deadlines.iter().copied().filter(|&d| d <= now).min();
-        let stop = passed.unwrap_or(now);
+        let canceled = run.moment().filter(|_| !self.after_cancel);
+        let stop = passed.into_iter().chain(canceled).min().unwrap_or(now);
         let mut end = stop.saturating_add(limit);
         if let Some(ran) = ran.filter(|&ran| stop < ran) {
             end = end.min(ran);
@@ -100,6 +130,7 @@ impl Control {
                 .filter(|&d| d > now)
                 .collect(),
             cleanup: Some(self.cleanup.map_or(end, |c| c.min(end))),
+            after_cancel: self.after_cancel || run != Cancellation::Running,
         }
     }
 }
@@ -107,6 +138,42 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RUNNING: Cancellation = Cancellation::Running;
+
+    /// A cancellation stops every control, except a cleanup control that
+    /// started after it. An abort stops that one too.
+    #[test]
+    fn a_cancellation_stops_what_it_did_not_start() {
+        let control = Control::default().with_deadline(Some(100));
+        let canceled = Cancellation::Canceled(40);
+        assert_eq!(control.stopped(50, canceled), Some(Code::CANCELED));
+        let cleanup = control.for_cleanup(50, 30, None, canceled);
+        // The stop is the moment of the cancellation.
+        assert_eq!(cleanup.limit(), Some(70));
+        assert!(cleanup.after_cancel());
+        assert_eq!(cleanup.stopped(60, canceled), None);
+        assert_eq!(cleanup.stopped(70, canceled), Some(Code::CANCELED));
+        assert_eq!(
+            cleanup.stopped(60, Cancellation::Aborted(40)),
+            Some(Code::CANCELED)
+        );
+    }
+
+    /// A cancellation during the cleanup after a deadline stops that
+    /// cleanup, and the next one ends no later (deadlines.yaml, case 4).
+    #[test]
+    fn a_cancellation_during_a_cleanup_gives_no_more_time() {
+        let after_deadline = Control::default()
+            .with_deadline(Some(60))
+            .for_cleanup(60, 30, None, RUNNING);
+        assert_eq!(after_deadline.limit(), Some(90));
+        let canceled = Cancellation::Canceled(75);
+        assert_eq!(after_deadline.stopped(75, canceled), Some(Code::CANCELED));
+        let again = after_deadline.for_cleanup(75, 30, None, canceled);
+        assert_eq!(again.limit(), Some(90));
+        assert_eq!(again.stopped(80, canceled), None);
+    }
 
     #[test]
     fn a_control_is_stopped_by_its_earliest_moment() {
@@ -121,7 +188,7 @@ mod tests {
             (100, Some(Code::TIMEOUT)),
         ];
         for (now, want) in rows {
-            assert_eq!(control.stopped(now), want, "{now}");
+            assert_eq!(control.stopped(now, RUNNING), want, "{now}");
         }
     }
 
@@ -130,20 +197,20 @@ mod tests {
         let control = Control::default()
             .with_deadline(Some(1_000))
             .with_deadline(Some(50));
-        let cleanup = control.for_cleanup(60, 30, None);
-        assert_eq!(cleanup.stopped(60), None);
+        let cleanup = control.for_cleanup(60, 30, None, RUNNING);
+        assert_eq!(cleanup.stopped(60, RUNNING), None);
         assert_eq!(cleanup.limit(), Some(80));
-        assert_eq!(cleanup.stopped(80), Some(Code::CANCELED));
+        assert_eq!(cleanup.stopped(80, RUNNING), Some(Code::CANCELED));
         // A deadline that passes during the cleanup stops it with its own
         // code, and the cleanup after it does not end later.
         let control = Control::default()
             .with_deadline(Some(70))
-            .for_cleanup(60, 30, None);
+            .for_cleanup(60, 30, None, RUNNING);
         assert_eq!(control.limit(), Some(70));
-        assert_eq!(control.stopped(70), Some(Code::TIMEOUT));
-        let again = control.for_cleanup(75, 30, None);
+        assert_eq!(control.stopped(70, RUNNING), Some(Code::TIMEOUT));
+        let again = control.for_cleanup(75, 30, None, RUNNING);
         assert_eq!(again.limit(), Some(90));
-        assert_eq!(again.stopped(85), None);
+        assert_eq!(again.stopped(85, RUNNING), None);
     }
 
     /// A cleanup that ran inside an execution bounds the hooks of the
@@ -159,7 +226,11 @@ mod tests {
             (None, Some(100)),
         ];
         for (ran, want) in rows {
-            assert_eq!(control.for_cleanup(90, 30, ran).limit(), want, "{ran:?}");
+            assert_eq!(
+                control.for_cleanup(90, 30, ran, RUNNING).limit(),
+                want,
+                "{ran:?}"
+            );
         }
     }
 }

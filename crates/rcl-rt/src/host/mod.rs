@@ -130,6 +130,10 @@ pub enum Exit {
     Code(i32),
     /// By a signal, with its number.
     Signal(i32),
+    /// The call returned before the process ended: a stop ended the call,
+    /// and the process was still being ended. Only a result with `stopped`
+    /// has it.
+    Unknown,
 }
 
 /// What a process did.
