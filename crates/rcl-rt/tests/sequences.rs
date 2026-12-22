@@ -878,12 +878,19 @@ fn hooks_after_a_deadline_run_until_the_cleanup_ends() {
                 note(at(12), "never"),
             ],
         )));
+    // The hook of the inner group starts at 90s, after the stop at 70s
+    // that came during the cleanup until 90s: it gets no time.
     let inner = Invocation::group(Arc::new(seq(0, vec![step])), at(3))
-        .policy(Policy::Timeout, lit(at(4), Value::duration(MINUTE)));
+        .policy(Policy::Timeout, lit(at(4), Value::duration(MINUTE)))
+        .always(Arc::new(seq(0, vec![note(at(14), "group hook")])));
     let outer = Invocation::group(Arc::new(seq(0, vec![inner])), at(1))
         .policy(Policy::Timeout, lit(at(2), Value::duration(70 * SECOND)));
     let (result, events) = execute(&program(vec![], seq(0, vec![outer])));
     assert_eq!(notes(&events), ["in time"]);
+    assert!(
+        events.contains(&"finished group main.rcl:3:1 d1 failed unknown".to_owned()),
+        "{events:#?}"
+    );
     let finished: Vec<&String> = events
         .iter()
         .filter(|e| e.starts_with("finished hold"))
@@ -945,5 +952,23 @@ fn a_handler_runs_at_the_end_of_its_scope_and_reads_its_names() {
             .iter()
             .any(|e| e.starts_with(r#"started note main.rcl:21:1 d1 [text="a"]"#)),
         "a handler has the depth of its scope: {events:#?}"
+    );
+}
+
+/// A handler that cannot start because the deadline of its scope passed
+/// stays pending, and the scope fails at its first step.
+#[test]
+fn a_handler_that_cannot_start_stays_pending() {
+    let body = with_handlers(vec![changing(at(3), "a").notify(0, 1), hold(at(4), MINUTE)]);
+    let group = Invocation::group(Arc::new(body), at(1))
+        .policy(Policy::Timeout, lit(at(2), Value::duration(MINUTE)));
+    let (_, events) = execute(&program(vec![], seq(0, vec![group])));
+    assert_eq!(
+        &events[events.len() - 3..],
+        [
+            "handler reload main.rcl:22:1 pending web",
+            "finished group main.rcl:1:1 d0 failed completed",
+            "end failed RCL5003 main.rcl:23:1 []",
+        ]
     );
 }

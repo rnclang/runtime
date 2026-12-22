@@ -144,6 +144,10 @@ pub(super) struct Fault {
     pub frames: Vec<Position>,
     /// The outcome of the step that failed.
     pub progress: Progress,
+    /// The end of the cleanup that ran on the way, if hooks ran under one.
+    /// A hook that starts later on the same way never runs past it
+    /// (execution.md, section 8).
+    pub cleanup: Option<i64>,
 }
 
 impl Fault {
@@ -292,6 +296,7 @@ impl Engine<'_, '_> {
             message: super::error_message(e, &self.program.positions),
             frames: Vec::new(),
             progress,
+            cleanup: None,
         }
     }
 
@@ -309,6 +314,7 @@ impl Engine<'_, '_> {
             at: Some(self.position(pos).clone()),
             frames: Vec::new(),
             progress,
+            cleanup: None,
         }
     }
 
@@ -386,8 +392,24 @@ impl Engine<'_, '_> {
         let mut next = 0;
         if result.is_ok() {
             while let Some(index) = scope.get(next) {
-                next += 1;
                 let handler = &seq.handlers[index];
+                // A handler that cannot start stays pending. It fails at its
+                // first step, as the next step of a sequence does.
+                let first = handler
+                    .seq
+                    .steps
+                    .iter()
+                    .find_map(|s| match s {
+                        Step::Invoke(inv) => Some(inv.pos),
+                        Step::Match(m) => Some(m.pos),
+                        Step::Value { .. } => None,
+                    })
+                    .unwrap_or(handler.pos);
+                if let Err(stop) = self.start(first, control) {
+                    result = Err(stop);
+                    break;
+                }
+                next += 1;
                 let mut inner = Frame::child(frame, handler.seq.slots);
                 let end = self.sequence(&handler.seq, &mut inner, Some(&scope), control);
                 tally.merge(end.tally);

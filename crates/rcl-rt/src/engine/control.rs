@@ -71,15 +71,25 @@ impl Control {
         }
     }
 
+    /// The end of its cleanup, or `None` outside a cleanup.
+    pub fn cleanup(&self) -> Option<i64> {
+        self.cleanup
+    }
+
     /// The control for the hooks of an execution whose control is stopped
     /// at `now`: the deadlines that passed no longer count, and the cleanup
     /// ends `limit` after the stop. A cleanup that runs already keeps its
     /// end if it is earlier, so a second stop never gives a cleanup more
-    /// time.
-    pub fn for_cleanup(&self, now: i64, limit: i64) -> Control {
+    /// time (execution.md, section 8). `ran` is the end of a cleanup that
+    /// ran inside the execution: if the stop came before that end, the stop
+    /// came during that cleanup, and its end holds too.
+    pub fn for_cleanup(&self, now: i64, limit: i64, ran: Option<i64>) -> Control {
         let passed = self.deadlines.iter().copied().filter(|&d| d <= now).min();
         let stop = passed.unwrap_or(now);
-        let end = stop.saturating_add(limit);
+        let mut end = stop.saturating_add(limit);
+        if let Some(ran) = ran.filter(|&ran| stop < ran) {
+            end = end.min(ran);
+        }
         Control {
             depth: self.depth,
             quiet: self.quiet,
@@ -120,7 +130,7 @@ mod tests {
         let control = Control::default()
             .with_deadline(Some(1_000))
             .with_deadline(Some(50));
-        let cleanup = control.for_cleanup(60, 30);
+        let cleanup = control.for_cleanup(60, 30, None);
         assert_eq!(cleanup.stopped(60), None);
         assert_eq!(cleanup.limit(), Some(80));
         assert_eq!(cleanup.stopped(80), Some(Code::CANCELED));
@@ -128,11 +138,28 @@ mod tests {
         // code, and the cleanup after it does not end later.
         let control = Control::default()
             .with_deadline(Some(70))
-            .for_cleanup(60, 30);
+            .for_cleanup(60, 30, None);
         assert_eq!(control.limit(), Some(70));
         assert_eq!(control.stopped(70), Some(Code::TIMEOUT));
-        let again = control.for_cleanup(75, 30);
+        let again = control.for_cleanup(75, 30, None);
         assert_eq!(again.limit(), Some(90));
         assert_eq!(again.stopped(85), None);
+    }
+
+    /// A cleanup that ran inside an execution bounds the hooks of the
+    /// execution if their stop came while it ran, and not otherwise.
+    #[test]
+    fn a_cleanup_that_ran_inside_bounds_a_stop_during_it() {
+        let control = Control::default().with_deadline(Some(70));
+        let rows = [
+            // The stop at 70 came during the cleanup that ran until 90.
+            (Some(90), Some(90)),
+            // That cleanup had ended at 60 when the stop came.
+            (Some(60), Some(100)),
+            (None, Some(100)),
+        ];
+        for (ran, want) in rows {
+            assert_eq!(control.for_cleanup(90, 30, ran).limit(), want, "{ran:?}");
+        }
     }
 }

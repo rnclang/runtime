@@ -318,7 +318,10 @@ impl Engine<'_, '_> {
                 );
                 // The execution failed and is not tolerated, so the run ends
                 // with its error, whatever the hooks do (section 4).
-                let _ = self.hooks(inv, &mut step, &r, true, scope, control, tally);
+                let (_, cleanup) =
+                    self.hooks(inv, &mut step, &r, true, None, scope, control, tally);
+                let mut fault = fault;
+                fault.cleanup = cleanup;
                 self.finished(inv, &shape, control, title.as_deref(), 0, &r, Some(&fault));
                 tally.add(&r);
                 return (r, Err(fault));
@@ -510,7 +513,7 @@ impl Engine<'_, '_> {
         }
 
         // The result as it will be published.
-        let fault = match (cause, &last.outcome.failure) {
+        let mut fault = match (cause, &last.outcome.failure) {
             (Some(e), _) => Some(self.fault(e, Progress::Completed)),
             (None, Some(f)) => Some(match last.inner.take() {
                 Some(inner) => self.leave(inv, inner),
@@ -537,8 +540,23 @@ impl Engine<'_, '_> {
             }
         }
 
-        // 7 and 8. The hooks.
-        let hook = self.hooks(inv, &mut step, &r, fault.is_some(), scope, control, tally);
+        // 7 and 8. The hooks. A cleanup that ran inside the execution
+        // bounds them, and the failure carries the end of their cleanup
+        // outward.
+        let carried = fault.as_ref().and_then(|f| f.cleanup);
+        let (hook, cleanup) = self.hooks(
+            inv,
+            &mut step,
+            &r,
+            fault.is_some(),
+            carried,
+            scope,
+            control,
+            tally,
+        );
+        if let Some(f) = &mut fault {
+            f.cleanup = cleanup;
+        }
 
         // 9. The publication.
         self.finished(inv, &shape, control, title, tries, &r, fault.as_ref());
@@ -886,37 +904,48 @@ impl Engine<'_, '_> {
     /// stopped runs under a cleanup control. Gives the failure of the first
     /// hook step that failed.
     #[allow(clippy::too_many_arguments)] // What a hook needs from its execution.
+    ///
+    /// `ran` is the end of a cleanup that ran inside the execution. Gives
+    /// also the end of the cleanup that ran so far, for the failure to
+    /// carry outward.
     fn hooks(
         &mut self,
         inv: &Invocation,
         step: &mut Frame<'_>,
         result: &Value,
         failed: bool,
+        mut ran: Option<i64>,
         scope: &Scope<'_>,
         control: &Control,
         tally: &mut Tally,
-    ) -> Option<Fault> {
+    ) -> (Option<Fault>, Option<i64>) {
         let on_failure = inv.on_failure.as_ref().filter(|_| failed);
         if on_failure.is_none() && inv.always.is_none() {
-            return None;
+            return (None, ran);
         }
         step.set(RESULT_SLOT, result.clone());
+        let earliest = |a: Option<i64>, b: Option<i64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut first = None;
         for seq in [on_failure, inv.always.as_ref()].into_iter().flatten() {
             let now = self.now();
             let hook = match control.stopped(now) {
-                Some(_) => control.for_cleanup(now, self.env.settings.cleanup),
+                Some(_) => control.for_cleanup(now, self.env.settings.cleanup, ran),
                 None => control.clone(),
             }
             .deeper();
+            ran = earliest(ran, hook.cleanup());
             let mut frame = Frame::child(step, seq.slots);
             let end = self.sequence(seq, &mut frame, Some(scope), &hook);
             tally.merge(end.tally);
             if let Err(fault) = end.result {
+                ran = earliest(ran, fault.cleanup);
                 first.get_or_insert(fault);
             }
         }
-        first
+        (first, ran)
     }
 
     /// Reports the end of an execution, unless its control is quiet.

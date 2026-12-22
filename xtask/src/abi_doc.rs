@@ -585,7 +585,7 @@ fn documented_tables(doc: &str, kinds: &Value) -> Result<Vec<String>> {
             };
             let field = inline(row.get(1).copied().unwrap_or_default())?;
             if name == "rcl_step" && field == "kind" {
-                check_kinds(&columns, &row[3..], kinds)?;
+                check_kinds(&columns, row.get(3..).unwrap_or_default(), kinds)?;
             }
             let mark = match row.get(2).copied().unwrap_or_default() {
                 "yes" => "optional",

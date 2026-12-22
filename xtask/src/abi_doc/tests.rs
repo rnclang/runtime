@@ -188,6 +188,8 @@ fn the_kind_row_matches_both_values_in_the_pack() {
         contract(&pack(), &doc).is_err(),
         "a column names another kind"
     );
+    let doc = REFERENCE.replace("| 0 | `kind` | | 0 | 1 |", "| 0 | `kind` |");
+    assert!(contract(&pack(), &doc).is_err(), "a row without the kinds");
     let mut abi = pack();
     abi["kinds"]["value"] = json!(2);
     assert!(contract(&abi, REFERENCE).is_err());
