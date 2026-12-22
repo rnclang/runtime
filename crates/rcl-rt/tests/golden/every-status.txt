@@ -5,6 +5,9 @@ ok      Check the configuration
 failed  Run the migrations
   RCL5101 UnacceptedExitCode at deploy.rcl:6:1
   migrate ended with the exit code 2
+  machine: local
+  command: ["migrate", "--all"]
+  exit code: 2
   stderr:
     ... 2 lines before
     error line 3

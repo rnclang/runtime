@@ -1,0 +1,368 @@
+//! The event stream of `--events json` (events.md), compared with golden
+//! files on a fixed clock, and the lines that the text sink adds: one for
+//! each minute of a step that still runs, and the steps that a guard
+//! skipped with `--verbose`.
+
+use std::path::Path;
+
+use rcl_rt::clock::{Clock, ManualClock, Timestamp};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::{
+    Env, Expr, Invocation, Policy, Program, Scenario, Sequence, Settings, Step, run,
+};
+use rcl_rt::event::json::{Json, line};
+use rcl_rt::event::text::{Style, Text};
+use rcl_rt::event::{Event, Position, RunError, RunStatus, Sink, StepInfo};
+use rcl_rt::host::scripted::{ExecEntry, Scripted};
+use rcl_rt::op::{EXEC, MESSAGE};
+use rcl_rt::value::Value;
+use rcl_rt::{Code, Pos};
+
+const SECOND: i64 = 1_000_000_000;
+
+/// 2026-12-19T11:28:58.304532Z.
+const EPOCH: Timestamp = Timestamp {
+    secs: 1_797_679_738,
+    nanos: 304_532_000,
+};
+
+fn golden(name: &str, got: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, got).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(got, want, "{}", path.display());
+}
+
+fn lit(pos: u32, v: Value) -> Expr {
+    Expr::new(Pos(pos), move |_, _| Ok(v.clone()))
+}
+
+fn strs(items: &[&str]) -> Value {
+    Value::list(items.iter().map(|s| Value::str(s)).collect())
+}
+
+const RESTART: [&str; 3] = ["systemctl", "restart", "app"];
+
+/// A message, a step that its guard skips, a step with a title that a
+/// second try after a wait makes succeed, and a step that fails.
+fn scenario() -> Program {
+    let steps = vec![
+        Invocation::new(&MESSAGE, Pos(0))
+            .arg("text", lit(0, Value::str("Deploying 1.2")))
+            .unwrap(),
+        Invocation::new(&EXEC, Pos(1))
+            .arg("cmd", lit(1, strs(&["backup"])))
+            .unwrap()
+            .guard(lit(1, Value::FALSE)),
+        Invocation::new(&EXEC, Pos(2))
+            .arg("cmd", lit(2, strs(&RESTART)))
+            .unwrap()
+            .title(lit(2, Value::str("Restart the application")))
+            .policy(Policy::Attempts, lit(2, Value::int(2)))
+            .policy(Policy::Delay, lit(2, Value::duration(5 * SECOND))),
+        Invocation::new(&EXEC, Pos(3))
+            .arg("cmd", lit(3, strs(&["migrate", "--all"])))
+            .unwrap(),
+    ];
+    Program {
+        positions: (1..=4).map(|l| Position::new("main.rcl", l, 1)).collect(),
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence {
+                slots: 0,
+                steps: steps.into_iter().map(Step::Invoke).collect(),
+                handlers: Vec::new(),
+                output: None,
+            },
+        },
+    }
+}
+
+fn machine() -> Scripted {
+    Scripted::new(
+        "local",
+        vec![
+            ExecEntry::exit(&RESTART, 1, "", "Job failed\n").taking(2 * SECOND),
+            ExecEntry::exit(&RESTART, 0, "restarted\n", "").taking(3 * SECOND),
+            ExecEntry::exit(&["migrate", "--all"], 2, "", "no database\n"),
+        ],
+    )
+}
+
+/// The stream of a run with a skipped step, a wait, a retry, output and a
+/// failure. The error of the run is the last event.
+#[test]
+fn the_stream_of_a_run() {
+    let rows = [
+        (false, "events-run.jsonl"),
+        (true, "events-run-verbose.jsonl"),
+    ];
+    for (verbose, file) in rows {
+        let clock = ManualClock::new(EPOCH);
+        let machine = machine();
+        let mut sink = Json::new(Vec::new()).verbose(verbose);
+        let result = run(
+            &scenario(),
+            &mut Env {
+                clock: &clock,
+                sink: &mut sink,
+                mode: &Run,
+                target: &machine,
+                settings: Settings::default(),
+            },
+            vec![],
+        );
+        assert_eq!(result.status, RunStatus::Failed, "{file}");
+        let got = String::from_utf8(sink.into_inner()).unwrap();
+        assert!(got.lines().last().unwrap().contains(r#""event":"end""#));
+        golden(file, &got);
+    }
+}
+
+/// The events of a group, an iteration of a repeated step, a module
+/// invocation and a session, as the engine reports them, written by the
+/// sink. A value that is not kept is redacted.
+#[test]
+fn the_fields_of_groups_iterations_modules_and_sessions() {
+    let at = Position::new("site.rcl", 1, 1);
+    let inner = Position::new("site.rcl", 3, 9);
+    let error = RunError {
+        code: Code::UNACCEPTED_EXIT_CODE,
+        message: "make ended with the exit code 2".to_owned(),
+        at: Some(inner.clone()),
+        frames: Vec::new(),
+    };
+    let group = StepInfo {
+        group: true,
+        title: Some("Prepare the server"),
+        ..StepInfo::new(&at, "group", 0)
+    };
+    let iteration = StepInfo {
+        title: Some("Install"),
+        index: Some(1),
+        key: Some("web"),
+        machine: Some("local"),
+        ..StepInfo::new(&inner, "exec", 1)
+    };
+    let module = StepInfo {
+        module: Some("std/systemd/unit.rcl"),
+        ..StepInfo::new(&inner, "systemd.unit", 1)
+    };
+    let args = [
+        ("cmd", strs(&["make", "install"])),
+        ("env", Value::NOT_KEPT),
+    ];
+    let module_args = [("name", Value::str("app"))];
+    let skipped = Value::NULL;
+    let events = [
+        Event::Started {
+            time: EPOCH,
+            step: group,
+            attempt: 1,
+            args: &[],
+        },
+        Event::Started {
+            time: EPOCH,
+            step: iteration,
+            attempt: 1,
+            args: &args,
+        },
+        Event::Started {
+            time: EPOCH,
+            step: module,
+            attempt: 1,
+            args: &module_args,
+        },
+        Event::Waiting {
+            time: EPOCH,
+            step: iteration,
+            attempt: 1,
+            wait: 1_500_000_000,
+            session: Some("web"),
+        },
+        Event::Opening {
+            time: EPOCH,
+            at: &inner,
+            session: "web",
+        },
+        Event::Closed {
+            time: EPOCH,
+            session: "web",
+            machine: "web1",
+            error: Some("the connection was lost"),
+        },
+        Event::Finished {
+            time: EPOCH,
+            step: StepInfo {
+                title: None,
+                ..iteration
+            },
+            attempt: 0,
+            result: &skipped,
+            error_at: None,
+        },
+        Event::Handler {
+            time: EPOCH,
+            at: &at,
+            name: "restart",
+            state: "pending",
+            machine: "web1",
+        },
+        Event::Warning {
+            time: EPOCH,
+            message: "the record of the run cannot be written",
+        },
+        Event::End {
+            time: EPOCH,
+            status: RunStatus::Failed,
+            duration: 7_000_000,
+            error: Some(&error),
+        },
+    ];
+    let got: String = events.iter().map(|e| line(e) + "\n").collect();
+    golden("events-fields.jsonl", &got);
+}
+
+/// Feeds a text sink the start of a try and the beats of a scripted clock
+/// for `seconds`, then a wait before the next try and two more minutes.
+fn minutes(style: Style, seconds: i64, wait: bool) -> String {
+    let clock = ManualClock::new(EPOCH);
+    let at = Position::new("main.rcl", 1, 1);
+    let step = StepInfo {
+        title: Some("Migrate the database"),
+        machine: Some("db1"),
+        ..StepInfo::new(&at, "exec", 0)
+    };
+    let mut sink = Text::new(Vec::new(), style);
+    sink.event(&Event::Started {
+        time: clock.now(),
+        step,
+        attempt: 1,
+        args: &[],
+    });
+    let beats = |sink: &mut Text<Vec<u8>>, n: i64| {
+        for _ in 0..n {
+            clock.sleep(SECOND);
+            Sink::beat(sink, clock.now());
+        }
+    };
+    beats(&mut sink, seconds);
+    if wait {
+        sink.event(&Event::Waiting {
+            time: clock.now(),
+            step,
+            attempt: 1,
+            wait: SECOND,
+            session: None,
+        });
+        beats(&mut sink, 120);
+    }
+    String::from_utf8(sink.into_inner()).unwrap()
+}
+
+#[test]
+fn a_step_that_runs_long_prints_a_line_each_minute() {
+    let terminal = Style {
+        terminal: true,
+        color: false,
+    };
+    let rows = [
+        (
+            "a step of three minutes without a terminal prints three lines",
+            Style::default(),
+            180,
+            false,
+            "running Migrate the database on db1 (1m00s)\n\
+             running Migrate the database on db1 (2m00s)\n\
+             running Migrate the database on db1 (3m00s)\n",
+        ),
+        (
+            "a step of 59 seconds prints none",
+            Style::default(),
+            59,
+            false,
+            "",
+        ),
+        (
+            "a wait between two tries ends the lines of the try",
+            Style::default(),
+            61,
+            true,
+            "running Migrate the database on db1 (1m00s)\n",
+        ),
+        (
+            "on a terminal only the line of the running step is shown",
+            terminal,
+            180,
+            false,
+            "running Migrate the database",
+        ),
+    ];
+    for (name, style, seconds, wait, want) in rows {
+        assert_eq!(minutes(style, seconds, wait), want, "{name}");
+    }
+}
+
+#[test]
+fn verbose_shows_a_step_that_its_guard_skipped() {
+    let rows = [(false, ""), (true, "skipped exec at main.rcl:2:1\n")];
+    for (verbose, want) in rows {
+        let program = Program {
+            positions: (1..=2).map(|l| Position::new("main.rcl", l, 1)).collect(),
+            scenario: Scenario {
+                params: vec![],
+                seq: Sequence {
+                    slots: 0,
+                    steps: vec![Step::Invoke(
+                        Invocation::new(&EXEC, Pos(1))
+                            .arg("cmd", lit(1, strs(&["backup"])))
+                            .unwrap()
+                            .guard(lit(1, Value::FALSE)),
+                    )],
+                    handlers: Vec::new(),
+                    output: None,
+                },
+            },
+        };
+        let clock = ManualClock::new(EPOCH);
+        let machine = Scripted::new("local", vec![]);
+        let mut sink = Text::new(Vec::new(), Style::default()).verbose(verbose);
+        run(
+            &program,
+            &mut Env {
+                clock: &clock,
+                sink: &mut sink,
+                mode: &Run,
+                target: &machine,
+                settings: Settings::default(),
+            },
+            vec![],
+        );
+        let got = String::from_utf8(sink.into_inner()).unwrap();
+        let steps: String = got
+            .lines()
+            .filter(|l| !l.starts_with("Success"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(steps, want, "{verbose}");
+    }
+}
+
+/// A warning of the tool is a line of its own in the progress.
+#[test]
+fn a_warning_is_a_line_of_its_own() {
+    let mut sink = Text::new(Vec::new(), Style::default());
+    sink.event(&Event::Warning {
+        time: EPOCH,
+        message: "the record of the run cannot be written",
+    });
+    assert_eq!(
+        String::from_utf8(sink.into_inner()).unwrap(),
+        "warning: the record of the run cannot be written\n"
+    );
+}

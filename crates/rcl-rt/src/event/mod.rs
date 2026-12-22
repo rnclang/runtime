@@ -4,6 +4,7 @@
 //! progress ([`text`]); a sink of JSON lines writes the event stream; a test
 //! records the events. The engine knows none of them.
 
+pub mod json;
 pub mod text;
 
 use std::fmt;
@@ -228,6 +229,15 @@ pub enum Event<'a> {
         /// The message, if the session could not be closed.
         error: Option<&'a str>,
     },
+    /// A warning of the tool during the run, such as a record of the run
+    /// that cannot be written. It belongs to no step and never changes the
+    /// status of the run (rnclang/rnclang#206).
+    Warning {
+        /// When it happened.
+        time: Timestamp,
+        /// A text for people.
+        message: &'a str,
+    },
     /// The run ended. This is the last event.
     End {
         /// When it happened.
@@ -250,6 +260,14 @@ pub trait Sink: Send {
     /// A tool asks for it with `--verbose` (events.md, section 3).
     fn wants_output(&self) -> bool {
         false
+    }
+
+    /// Takes the time while the run goes on, about once a second, so that
+    /// a sink can report a step that still runs. The text sink writes a
+    /// line for each minute of such a step when it writes to no terminal
+    /// (design/runtime.md, section 9).
+    fn beat(&mut self, now: Timestamp) {
+        let _ = now;
     }
 }
 
