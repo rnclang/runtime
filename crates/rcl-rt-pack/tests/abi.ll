@@ -44,11 +44,11 @@
 %field = type { ptr, i64 }
 %record = type { ptr, i64, ptr, i64 }
 %pos = type { ptr, i64, i64, i64 }
-%arg = type { ptr, i64, i64, ptr }
-%prop = type { i64, i64, ptr, ptr }
-%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr }
+%arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
+%prop = type { i64, i64, ptr, ptr, i64 }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
 %type = type { i64, ptr, ptr, ptr }
-%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64 }
+%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
@@ -106,38 +106,38 @@
 @type.labels = private constant %type { i64 10, ptr @type.string, ptr null, ptr null }
 
 @params = private constant [3 x %param] [
-  %param { ptr @s.name, i64 4, ptr @s.name, i64 4, ptr @type.string, ptr @s.string, i64 6, ptr @s.world.text, i64 7, ptr @s.doc, i64 19, i64 1, i64 0, ptr @default.name, ptr null, i64 0 },
-  %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @type.int, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count, ptr null, i64 0 },
-  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @type.labels, ptr @s.map, i64 11, ptr @s.empty, i64 18, ptr null, i64 0, i64 0, i64 5, ptr @default.label, ptr null, i64 0 }
+  %param { ptr @s.name, i64 4, ptr @s.name, i64 4, ptr @type.string, ptr @s.string, i64 6, ptr @s.world.text, i64 7, ptr @s.doc, i64 19, i64 1, i64 0, ptr @default.name, ptr null, i64 0, i64 0 },
+  %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @type.int, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count, ptr null, i64 0, i64 0 },
+  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @type.labels, ptr @s.map, i64 11, ptr @s.empty, i64 18, ptr null, i64 0, i64 0, i64 5, ptr @default.label, ptr null, i64 0, i64 0 }
 ]
 
 @args.message = private constant [1 x %arg] [
-  %arg { ptr @s.text, i64 4, i64 1, ptr @arg.text }
+  %arg { ptr @s.text, i64 4, i64 1, ptr @arg.text, i64 0, ptr null, i64 0 }
 ]
 
 ; The position of the key GREETING, for rcl_map_new.
 @keys.env = private constant [1 x i32] [i32 9]
 
 @args.exec = private constant [3 x %arg] [
-  %arg { ptr @s.cmd, i64 3, i64 4, ptr @arg.cmd },
-  %arg { ptr @s.env, i64 3, i64 9, ptr @arg.env },
-  %arg { ptr @s.readOnly, i64 8, i64 5, ptr @arg.readOnly }
+  %arg { ptr @s.cmd, i64 3, i64 4, ptr @arg.cmd, i64 0, ptr null, i64 0 },
+  %arg { ptr @s.env, i64 3, i64 9, ptr @arg.env, i64 0, ptr null, i64 0 },
+  %arg { ptr @s.readOnly, i64 8, i64 5, ptr @arg.readOnly, i64 0, ptr null, i64 0 }
 ]
 
 ; The keys come from `properties` of abi.json: when = 0, title = 1,
 ; policy.attempts = 4, policy.failedWhen = 8.
 @props.exec = private constant [4 x %prop] [
-  %prop { i64 0, i64 3, ptr @guard, ptr null },
-  %prop { i64 1, i64 2, ptr @title, ptr null },
-  %prop { i64 4, i64 10, ptr @policy.attempts, ptr null },
-  %prop { i64 8, i64 11, ptr @policy.failedWhen, ptr null }
+  %prop { i64 0, i64 3, ptr @guard, ptr null, i64 0 },
+  %prop { i64 1, i64 2, ptr @title, ptr null, i64 0 },
+  %prop { i64 4, i64 10, ptr @policy.attempts, ptr null, i64 0 },
+  %prop { i64 8, i64 11, ptr @policy.failedWhen, ptr null, i64 0 }
 ]
 
 @steps = private constant [4 x %step] [
-  %step { i64 0, ptr null, i64 6, i64 2, ptr null, i64 0, ptr null, i64 0, ptr @value.greeting, ptr null },
-  %step { i64 0, ptr null, i64 8, i64 3, ptr null, i64 0, ptr null, i64 0, ptr @value.words, ptr null },
-  %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null, ptr null },
-  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 4, ptr null, ptr null }
+  %step { i64 0, ptr null, i64 6, i64 2, ptr null, i64 0, ptr null, i64 0, ptr @value.greeting, ptr null, i64 0, ptr null, i64 0 },
+  %step { i64 0, ptr null, i64 8, i64 3, ptr null, i64 0, ptr null, i64 0, ptr @value.words, ptr null, i64 0, ptr null, i64 0 },
+  %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0 },
+  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 4, ptr null, ptr null, i64 0, ptr null, i64 0 }
 ]
 
 @program = private constant %program {

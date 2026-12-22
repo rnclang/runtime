@@ -420,6 +420,7 @@ impl Machine for Local {
         let program = find_program(name, path.as_deref(), &workdir)?;
 
         let mut command = Command::new(&program);
+        without_secrets(&mut command);
         command
             .arg0(name)
             .args(&request.cmd[1..])
@@ -505,6 +506,21 @@ impl Machine for Local {
             stopped,
             alone: false,
         })
+    }
+}
+
+/// Leaves the variables `RUNCIL_SECRET_…` out of the environment that a
+/// process inherits (operations.md, section 3.2). A built program removes
+/// them from its own environment as well; this keeps them from a process
+/// of a host that embeds a program.
+pub(crate) fn without_secrets(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key
+            .as_encoded_bytes()
+            .starts_with(crate::cli::secrets::ENV_PREFIX.as_bytes())
+        {
+            command.env_remove(key);
+        }
     }
 }
 

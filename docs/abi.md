@@ -27,6 +27,9 @@ runtime. It belongs to this implementation; design/architecture.md, section
   48 bits. Copies borrow the same storage. Drops leave that storage intact.
 - Tables have fields of pointer size only. A string in a table is two
   fields: its pointer and its length.
+- The runtime is the global allocator of the program. It wipes every block
+  of memory when the block is freed, so a copy of a secret does not stay in
+  freed memory (design/runtime.md, section 8).
 
 An eager call borrows `count` arguments in parameter order, including defaults and each variadic value.
 Pass a null `args` for zero arguments.
@@ -419,12 +422,36 @@ Map a position index to a source file, line and column.
 
 Pass a named argument and its expression to an invocation.
 
+A level is a word of the tables that says whether a value can be shown
+(secrets.md, section 2): 0 public, 1 marked, 2 sensitive. The engine
+redacts a value that is not public in events, and an error of its
+evaluation keeps its code and position but quotes nothing. A secret of a
+module is bound with an argument that names it, as `using` does.
+
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
-| 0 | `name` | | The name of the argument in the contract |
+| 0 | `name` | | The name of the argument in the contract, or of the parameter or secret of the module |
 | 1 | `name_len` | | The name length in bytes |
 | 2 | `pos` | | The index of the position of the value |
 | 3 | `thunk` | | The function of the value |
+| 4 | `level` | yes | The level of the value |
+| 5 | `parts` | yes | For a list or a block written in place whose level is not public, the `rcl_part` rows of the parts that are not public; null to redact the whole value |
+| 6 | `part_count` | yes | Their number |
+
+### `rcl_part`
+
+Name a part of an argument whose value is not public.
+
+A list is redacted element by element and a map or block value by value;
+the keys of a map stay. The words of a command line are the elements of
+its list: a word with an insertion that is not public is one part, and a
+line that also inserts a list is redacted as a whole.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `index` | | The index of the element of a list. Ignored with a key |
+| 1 | `key` | yes | The key of a value of a map or a block; null for an element of a list |
+| 2 | `key_len` | yes | The key length in bytes |
 
 ### `rcl_prop`
 
@@ -471,6 +498,7 @@ for `notify` the name of the handler.
 | 1 | `pos` | | The index of the position of the value |
 | 2 | `thunk` | yes | The function of the value; null for a key without one |
 | 3 | `seq` | yes | The `rcl_seq` of the key; null for a key without one |
+| 4 | `level` | yes | The level of the value of `thunk`, such as a guard or an `output` that reads a secret |
 
 ### `rcl_step`
 
@@ -496,6 +524,15 @@ parameters of the module.
 | 7 | `prop_count` | yes | 0 | Their number | The same | The same |
 | 8 | `expr` | yes | The expression | null | null | null |
 | 9 | `module` | yes | null | The `rcl_module`, or null | null | null |
+| 10 | `level` | yes | The level of the expression | 0 | 0 | 0 |
+| 11 | `sensitive` | yes | null | The `rcl_field` rows of the sensitive fields of the result, or null | null | null |
+| 12 | `sensitive_count` | yes | 0 | Their number | 0 | 0 |
+
+The sensitive fields of an invocation are those of secrets.md, section 3:
+the fields that the contract or the property `sensitive` marks, and
+`stdout`, `stderr` and `text` of a process that got a value that is not
+public. No `output` event is reported for a sensitive `stdout` or
+`stderr`, and the event `finished` redacts each sensitive field.
 
 ### `rcl_param`
 
@@ -525,6 +562,15 @@ zero in a module that is not the entry scenario.
 | 13 | `default` | yes | The function of the default; null for a required parameter |
 | 14 | `reads` | yes | The parameters that the default reads, as indexes of rows of the same table |
 | 15 | `read_count` | yes | Their number |
+| 16 | `secret` | yes | 1 for a secret, 0 otherwise |
+
+A secret (secrets.md, section 1) has `type_ref` with the kind `string` or
+`bytes`, `ty`, `doc` and `slot`, no option and no default, and is not
+primary. The program obtains the secrets of the entry scenario from the
+sources of secrets.md, section 8, in the order of the rows, before the first
+step; `--help` lists them without a value. A module binds its secret from
+the argument of the invocation that names it, and the event of the
+invocation redacts it.
 
 ### `rcl_program`
 
@@ -561,6 +607,7 @@ each module. A module invoked in ten places is one table.
 | 3 | `handlers` | yes | The handlers, in the order of their declarations |
 | 4 | `handler_count` | yes | Their number |
 | 5 | `output` | yes | The function of the output, called with the frame of the sequence; null for none |
+| 6 | `output_level` | yes | The level of the output |
 
 ### `rcl_handler`
 

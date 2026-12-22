@@ -182,7 +182,7 @@ impl Operation for File {
                 .get(file::MODE)
                 .as_int()
                 .and_then(|m| u32::try_from(m).ok()),
-            sensitive: false,
+            sensitive: !args.public(file::CONTENT),
             validate: args.get(file::VALIDATE).as_list().map(|cmd| {
                 cmd.iter()
                     .map(|w| w.as_str().unwrap_or_default().to_owned())
@@ -203,85 +203,94 @@ impl Operation for File {
     /// Reads and compares with `fs.stat` and `fs.read` (operations.md,
     /// section 4.5). The first row of its table that fits decides.
     fn compare(&self, cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
-        if let Err(message) = combinations(args) {
-            return (invalid(message), None);
-        }
-        let path = text(args, file::PATH).unwrap_or_default();
-        let changed = |c: Option<bool>| Outcome::success(c, Vec::new());
-        let found = match cx.machine.stat(path) {
-            Ok(found) => found,
-            Err(f) => return (failed(f), None),
-        };
-        let wrong_kind = || {
-            failed(Failure::new(
-                Code::WRONG_FILE_KIND,
-                Progress::Completed,
-                format!("{path} is neither a regular file nor a symbolic link"),
-            ))
-        };
-        if absent(args, file::STATE) {
-            return match found.map(|f| f.kind) {
-                None => (changed(Some(false)), None),
-                Some(FileKind::File | FileKind::Link) => (changed(Some(true)), None),
-                Some(_) => (wrong_kind(), None),
-            };
-        }
-        let new = content(args);
-        let created = |new: &[u8]| {
-            let after = String::from_utf8(new.to_vec()).ok();
-            (
-                changed(Some(true)),
-                after.map(|after| Diff {
-                    before: None,
-                    after,
-                }),
-            )
-        };
-        let Some(found) = found else {
-            return match &new {
-                Some(new) => created(new),
-                None => (
-                    failed(Failure::new(
-                        Code::FILE_NOT_FOUND,
-                        Progress::Completed,
-                        format!("nothing has the path {path}"),
-                    )),
-                    None,
-                ),
-            };
-        };
-        if !matches!(found.kind, FileKind::File | FileKind::Link) {
-            return (wrong_kind(), None);
-        }
-        if let Some(new) = &new {
-            match read(cx, path, None) {
-                Ok(old) if old == *new => {}
-                Ok(old) => {
-                    let diff = match (String::from_utf8(old), String::from_utf8(new.clone())) {
-                        (Ok(before), Ok(after)) => Some(Diff {
-                            before: Some(before),
-                            after,
-                        }),
-                        _ => None,
-                    };
-                    return (changed(Some(true)), diff);
-                }
-                Err(f) if f.code == Code::FILE_NOT_FOUND => return created(new),
-                Err(f) if f.code == Code::NOT_TEXT => return (changed(Some(true)), None),
-                Err(f) => return (failed(f), None),
-            }
-        }
-        let owner = given(args, file::OWNER) || given(args, file::GROUP);
-        let mode = args.get(file::MODE).as_int();
-        let result = if found.kind == FileKind::Link && (owner || mode.is_some()) {
-            None
-        } else if mode.is_some_and(|m| m != i64::from(found.mode)) {
-            Some(true)
-        } else if owner {
-            None
-        } else {
-            Some(false)
-        };
-        (changed(result), None)
+        let (outcome, diff) = compare(cx, args);
+        // Content that is not public has no diff, only the fact of a change
+        // (operations.md, section 4.5).
+        (outcome, diff.filter(|_| args.public(file::CONTENT)))
     }
+}
+
+/// The comparison of a dry run (operations.md, section 4.5), with the diff
+/// of any content.
+fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
+    if let Err(message) = combinations(args) {
+        return (invalid(message), None);
+    }
+    let path = text(args, file::PATH).unwrap_or_default();
+    let changed = |c: Option<bool>| Outcome::success(c, Vec::new());
+    let found = match cx.machine.stat(path) {
+        Ok(found) => found,
+        Err(f) => return (failed(f), None),
+    };
+    let wrong_kind = || {
+        failed(Failure::new(
+            Code::WRONG_FILE_KIND,
+            Progress::Completed,
+            format!("{path} is neither a regular file nor a symbolic link"),
+        ))
+    };
+    if absent(args, file::STATE) {
+        return match found.map(|f| f.kind) {
+            None => (changed(Some(false)), None),
+            Some(FileKind::File | FileKind::Link) => (changed(Some(true)), None),
+            Some(_) => (wrong_kind(), None),
+        };
+    }
+    let new = content(args);
+    let created = |new: &[u8]| {
+        let after = String::from_utf8(new.to_vec()).ok();
+        (
+            changed(Some(true)),
+            after.map(|after| Diff {
+                before: None,
+                after,
+            }),
+        )
+    };
+    let Some(found) = found else {
+        return match &new {
+            Some(new) => created(new),
+            None => (
+                failed(Failure::new(
+                    Code::FILE_NOT_FOUND,
+                    Progress::Completed,
+                    format!("nothing has the path {path}"),
+                )),
+                None,
+            ),
+        };
+    };
+    if !matches!(found.kind, FileKind::File | FileKind::Link) {
+        return (wrong_kind(), None);
+    }
+    if let Some(new) = &new {
+        match read(cx, path, None) {
+            Ok(old) if old == *new => {}
+            Ok(old) => {
+                let diff = match (String::from_utf8(old), String::from_utf8(new.clone())) {
+                    (Ok(before), Ok(after)) => Some(Diff {
+                        before: Some(before),
+                        after,
+                    }),
+                    _ => None,
+                };
+                return (changed(Some(true)), diff);
+            }
+            Err(f) if f.code == Code::FILE_NOT_FOUND => return created(new),
+            Err(f) if f.code == Code::NOT_TEXT => return (changed(Some(true)), None),
+            Err(f) => return (failed(f), None),
+        }
+    }
+    let owner = given(args, file::OWNER) || given(args, file::GROUP);
+    let mode = args.get(file::MODE).as_int();
+    let result = if found.kind == FileKind::Link && (owner || mode.is_some()) {
+        None
+    } else if mode.is_some_and(|m| m != i64::from(found.mode)) {
+        Some(true)
+    } else if owner {
+        None
+    } else {
+        Some(false)
+    };
+    (changed(result), None)
 }

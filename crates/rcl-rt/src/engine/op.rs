@@ -229,6 +229,8 @@ impl Outcome {
 #[derive(Clone, Debug, Default)]
 pub struct Args {
     values: Vec<Value>,
+    /// The arguments whose values are not public.
+    hidden: Vec<bool>,
 }
 
 impl Args {
@@ -236,7 +238,20 @@ impl Args {
     pub fn new(count: usize) -> Args {
         Args {
             values: vec![Value::MISSING; count],
+            hidden: vec![false; count],
         }
+    }
+
+    /// Marks the argument at `index` as a value that is not public.
+    pub fn hide(&mut self, index: usize) {
+        self.hidden[index] = true;
+    }
+
+    /// Whether the value of the argument at `index` is public. A
+    /// `file` whose content is not public gets the mode `0o600`
+    /// (operations.md, section 4.2).
+    pub fn public(&self, index: usize) -> bool {
+        !self.hidden[index]
     }
 
     /// The argument at `index`.

@@ -19,12 +19,13 @@ use rcl_rt::value::{RecordType, StrRef, Type, Value, notation};
 fn every_field_of_a_table_is_a_word() {
     let want = [
         ("rcl_position", 4),
-        ("rcl_arg", 4),
-        ("rcl_prop", 4),
-        ("rcl_step", 10),
-        ("rcl_param", 16),
+        ("rcl_arg", 7),
+        ("rcl_part", 3),
+        ("rcl_prop", 5),
+        ("rcl_step", 13),
+        ("rcl_param", 17),
         ("rcl_program", 10),
-        ("rcl_seq", 6),
+        ("rcl_seq", 7),
         ("rcl_handler", 4),
         ("rcl_module", 9),
         ("rcl_test", 4),
@@ -43,8 +44,8 @@ fn every_field_of_a_table_is_a_word() {
         assert!(bad.is_empty(), "{name}: {bad:?} are not of pointer size");
         assert_eq!(words, want_words, "{name}");
     }
-    assert_eq!(size_of::<RclStep>(), 10 * size_of::<usize>());
-    assert_eq!(size_of::<RclParam>(), 16 * size_of::<usize>());
+    assert_eq!(size_of::<RclStep>(), 13 * size_of::<usize>());
+    assert_eq!(size_of::<RclParam>(), 17 * size_of::<usize>());
     assert_eq!(size_of::<Value>(), 16);
 }
 
@@ -165,12 +166,16 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
         default: Some(default_n),
         reads: null(),
         read_count: 0,
+        secret: 0,
     }]));
     let args: &'static [RclArg] = Box::leak(Box::new([RclArg {
         name: CMD.as_ptr(),
         name_len: 3,
         pos: 2,
         thunk: arg_cmd,
+        level: 0,
+        parts: null(),
+        part_count: 0,
     }]));
     let steps: &'static [RclStep] = Box::leak(Box::new([
         RclStep {
@@ -184,6 +189,9 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             prop_count: 0,
             expr: Some(value_m),
             module: null(),
+            level: 0,
+            sensitive: null(),
+            sensitive_count: 0,
         },
         RclStep {
             kind: tables::KIND_INVOCATION,
@@ -196,6 +204,9 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             prop_count: 0,
             expr: None,
             module: null(),
+            level: 0,
+            sensitive: null(),
+            sensitive_count: 0,
         },
     ]));
     Box::leak(Box::new(RclProgram {
@@ -384,6 +395,9 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         prop_count: 0,
         expr: Some(thunk),
         module: null(),
+        level: 0,
+        sensitive: null(),
+        sensitive_count: 0,
     }]));
     let table: &'static RclProgram = Box::leak(Box::new(RclProgram {
         positions: positions.as_ptr(),
@@ -534,11 +548,28 @@ fn the_depth_of_a_variable_counts_outward() {
 fn the_tables_name_their_fields() {
     let want: [(&str, &[&str], &[&str]); tables::TABLES.len()] = [
         ("rcl_position", &["file", "file_len", "line", "column"], &[]),
-        ("rcl_arg", &["name", "name_len", "pos", "thunk"], &[]),
+        (
+            "rcl_arg",
+            &[
+                "name",
+                "name_len",
+                "pos",
+                "thunk",
+                "level",
+                "parts",
+                "part_count",
+            ],
+            &["level", "parts", "part_count"],
+        ),
+        (
+            "rcl_part",
+            &["index", "key", "key_len"],
+            &["key", "key_len"],
+        ),
         (
             "rcl_prop",
-            &["key", "pos", "thunk", "seq"],
-            &["thunk", "seq"],
+            &["key", "pos", "thunk", "seq", "level"],
+            &["thunk", "seq", "level"],
         ),
         (
             "rcl_step",
@@ -553,6 +584,9 @@ fn the_tables_name_their_fields() {
                 "prop_count",
                 "expr",
                 "module",
+                "level",
+                "sensitive",
+                "sensitive_count",
             ],
             &[
                 "op",
@@ -562,6 +596,9 @@ fn the_tables_name_their_fields() {
                 "prop_count",
                 "expr",
                 "module",
+                "level",
+                "sensitive",
+                "sensitive_count",
             ],
         ),
         (
@@ -583,6 +620,7 @@ fn the_tables_name_their_fields() {
                 "default",
                 "reads",
                 "read_count",
+                "secret",
             ],
             &[
                 "option",
@@ -597,6 +635,7 @@ fn the_tables_name_their_fields() {
                 "default",
                 "reads",
                 "read_count",
+                "secret",
             ],
         ),
         (
@@ -632,8 +671,16 @@ fn the_tables_name_their_fields() {
                 "handlers",
                 "handler_count",
                 "output",
+                "output_level",
             ],
-            &["steps", "step_count", "handlers", "handler_count", "output"],
+            &[
+                "steps",
+                "step_count",
+                "handlers",
+                "handler_count",
+                "output",
+                "output_level",
+            ],
         ),
         ("rcl_handler", &["name", "name_len", "pos", "seq"], &[]),
         (

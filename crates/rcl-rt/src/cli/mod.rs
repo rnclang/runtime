@@ -20,6 +20,7 @@
 //! runs.
 
 mod help;
+pub mod secrets;
 mod signals;
 
 use std::collections::BTreeSet;
@@ -62,12 +63,13 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 12] = [
+pub const TOOL_OPTIONS: [&str; 13] = [
     "help",
     "version",
     "args-file",
     "secret-env",
     "secret-file",
+    "secret-fd",
     "dry-run",
     "exit-code",
     "events",
@@ -95,6 +97,10 @@ pub struct Parameter {
     pub doc: Option<String>,
     /// Whether this is the primary parameter.
     pub primary: bool,
+    /// Whether this is a secret, of the type `string` or `bytes`. A secret
+    /// has no option and no default; the program gets its value from the
+    /// sources of secrets.md, section 8.
+    pub secret: bool,
 }
 
 impl Parameter {
@@ -109,12 +115,22 @@ impl Parameter {
             default: None,
             doc: None,
             primary: false,
+            secret: false,
         }
     }
 
-    /// Whether the parameter has no default.
+    /// A secret of the type `ty`, `string` or `bytes`.
+    pub fn secret(name: &str, ty: Type) -> Parameter {
+        Parameter {
+            option: String::new(),
+            secret: true,
+            ..Parameter::new(name, ty)
+        }
+    }
+
+    /// Whether the parameter has no default and is not a secret.
     pub fn required(&self) -> bool {
-        self.default.is_none()
+        self.default.is_none() && !self.secret
     }
 }
 
@@ -165,7 +181,7 @@ impl fmt::Display for ArgError {
 }
 
 /// The options of the tool that a run uses (tool.md).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// `--verbose`: show the output of processes.
     pub verbose: bool,
@@ -173,6 +189,9 @@ pub struct Options {
     pub run_handlers: bool,
     /// `--events`: what the run reports on standard error.
     pub events: Events,
+    /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
+    /// give, by the index of the secret in the parameters.
+    pub secrets: Vec<(usize, secrets::Source)>,
 }
 
 /// The value of `--events`.
@@ -355,6 +374,17 @@ pub fn bind(
                     }
                     events_given = true;
                 }
+                "secret-env" | "secret-file" | "secret-fd" => {
+                    let value = match inline {
+                        Some(v) => Some(v),
+                        None if i < args.len() => {
+                            i += 1;
+                            Some(args[i - 1].clone())
+                        }
+                        None => None,
+                    };
+                    secret_option(params, name, value.as_deref(), &mut options, &mut errors);
+                }
                 "args-file" => {
                     let value = match inline {
                         Some(v) => Some(v),
@@ -510,6 +540,39 @@ pub fn bind(
     }
 }
 
+/// Takes `--secret-env`, `--secret-file` or `--secret-fd` with its value
+/// `name=source`.
+fn secret_option(
+    params: &[Parameter],
+    option: &str,
+    value: Option<&str>,
+    options: &mut Options,
+    errors: &mut Vec<ArgError>,
+) {
+    let Some((name, text)) = value.and_then(|v| v.split_once('=')) else {
+        errors.push(ArgError::new(format!(
+            "the option --{option} needs a value name=source"
+        )));
+        return;
+    };
+    let Some(index) = params.iter().position(|p| p.secret && p.name == name) else {
+        errors.push(ArgError::new(format!(
+            "--{option}: the scenario has no secret {name:?}"
+        )));
+        return;
+    };
+    if options.secrets.iter().any(|(i, _)| *i == index) {
+        errors.push(ArgError::new(format!(
+            "--{option}: the secret {name} is given twice"
+        )));
+        return;
+    }
+    match secrets::Source::of(option, text) {
+        Ok(source) => options.secrets.push((index, source)),
+        Err(e) => errors.push(ArgError::new(format!("--{option}: {e}"))),
+    }
+}
+
 /// Reads the argument file: YAML, or JSON if the name ends in `.json`. Gives
 /// the values by the index of their parameter.
 fn read_args_file(
@@ -558,6 +621,13 @@ fn read_args_file(
             )));
             continue;
         };
+        if params[index].secret {
+            errors.push(ArgError::new(format!(
+                "the argument file {path}: {at}: {key} is a secret, which an argument \
+                 file never gives: use --secret-env, --secret-file or --secret-fd"
+            )));
+            continue;
+        }
         match to_value(&node, &params[index].ty, &at) {
             Ok(v) => out.push((index, v)),
             Err(e) => errors.push(ArgError::new(format!(
@@ -621,12 +691,16 @@ pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &
     // so a signal still ends a program that waits for a file of arguments.
     let status = run_on(
         &clock,
-        &|| signals::watch(clock.canceler()),
+        &|| {
+            scrub_environment();
+            signals::watch(clock.canceler());
+        },
         program_name,
         program,
         params,
         argv,
         &Local,
+        &secrets::System,
         &mut std::io::stdout(),
         &mut stderr,
         Style::for_stderr(),
@@ -635,8 +709,28 @@ pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &
     status
 }
 
-/// [`main`] with the machine, the outputs and the style of the progress
-/// given, for tests and for hosts that embed a program.
+/// Removes the variables `RUNCIL_SECRET_…` from the environment of the
+/// program once the secrets are loaded, so that no process inherits them
+/// (operations.md, section 3.2). The program has one thread here.
+fn scrub_environment() {
+    let names: Vec<OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            name.as_encoded_bytes()
+                .starts_with(secrets::ENV_PREFIX.as_bytes())
+        })
+        .collect();
+    for name in names {
+        // SAFETY: `main` calls this before it starts the signal thread,
+        // while the program has one thread, so nothing reads the
+        // environment at the same time.
+        unsafe { std::env::remove_var(&name) };
+    }
+}
+
+/// [`main`] with the machine, the sources of secrets, the outputs and the
+/// style of the progress given, for tests and for hosts that embed a
+/// program.
 #[allow(clippy::too_many_arguments)] // One parameter for each thing a host replaces.
 pub fn run_with(
     program_name: &str,
@@ -644,6 +738,7 @@ pub fn run_with(
     params: &[Parameter],
     argv: &[OsString],
     target: &dyn Machine,
+    outside: &dyn secrets::Outside,
     stdout: &mut dyn Write,
     stderr: &mut (dyn Write + Send),
     style: Style,
@@ -657,6 +752,7 @@ pub fn run_with(
         params,
         argv,
         target,
+        outside,
         stdout,
         stderr,
         style,
@@ -665,8 +761,9 @@ pub fn run_with(
     status
 }
 
-/// Binds the arguments, calls `bound`, and runs. `main` starts the signal
-/// thread in `bound`: the program still has one thread there.
+/// Binds the arguments, obtains the secrets, calls `bound`, and runs.
+/// `main` removes the variables of secrets from its environment and starts
+/// the signal thread in `bound`: the program still has one thread there.
 #[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock and `bound`.
 fn run_on(
     clock: &SystemClock,
@@ -676,14 +773,28 @@ fn run_on(
     params: &[Parameter],
     argv: &[OsString],
     target: &dyn Machine,
+    outside: &dyn secrets::Outside,
     stdout: &mut dyn Write,
     stderr: &mut (dyn Write + Send),
     style: Style,
 ) -> i32 {
-    let (args, options) = match arguments(program_name, params, argv, stdout, stderr) {
+    let (mut args, options) = match arguments(program_name, params, argv, stdout, stderr) {
         Ok(bound) => bound,
         Err(status) => return status,
     };
+    match secrets::obtain(params, &options.secrets, outside) {
+        Ok(values) => {
+            for (index, value) in values {
+                args[index] = Some(value);
+            }
+        }
+        Err(errors) => {
+            for e in &errors {
+                let _ = writeln!(stderr, "{program_name}: {e}");
+            }
+            return exit::USAGE;
+        }
+    }
     bound();
     let mut text;
     let mut stream;

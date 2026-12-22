@@ -1,0 +1,564 @@
+//! Secrets: redaction by the marks of the tables, and the sources of a
+//! program (secrets.md, sections 3, 7 and 8; design/runtime.md, section 8).
+
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use rcl_rt::cli::secrets::{self, Outside, Source};
+use rcl_rt::cli::{self, ArgError, Bound, Parameter};
+use rcl_rt::clock::{ManualClock, Timestamp, Watch};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::{
+    Env, Expr, Invocation, Level, Module, Param, Part, Program, Scenario, Sequence, Settings, Step,
+};
+use rcl_rt::event::Position;
+use rcl_rt::event::json::Json;
+use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Stream};
+use rcl_rt::op::EXEC;
+use rcl_rt::secure::Wiped;
+use rcl_rt::value::{Type, Value};
+use rcl_rt::{Code, Pos};
+
+const SECRET: &str = "s3cr3t-Value-42";
+
+/// A machine that keeps every process that it starts and answers with an
+/// output that repeats the secret, as a program that got it can do.
+#[derive(Default)]
+struct Recorder {
+    requests: Mutex<Vec<ExecRequest>>,
+}
+
+impl Machine for Recorder {
+    fn name(&self) -> &str {
+        "local"
+    }
+
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        _: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        self.requests.lock().unwrap().push(request.clone());
+        let stdout = format!("token={SECRET}\n").into_bytes();
+        let stderr = format!("warning: {SECRET}\n").into_bytes();
+        output(Stream::Stdout, &stdout);
+        output(Stream::Stderr, &stderr);
+        Ok(ExecResult {
+            exit: Exit::Code(0),
+            stdout,
+            stderr,
+            stopped: None,
+            alone: false,
+        })
+    }
+}
+
+/// An argument that reads the slot `slot` of the frame around the frame of
+/// its step: the secret of the scenario or of the module.
+fn secret(pos: u32, slot: usize, level: Level) -> Expr {
+    Expr::new(Pos(pos), move |_, frame| Ok(frame.get(1, slot).clone())).level(level)
+}
+
+fn constant(pos: u32, value: Value) -> Expr {
+    Expr::new(Pos(pos), move |_, _| Ok(value.clone()))
+}
+
+fn program(steps: Vec<Step>) -> Program {
+    Program {
+        positions: (1..=8).map(|l| Position::new("main.rcl", l, 1)).collect(),
+        scenario: Scenario {
+            params: vec![Param::secret("token", 0)],
+            seq: Sequence::new(1, steps),
+        },
+    }
+}
+
+/// Runs the program with the secret bound and gives the JSON events.
+fn events(program: &Program, machine: &dyn Machine) -> (String, Option<Code>) {
+    let clock = ManualClock::new(Timestamp::default());
+    let mut out = Vec::new();
+    let result = {
+        let mut sink = Json::new(&mut out).verbose(true);
+        rcl_rt::engine::run(
+            program,
+            &mut Env {
+                clock: &clock,
+                sink: &mut sink,
+                mode: &Run,
+                target: machine,
+                settings: Settings::default(),
+            },
+            vec![Some(Value::str(SECRET))],
+        )
+    };
+    (
+        String::from_utf8(out).unwrap(),
+        result.error.map(|e| e.code),
+    )
+}
+
+/// `exec ["tool", "--login"]` with the secret in `env` and in `stdin`. The
+/// output of the process is sensitive, because it got the secret.
+fn exec_with_secret() -> Step {
+    let cmd = Value::list(vec![Value::str("tool"), Value::str("--login")]);
+    let env = Expr::new(Pos(3), |_, frame| {
+        Value::map(vec![
+            (Value::str("LANG"), Value::str("C")),
+            (Value::str("TOKEN"), frame.get(1, 0).clone()),
+        ])
+        .map_err(|_| unreachable!("two keys"))
+    })
+    .level(Level::Sensitive);
+    let stdin = Expr::new(Pos(4), |_, frame| {
+        let text = frame.get(1, 0).as_str().unwrap().to_owned();
+        Ok(Value::bytes(text.into_bytes()))
+    })
+    .level(Level::Sensitive);
+    Step::Invoke(
+        Invocation::new(&EXEC, Pos(0))
+            .arg("cmd", constant(1, cmd))
+            .unwrap()
+            .arg("env", env)
+            .unwrap()
+            .parts(vec![Part::Key("TOKEN".to_owned())])
+            .arg("stdin", stdin)
+            .unwrap()
+            .sensitive(vec!["stdout".into(), "stderr".into(), "text".into()]),
+    )
+}
+
+#[test]
+fn a_secret_in_env_and_stdin_is_in_no_argument_and_no_event() {
+    let machine = Recorder::default();
+    let (events, error) = events(&program(vec![exec_with_secret()]), &machine);
+    assert_eq!(error, None, "{events}");
+    let requests = machine.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    // The secret reached the process, through its environment and its
+    // input, and through nothing else.
+    assert!(request.cmd.iter().all(|word| !word.contains(SECRET)));
+    assert!(
+        request
+            .env
+            .contains(&("TOKEN".to_owned(), SECRET.to_owned()))
+    );
+    assert_eq!(request.stdin, SECRET.as_bytes());
+    assert!(!events.contains(SECRET), "{events}");
+    assert!(
+        events.contains(r#""env":{"$map":{"LANG":"C","TOKEN":{"$redacted":true}}}"#),
+        "{events}"
+    );
+    assert!(events.contains(r#""stdin":{"$redacted":true}"#), "{events}");
+    assert!(
+        events.contains(r#""stdout":{"$redacted":true}"#),
+        "{events}"
+    );
+    // No piece of a sensitive stream is reported.
+    assert!(!events.contains(r#""event":"output""#), "{events}");
+}
+
+#[test]
+fn a_list_written_in_place_is_redacted_part_by_part() {
+    let cmd = Expr::new(Pos(1), |_, frame| {
+        Ok(Value::list(vec![
+            Value::str("tool"),
+            Value::str("--token"),
+            frame.get(1, 0).clone(),
+        ]))
+    })
+    .level(Level::Marked);
+    let step = Step::Invoke(
+        Invocation::new(&EXEC, Pos(0))
+            .arg("cmd", cmd)
+            .unwrap()
+            .parts(vec![Part::Index(2)]),
+    );
+    let machine = Recorder::default();
+    let (events, _) = events(&program(vec![step]), &machine);
+    assert!(
+        events.contains(r#""cmd":["tool","--token",{"$redacted":true}]"#),
+        "{events}"
+    );
+    // The output of a step without sensitive fields is public: the
+    // checker decides that, and the engine does not search it.
+    assert!(events.contains(r#""event":"output""#), "{events}");
+}
+
+#[test]
+fn an_error_of_a_sensitive_value_quotes_nothing() {
+    let failing = |level: Level| {
+        Expr::new(Pos(2), |_, frame| {
+            let text = frame.get(0, 0).as_str().unwrap();
+            Err(rcl_rt::engine::Stop::Error(rcl_rt::EvalError::new(
+                Code(4001),
+                Pos(2),
+                format!("{text:?} is not an int"),
+            )))
+        })
+        .level(level)
+    };
+    for (level, quoted) in [(Level::Public, true), (Level::Sensitive, false)] {
+        let step = Step::Value {
+            slot: 0,
+            expr: failing(level),
+        };
+        let mut p = program(vec![step]);
+        p.scenario.seq.slots = 1;
+        let (events, error) = events(&p, &Recorder::default());
+        assert_eq!(error, Some(Code(4001)));
+        assert_eq!(events.contains(SECRET), quoted, "{level:?}: {events}");
+    }
+}
+
+#[test]
+fn a_secret_of_a_module_is_redacted_in_its_invocation() {
+    let inner = Step::Invoke(
+        Invocation::new(&EXEC, Pos(5))
+            .arg("cmd", constant(6, Value::list(vec![Value::str("login")])))
+            .unwrap()
+            .arg(
+                "stdin",
+                Expr::new(Pos(7), |_, frame| {
+                    let text = frame.get(1, 1).as_str().unwrap().to_owned();
+                    Ok(Value::bytes(text.into_bytes()))
+                })
+                .level(Level::Sensitive),
+            )
+            .unwrap()
+            .sensitive(vec!["stdout".into(), "stderr".into(), "text".into()]),
+    );
+    let module = Arc::new(Module {
+        name: "login".to_owned(),
+        file: "login.rcl".to_owned(),
+        params: vec![Param::new("user", 0), Param::secret("password", 1)],
+        seq: Arc::new(Sequence::new(2, vec![inner])),
+        operation: false,
+        timeout: None,
+    });
+    let step = Step::Invoke(
+        Invocation::module(module, Pos(0))
+            .arg("user", constant(1, Value::str("admin")))
+            .unwrap()
+            .arg("password", secret(2, 0, Level::Sensitive))
+            .unwrap(),
+    );
+    let (events, error) = events(&program(vec![step]), &Recorder::default());
+    assert_eq!(error, None, "{events}");
+    assert!(
+        events.contains(r#""args":{"user":"admin","password":{"$redacted":true}}"#),
+        "{events}"
+    );
+    assert!(!events.contains(SECRET), "{events}");
+}
+
+/// What a test gives as the outside of a program.
+#[derive(Default)]
+struct Fake {
+    vars: Vec<(&'static str, &'static str)>,
+    files: Vec<(&'static str, &'static [u8])>,
+    fds: Vec<(i32, &'static [u8])>,
+    terminal: Option<&'static str>,
+    prompts: RefCell<Vec<String>>,
+}
+
+impl Outside for Fake {
+    fn var(&self, name: &str) -> Option<OsString> {
+        self.vars
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| OsString::from(v))
+    }
+
+    fn file(&self, path: &str) -> io::Result<Wiped> {
+        self.files
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, b)| Wiped(b.to_vec()))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    }
+
+    fn fd(&self, fd: i32) -> io::Result<Wiped> {
+        self.fds
+            .iter()
+            .find(|(n, _)| *n == fd)
+            .map(|(_, b)| Wiped(b.to_vec()))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
+    }
+
+    fn prompt(&self, question: &str) -> Option<io::Result<Wiped>> {
+        let answer = self.terminal?;
+        self.prompts.borrow_mut().push(question.to_owned());
+        Some(Ok(Wiped(answer.as_bytes().to_vec())))
+    }
+}
+
+fn params() -> Vec<Parameter> {
+    vec![
+        Parameter::new("release", Type::String),
+        Parameter::secret("token", Type::String),
+        Parameter::secret("key", Type::Bytes),
+    ]
+}
+
+fn argv(words: &[&str]) -> Vec<OsString> {
+    words.iter().map(OsString::from).collect()
+}
+
+/// Binds the arguments and obtains the secrets: the value of each secret
+/// as text, or the errors.
+fn obtain(words: &[&str], outside: &Fake) -> Result<Vec<String>, Vec<String>> {
+    let params = params();
+    let read = |_: &str| Err(io::Error::from(io::ErrorKind::NotFound));
+    let mut all = vec!["--release=1".to_owned()];
+    all.extend(words.iter().map(|w| (*w).to_owned()));
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let options = match cli::bind(&params, &argv(&all), &read) {
+        Ok(Bound::Run(_, options)) => options,
+        Ok(_) => panic!("not a run"),
+        Err(errors) => return Err(errors.into_iter().map(|e| e.message).collect()),
+    };
+    secrets::obtain(&params, &options.secrets, outside)
+        .map(|values| {
+            values
+                .into_iter()
+                .map(|(i, v)| match v.as_str() {
+                    Some(s) => format!("{}={s}", params[i].name),
+                    None => format!("{}={:?}", params[i].name, v.as_bytes().unwrap()),
+                })
+                .collect()
+        })
+        .map_err(|errors| {
+            errors
+                .into_iter()
+                .map(|ArgError { message }| message)
+                .collect()
+        })
+}
+
+/// A row: its name, the options, the outside, and the values or errors.
+type SourceRow = (
+    &'static str,
+    &'static [&'static str],
+    Fake,
+    Result<Vec<String>, Vec<String>>,
+);
+
+#[test]
+fn the_first_source_that_applies_gives_the_value() {
+    let ok = |v: &[&str]| Ok(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    let rows: Vec<SourceRow> = vec![
+        (
+            "options of the three kinds",
+            &["--secret-env", "token=TOKEN", "--secret-fd=key=3"],
+            Fake {
+                vars: vec![("TOKEN", "from-env")],
+                fds: vec![(3, b"\x00\xff\n")],
+                ..Fake::default()
+            },
+            ok(&["token=from-env", "key=[0, 255, 10]"]),
+        ),
+        (
+            "a file gives a string without one line end",
+            &["--secret-file", "token=t.txt", "--secret-file=key=k.bin"],
+            Fake {
+                files: vec![("t.txt", b"line\r\n\n"), ("k.bin", b"ab\r\n")],
+                ..Fake::default()
+            },
+            ok(&["token=line\r\n", "key=[97, 98, 13, 10]"]),
+        ),
+        (
+            "an option wins over the variable, the variable over the prompt",
+            &["--secret-env=token=MINE"],
+            Fake {
+                vars: vec![
+                    ("MINE", "mine"),
+                    ("RUNCIL_SECRET_token", "variable"),
+                    ("RUNCIL_SECRET_key", "text"),
+                ],
+                terminal: Some("typed"),
+                ..Fake::default()
+            },
+            ok(&["token=mine", "key=[116, 101, 120, 116]"]),
+        ),
+        (
+            "a prompt on the terminal",
+            &[],
+            Fake {
+                terminal: Some("typed"),
+                ..Fake::default()
+            },
+            ok(&["token=typed", "key=[116, 121, 112, 101, 100]"]),
+        ),
+        (
+            "an empty value is a value",
+            &[],
+            Fake {
+                vars: vec![("RUNCIL_SECRET_token", ""), ("RUNCIL_SECRET_key", "")],
+                ..Fake::default()
+            },
+            ok(&["token=", "key=[]"]),
+        ),
+        (
+            "all secrets that cannot be obtained are reported together",
+            &["--secret-env=token=UNSET"],
+            Fake::default(),
+            Err(vec![
+                "the secret token: the variable UNSET is not set".to_owned(),
+                "the secret key: no source gives it: use --secret-env, --secret-file or \
+                 --secret-fd, set RUNCIL_SECRET_key, or run the program on a terminal"
+                    .to_owned(),
+            ]),
+        ),
+        (
+            "a descriptor that is not open, a file that is missing",
+            &["--secret-fd=token=9", "--secret-file=key=nope"],
+            Fake::default(),
+            Err(vec![
+                format!(
+                    "the secret token: the file descriptor 9 cannot be read: {}",
+                    io::Error::from_raw_os_error(libc::EBADF)
+                ),
+                format!(
+                    "the secret key: the file nope cannot be read: {}",
+                    io::Error::from(io::ErrorKind::NotFound)
+                ),
+            ]),
+        ),
+        (
+            "a string that is not UTF-8",
+            &["--secret-fd=token=3"],
+            Fake {
+                fds: vec![(3, b"\xff")],
+                vars: vec![("RUNCIL_SECRET_key", "k")],
+                ..Fake::default()
+            },
+            Err(vec![
+                "the secret token: the value is not valid UTF-8".to_owned(),
+            ]),
+        ),
+        (
+            "errors of the options",
+            &[
+                "--secret-env=release=X",
+                "--secret-env",
+                "token",
+                "--secret-fd=key=-1",
+                "--secret-env=token=A",
+                "--secret-file=token=B",
+            ],
+            Fake::default(),
+            Err(vec![
+                "--secret-env: the scenario has no secret \"release\"".to_owned(),
+                "the option --secret-env needs a value name=source".to_owned(),
+                "--secret-fd: \"-1\" is not the number of a file descriptor".to_owned(),
+                "--secret-file: the secret token is given twice".to_owned(),
+            ]),
+        ),
+        (
+            "a secret is no option",
+            &["--token=x"],
+            Fake::default(),
+            Err(vec!["unknown option --token".to_owned()]),
+        ),
+    ];
+    for (name, words, fake, want) in rows {
+        assert_eq!(obtain(words, &fake), want, "{name}");
+    }
+}
+
+#[test]
+fn the_prompt_names_the_secret() {
+    let fake = Fake {
+        terminal: Some("typed"),
+        ..Fake::default()
+    };
+    obtain(&[], &fake).unwrap();
+    assert_eq!(*fake.prompts.borrow(), ["Secret token", "Secret key"]);
+}
+
+#[test]
+fn an_argument_file_gives_no_secret() {
+    let params = params();
+    let read = |_: &str| Ok("release: \"1\"\ntoken: x\n".to_owned());
+    let errors = cli::bind(&params, &argv(&["--args-file", "a.yaml"]), &read).unwrap_err();
+    assert_eq!(
+        errors[0].message,
+        "the argument file a.yaml: /token: token is a secret, which an argument file \
+         never gives: use --secret-env, --secret-file or --secret-fd"
+    );
+}
+
+#[test]
+fn help_names_the_secrets_without_values() {
+    let mut params = params();
+    params[1].doc = Some("The token of the registry.".to_owned());
+    let text = cli::help("app", &params);
+    assert!(
+        text.contains(
+            "\nSecrets:\n  token <string>\n      The token of the registry.\n  key <bytes>\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("--secret-fd <name>=<n>"), "{text}");
+    assert!(!text.contains("--token"), "{text}");
+}
+
+#[test]
+fn a_secret_that_cannot_be_obtained_ends_the_program_with_status_2() {
+    let params = params();
+    let p = Program {
+        positions: vec![Position::new("main.rcl", 1, 1)],
+        scenario: Scenario {
+            params: vec![
+                Param::new("release", 0),
+                Param::secret("token", 1),
+                Param::secret("key", 2),
+            ],
+            seq: Sequence::new(3, vec![]),
+        },
+    };
+    let machine = Recorder::default();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = cli::run_with(
+        "app",
+        &p,
+        &params,
+        &argv(&["--release=1"]),
+        &machine,
+        &Fake::default(),
+        &mut out,
+        &mut err,
+        rcl_rt::event::text::Style::default(),
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(status, cli::exit::USAGE, "{err}");
+    assert_eq!(err.matches("app: the secret ").count(), 2, "{err}");
+    assert!(machine.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn source_options_name_their_kind() {
+    let params = params();
+    let read = |_: &str| Err(io::Error::from(io::ErrorKind::NotFound));
+    let words = argv(&[
+        "--release=1",
+        "--secret-env=token=T",
+        "--secret-file",
+        "key=/k",
+    ]);
+    let Ok(Bound::Run(_, options)) = cli::bind(&params, &words, &read) else {
+        panic!("not a run");
+    };
+    assert_eq!(
+        options.secrets,
+        [
+            (1, Source::Env("T".to_owned())),
+            (2, Source::File("/k".to_owned()))
+        ]
+    );
+}
