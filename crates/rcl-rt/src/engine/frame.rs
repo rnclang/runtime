@@ -2,14 +2,14 @@
 
 use crate::value::Value;
 
-/// The variables of one sequence: parameters, values, results. The checker
-/// gives every variable a depth and a slot. A frame knows its own depth from
-/// the frame of the entry scenario, for the events; a variable is found by
-/// the depth outward from the frame of the expression that reads it.
-#[derive(Debug)]
+/// The variables of a run of a sequence (parameters, values, results), or
+/// of an execution of a step (the names of `each` and `result`). The
+/// generator gives every variable a depth and a slot; a variable is found
+/// by the depth outward from the frame of the expression that reads it
+/// (design/runtime.md, section 13.3).
+#[derive(Clone, Debug)]
 pub struct Frame<'p> {
     parent: Option<&'p Frame<'p>>,
-    depth: usize,
     slots: Vec<Value>,
     // Allocated only for a frame with omitted parameters. A supplied
     // value can equal its default, even when both are null.
@@ -17,11 +17,11 @@ pub struct Frame<'p> {
 }
 
 impl Frame<'static> {
-    /// The frame of the entry scenario, with `slots` slots that are Missing.
+    /// A frame without a frame around it, with `slots` slots that are
+    /// Missing: the frame of the entry scenario or of a module.
     pub fn root(slots: usize) -> Frame<'static> {
         Frame {
             parent: None,
-            depth: 0,
             slots: vec![Value::MISSING; slots],
             defaulted: Vec::new(),
         }
@@ -29,20 +29,13 @@ impl Frame<'static> {
 }
 
 impl<'p> Frame<'p> {
-    /// A frame inside `parent`, one level deeper.
+    /// A frame inside `parent`, with `slots` slots that are Missing.
     pub fn child(parent: &'p Frame<'p>, slots: usize) -> Frame<'p> {
         Frame {
             parent: Some(parent),
-            depth: parent.depth + 1,
             slots: vec![Value::MISSING; slots],
             defaulted: Vec::new(),
         }
-    }
-
-    /// The depth of this frame from the frame of the entry scenario, which
-    /// has depth 0.
-    pub fn depth(&self) -> usize {
-        self.depth
     }
 
     fn outer(&self, depth: usize) -> &Frame<'_> {

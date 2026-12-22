@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use rcl_rt::Pos;
 use rcl_rt::clock::{ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
-use rcl_rt::engine::{Env, Expr, Invocation, Program, Scenario, Step, run};
+use rcl_rt::engine::{Env, Expr, Invocation, Program, Scenario, Sequence, Settings, Step, run};
 use rcl_rt::event::text::{Style, Text};
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
@@ -111,9 +111,12 @@ fn exec_program(title: Option<&'static str>) -> Program {
         positions: vec![Position::new("main.rcl", 1, 1)],
         scenario: Scenario {
             params: vec![],
-            slots: 0,
-            steps: vec![Step::Invoke(inv)],
-            output: None,
+            seq: Sequence {
+                slots: 0,
+                steps: vec![Step::Invoke(inv)],
+                handlers: Vec::new(),
+                output: None,
+            },
         },
     }
 }
@@ -199,6 +202,7 @@ fn output_events_come_between_start_and_end_and_join_to_the_fields() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                settings: Settings::default(),
             },
             vec![],
         );
@@ -239,6 +243,7 @@ fn the_text_sink_shows_the_output_with_verbose_only() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                settings: Settings::default(),
             },
             vec![],
         );

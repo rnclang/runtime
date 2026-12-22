@@ -1,12 +1,14 @@
 //! The parts of `abi.json` that come from the declarations of the runtime:
-//! the tables, the step kinds, the property keys and the operations
-//! (design/architecture.md, section 5.6). The generator of `runcil` builds
+//! the tables, the step kinds, the property keys, the operations, the
+//! results that belong to no operation and the slots of the frame of a step
+//! (design/architecture.md, section 5.6; design/runtime.md, section 13.2). The generator of `runcil` builds
 //! a table by the names of its fields and names an operation, its arguments
 //! and its result fields by contract, so it holds no layout and no name of
 //! its own.
 
 use rcl_rt::abi::tables::Table;
 use rcl_rt::engine::OpInfo;
+use rcl_rt::value::RecordType;
 use serde_json::{Map, Value, json};
 
 /// Every table with the names of its fields in their order, each marked as
@@ -53,6 +55,19 @@ pub fn operations(ops: &[(&str, &OpInfo)]) -> Value {
         })
         .collect();
     Value::Array(list)
+}
+
+/// The layouts of the results that belong to no operation, by name: the
+/// fields of each in their order.
+pub fn results(results: &[(&str, &RecordType)]) -> Value {
+    let map: Map<String, Value> = results
+        .iter()
+        .map(|(name, ty)| {
+            let fields: Vec<&str> = ty.fields().iter().map(|f| f.as_str()).collect();
+            ((*name).to_owned(), json!(fields))
+        })
+        .collect();
+    Value::Object(map)
 }
 
 #[cfg(test)]

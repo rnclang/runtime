@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-127 functions, 5 operation symbols and 14 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+127 functions, 5 operation symbols and 17 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -274,6 +274,14 @@ Pass the address of the operation symbol in a step. Each result starts with `sta
 | `rcl_op_sleep` | `core/sleep` | `duration` | | Wait on the clock of the run. Have no default deadline, and do not wait in a dry run. Fail with `RCL5003` at the deadline of the step and with `RCL5004` on cancellation. |
 | `rcl_op_fail` | `core/fail` | `text`, `code` | | Fail with `RCL5001`, or with the code that `code` names, and the text as the message. Never try again. |
 
+### Results without an operation
+
+These results have the same leading fields. `abi.json` gives them under `results`.
+
+| Name | Extra result fields | Meaning |
+|---|---|---|
+| `sequence` | | The result of a group, a `match` step and a module invocation. `output` is the output of the sequence that ran, or Missing |
+
 ### Tables
 
 Each field takes one pointer-sized word. The first word has index 0. A `?` marks an optional word that can be zero. See [field definitions](docs/abi.md#tables) for their types and meanings.
@@ -282,10 +290,13 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 |---|---|---|
 | `rcl_position` | Map a position index to a source file, line and column. | `file`, `file_len`, `line`, `column` |
 | `rcl_arg` | Pass a named argument and its expression to an invocation. | `name`, `name_len`, `pos`, `thunk` |
-| `rcl_prop` | Give an invocation one of its optional parts: a guard, a title, an output or a policy. | `key`, `pos`, `thunk` |
-| `rcl_step` | Evaluate a value or invoke an operation and store its result. | `kind`, `op?`, `pos`, `slot`, `args?`, `arg_count?`, `props?`, `prop_count?`, `expr?` |
-| `rcl_param` | Describe a command-line parameter, its type and its default. | `name`, `name_len`, `option`, `option_len`, `type_ref`, `ty`, `ty_len`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?` |
-| `rcl_program` | Locate the entry frame, its steps, parameters and output. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?` |
+| `rcl_prop` | Give a step one of its optional parts, such as a guard or a policy, or one of its sequences. | `key`, `pos`, `thunk?`, `seq?` |
+| `rcl_step` | Evaluate a value, invoke an operation or a module, run a group or select a case, and store its result. | `kind`, `op?`, `pos`, `slot`, `args?`, `arg_count?`, `props?`, `prop_count?`, `expr?`, `module?` |
+| `rcl_param` | Describe a parameter of the entry scenario or of a module, its type and its default. | `name`, `name_len`, `option?`, `option_len?`, `type_ref?`, `ty?`, `ty_len?`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?`, `reads?`, `read_count?` |
+| `rcl_program` | Locate the entry frame, its steps, parameters, output and handlers. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?`, `handlers?`, `handler_count?` |
+| `rcl_seq` | Hold the steps, handlers and output of a module, a group, a hook, a case or a handler. | `slots`, `steps?`, `step_count?`, `handlers?`, `handler_count?`, `output?` |
+| `rcl_handler` | Name a handler of a sequence and its steps. | `name`, `name_len`, `pos`, `seq` |
+| `rcl_module` | Name a module or an operation that is a module, with its parameters and its sequence. | `name`, `name_len`, `file`, `file_len`, `params?`, `param_count?`, `seq`, `operation?`, `timeout?` |
 | `rcl_test` | Run one check of a test program. | `pos`, `name`, `name_len`, `check` |
 | `rcl_field` | Name a field of a record with a UTF-8 constant. | `ptr`, `len` |
 | `rcl_record` | Describe a record type with a name, field array and field names that live for the whole program. | `name`, `name_len`, `fields`, `count` |
@@ -295,10 +306,42 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_template` | Describe the frame and functions of a template independently of its caller. | `param_count`, `slots`, `bindings?`, `binding_count?`, `body` |
 | `rcl_fragment` | Describe one list insertion in a formatted block or external template. | `index`, `indent`, `indent_len`, `line_feed`, `separator` |
 
-Step kinds in `rcl_step.kind` are `invocation = 1`, `value = 0`.
+Step kinds in `rcl_step.kind` are `group = 2`, `invocation = 1`, `match = 3`, `value = 0`.
 
-Property keys in `rcl_prop.key` are `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `title = 1`, `when = 0`.
+Property keys in `rcl_prop.key` are `always = 11`, `case = 13`, `else = 14`, `notify = 15`, `on failure = 10`, `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `steps = 9`, `subject = 12`, `title = 1`, `when = 0`.
 
 Type kinds in `rcl_type.kind` are `any = 0`, `bool = 2`, `bytes = 8`, `datetime = 6`, `duration = 5`, `float = 4`, `int = 3`, `list = 9`, `map = 10`, `nullable = 1`, `record = 11`, `string = 7`.
+
+### Frames
+
+A run of a sequence has a frame with the slots of its table: its
+parameters, its entries of `values` and the results with a name after
+`as`. An execution of an invocation, a group or a `match` step has a frame
+of three slots, the frame of the step. Frames alternate: the frame of a
+step is inside the frame of the sequence that holds the step, and the
+steps of a group, a hook and a case run in a frame inside the frame of
+their step. A handler runs in a frame inside the frame of the sequence
+that declares it. A module and the entry scenario have a frame with no
+frame around it. `abi.json` gives the slots of the frame of a step under
+`step_frame`.
+
+| Slot | Name | Holds |
+|---|---|---|
+| 0 | `first` | The index or the key of the iteration. Missing in a step without `each` |
+| 1 | `element` | The element of the iteration. Missing in a step without `each` |
+| 2 | `result` | `result`: the result of the try for `policy.failedWhen`, `policy.changedWhen` and `output`, and the result as it is published in the hooks. Missing before |
+
+The default of a parameter, an entry of `values` and the output of a
+sequence (`output` of `rcl_program` and `rcl_seq`) receive the frame of the
+sequence. An argument and a property, also a subject and a pattern,
+receive the frame of the step: a name of the sequence is at depth 1 there.
+`timeout` of `rcl_module` reads no variable.
+
+Version 1 of the interface changed once without a new number, with groups,
+`match` steps, handlers and modules: the expressions of a step receive the
+frame of the step, and `result` moved there from a slot of the sequence. A
+module that the older generator wrote reads its names at the wrong depth,
+so build it again with a generator that knows `step_frame`
+(rnclang/runcil#28).
 
 <!-- END GENERATED ABI -->

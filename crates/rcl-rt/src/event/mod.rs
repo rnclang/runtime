@@ -116,6 +116,10 @@ pub struct RunError {
     pub message: String,
     /// The position. `None` only for an error that has no place in a source.
     pub at: Option<Position>,
+    /// For a failure inside a module: the module invocations that led to
+    /// it, from the innermost to the one in the entry file (events.md,
+    /// section 6).
+    pub frames: Vec<Position>,
 }
 
 impl fmt::Display for RunError {
@@ -188,6 +192,21 @@ pub enum Event<'a> {
         /// Where the failure occurred. An argument or output can fail at
         /// a different position from the head of the step.
         error_at: Option<&'a Position>,
+    },
+    /// A handler that was notified did not run, because a step of its
+    /// scope failed or the run was canceled (language.md, section 27.7).
+    /// It is reported when its scope ends.
+    Handler {
+        /// When it happened.
+        time: Timestamp,
+        /// The position of the name of the handler in its declaration.
+        at: &'a Position,
+        /// The name of the handler.
+        name: &'a str,
+        /// The state: `"pending"`.
+        state: &'a str,
+        /// The machine of the target of the scope of the handler.
+        machine: &'a str,
     },
     /// A session is being opened.
     Opening {

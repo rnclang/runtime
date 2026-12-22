@@ -3,7 +3,9 @@
 
 use rcl_rt::clock::{ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
-use rcl_rt::engine::{Env, Expr, Invocation, Program, RunResult, Scenario, Step, run};
+use rcl_rt::engine::{
+    Env, Expr, Invocation, Program, RESULT_SLOT, RunResult, Scenario, Sequence, Settings, Step, run,
+};
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
@@ -91,9 +93,12 @@ fn exec(cmd: Value, more: Vec<(&str, Value)>, guard: Option<bool>) -> Program {
         positions: (1..=4).map(|l| Position::new("main.rcl", l, 1)).collect(),
         scenario: Scenario {
             params: vec![],
-            slots: 1,
-            steps: vec![Step::Invoke(inv)],
-            output: Some(Expr::new(Pos(0), |_, f| Ok(f.get(0, 0).clone()))),
+            seq: Sequence {
+                slots: 1,
+                steps: vec![Step::Invoke(inv)],
+                handlers: Vec::new(),
+                output: Some(Expr::new(Pos(0), |_, f| Ok(f.get(0, 0).clone()))),
+            },
         },
     }
 }
@@ -106,6 +111,7 @@ fn execute(program: &Program, machine: &dyn Machine) -> (RunResult, Vec<String>)
         sink: &mut sink,
         mode: &Run,
         target: machine,
+        settings: Settings::default(),
     };
     let result = run(program, &mut env, vec![]);
     (result, sink.lines)
@@ -357,16 +363,19 @@ fn stdout_has_one_index_with_and_without_an_output() {
         positions: (1..=4).map(|l| Position::new("main.rcl", l, 1)).collect(),
         scenario: Scenario {
             params: vec![],
-            slots: 2,
-            steps: vec![Step::Invoke(plain), Step::Invoke(with_output)],
-            output: Some(Expr::new(Pos(0), |_, f| {
-                Ok(Value::list(vec![
-                    ops::field(f.get(0, 0), STDOUT),
-                    ops::field(f.get(0, 1), STDOUT),
-                    ops::field(f.get(0, 0), OUTPUT),
-                    ops::field(f.get(0, 1), OUTPUT),
-                ]))
-            })),
+            seq: Sequence {
+                slots: 2,
+                steps: vec![Step::Invoke(plain), Step::Invoke(with_output)],
+                handlers: Vec::new(),
+                output: Some(Expr::new(Pos(0), |_, f| {
+                    Ok(Value::list(vec![
+                        ops::field(f.get(0, 0), STDOUT),
+                        ops::field(f.get(0, 1), STDOUT),
+                        ops::field(f.get(0, 0), OUTPUT),
+                        ops::field(f.get(0, 1), OUTPUT),
+                    ]))
+                })),
+            },
         },
     };
     let machine = Scripted::new(
@@ -394,13 +403,13 @@ fn an_output_that_is_its_own_result() {
     let deploy = Invocation::new(&EXEC, Pos(0))
         .arg("cmd", lit(1, strs(&["deploy"])))
         .unwrap()
-        .output(Expr::new(Pos(2), |_, f| Ok(f.get(0, 0).clone())))
+        .output(Expr::new(Pos(2), |_, f| Ok(f.get(0, RESULT_SLOT).clone())))
         .slot(0);
     let message = Invocation::new(&MESSAGE, Pos(3))
         .arg(
             "text",
             Expr::new(Pos(3), |_, f| {
-                Ok(ops::field(&ops::field(f.get(0, 0), OUTPUT), STDOUT))
+                Ok(ops::field(&ops::field(f.get(1, 0), OUTPUT), STDOUT))
             }),
         )
         .unwrap();
@@ -408,11 +417,14 @@ fn an_output_that_is_its_own_result() {
         positions: (1..=4).map(|l| Position::new("main.rcl", l, 1)).collect(),
         scenario: Scenario {
             params: vec![],
-            slots: 1,
-            steps: vec![Step::Invoke(deploy), Step::Invoke(message)],
-            output: Some(Expr::new(Pos(0), |_, f| {
-                Ok(ops::field(f.get(0, 0), OUTPUT))
-            })),
+            seq: Sequence {
+                slots: 1,
+                steps: vec![Step::Invoke(deploy), Step::Invoke(message)],
+                handlers: Vec::new(),
+                output: Some(Expr::new(Pos(0), |_, f| {
+                    Ok(ops::field(f.get(0, 0), OUTPUT))
+                })),
+            },
         },
     };
     let machine = Scripted::new("web", vec![ExecEntry::exit(&["deploy"], 0, "done", "")]);
@@ -491,7 +503,7 @@ fn path_checks_precede_the_first_try_and_short_circuit_in_contract_order() {
             ],
             Some(guard),
         );
-        let Step::Invoke(inv) = &mut p.scenario.steps[0] else {
+        let Step::Invoke(inv) = &mut p.scenario.seq.steps[0] else {
             panic!()
         };
         inv.output = Some(lit(2, Value::str("published")));
@@ -712,6 +724,7 @@ fn result_on(program: &Program, machine: &dyn Machine) -> Value {
         sink: &mut sink,
         mode: &Run,
         target: machine,
+        settings: Settings::default(),
     };
     let _ = run(program, &mut env, vec![]);
     sink.0.unwrap()
@@ -729,9 +742,12 @@ fn message_reports_its_text() {
         ],
         scenario: Scenario {
             params: vec![],
-            slots: 0,
-            steps: vec![Step::Invoke(inv)],
-            output: None,
+            seq: Sequence {
+                slots: 0,
+                steps: vec![Step::Invoke(inv)],
+                handlers: Vec::new(),
+                output: None,
+            },
         },
     };
     let machine = Scripted::new("web", vec![]);

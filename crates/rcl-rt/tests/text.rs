@@ -8,7 +8,7 @@ use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     Args, DEFAULT_TIMEOUT, Env, Expr, Invocation, OpCx, OpInfo, Operation, Outcome, Program,
-    Scenario, Step, Stop, run,
+    Scenario, Sequence, Settings, Step, Stop, run,
 };
 use rcl_rt::event::text::{Style, Text};
 use rcl_rt::event::{Event, Position, RunStatus, Sink, StepInfo};
@@ -95,9 +95,12 @@ fn every_status(clock: &'static ManualClock) -> Program {
         positions: positions(),
         scenario: Scenario {
             params: vec![],
-            slots: 0,
-            steps: steps.into_iter().map(Step::Invoke).collect(),
-            output: None,
+            seq: Sequence {
+                slots: 0,
+                steps: steps.into_iter().map(Step::Invoke).collect(),
+                handlers: Vec::new(),
+                output: None,
+            },
         },
     }
 }
@@ -115,16 +118,19 @@ fn failing_value() -> Program {
         positions: positions(),
         scenario: Scenario {
             params: vec![],
-            slots: 1,
-            steps: vec![
-                Step::Invoke(
-                    Invocation::new(&MESSAGE, Pos(0))
-                        .arg("text", text("Starting"))
-                        .unwrap(),
-                ),
-                Step::Value { slot: 0, expr: bad },
-            ],
-            output: None,
+            seq: Sequence {
+                slots: 1,
+                steps: vec![
+                    Step::Invoke(
+                        Invocation::new(&MESSAGE, Pos(0))
+                            .arg("text", text("Starting"))
+                            .unwrap(),
+                    ),
+                    Step::Value { slot: 0, expr: bad },
+                ],
+                handlers: Vec::new(),
+                output: None,
+            },
         },
     }
 }
@@ -143,6 +149,7 @@ fn render(program: impl FnOnce(&'static ManualClock) -> Program, style: Style) -
         sink: &mut sink as &mut dyn Sink,
         mode: &Run,
         target: &machine,
+        settings: Settings::default(),
     };
     run(&program, &mut env, vec![]);
     String::from_utf8(sink.into_inner()).unwrap()
@@ -226,9 +233,12 @@ fn a_step_reports_an_expression_error_once_at_the_expression() {
                 positions: positions(),
                 scenario: Scenario {
                     params: vec![],
-                    slots: 1,
-                    steps: vec![Step::Invoke(step)],
-                    output: None,
+                    seq: Sequence {
+                        slots: 1,
+                        steps: vec![Step::Invoke(step)],
+                        handlers: Vec::new(),
+                        output: None,
+                    },
                 },
             },
             Style::default(),

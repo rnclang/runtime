@@ -6,7 +6,7 @@ use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::op::ArgError;
 use rcl_rt::engine::{
     Args, DEFAULT_TIMEOUT, Env, Expr, Failure, Invocation, OpCx, OpInfo, Operation, Outcome, Param,
-    Program, Progress, Scenario, Step, Stop, run,
+    Program, Progress, RESULT_SLOT, Scenario, Sequence, Settings, Step, Stop, run,
 };
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::scripted::Scripted;
@@ -145,8 +145,16 @@ fn lit_at(pos: u32, v: Value) -> Expr {
     Expr::new(Pos(pos), move |_, _| Ok(v.clone()))
 }
 
+/// A variable of the frame that the function receives: of the sequence,
+/// for an entry of `values` and an output of a sequence.
 fn var(slot: usize) -> Expr {
     Expr::new(Pos(0), move |_, f| Ok(f.get(0, slot).clone()))
+}
+
+/// A variable of the sequence, read by an expression of a step, which
+/// receives the frame of the step.
+fn outer(slot: usize) -> Expr {
+    Expr::new(Pos(0), move |_, f| Ok(f.get(1, slot).clone()))
 }
 
 fn positions() -> Vec<Position> {
@@ -160,9 +168,12 @@ fn program(params: Vec<Param>, slots: usize, steps: Vec<Step>, output: Option<Ex
         positions: positions(),
         scenario: Scenario {
             params,
-            slots,
-            steps,
-            output,
+            seq: Sequence {
+                slots,
+                steps,
+                handlers: Vec::new(),
+                output,
+            },
         },
     }
 }
@@ -179,6 +190,7 @@ fn execute(
         sink: &mut sink,
         mode: &Run,
         target: &target,
+        settings: Settings::default(),
     };
     let result = run(program, &mut env, args);
     (result, sink.lines)
@@ -194,7 +206,7 @@ fn publishes_values_and_results() {
         Ok(ops::str_concat(&Value::from_static("Hello, "), f.get(0, 0)))
     });
     let echo = Invocation::new(&ECHO, Pos(3))
-        .arg("text", var(1))
+        .arg("text", outer(1))
         .unwrap()
         .arg("n", lit(Value::int(2)))
         .unwrap()
@@ -204,11 +216,7 @@ fn publishes_values_and_results() {
         Ok(Value::list(vec![f.get(0, 1).clone(), f.get(0, 2).clone()]))
     });
     let p = program(
-        vec![Param {
-            name: "name".into(),
-            slot: 0,
-            default: None,
-        }],
+        vec![Param::new("name", 0)],
         3,
         vec![
             Step::Value {
@@ -367,7 +375,7 @@ fn the_output_sees_the_result() {
         .unwrap()
         .output(Expr::new(Pos(2), |_, f| {
             // result.text, with the output field after error at index 9.
-            Ok(ops::field(f.get(0, 0), 10))
+            Ok(ops::field(f.get(0, RESULT_SLOT), 10))
         }))
         .slot(0);
     let read = Expr::new(Pos(3), |_, f| Ok(ops::field(f.get(0, 0), 9)));
@@ -416,18 +424,13 @@ fn defaults_are_evaluated_for_omitted_parameters() {
     // param dir: string = root + "/app"
     let p = program(
         vec![
-            Param {
-                name: "root".into(),
-                slot: 0,
-                default: Some(lit(Value::str("/opt"))),
-            },
-            Param {
-                name: "dir".into(),
-                slot: 1,
-                default: Some(Expr::new(Pos(0), |_, f| {
+            Param::new("root", 0).default(lit(Value::str("/opt")), vec![]),
+            Param::new("dir", 1).default(
+                Expr::new(Pos(0), |_, f| {
                     Ok(ops::str_concat(f.get(0, 0), &Value::from_static("/app")))
-                })),
-            },
+                }),
+                vec![0],
+            ),
         ],
         2,
         vec![],

@@ -48,7 +48,10 @@ pub use operator::{
 };
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use selection::rcl_match;
-pub use tables::{RclArg, RclParam, RclPosition, RclProgram, RclStep, RclTest, Thunk};
+pub use tables::{
+    RclArg, RclHandler, RclModule, RclParam, RclPosition, RclProgram, RclProp, RclSeq, RclStep,
+    RclTest, Thunk,
+};
 pub use types::{RclMember, RclType, TYPE_KINDS};
 
 /// An operation as a symbol of the runtime. A step table holds the address
