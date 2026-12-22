@@ -86,7 +86,9 @@ pub fn abi_test(triple: &str) -> Result<()> {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     };
     let manifest = read("pack.json")?;
-    crate::abi_doc::update(&read("abi.json")?, true)?;
+    let abi = read("abi.json")?;
+    crate::abi_doc::update(&abi, true)?;
+    check_coverage(&abi)?;
 
     let bin = llvm_bin()?;
     let dir = root().join("target/abi-test").join(target.name());
@@ -95,6 +97,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
     let lean = assemble(&bin, &pack, &manifest, &dir, "message")?;
     let suite = assemble(&bin, &pack, &manifest, &dir, "suite")?;
     let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
+    let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
 
     let mut programs = Vec::new();
     for mode in MODES {
@@ -102,12 +105,14 @@ pub fn abi_test(triple: &str) -> Result<()> {
         let lean = link(&bin, &pack, &manifest, mode, &lean, &dir)?;
         let suite = link(&bin, &pack, &manifest, mode, &suite, &dir)?;
         let record = link(&bin, &pack, &manifest, mode, &record, &dir)?;
+        let functions = link(&bin, &pack, &manifest, mode, &functions, &dir)?;
         // The sample uses `exec`, so a symbol of it shows that the check
         // can see one.
         let used = exec_symbols(&bin, &program)?;
         let mut unused = exec_symbols(&bin, &lean)?;
         unused.extend(exec_symbols(&bin, &suite)?);
         unused.extend(exec_symbols(&bin, &record)?);
+        unused.extend(exec_symbols(&bin, &functions)?);
         if used.is_empty() {
             return Err(format!(
                 "{mode}: {} has no symbol of exec, so the symbol test cannot see one",
@@ -116,7 +121,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         }
         if !unused.is_empty() {
             return Err(format!(
-                "{mode}: a message, test or record program holds symbols of exec {unused:?}"
+                "{mode}: a message, test, record or function program holds symbols of exec {unused:?}"
             ));
         }
         // A shared dispatcher would retain every implementation in a
@@ -143,7 +148,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
             }
         }
         println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
-        programs.push((mode, program, lean, suite, record));
+        programs.push((mode, program, lean, suite, record, functions));
     }
 
     let host = host_target()?;
@@ -152,7 +157,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean, suite, record) in &programs {
+    for (mode, program, lean, suite, record, functions) in &programs {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
@@ -171,6 +176,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         println!("ok   {mode}: the program without exec runs");
         run_suite(mode, suite)?;
         run_record(mode, record, &dir)?;
+        run_functions(mode, functions)?;
         outputs.push(out);
     }
     if outputs.windows(2).any(|w| w[0] != w[1]) {
@@ -240,6 +246,69 @@ fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
         }
     }
     println!("ok   {mode}: bind a record from YAML and JSON");
+    Ok(())
+}
+
+/// The modules of the test, without the extension, in
+/// `crates/rcl-rt-pack/tests`.
+const MODULES: [&str; 5] = ["abi", "message", "suite", "record", "functions"];
+
+/// Fails if a function of `abi.json` is named by no module of the test, so
+/// that each export is called at least once.
+fn check_coverage(abi: &Value) -> Result<()> {
+    let mut texts = Vec::new();
+    for name in MODULES {
+        let path = root().join(format!("crates/rcl-rt-pack/tests/{name}.ll"));
+        texts.push(fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+    }
+    let functions = abi["functions"]
+        .as_array()
+        .ok_or("abi.json has no functions")?;
+    let missing: Vec<&str> = functions
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .filter(|name| !texts.iter().any(|text| names(text, name)))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "no module of crates/rcl-rt-pack/tests calls {}",
+            missing.join(", ")
+        ));
+    }
+    println!(
+        "ok   the modules of the test call each of the {} functions",
+        functions.len()
+    );
+    Ok(())
+}
+
+/// Whether the IR `text` names the global `@symbol` and not only a longer
+/// name that starts with it.
+fn names(text: &str, symbol: &str) -> bool {
+    let token = format!("@{symbol}");
+    text.match_indices(&token).any(|(at, _)| {
+        !text[at + token.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || "_.$-".contains(c))
+    })
+}
+
+/// Every standard function returns the expected value: the program runs
+/// its tests, prints nothing and exits with 0.
+fn run_functions(mode: &str, program: &Path) -> Result<()> {
+    let out = Command::new(program)
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    if !out.status.success() || !out.stdout.is_empty() || !out.stderr.is_empty() {
+        return Err(format!(
+            "{mode}: the program of the standard functions: {}, stdout {:?}, stderr {:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    println!("ok   {mode}: every standard function returns the expected value");
     Ok(())
 }
 
@@ -459,7 +528,16 @@ fn expand(template: &str, vars: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::expand;
+    use super::{expand, names};
+
+    #[test]
+    fn names_matches_whole_symbols() {
+        let text = "call i32 @rcl_fn_regex_findAll(ptr %c)\n  ptr @rcl_fn_sort,";
+        assert!(names(text, "rcl_fn_regex_findAll"));
+        assert!(!names(text, "rcl_fn_regex_find"));
+        assert!(names(text, "rcl_fn_sort"));
+        assert!(!names(text, "rcl_fn_sortBy"));
+    }
 
     #[test]
     fn expand_inserts_values_literally() {

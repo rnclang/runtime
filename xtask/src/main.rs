@@ -26,10 +26,10 @@ Tasks:
                              changing the README
   abi-test [--target <triple>]
                              Build the pack of a target, the one of this
-                             machine by default, link
-                             crates/rcl-rt-pack/tests/abi.ll against it with
-                             the linker of the Rust release, and run the
-                             program if this machine can
+                             machine by default, link the modules of
+                             crates/rcl-rt-pack/tests against it with the
+                             linker of the Rust release, and run the
+                             programs if this machine can
   spec                       Fetch the files of the specification that
                              spec.lock pins into rnclang/, if they are not
                              there, and print the directory
