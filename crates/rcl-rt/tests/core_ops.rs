@@ -108,6 +108,8 @@ fn perform(inv: Invocation, clock: &ManualClock, mode: &dyn Mode, machine: &dyn 
             mode,
             target: machine,
             settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: rcl_rt::engine::RunInfo::default(),
         },
         vec![],
     );

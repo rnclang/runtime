@@ -3,7 +3,9 @@
 use std::io::Write;
 
 use super::{RclPosition, RclTest, tables};
-use crate::engine::{Cx, Frame, Stop};
+use crate::clock::SystemClock;
+use crate::engine::{Cx, Frame, RunInfo, Stop};
+use crate::value::Value;
 
 /// # Safety
 ///
@@ -12,9 +14,12 @@ pub(super) unsafe fn run(rows: &[RclPosition], tests: &[RclTest], writer: &mut i
     // SAFETY: the module supplies constant file names.
     let positions = unsafe { tables::positions(rows) };
     let mut failed = false;
+    // The tests of a program are one run, with one record `run`.
+    let run = RunInfo::start(&SystemClock::new()).map_or(Value::MISSING, |r| r.value());
     for test in tests {
         let expr = tables::wrap(test.pos, test.check);
-        let result = (expr.thunk)(&mut Cx::new(false), &Frame::root(0));
+        let mut cx = Cx::new(false).with_run(run.clone());
+        let result = (expr.thunk)(&mut cx, &Frame::root(0));
         if matches!(&result, Ok(value) if value.as_bool() == Some(true)) {
             continue;
         }

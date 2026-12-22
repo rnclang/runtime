@@ -157,6 +157,8 @@ fn render(program: impl FnOnce(&'static ManualClock) -> Program, style: Style) -
         mode: &Run,
         target: &machine,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     run(&program, &mut env, vec![]);
     String::from_utf8(sink.into_inner()).unwrap()

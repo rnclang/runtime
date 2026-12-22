@@ -43,7 +43,7 @@ pub use op::{
     Args, Changed, DEFAULT_TIMEOUT, Diff, Failure, OpCx, OpInfo, Operation, Outcome, Planning,
     Progress, Sensitive,
 };
-pub use run::{CLEANUP_LIMIT, Env, RunResult, Settings, run};
+pub use run::{CLEANUP_LIMIT, Env, RunInfo, RunResult, Settings, run};
 
 use crate::diag::{EvalError, Pos};
 use crate::event::Position;
@@ -86,6 +86,7 @@ impl From<EvalError> for Stop {
 pub struct Cx {
     dry_run: bool,
     error: Option<EvalError>,
+    run: Value,
 }
 
 impl Cx {
@@ -93,7 +94,21 @@ impl Cx {
         Cx {
             dry_run,
             error: None,
+            run: Value::MISSING,
         }
+    }
+
+    /// The context with the record `run` of the run.
+    #[must_use]
+    pub(crate) fn with_run(mut self, run: Value) -> Cx {
+        self.run = run;
+        self
+    }
+
+    /// The record `run` (language.md, section 6.4), or Missing outside a
+    /// run.
+    pub fn run(&self) -> &Value {
+        &self.run
     }
 
     /// Whether the run is a dry run.

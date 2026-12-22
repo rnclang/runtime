@@ -218,6 +218,8 @@ fn the_title_is_evaluated_once_after_the_guard_and_carried_by_every_event() {
                 mode: &Run,
                 target: &machine,
                 settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
             },
             vec![],
         );
@@ -244,6 +246,8 @@ fn a_title_that_fails_is_reported_once_at_its_position() {
             mode: &Run,
             target: &machine,
             settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: rcl_rt::engine::RunInfo::default(),
         },
         vec![],
     );

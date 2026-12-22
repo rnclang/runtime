@@ -13,6 +13,7 @@
 //! | `write` | Makes a file have a content, owner, group and mode, replacing it in one step. Says whether it changed anything, and returns warnings. Can only compare |
 //! | `directory` | Makes a directory exist with an owner, group and mode |
 //! | `remove`, `link` | Remove a path; make a symbolic link |
+//! | `create` | Creates a file that nothing had the path of, through a new file and a hard link, or gives the content of the file that has the path |
 //! | `name` | The name of the machine for events |
 //!
 //! `local` implements the calls against the operating system. `posix`
@@ -266,6 +267,36 @@ pub struct DirectoryRequest {
     pub mode: Option<u32>,
 }
 
+/// What `create` makes (operations.md, section 5.2): a file that nothing
+/// had the path of.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct CreateRequest {
+    /// The path of the file.
+    pub path: String,
+    /// The content.
+    pub content: Vec<u8>,
+    /// The owner, a name or an ID in decimal digits. Without it, the file
+    /// belongs to the user of the session.
+    pub owner: Option<String>,
+    /// The group, in the same way. Without it, the file has the group that
+    /// a new file gets.
+    pub group: Option<String>,
+    /// The permission bits.
+    pub mode: u32,
+}
+
+/// What `create` found.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Created {
+    /// Nothing had the path, and the call made the file. The warnings are
+    /// those of `write` after its point of success.
+    New(Vec<String>),
+    /// A regular file has the path, maybe through a symbolic link, or
+    /// another run made it first. This is its content. The call changed
+    /// nothing.
+    Exists(Vec<u8>),
+}
+
 /// What `remove` may remove.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Removal {
@@ -351,5 +382,21 @@ pub trait Machine: Send + Sync {
     fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
         let _ = (path, target);
         Err(unsupported(self.name(), "link"))
+    }
+
+    /// Creates a file that nothing had the path of, in one step: a new file
+    /// in the directory of the path, which only the user of the session can
+    /// read, with the content, the owner, the group and the mode, flushed
+    /// to permanent storage, and then linked to the path as a hard link.
+    /// The system makes the link only if nothing has the path. If a regular
+    /// file has the path, before or because another run made it first, the
+    /// call reads it instead. It never replaces or changes a file.
+    ///
+    /// A directory that does not exist is `RCL5201`, and an entry of
+    /// another kind at the path is `RCL5203`. Every failure comes before
+    /// the link and leaves no new file.
+    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
+        let _ = request;
+        Err(unsupported(self.name(), "create"))
     }
 }

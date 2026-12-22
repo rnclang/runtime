@@ -923,6 +923,7 @@ impl Engine<'_, '_> {
                     deadline: limit,
                     output: &mut output,
                     dry_run: self.env.mode.dry_run(),
+                    terminal: self.env.terminal,
                 };
                 let mut outcome = op.perform(&mut cx, args);
                 if let Some(p) = pieces {

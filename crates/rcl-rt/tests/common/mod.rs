@@ -441,6 +441,8 @@ pub fn execute_on(p: &Program, clock: &dyn Clock) -> (RunResult, Vec<String>) {
         mode: &Run,
         target: &target,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     let result = run(p, &mut env);
     (result, sink.lines)

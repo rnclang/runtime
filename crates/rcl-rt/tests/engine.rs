@@ -204,6 +204,8 @@ fn execute(
         mode: &Run,
         target: &target,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     let result = run(program, &mut env, args);
     (result, sink.lines)
@@ -487,5 +489,90 @@ fn an_unknown_argument_name_is_refused() {
     assert_eq!(
         err.to_string(),
         r#"the operation echo has no argument "nope""#
+    );
+}
+
+/// Every expression reads the same record `run` (language.md, section
+/// 6.4): `started` and `id`, as the caller gave them.
+#[test]
+fn expressions_read_the_record_run() {
+    let read = |cx: &mut rcl_rt::engine::Cx, _: &rcl_rt::engine::Frame<'_>| Ok(cx.run().clone());
+    let echo = Invocation::new(&ECHO, Pos(1))
+        .arg("text", Expr::new(Pos(1), read))
+        .unwrap()
+        .slot(0);
+    let program = Program {
+        positions: (1..=3).map(|l| Position::new("main.rcl", l, 1)).collect(),
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(1, vec![Step::Invoke(echo)]).output(Expr::new(
+                Pos(2),
+                move |cx, f| {
+                    let text = f.get(0, 0).as_record().unwrap().field("text").unwrap();
+                    Ok(Value::list(vec![text.clone(), cx.run().clone()]))
+                },
+            )),
+        },
+    };
+    let clock = ManualClock::new(Timestamp::default());
+    let mut sink = Recorder::default();
+    let target = Scripted::new("local", vec![]);
+    let started = Timestamp {
+        secs: 1_766_394_843,
+        nanos: 5_000_000,
+    };
+    let result = run(
+        &program,
+        &mut Env {
+            clock: &clock,
+            sink: &mut sink,
+            mode: &Run,
+            target: &target,
+            settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: rcl_rt::engine::RunInfo {
+                started,
+                id: "63602871-b334-45a5-8984-62b452e2f92a".to_owned(),
+            },
+        },
+        vec![],
+    );
+    let record = r#"{"started":{"$datetime":"2025-12-22T09:14:03.005Z"},"id":"63602871-b334-45a5-8984-62b452e2f92a"}"#;
+    assert_eq!(
+        notation::write(&result.output.unwrap()),
+        format!("[{record},{record}]")
+    );
+}
+
+/// A new run starts at the time of its clock, with a random UUID of version
+/// 4 in lower case as its id (tool.md, "The file").
+#[test]
+fn a_run_gets_an_id_of_its_own() {
+    let clock = ManualClock::new(Timestamp {
+        secs: 1_766_394_843,
+        nanos: 0,
+    });
+    let a = rcl_rt::engine::RunInfo::start(&clock).unwrap();
+    let b = rcl_rt::engine::RunInfo::start(&clock).unwrap();
+    assert_ne!(a.id, b.id);
+    assert_eq!(a.started.secs, 1_766_394_843);
+    let parts: Vec<&str> = a.id.split('-').collect();
+    assert_eq!(
+        parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+        [8, 4, 4, 4, 12],
+        "{}",
+        a.id
+    );
+    assert!(
+        a.id.chars()
+            .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "{}",
+        a.id
+    );
+    assert!(parts[2].starts_with('4'), "{}", a.id);
+    assert!(
+        matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+        "{}",
+        a.id
     );
 }

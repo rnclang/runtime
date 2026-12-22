@@ -313,6 +313,8 @@ fn run(inv: Invocation, machine: &dyn Machine) -> Ran {
             mode: &Run,
             target: machine,
             settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: rcl_rt::engine::RunInfo::default(),
         },
         vec![],
     );
@@ -1046,6 +1048,7 @@ fn compare(rows: Vec<CompareRow>) {
             deadline: None,
             output: &mut output,
             dry_run: true,
+            terminal: &rcl_rt::terminal::NoTerminal,
         };
         let (outcome, diff) = row.op.compare(&mut cx, &args);
         let calls: Vec<String> = row.script.iter().map(|(c, _)| (*c).to_owned()).collect();

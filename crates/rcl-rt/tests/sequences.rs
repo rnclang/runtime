@@ -286,6 +286,8 @@ fn execute_with(p: &Program, settings: Settings) -> (RunResult, Vec<String>) {
         mode: &Run,
         target: &target,
         settings,
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     let args = vec![None; p.scenario.params.len()];
     let result = run(p, &mut env, args);
@@ -720,6 +722,8 @@ fn the_text_sink_lists_the_pending_handlers() {
         mode: &Run,
         target: &target,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     run(&p, &mut env, vec![]);
     let text = String::from_utf8(sink.into_inner()).unwrap();
@@ -940,6 +944,8 @@ fn the_text_sink_names_the_module_invocations_of_an_error() {
         mode: &Run,
         target: &target,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     run(&p, &mut env, vec![]);
     let text = String::from_utf8(sink.into_inner()).unwrap();

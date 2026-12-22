@@ -240,6 +240,8 @@ fn execute(n: Option<i64>) -> rcl_rt::engine::RunResult {
         mode: &Run,
         target: &machine,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     run(&program, &mut env, vec![n.map(Value::int)])
 }
@@ -422,6 +424,8 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         mode: &Run,
         target: &machine,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     run(&program, &mut env, vec![])
 }
@@ -494,6 +498,8 @@ fn the_supplied_argument_stays_distinct_from_the_bound_parameter() {
         mode: &Run,
         target: &machine,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     for (arg, supplied, bound) in [
         (None, Value::MISSING, Value::int(41)),
@@ -747,7 +753,7 @@ fn the_tables_name_their_fields() {
 /// `output`.
 #[test]
 fn the_operations_name_their_arguments_and_results() {
-    let want: [(&str, &str, &[&str], &[&str]); 12] = [
+    let want: [(&str, &str, &[&str], &[&str]); 15] = [
         ("rcl_op_message", "core/message", &["text"], &[]),
         (
             "rcl_op_exec",
@@ -784,6 +790,24 @@ fn the_operations_name_their_arguments_and_results() {
             &[],
         ),
         ("rcl_op_link", "core/link", &["path", "to"], &[]),
+        (
+            "rcl_op_prompt",
+            "core/prompt",
+            &["text", "default", "allowEmpty"],
+            &[],
+        ),
+        (
+            "rcl_op_prompt_secret",
+            "core/prompt.secret",
+            &["text", "default", "confirm"],
+            &[],
+        ),
+        (
+            "rcl_op_random_string",
+            "core/random.string",
+            &["length", "alphabet", "path", "owner", "group", "mode"],
+            &[],
+        ),
     ];
     let ops = operations();
     assert_eq!(ops.len(), want.len());

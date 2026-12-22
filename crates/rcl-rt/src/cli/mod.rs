@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use crate::clock::{Clock, SystemClock};
 use crate::engine::mode::Run;
-use crate::engine::{self, Env, Program, Settings};
+use crate::engine::{self, Env, Program, RunInfo, Settings};
 use crate::event::json::Json;
 use crate::event::text::{Style, Text};
 use crate::event::{Event, RunStatus, Sink};
@@ -42,6 +42,7 @@ use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
 use crate::host::local::Local;
+use crate::terminal::Tty;
 use crate::value::{Type, Value};
 
 pub use help::help;
@@ -796,6 +797,14 @@ fn run_on(
         }
     }
     bound();
+    // The run starts here (tool.md, "The record of a run").
+    let run = match RunInfo::start(clock) {
+        Ok(run) => run,
+        Err(e) => {
+            let _ = writeln!(stderr, "{program_name}: cannot make the id of the run: {e}");
+            return exit::FAILED;
+        }
+    };
     let mut text;
     let mut stream;
     let sink: &mut dyn Sink = match options.events {
@@ -812,7 +821,7 @@ fn run_on(
         run_handlers: options.run_handlers,
         ..Settings::default()
     };
-    let result = run_beating(program, args, clock, sink, target, settings);
+    let result = run_beating(program, args, clock, sink, target, settings, run);
     match result.status {
         RunStatus::Success => {
             if let Some(output) = &result.output {
@@ -859,8 +868,10 @@ fn run_beating(
     sink: &mut dyn Sink,
     target: &dyn Machine,
     settings: Settings,
+    run: RunInfo,
 ) -> engine::RunResult {
     let shared = Mutex::new(sink);
+    let terminal = Tty::controlling();
     std::thread::scope(|scope| {
         let (stop, stopped) = mpsc::channel::<()>();
         let shared = &shared;
@@ -876,6 +887,8 @@ fn run_beating(
             mode: &Run,
             target,
             settings,
+            terminal: &terminal,
+            run,
         };
         let result = engine::run(program, &mut env, args);
         drop(stop);

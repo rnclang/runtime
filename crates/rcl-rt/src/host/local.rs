@@ -27,8 +27,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo, Machine, Progress, Removal,
-    Stream, WriteRequest, Written,
+    CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo,
+    Machine, Progress, Removal, Stream, WriteRequest, Written,
 };
 
 mod files;
@@ -99,6 +99,10 @@ impl Machine for Traced<'_> {
 
     fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
         Local.link(path, target)
+    }
+
+    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
+        files::create(self.0, request)
     }
 }
 
@@ -391,6 +395,10 @@ impl Machine for Local {
 
     fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
         files::link(path, target)
+    }
+
+    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
+        files::create(&Os, request)
     }
 
     fn exec(

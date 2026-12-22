@@ -112,6 +112,8 @@ fn execute(program: &Program, machine: &dyn Machine) -> (RunResult, Vec<String>)
         mode: &Run,
         target: machine,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     let result = run(program, &mut env, vec![]);
     (result, sink.lines)
@@ -726,6 +728,8 @@ fn result_on(program: &Program, machine: &dyn Machine) -> Value {
         mode: &Run,
         target: machine,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     let _ = run(program, &mut env, vec![]);
     sink.0.unwrap()

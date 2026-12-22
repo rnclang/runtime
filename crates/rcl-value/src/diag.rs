@@ -52,6 +52,8 @@ impl Code {
     pub const UNSUPPORTED_SYSTEM: Code = Code(5007);
     /// `RCL5008`: data is larger than the limit of the operation.
     pub const DATA_TOO_LARGE: Code = Code(5008);
+    /// `RCL5009`: a prompt has no terminal and no `default`.
+    pub const NO_TERMINAL: Code = Code(5009);
     /// `RCL5101`: a process ended with an exit code that is not accepted.
     pub const UNACCEPTED_EXIT_CODE: Code = Code(5101);
     /// `RCL5102`: no program has the name or the path that the operation gives.

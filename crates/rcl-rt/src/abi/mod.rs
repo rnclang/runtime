@@ -118,10 +118,25 @@ pub static rcl_op_directory: OpRef = &crate::op::DIRECTORY;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_link: OpRef = &crate::op::LINK;
 
+/// The operation `prompt`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_prompt: OpRef = &crate::op::PROMPT;
+
+/// The operation `prompt.secret`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_prompt_secret: OpRef = &crate::op::PROMPT_SECRET;
+
+/// The operation `random.string`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_random_string: OpRef = &crate::op::RANDOM_STRING;
+
 /// The symbols of the operations with their facts, for `abi.json` of a
 /// pack. `cargo xtask pack` checks that the bitcode defines these symbols
 /// and no other.
-pub fn operations() -> [(&'static str, &'static OpInfo); 12] {
+pub fn operations() -> [(&'static str, &'static OpInfo); 15] {
     [
         ("rcl_op_message", rcl_op_message.info()),
         ("rcl_op_exec", rcl_op_exec.info()),
@@ -135,6 +150,9 @@ pub fn operations() -> [(&'static str, &'static OpInfo); 12] {
         ("rcl_op_file", rcl_op_file.info()),
         ("rcl_op_directory", rcl_op_directory.info()),
         ("rcl_op_link", rcl_op_link.info()),
+        ("rcl_op_prompt", rcl_op_prompt.info()),
+        ("rcl_op_prompt_secret", rcl_op_prompt_secret.info()),
+        ("rcl_op_random_string", rcl_op_random_string.info()),
     ]
 }
 
@@ -411,6 +429,20 @@ pub unsafe extern "C" fn rcl_frame_get(
     let slot = usize::try_from(slot).expect("a slot is not negative");
     // SAFETY: by the contract of the function.
     unsafe { (*frame).get(depth, slot) }
+}
+
+/// Copies the predeclared record `run` (language.md, section 6.4): the
+/// fields `started` and `id`, in this order. It is the same everywhere in
+/// one run.
+///
+/// # Safety
+///
+/// `ctx` is the context that the engine passed to the function. `out`
+/// points to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_run_record(ctx: *const Cx, out: *mut Value) {
+    // SAFETY: the engine owns the context and the caller owns the output.
+    unsafe { *out = (*ctx).run().clone() };
 }
 
 /// Copies the caller's argument. An omitted argument gives Missing even

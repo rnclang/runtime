@@ -258,6 +258,8 @@ fn a_step_in_a_group_notifies_a_handler_of_the_file() {
         mode: &Run,
         target: &machine,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     let result = run(&program, &mut env, vec![]);
     assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
@@ -290,6 +292,8 @@ fn a_repeated_step_with_workers() {
         mode: &Run,
         target: &machine,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     let result = run(&program, &mut env, vec![]);
     assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
