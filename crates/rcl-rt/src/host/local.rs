@@ -305,6 +305,24 @@ fn collect(
     };
     let mut killed = None;
     while !got.done() {
+        // The clock of the watch decides, not the timer of the channel, and
+        // a cancellation wins over a deadline at the same moment. The stop
+        // is checked before every receive: a process that writes without a
+        // pause keeps the channel full.
+        if killed.is_none() {
+            let stop = if watch.clock.canceled() {
+                Some(Code::CANCELED)
+            } else if watch.passed() {
+                Some(Code::TIMEOUT)
+            } else {
+                None
+            };
+            if let Some(stop) = stop {
+                end_group(group, watch.clock);
+                got.stopped = Some(stop);
+                killed = Some(std::time::Instant::now());
+            }
+        }
         let report = match (killed, watch.remaining()) {
             (Some(at), _) => {
                 let left = DRAIN.saturating_sub(std::time::Instant::elapsed(&at));
@@ -335,21 +353,7 @@ fn collect(
             Ok(Report::Exited(status)) => got.status = Some(status),
             // Every thread ended without its report.
             Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) if killed.is_some() => {}
-            // The clock of the watch decides, not the timer of the channel.
-            // A cancellation wins over a deadline at the same moment.
-            Err(RecvTimeoutError::Timeout) => {
-                let stop = if watch.clock.canceled() {
-                    Code::CANCELED
-                } else if watch.passed() {
-                    Code::TIMEOUT
-                } else {
-                    continue;
-                };
-                end_group(group, watch.clock);
-                got.stopped = Some(stop);
-                killed = Some(std::time::Instant::now());
-            }
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
     got
@@ -468,11 +472,11 @@ impl Machine for Local {
         let stopped = got.stopped;
         let (stdout, stderr) = (got.stdout, got.stderr);
         let status = match (got.status, stopped) {
-            (Some(status), _) => status,
+            (Some(status), _) => Some(status),
             // The group got SIGTERM and did not end in time. The thread
-            // that the clock keeps ends it; the call reports the signal.
-            (None, Some(_)) => Ok(ExitStatus::from_raw(libc::SIGTERM)),
-            (None, None) => Err(std::io::Error::other("the waiting thread failed")),
+            // that the clock keeps ends it, and the call cannot say how.
+            (None, Some(_)) => None,
+            (None, None) => Some(Err(std::io::Error::other("the waiting thread failed"))),
         };
         // After SIGKILL the input thread is left to end by itself: a process
         // outside the group could keep the pipe open.
@@ -494,13 +498,14 @@ impl Machine for Local {
                 format!("the output of {name} could not be read: {e}"),
             )
         };
-        let status = status.map_err(lost)?;
+        let status = status.transpose().map_err(lost)?;
         let stdout = stdout.map_err(lost)?;
         let stderr = stderr.map_err(lost)?;
-        let exit = match (status.code(), status.signal()) {
-            (Some(code), _) => Exit::Code(code),
-            (None, Some(signal)) => Exit::Signal(signal),
-            (None, None) => {
+        let exit = match status.map(|s| (s.code(), s.signal())) {
+            None => Exit::Unknown,
+            Some((Some(code), _)) => Exit::Code(code),
+            Some((None, Some(signal))) => Exit::Signal(signal),
+            Some((None, None)) => {
                 return Err(Failure::new(
                     Code::OPERATION_FAILED,
                     Progress::Unknown,

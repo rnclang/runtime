@@ -218,7 +218,7 @@ pub(crate) fn process(
         exit if result.stopped.is_some() => (
             match exit {
                 Exit::Code(code) => Value::int(code.into()),
-                Exit::Signal(_) => Value::NULL,
+                Exit::Signal(_) | Exit::Unknown => Value::NULL,
             },
             result.stopped.map(|code| {
                 let why = if code == Code::CANCELED {
@@ -244,6 +244,15 @@ pub(crate) fn process(
                 Code::ENDED_BY_SIGNAL,
                 Progress::Completed,
                 format!("{name} was ended by the signal {signal}"),
+            )),
+        ),
+        // A machine that breaks its contract: only a stopped call has it.
+        Exit::Unknown => (
+            Value::NULL,
+            Some(Failure::new(
+                Code::OPERATION_FAILED,
+                Progress::Unknown,
+                format!("{name} did not report how it ended"),
             )),
         ),
     };

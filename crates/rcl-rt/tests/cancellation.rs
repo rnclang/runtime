@@ -402,3 +402,111 @@ fn no_try_starts_after_the_cancellation() {
     assert_eq!(error(&result), "RCL5004 main.rcl:1:1 []");
     assert_eq!(ops(&events), [r#"ping name="flaky" time=3s fail=true"#]);
 }
+
+#[test]
+fn a_canceled_hook_step_after_another_failed_hook() {
+    // exec ["broken"]:          # fails after 1s
+    //     on failure:
+    //         exec ["oops"]     # fails at once
+    //     always:
+    //         sleep 10s
+    let step = ping(at(1), lit(at(1), Value::str("broken")), 1, true)
+        .on_failure(hook(vec![ping(
+            at(3),
+            lit(at(3), Value::str("oops")),
+            0,
+            true,
+        )]))
+        .always(hook(vec![sleep(at(5), 10)]));
+    let (result, _) = execute_on(&program(seq(0, vec![step])), &canceled_at(3));
+    assert_eq!(error(&result), "RCL5004 main.rcl:5:1 []");
+}
+
+#[test]
+fn a_canceled_hook_step_keeps_the_end_of_its_cleanup() {
+    // group "outer":
+    //     steps:
+    //         group "inner":
+    //             policy.timeout: 20s
+    //             steps:
+    //                 sleep 60s:
+    //                     always:
+    //                         sleep 60s
+    //     always:
+    //         sleep 60s
+    let inner_step = sleep(at(6), 60).always(hook(vec![sleep(at(8), 60)]));
+    let inner = Invocation::group(Arc::new(seq(0, vec![inner_step])), at(3))
+        .policy(Policy::Timeout, lit(at(4), Value::duration(20 * SECOND)));
+    let outer = Invocation::group(Arc::new(seq(0, vec![inner])), at(1))
+        .always(hook(vec![sleep(at(10), 60)]));
+    let (result, events) = execute_on(&program(seq(0, vec![outer])), &canceled_at(40));
+    assert_eq!(error(&result), "RCL5004 main.rcl:8:1 []");
+    assert_eq!(
+        ops(&events),
+        [
+            "sleep duration=1m",
+            "sleep duration=1m",
+            "sleep duration=1m"
+        ]
+    );
+    // The cleanup after the deadline ends at 50s, and the cancellation at
+    // 40s gives the hooks of the outer group no more time.
+    assert_eq!(result.duration, 50 * SECOND);
+}
+
+/// An operation whose check of the paths of its contract takes 300 ms
+/// of real time. It counts its tries.
+struct SlowCheck;
+
+static SLOW_CHECK_TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+rcl_rt::result_type!(SLOW_CHECK_RESULT, "slowCheck", []);
+
+static SLOW_CHECK_INFO: rcl_rt::engine::OpInfo = rcl_rt::engine::OpInfo {
+    contract: "test",
+    name: "slowCheck",
+    args: &[],
+    host: false,
+    result: &SLOW_CHECK_RESULT,
+    timeout: None,
+    reconciliation: false,
+    form_of: None,
+};
+
+impl rcl_rt::engine::Operation for SlowCheck {
+    fn info(&self) -> &'static rcl_rt::engine::OpInfo {
+        &SLOW_CHECK_INFO
+    }
+
+    fn should_skip(
+        &self,
+        _machine: &dyn rcl_rt::host::Machine,
+        _args: &rcl_rt::engine::Args,
+    ) -> Result<bool, rcl_rt::engine::Failure> {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(false)
+    }
+
+    fn perform(
+        &self,
+        _cx: &mut rcl_rt::engine::OpCx<'_>,
+        _args: &rcl_rt::engine::Args,
+    ) -> rcl_rt::engine::Outcome {
+        SLOW_CHECK_TRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        rcl_rt::engine::Outcome::success(Some(false), Vec::new())
+    }
+}
+
+static SLOW_CHECK: SlowCheck = SlowCheck;
+
+/// A cancellation during the check of the paths starts no try.
+#[test]
+fn no_try_starts_after_a_cancellation_during_the_check() {
+    let p = program(seq(0, vec![Invocation::new(&SLOW_CHECK, at(1))]));
+    let (result, _) = run_requested(&p, &[Duration::from_millis(100)]);
+    assert_eq!(error(&result), "RCL5004 main.rcl:1:1 []");
+    assert_eq!(
+        SLOW_CHECK_TRIES.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}

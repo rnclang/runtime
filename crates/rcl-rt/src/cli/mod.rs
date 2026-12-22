@@ -616,10 +616,12 @@ pub fn arguments(
 /// ended is gone.
 pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &[OsString]) -> i32 {
     let clock = SystemClock::new();
-    signals::watch(clock.canceler());
     let mut stderr = std::io::stderr();
+    // The signals keep their default action while the arguments are read,
+    // so a signal still ends a program that waits for a file of arguments.
     let status = run_on(
         &clock,
+        &|| signals::watch(clock.canceler()),
         program_name,
         program,
         params,
@@ -649,6 +651,7 @@ pub fn run_with(
     let clock = SystemClock::new();
     let status = run_on(
         &clock,
+        &|| {},
         program_name,
         program,
         params,
@@ -662,9 +665,12 @@ pub fn run_with(
     status
 }
 
-#[allow(clippy::too_many_arguments)] // The parameters of run_with and the clock.
+/// Binds the arguments, calls `bound`, and runs. `main` starts the signal
+/// thread in `bound`: the program still has one thread there.
+#[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock and `bound`.
 fn run_on(
     clock: &SystemClock,
+    bound: &dyn Fn(),
     program_name: &str,
     program: &Program,
     params: &[Parameter],
@@ -678,6 +684,7 @@ fn run_on(
         Ok(bound) => bound,
         Err(status) => return status,
     };
+    bound();
     let mut text;
     let mut stream;
     let sink: &mut dyn Sink = match options.events {

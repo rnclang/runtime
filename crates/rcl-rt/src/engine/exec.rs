@@ -351,11 +351,11 @@ impl Engine<'_, '_> {
                 // the cancellation ended a hook step.
                 let (hook, cleanup) =
                     self.hooks(inv, &mut step, &r, true, None, scope, control, tally);
-                let mut fault = fault;
+                let mut fault = self.canceled_hook(hook).unwrap_or(fault);
                 fault.cleanup = cleanup;
                 self.finished(inv, &shape, control, title.as_deref(), 0, &r, Some(&fault));
                 tally.add(&r);
-                return (r, Err(self.canceled_hook(hook).unwrap_or(fault)));
+                return (r, Err(fault));
             }
         };
         let title = title.as_deref();
@@ -399,7 +399,9 @@ impl Engine<'_, '_> {
             // covers the check.
             if let (Body::Op(op), Bind::Op(args)) = (&inv.body, &bind) {
                 match op.should_skip(self.env.target, args) {
-                    Ok(false) if watch.passed() => {
+                    // The check can take time: a stop during it starts no
+                    // try either.
+                    Ok(false) if watch.passed() || self.stop_of(control).is_some() => {
                         last = Some(expired(last, stop_code(self)));
                         break;
                     }
@@ -603,6 +605,8 @@ impl Engine<'_, '_> {
         // 9. The publication.
         self.finished(inv, &shape, control, title, tries, &r, fault.as_ref());
         tally.add(&r);
+        // The failure that leaves carries the end of the cleanups that ran,
+        // also when it is the failure of a hook step.
         let end = match fault {
             Some(f) if f.code != Code::CANCELED && self.canceled_hook(hook.clone()).is_some() => {
                 Err(hook.expect("a hook step failed"))
@@ -615,7 +619,11 @@ impl Engine<'_, '_> {
                 Err(f)
             }
             _ => hook.map_or(Ok(()), Err),
-        };
+        }
+        .map_err(|mut f| {
+            f.cleanup = cleanup;
+            f
+        });
         (r, end)
     }
 
@@ -1011,7 +1019,14 @@ impl Engine<'_, '_> {
             tally.merge(end.tally);
             if let Err(fault) = end.result {
                 ran = earliest(ran, fault.cleanup);
-                first.get_or_insert(fault);
+                // A hook step that the cancellation ended gives the error
+                // of the run, also after an earlier failure of a hook.
+                if first.is_none()
+                    || (self.canceled_hook(Some(fault.clone())).is_some()
+                        && self.canceled_hook(first.clone()).is_none())
+                {
+                    first = Some(fault);
+                }
             }
         }
         (first, ran)

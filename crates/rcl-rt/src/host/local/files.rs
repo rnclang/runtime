@@ -773,6 +773,7 @@ fn validate(cmd: &[String], path: &Path, watch: &Watch<'_>) -> Result<(), Failur
         Exit::Code(0) => return Ok(()),
         Exit::Code(n) => format!("ended with the exit code {n}"),
         Exit::Signal(n) => format!("was ended by the signal {n}"),
+        Exit::Unknown => "did not report how it ended".to_owned(),
     };
     let tail = tail(&result.stderr);
     let message = if tail.is_empty() {

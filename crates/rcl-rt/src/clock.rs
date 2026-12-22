@@ -115,14 +115,22 @@ pub trait Clock: Send + Sync {
 #[derive(Debug)]
 pub struct Canceler {
     start: Instant,
-    state: Mutex<Cancellation>,
+    state: Mutex<Requests>,
     changed: Condvar,
     /// The threads that end process groups.
     enders: Mutex<Vec<JoinHandle<()>>>,
 }
 
+/// The moments of the two requests to cancel, since the start of the
+/// clock.
+#[derive(Clone, Copy, Debug, Default)]
+struct Requests {
+    cancel: Option<i64>,
+    abort: Option<i64>,
+}
+
 impl Canceler {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Cancellation> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Requests> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -130,29 +138,38 @@ impl Canceler {
     /// the run was canceled already.
     pub fn request(&self) {
         let mut state = self.lock();
-        *state = match *state {
-            Cancellation::Running => Cancellation::Canceled(elapsed_since(self.start)),
-            Cancellation::Canceled(at) | Cancellation::Aborted(at) => Cancellation::Aborted(at),
-        };
+        let now = elapsed_since(self.start);
+        if state.cancel.is_none() {
+            state.cancel = Some(now);
+        } else if state.abort.is_none() {
+            state.abort = Some(now);
+        }
         self.changed.notify_all();
     }
 
     /// The state of the cancellation.
     pub fn state(&self) -> Cancellation {
-        *self.lock()
+        let state = *self.lock();
+        match (state.cancel, state.abort) {
+            (None, _) => Cancellation::Running,
+            (Some(at), None) => Cancellation::Canceled(at),
+            (Some(at), Some(_)) => Cancellation::Aborted(at),
+        }
     }
 
-    /// Waits for `nanos` nanoseconds, or until `stops` holds for the state.
-    /// Returns false if it did.
-    fn wait(&self, nanos: i64, stops: fn(Cancellation) -> bool) -> bool {
-        let Ok(nanos) = u64::try_from(nanos) else {
-            return !stops(self.state());
-        };
-        let end = Instant::now() + Duration::from_nanos(nanos);
+    /// Waits for `nanos` nanoseconds, or until the request that `stop`
+    /// picks. Returns false if that request came before the wait was over.
+    /// A wait that was over first keeps its result, also when its thread
+    /// wakes up after the request.
+    fn wait(&self, nanos: i64, stop: fn(Requests) -> Option<i64>) -> bool {
+        let begin = Instant::now();
+        let nanos = u64::try_from(nanos).unwrap_or(0);
+        let end = begin + Duration::from_nanos(nanos);
+        let end_at = i64::try_from(end.duration_since(self.start).as_nanos()).unwrap_or(i64::MAX);
         let mut state = self.lock();
         loop {
-            if stops(*state) {
-                return false;
+            if let Some(at) = stop(*state) {
+                return at >= end_at;
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -186,7 +203,7 @@ impl SystemClock {
             start,
             canceler: Arc::new(Canceler {
                 start,
-                state: Mutex::new(Cancellation::Running),
+                state: Mutex::new(Requests::default()),
                 changed: Condvar::new(),
                 enders: Mutex::new(Vec::new()),
             }),
@@ -236,8 +253,7 @@ impl Clock for SystemClock {
     }
 
     fn sleep(&self, nanos: i64) -> bool {
-        self.canceler
-            .wait(nanos, |state| state != Cancellation::Running)
+        self.canceler.wait(nanos, |requests| requests.cancel)
     }
 
     fn canceled(&self) -> bool {
@@ -249,8 +265,7 @@ impl Clock for SystemClock {
     }
 
     fn sleep_in_cleanup(&self, nanos: i64) -> bool {
-        self.canceler
-            .wait(nanos, |state| matches!(state, Cancellation::Aborted(_)))
+        self.canceler.wait(nanos, |requests| requests.abort)
     }
 
     fn outlive(&self, ender: JoinHandle<()>) {
@@ -447,5 +462,29 @@ impl std::fmt::Debug for Watch<'_> {
             .field("elapsed", &self.clock.elapsed())
             .field("deadline", &self.deadline)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wait whose time is over keeps its result when its thread gets the
+    /// lock only after a request.
+    #[test]
+    fn a_wait_that_was_over_before_the_request_keeps_its_result() {
+        let clock = SystemClock::new();
+        let canceler = clock.canceler();
+        let mut held = canceler.lock();
+        let waiter = {
+            let canceler = Arc::clone(&canceler);
+            std::thread::spawn(move || canceler.wait(10_000_000, |requests| requests.cancel))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        held.cancel = Some(clock.elapsed());
+        drop(held);
+        assert!(waiter.join().unwrap());
+        // A request before the end stops a wait.
+        assert!(!canceler.wait(10_000_000_000, |requests| requests.cancel));
     }
 }
