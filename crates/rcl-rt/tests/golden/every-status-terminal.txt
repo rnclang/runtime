@@ -5,6 +5,9 @@ to the web servers
 [2mrunning[0m Run the migrations[2K[1;31mfailed[0m  Run the migrations
   [1;31mRCL5101[0m UnacceptedExitCode at deploy.rcl:6:1
   migrate ended with the exit code 2
+  machine: local
+  command: ["migrate", "--all"]
+  exit code: 2
   stderr:
     ... 2 lines before
     error line 3

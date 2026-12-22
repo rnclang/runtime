@@ -26,12 +26,16 @@ use std::ffi::OsString;
 use std::fmt;
 
 use std::io::Write;
+use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
-use crate::clock::SystemClock;
+use crate::clock::{Clock, SystemClock};
 use crate::engine::mode::Run;
 use crate::engine::{self, Env, Program, Settings};
-use crate::event::RunStatus;
+use crate::event::json::Json;
 use crate::event::text::{Style, Text};
+use crate::event::{Event, RunStatus, Sink};
 use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
@@ -166,6 +170,18 @@ pub struct Options {
     pub verbose: bool,
     /// `--run-handlers`: every handler of the run counts as notified.
     pub run_handlers: bool,
+    /// `--events`: what the run reports on standard error.
+    pub events: Events,
+}
+
+/// The value of `--events`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Events {
+    /// `text`: progress for a person. The default.
+    #[default]
+    Text,
+    /// `json`: the event stream of events.md, one JSON object a line.
+    Json,
 }
 
 /// What the arguments ask for.
@@ -264,6 +280,7 @@ pub fn bind(
     let mut positional = Vec::new();
     let mut args_file: Option<String> = None;
     let mut options = Options::default();
+    let mut events_given = false;
     let primary = params.iter().position(|p| p.primary);
 
     let args: Vec<String> = argv
@@ -314,6 +331,28 @@ pub fn bind(
                 "run-handlers" if inline.is_none() => options.run_handlers = true,
                 "help" | "version" | "verbose" | "run-handlers" => {
                     errors.push(ArgError::new(format!("the option --{name} takes no value")))
+                }
+                "events" => {
+                    let value = match inline {
+                        Some(v) => Some(v),
+                        None if i < args.len() => {
+                            i += 1;
+                            Some(args[i - 1].clone())
+                        }
+                        None => None,
+                    };
+                    match value.as_deref() {
+                        _ if events_given => {
+                            errors.push(ArgError::new("the option --events is given twice"));
+                        }
+                        Some("text") => options.events = Events::Text,
+                        Some("json") => options.events = Events::Json,
+                        Some(other) => errors.push(ArgError::new(format!(
+                            "the option --events takes text or json, not {other:?}"
+                        ))),
+                        None => errors.push(ArgError::new("the option --events needs a value")),
+                    }
+                    events_given = true;
                 }
                 "args-file" => {
                     let value = match inline {
@@ -604,18 +643,23 @@ pub fn run_with(
         Err(status) => return status,
     };
     let clock = SystemClock::new();
-    let mut sink = Text::new(stderr, style).verbose(options.verbose);
-    let mut env = Env {
-        clock: &clock,
-        sink: &mut sink,
-        mode: &Run,
-        target,
-        settings: Settings {
-            run_handlers: options.run_handlers,
-            ..Settings::default()
-        },
+    let mut text;
+    let mut stream;
+    let sink: &mut dyn Sink = match options.events {
+        Events::Text => {
+            text = Text::new(stderr, style).verbose(options.verbose);
+            &mut text
+        }
+        Events::Json => {
+            stream = Json::new(stderr).verbose(options.verbose);
+            &mut stream
+        }
     };
-    let result = engine::run(program, &mut env, args);
+    let settings = Settings {
+        run_handlers: options.run_handlers,
+        ..Settings::default()
+    };
+    let result = run_beating(program, args, &clock, sink, target, settings);
     match result.status {
         RunStatus::Success => {
             if let Some(output) = &result.output {
@@ -626,4 +670,62 @@ pub fn run_with(
         }
         RunStatus::Failed => exit::FAILED,
     }
+}
+
+/// A sink behind the one lock of the events of a run (design/runtime.md,
+/// section 7).
+struct Locked<'a, 's>(&'a Mutex<&'s mut dyn Sink>);
+
+impl Sink for Locked<'_, '_> {
+    fn event(&mut self, event: &Event<'_>) {
+        lock(self.0).event(event);
+    }
+
+    fn wants_output(&self) -> bool {
+        lock(self.0).wants_output()
+    }
+
+    fn beat(&mut self, now: crate::clock::Timestamp) {
+        lock(self.0).beat(now);
+    }
+}
+
+fn lock<'a, 's>(sink: &'a Mutex<&'s mut dyn Sink>) -> std::sync::MutexGuard<'a, &'s mut dyn Sink> {
+    // A sink that panicked has written nothing that a later event spoils.
+    sink.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs the entry scenario with `sink`, and gives the sink the time about
+/// once a second from a second thread while the run goes on, so that the
+/// progress can report a step that runs long.
+fn run_beating(
+    program: &Program,
+    args: Vec<Option<Value>>,
+    clock: &SystemClock,
+    sink: &mut dyn Sink,
+    target: &dyn Machine,
+    settings: Settings,
+) -> engine::RunResult {
+    let shared = Mutex::new(sink);
+    std::thread::scope(|scope| {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let shared = &shared;
+        scope.spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_secs(1))
+            {
+                Locked(shared).beat(clock.now());
+            }
+        });
+        let mut env = Env {
+            clock,
+            sink: &mut Locked(shared),
+            mode: &Run,
+            target,
+            settings,
+        };
+        let result = engine::run(program, &mut env, args);
+        drop(stop);
+        result
+    })
 }

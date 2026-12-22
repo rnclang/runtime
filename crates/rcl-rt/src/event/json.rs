@@ -1,0 +1,283 @@
+//! The sink of JSON lines: the event stream of events.md, version 1.
+//!
+//! Each event is one JSON object on one line, followed by a line feed. A
+//! value of the scenario is written in the notation of values.md, section
+//! 16, so a value that is not kept is `{"$redacted": true}`. The tool
+//! selects this sink with `--events json` (tool.md, "What a tool writes"):
+//! the stream then takes the place of the progress, and the error of a
+//! failed run is its last event.
+//!
+//! An error of the output is ignored, as for the progress: the stream never
+//! ends a run.
+
+use std::io::{self, Write};
+
+use super::{Event, Position, RunError, Sink, StepInfo};
+use crate::clock::Timestamp;
+use crate::value::{format_datetime, format_duration, json, notation};
+
+/// The version of the format of the stream.
+pub const VERSION: u32 = 1;
+
+/// The sink of JSON lines.
+pub struct Json<W: Write + Send> {
+    out: W,
+    /// The output of processes is reported as `output` events.
+    verbose: bool,
+}
+
+impl<W: Write + Send> Json<W> {
+    /// A sink that writes to `out`.
+    pub fn new(out: W) -> Json<W> {
+        Json {
+            out,
+            verbose: false,
+        }
+    }
+
+    /// The same sink, reporting the output of processes or not: the
+    /// option `--verbose`.
+    #[must_use]
+    pub fn verbose(mut self, on: bool) -> Json<W> {
+        self.verbose = on;
+        self
+    }
+
+    /// The output.
+    pub fn into_inner(self) -> W {
+        self.out
+    }
+}
+
+impl<W: Write + Send> Sink for Json<W> {
+    fn event(&mut self, event: &Event<'_>) {
+        let mut text = line(event);
+        text.push('\n');
+        let _ = self
+            .out
+            .write_all(text.as_bytes())
+            .and_then(|()| self.out.flush());
+    }
+
+    fn wants_output(&self) -> bool {
+        self.verbose
+    }
+}
+
+/// The time of an event: RFC 3339 in UTC, with microseconds.
+fn time(t: Timestamp) -> String {
+    let base = format_datetime(t.secs, 0);
+    let base = base.strip_suffix('Z').unwrap_or(&base);
+    format!("{base}.{:06}Z", t.nanos / 1000)
+}
+
+/// An object written key by key.
+struct Object {
+    text: String,
+}
+
+impl Object {
+    fn new() -> Object {
+        Object {
+            text: String::from("{"),
+        }
+    }
+
+    fn key(&mut self, key: &str) -> &mut String {
+        if self.text.len() > 1 {
+            self.text.push(',');
+        }
+        json::write_str(&mut self.text, key);
+        self.text.push(':');
+        &mut self.text
+    }
+
+    fn str(&mut self, key: &str, value: &str) {
+        let out = self.key(key);
+        json::write_str(out, value);
+    }
+
+    fn raw(&mut self, key: &str, value: &str) {
+        self.key(key).push_str(value);
+    }
+
+    fn end(mut self) -> String {
+        self.text.push('}');
+        self.text
+    }
+}
+
+/// The common fields of events.md, section 2.
+fn head(kind: &str, t: Timestamp, at: Option<&Position>) -> Object {
+    let mut o = Object::new();
+    o.raw("version", &VERSION.to_string());
+    o.str("event", kind);
+    o.str("time", &time(t));
+    if let Some(at) = at {
+        o.str("at", &at.to_string());
+    }
+    o
+}
+
+/// The fields of the events of a step, events.md, section 3.
+fn step(kind: &str, t: Timestamp, step: &StepInfo<'_>, attempt: u32) -> Object {
+    let mut o = head(kind, t, Some(step.at));
+    o.raw("depth", &step.depth.to_string());
+    o.str("operation", step.operation);
+    if let Some(module) = step.module {
+        o.str("module", module);
+    }
+    if step.group {
+        o.raw("group", "true");
+    }
+    if let Some(title) = step.title {
+        o.str("title", title);
+    }
+    if let Some(index) = step.index {
+        o.raw("index", &index.to_string());
+    }
+    if let Some(key) = step.key {
+        o.str("key", key);
+    }
+    // A step that was skipped, or that failed before its operation
+    // started, made no try.
+    if attempt > 0 {
+        o.raw("attempt", &attempt.to_string());
+    }
+    if let Some(machine) = step.machine {
+        o.str("machine", machine);
+    }
+    o
+}
+
+/// The error of the event `end`: `code`, `message` and `at`.
+fn error(e: &RunError) -> String {
+    let mut o = Object::new();
+    o.str("code", &e.code.to_string());
+    o.str("message", &e.message);
+    if let Some(at) = &e.at {
+        o.str("at", &at.to_string());
+    }
+    o.end()
+}
+
+/// The line of one event, without its line feed.
+pub fn line(event: &Event<'_>) -> String {
+    match event {
+        Event::Started {
+            time,
+            step: s,
+            attempt,
+            args,
+        } => {
+            let mut o = step("started", *time, s, *attempt);
+            // A group has no arguments.
+            if !s.group {
+                let mut map = Object::new();
+                for (name, value) in args.iter() {
+                    notation::write_to(map.key(name), value);
+                }
+                o.raw("args", &map.end());
+            }
+            o.end()
+        }
+        Event::Waiting {
+            time,
+            step: s,
+            attempt,
+            wait,
+            session,
+        } => {
+            let mut o = step("waiting", *time, s, *attempt);
+            o.str("wait", &format_duration(*wait));
+            if let Some(session) = session {
+                o.str("session", session);
+            }
+            o.end()
+        }
+        Event::Output {
+            time,
+            step: s,
+            attempt,
+            stream,
+            text,
+        } => {
+            let mut o = step("output", *time, s, *attempt);
+            o.str("stream", stream.as_str());
+            o.str("text", text);
+            o.end()
+        }
+        Event::Finished {
+            time,
+            step: s,
+            attempt,
+            result,
+            ..
+        } => {
+            let mut o = step("finished", *time, s, *attempt);
+            notation::write_to(o.key("result"), result);
+            o.end()
+        }
+        Event::Opening { time, at, session } => {
+            let mut o = head("opening", *time, Some(at));
+            o.str("session", session);
+            o.end()
+        }
+        Event::Closed {
+            time,
+            session,
+            machine,
+            error,
+        } => {
+            let mut o = head("closed", *time, None);
+            o.str("session", session);
+            o.str("machine", machine);
+            if let Some(message) = error {
+                let mut e = Object::new();
+                e.str("message", message);
+                o.raw("error", &e.end());
+            }
+            o.end()
+        }
+        Event::Handler {
+            time,
+            at,
+            name,
+            state,
+            machine,
+        } => {
+            let mut o = head("handler", *time, Some(at));
+            o.str("name", name);
+            o.str("state", state);
+            o.str("machine", machine);
+            o.end()
+        }
+        Event::Warning { time, message } => {
+            let mut o = head("warning", *time, None);
+            o.str("message", message);
+            o.end()
+        }
+        Event::End {
+            time,
+            status,
+            duration,
+            error: e,
+        } => {
+            let mut o = head("end", *time, None);
+            o.str("status", status.as_str());
+            o.str("duration", &format_duration(*duration));
+            if let Some(e) = e {
+                o.raw("error", &error(e));
+            }
+            o.end()
+        }
+    }
+}
+
+/// The sink of JSON lines on standard error.
+impl Json<io::Stderr> {
+    /// The sink on standard error.
+    pub fn stderr() -> Json<io::Stderr> {
+        Json::new(io::stderr())
+    }
+}

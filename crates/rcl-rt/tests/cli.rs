@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 
-use rcl_rt::cli::{self, ArgError, Bound, Parameter, bind, exit, option_name};
+use rcl_rt::cli::{self, ArgError, Bound, Events, Parameter, bind, exit, option_name};
 use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::text::Style;
@@ -255,6 +255,21 @@ fn errors_of_options() {
             "--verbose with a value",
             &["r", "--verbose=yes"],
             "error: the option --verbose takes no value",
+        ),
+        (
+            "--events with another format",
+            &["r", "--events=yaml"],
+            r#"error: the option --events takes text or json, not "yaml""#,
+        ),
+        (
+            "--events without its value",
+            &["r", "--events"],
+            "error: the option --events needs a value",
+        ),
+        (
+            "--events twice",
+            &["r", "--events=json", "--events", "text"],
+            "error: the option --events is given twice",
         ),
         (
             "a missing required parameter",
@@ -522,6 +537,7 @@ Parameters:
 
 Options:
   --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json
+  --events <format>   Report the run as text, or as JSON lines with json
   -h, --help          Print this help
   --run-handlers      Make every handler of the run count as notified
   --verbose           Show the output of processes
@@ -658,5 +674,92 @@ fn verbose_is_an_option_of_the_tool() {
             Ok(Bound::Run(_, options)) => assert_eq!(options.verbose, verbose, "{argv:?}"),
             other => panic!("{argv:?}: {other:?}"),
         }
+    }
+}
+
+#[test]
+fn events_selects_the_report_of_the_run() {
+    let rows: [(&[&str], Events); 4] = [
+        (&["r"], Events::Text),
+        (&["r", "--events", "json"], Events::Json),
+        (&["--events=json", "r"], Events::Json),
+        (&["r", "--events=text"], Events::Text),
+    ];
+    for (argv, events) in rows {
+        match run(argv) {
+            Ok(Bound::Run(_, options)) => assert_eq!(options.events, events, "{argv:?}"),
+            other => panic!("{argv:?}: {other:?}"),
+        }
+    }
+}
+
+/// With `--events json` standard error holds the stream and nothing else:
+/// the error of a failed run is its last event, and no text follows it. An
+/// error of the arguments is text as without the option.
+#[test]
+fn the_stream_takes_the_place_of_the_progress() {
+    let params = vec![Parameter {
+        primary: true,
+        ..param("cmd", "list[string]", None)
+    }];
+    let rows: [(&[&str], i32, &str); 4] = [
+        (
+            &["--events", "json", "--", "deploy"],
+            exit::SUCCESS,
+            r#""status":"success""#,
+        ),
+        (
+            &["--events=json", "broken"],
+            exit::FAILED,
+            r#""code":"RCL5101""#,
+        ),
+        (
+            &["--events=json", "--verbose", "broken"],
+            exit::FAILED,
+            r#""code":"RCL5101""#,
+        ),
+        (&["--events=json"], exit::USAGE, ""),
+    ];
+    for (argv, status, last) in rows {
+        let machine = Scripted::new(
+            "local",
+            vec![
+                ExecEntry::exit(&["deploy"], 0, "done\n", ""),
+                ExecEntry::exit(&["broken"], 7, "", "it broke\n"),
+            ],
+        );
+        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let got = cli::run_with(
+            "app",
+            &program(),
+            &params,
+            &argv,
+            &machine,
+            &mut out,
+            &mut err,
+            Style::default(),
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(got, status, "{argv:?}: {err}");
+        if status == exit::USAGE {
+            assert!(err.starts_with("app: "), "{argv:?}: {err}");
+            continue;
+        }
+        let lines: Vec<&str> = err.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.starts_with(r#"{"version":1,"event":""#)),
+            "{argv:?}: {err}"
+        );
+        let end = lines.last().unwrap();
+        assert!(
+            end.contains(r#""event":"end""#) && end.contains(last),
+            "{argv:?}: {end}"
+        );
+        let output = lines.iter().any(|l| l.contains(r#""event":"output""#));
+        assert_eq!(output, argv.iter().any(|a| a == "--verbose"), "{argv:?}");
     }
 }

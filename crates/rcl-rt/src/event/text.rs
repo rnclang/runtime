@@ -8,13 +8,19 @@
 //!   because the title is evaluated after the guard (execution.md, section
 //!   2); it is only counted;
 //! - the text of `message`, as it is;
-//! - for a failed step, a block with the code, the position, the message and
-//!   the end of the standard error of a process;
+//! - for a failed step, a block with the code, the position, the message,
+//!   the machine, and for a process the command as a list, the exit code
+//!   and the end of its standard error;
 //! - for an error inside a module, the module invocations that led to it;
+//! - without a terminal, one line each minute for a step that still runs:
+//!   the step, its machine and the time so far;
 //! - at the end of a run, each handler that was notified and did not run,
 //!   with its name, its position and its machine;
+//! - a warning of the tool, on a line of its own;
 //! - a last line that counts the steps by status and gives the duration;
-//! - with `--verbose`, the output of processes while they run, as it is.
+//! - with `--verbose`, the output of processes while they run, as it is,
+//!   and a line for each step that its guard skipped: `skipped`, the name of
+//!   the operation and the position.
 //!
 //! Steps are indented by their depth. On a terminal the step that is running
 //! is shown, and its line is rewritten when it ends. Without a terminal only
@@ -29,7 +35,8 @@ use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 
 use super::{Event, Position, RunError, RunStatus, Sink, StepInfo};
-use crate::value::Value;
+use crate::clock::Timestamp;
+use crate::value::{Kind, Value, json};
 
 /// How many lines of the standard error a failure block shows.
 const STDERR_LINES: usize = 10;
@@ -132,6 +139,47 @@ pub struct Text<W: Write + Send> {
     open_line: bool,
     /// The handlers that did not run: name, position and machine.
     handlers: Vec<(String, Position, String)>,
+    /// The try that runs: what a line of each minute shows.
+    running: Option<Running>,
+    /// The command of the last try of a process, for the block of its
+    /// failure.
+    command: Option<Value>,
+}
+
+/// A try that runs, as the lines of each minute show it.
+struct Running {
+    indent: String,
+    label: String,
+    machine: Option<String>,
+    since: Timestamp,
+    /// The minutes that a line already showed.
+    minutes: i64,
+}
+
+/// The nanoseconds from `a` to `b`.
+fn between(a: Timestamp, b: Timestamp) -> i64 {
+    (b.secs - a.secs)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(i64::from(b.nanos) - i64::from(a.nanos))
+}
+
+/// A command as a list of words, with `<redacted>` for a word that is not
+/// kept (secrets.md, section 7).
+fn command(cmd: &Value) -> String {
+    let words: Vec<String> = cmd
+        .as_list()
+        .unwrap_or_default()
+        .iter()
+        .map(|w| match (w.kind(), w.as_str()) {
+            (Kind::String, Some(s)) => {
+                let mut out = String::new();
+                json::write_str(&mut out, s);
+                out
+            }
+            _ => "<redacted>".to_owned(),
+        })
+        .collect();
+    format!("[{}]", words.join(", "))
 }
 
 impl Text<io::Stderr> {
@@ -153,6 +201,8 @@ impl<W: Write + Send> Text<W> {
             verbose: false,
             open_line: false,
             handlers: Vec::new(),
+            running: None,
+            command: None,
         }
     }
 
@@ -208,12 +258,26 @@ impl<W: Write + Send> Text<W> {
 
     fn started(
         &mut self,
+        time: Timestamp,
         step: &StepInfo<'_>,
         attempt: u32,
         args: &[(&str, Value)],
     ) -> io::Result<()> {
         self.clear()?;
         let indent = "  ".repeat(step.depth);
+        self.command = args
+            .iter()
+            .find(|(name, _)| *name == "cmd")
+            .map(|(_, v)| v.clone());
+        if step.operation != "message" {
+            self.running = Some(Running {
+                indent: indent.clone(),
+                label: step.title.unwrap_or(step.operation).to_owned(),
+                machine: step.machine.map(str::to_owned),
+                since: time,
+                minutes: 0,
+            });
+        }
         if step.operation == "message" {
             let text = args
                 .iter()
@@ -250,6 +314,7 @@ impl<W: Write + Send> Text<W> {
         error_at: Option<&Position>,
     ) -> io::Result<()> {
         self.clear()?;
+        self.running = None;
         let status = Status::of(result);
         self.counts[status as usize] += 1;
         let indent = "  ".repeat(step.depth);
@@ -262,6 +327,11 @@ impl<W: Write + Send> Text<W> {
         let label = match step.title {
             Some(d) => d,
             None if failed => step.operation,
+            None if self.verbose && matches!(status, Status::Skipped) => {
+                let word = self.status(status.word(), status.color());
+                writeln!(self.out, "{indent}{word}{} at {}", step.operation, step.at)?;
+                return self.out.flush();
+            }
             None => return self.out.flush(),
         };
         let word = self.status(status.word(), status.color());
@@ -282,7 +352,18 @@ impl<W: Write + Send> Text<W> {
             let (code, name, message) = (text("code"), text("name"), text("message"));
             let stderr = field("stderr");
             let at = error_at.unwrap_or(step.at);
-            self.block(&indent, &code, &name, Some(at), &message, stderr.as_ref())?;
+            self.block(&indent, &code, &name, Some(at), &message, None)?;
+            let inner = format!("{indent}  ");
+            if let Some(machine) = step.machine {
+                writeln!(self.out, "{inner}machine: {machine}")?;
+            }
+            if let Some(cmd) = self.command.take() {
+                writeln!(self.out, "{inner}command: {}", command(&cmd))?;
+            }
+            if let Some(code) = field("exitCode").as_ref().and_then(Value::as_int) {
+                writeln!(self.out, "{inner}exit code: {code}")?;
+            }
+            self.stderr_tail(&inner, stderr.as_ref())?;
             self.shown = Some((code, at.clone()));
         }
         self.out.flush()
@@ -307,6 +388,11 @@ impl<W: Write + Send> Text<W> {
         for line in message.lines() {
             writeln!(self.out, "{inner}{line}")?;
         }
+        self.stderr_tail(&inner, stderr)
+    }
+
+    /// The end of the standard error of a process, in a block.
+    fn stderr_tail(&mut self, inner: &str, stderr: Option<&Value>) -> io::Result<()> {
         let stderr = stderr.and_then(Value::as_str).unwrap_or_default();
         let lines: Vec<&str> = stderr.lines().collect();
         if !lines.is_empty() {
@@ -364,11 +450,11 @@ impl<W: Write + Send> Text<W> {
     fn write(&mut self, event: &Event<'_>) -> io::Result<()> {
         match event {
             Event::Started {
+                time,
                 step,
                 attempt,
                 args,
-                ..
-            } => self.started(step, *attempt, args),
+            } => self.started(*time, step, *attempt, args),
             Event::Finished {
                 step,
                 result,
@@ -389,8 +475,54 @@ impl<W: Write + Send> Text<W> {
                     .push(((*name).to_owned(), (*at).clone(), (*machine).to_owned()));
                 Ok(())
             }
-            Event::Waiting { .. } | Event::Opening { .. } | Event::Closed { .. } => Ok(()),
+            Event::Waiting { .. } => {
+                self.running = None;
+                Ok(())
+            }
+            Event::Warning { message, .. } => {
+                self.clear()?;
+                let word = self.paint("33", "warning:");
+                writeln!(self.out, "{word} {message}")?;
+                self.out.flush()
+            }
+            Event::Opening { .. } | Event::Closed { .. } => Ok(()),
         }
+    }
+
+    /// A line for each whole minute of the try that runs, without a
+    /// terminal. On a terminal the line of the running step shows it.
+    fn beat(&mut self, now: Timestamp) -> io::Result<()> {
+        if self.style.terminal {
+            return Ok(());
+        }
+        let Some(running) = &mut self.running else {
+            return Ok(());
+        };
+        let minutes = between(running.since, now) / 60_000_000_000;
+        let mut lines = Vec::new();
+        while running.minutes < minutes {
+            running.minutes += 1;
+            let on = running
+                .machine
+                .as_deref()
+                .map(|m| format!(" on {m}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "{}{}{}{on} ({})",
+                running.indent,
+                format_args!("{:<STATUS_WIDTH$}", "running"),
+                running.label,
+                elapsed(running.minutes * 60_000_000_000)
+            ));
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.clear()?;
+        for line in lines {
+            writeln!(self.out, "{line}")?;
+        }
+        self.out.flush()
     }
 }
 
@@ -401,6 +533,10 @@ impl<W: Write + Send> Sink for Text<W> {
 
     fn wants_output(&self) -> bool {
         self.verbose
+    }
+
+    fn beat(&mut self, now: Timestamp) {
+        let _ = Text::beat(self, now);
     }
 }
 

@@ -18,6 +18,10 @@ revision as the packs when building a compiler.
 
 Run a compiled scenario with `--version` to print its program name and
 runtime version. Like `--help`, this skips argument binding and all steps.
+With `--events json` the program writes the event stream of the
+specification (`spec/events.md`) on standard error in place of the
+progress, one JSON object a line. Without a terminal, the progress shows
+one line each minute for a step that still runs.
 
 The [template text module](crates/rcl-value/src/text.rs) evaluates guarded
 sections and inserts their fragments. The caller supplies literal spans
