@@ -33,6 +33,7 @@ use super::{
 
 mod files;
 mod ids;
+pub mod spawn;
 
 pub use files::{Os, Step, System};
 
@@ -428,23 +429,7 @@ impl Machine for Local {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        // The signal thread of a program blocks the signals that cancel a
-        // run, and a child inherits the mask. Give the process an empty
-        // one, so that SIGTERM ends it.
-        // SAFETY: the function runs in the child between fork and exec, and
-        // calls only sigemptyset(3) and sigprocmask(2), which are
-        // async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                let mut empty: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&raw mut empty);
-                if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        empty_signal_mask(&mut command);
         let mut child = command.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => not_found(format!("{name}: {e}")),
             _ => start_failed(format!("{name} cannot be started: {e}")),
@@ -518,7 +503,27 @@ impl Machine for Local {
             stdout,
             stderr,
             stopped,
+            alone: false,
         })
+    }
+}
+
+/// Gives the process of `command` an empty signal mask. The signal thread
+/// of a program blocks the signals that cancel a run, and a child inherits
+/// the mask, so without this SIGTERM would not end it.
+pub(crate) fn empty_signal_mask(command: &mut Command) {
+    // SAFETY: the function runs in the child between fork and exec, and
+    // calls only sigemptyset(3) and sigprocmask(2), which are
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut empty);
+            if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 

@@ -429,6 +429,7 @@ fn probe_accepts_every_exit_code_and_adds_ok() {
                     stdout: vec![],
                     stderr: vec![],
                     stopped: None,
+                    alone: false,
                 }),
                 ..ExecEntry::exit(&lookup, 0, "", "")
             }],

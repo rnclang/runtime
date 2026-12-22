@@ -29,3 +29,25 @@ for files there and none for files under `/tmp`. It passes if a file that
 replaces another keeps the type `httpd_sys_content_t` that `chcon` gave the
 old file, and a new file gets the label that `matchpathcon` names for its
 path, without a warning.
+
+## The shells of `posix`
+
+`crates/rcl-rt/tests/posix.rs` runs the scripts of the machine `posix`
+through a transport that starts local processes, once with each of `dash`,
+`bash` and the shell of BusyBox, and with and without a process group that
+the transport gives the shell (design/runtime.md, section 4.3). A shell that
+the host lacks is skipped, and so is the arrangement that needs `setsid`,
+which macOS lacks. CI on Linux installs BusyBox and sets
+`RCL_TEST_SHELLS=all`, which turns a missing shell or `setsid` into a
+failure.
+
+On macOS, run the tests in a Linux container to cover BusyBox and
+`setsid`:
+
+```sh
+apt-get install -y busybox
+RCL_TEST_SHELLS=all cargo test -p rcl-rt --test posix
+```
+
+In a container whose first process does not wait for orphans, the processes
+that a test ends stay as zombies; the test counts them as ended.

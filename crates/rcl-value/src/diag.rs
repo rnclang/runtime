@@ -71,6 +71,16 @@ impl Code {
     pub const NOT_TEXT: Code = Code(5205);
     /// `RCL5206`: the command of `validate` refused a new file.
     pub const VALIDATION_FAILED: Code = Code(5206);
+    /// `RCL5301`: the machine of a session cannot be reached.
+    pub const HOST_UNREACHABLE: Code = Code(5301);
+    /// `RCL5302`: the key of the machine is not the expected one.
+    pub const HOST_KEY_REJECTED: Code = Code(5302);
+    /// `RCL5303`: the machine does not accept the user.
+    pub const AUTHENTICATION_FAILED: Code = Code(5303);
+    /// `RCL5304`: the connection ended while the operation ran.
+    pub const CONNECTION_LOST: Code = Code(5304);
+    /// `RCL5305`: `sudo` refused to run the operation as the other user.
+    pub const ELEVATION_FAILED: Code = Code(5305);
     /// `RCL6101`: a document is not valid JSON or YAML.
     pub const MALFORMED_DOCUMENT: Code = Code(6101);
     /// `RCL6102`: a mapping in a document has the same key twice.
@@ -124,6 +134,7 @@ impl Code {
             5304 => "ConnectionLost",
             5305 => "ElevationFailed",
             5306 => "ForwardingRefused",
+            5307 => "SystemMismatch",
             5401 => "UnknownOutcome",
             5501 => "ServerUnreachable",
             5502 => "ServerNotTrusted",

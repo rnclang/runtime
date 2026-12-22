@@ -1,0 +1,997 @@
+//! A machine behind a shell (design/runtime.md, section 4.3).
+//!
+//! `ssh` and `sudo` reach a machine through a [`Transport`]: something that
+//! starts a command there, writes its input, reads its two outputs and ends
+//! it. Everything else is here, once for both.
+//!
+//! Each call of the machine interface is one start of `sh`. Its command line
+//! is the fixed text [`COMMAND`]. The mark of the call, the script and the
+//! input of the call follow on standard input, so no value is ever part of a
+//! command line (sessions.md, section 5.1). The bootstrap reads the script
+//! with the `read` of the shell, which takes single bytes, so the rest of the
+//! input stays for the program of `exec` or for the content of `write`.
+//!
+//! Before it reads anything, the bootstrap tests with `kill -0 -$$` whether
+//! its shell leads a process group. If it does not and the machine has
+//! `setsid`, it replaces itself by `setsid sh` with the same text. The shell
+//! keeps its process id, so the transport still reports the exit code or the
+//! signal of the program, which replaces the shell with `exec`. Then it skips
+//! lines up to the mark, which is random for each call, and reports its
+//! process id and whether it leads a group. Text that a login or `sudo`
+//! prints before that report is ignored.
+//!
+//! The scripts are text resources of this module. They find a program in
+//! `PATH` themselves, tell the two forms of `stat` apart, and report a
+//! failure as one line with the mark, a code and a text. The runtime never
+//! parses a message of the system; it only shows it.
+//!
+//! When the deadline of a call passes or the run is canceled, the machine
+//! starts one more `sh` through the transport, which sends `TERM` and,
+//! five seconds later, `KILL`: to the group if the shell of the call leads
+//! one, and otherwise to the process alone. The call fails as soon as that
+//! script has started.
+
+mod call;
+
+use std::io::{Cursor, Read};
+use std::sync::Arc;
+use std::time::Duration;
+
+use call::{Call, Done, Kind};
+
+use super::{
+    DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine,
+    Progress, Removal, Stream, WriteRequest, Written,
+};
+use crate::clock::Watch;
+use crate::diag::Code;
+
+/// The bootstrap: the script that every call starts with. It holds no line
+/// feed, no `!`, no single quote and no `\\` followed by `\\` or a quote, so
+/// that a login shell of another family passes it on unchanged.
+pub const BOOTSTRAP: &str = concat!(
+    "if kill -0 -$$ 2>/dev/null; then rcl_g=1; ",
+    "elif [ \"$0\" = rcl ] && command -v setsid >/dev/null 2>&1; ",
+    "then exec setsid sh -c \"$1\" rcls \"$1\"; ",
+    "else rcl_g=0; fi; ",
+    "while :; do IFS= read -r rcl_m || exit 125; ",
+    "case $rcl_m in rclmark-*) break;; esac; done; ",
+    "printf \"%s %s %s\\n\" \"$rcl_m\" $$ $rcl_g; ",
+    "printf \"%s\\n\" \"$rcl_m\" >&2; ",
+    "IFS= read -r rcl_n || exit 125; ",
+    "rcl_e=$(printf \"\\n.\"); rcl_e=${rcl_e%.}; rcl_s=; ",
+    "while [ \"$rcl_n\" -gt 0 ] && IFS= read -r rcl_l; ",
+    "do rcl_s=$rcl_s$rcl_l$rcl_e; rcl_n=$((rcl_n-1)); done; ",
+    "eval \"$rcl_s\"",
+);
+
+/// The command line of every call: `sh` runs the bootstrap, which is its
+/// own first argument so that it can start itself again under `setsid`.
+pub const COMMAND: [&str; 5] = ["sh", "-c", "eval \"$1\"", "rcl", BOOTSTRAP];
+
+/// The scripts, by name, for tests that read them.
+pub const SCRIPTS: [(&str, &str); 12] = [
+    ("prelude.sh", PRELUDE),
+    ("stat.sh", STAT),
+    ("list.sh", LIST),
+    ("read.sh", READ),
+    ("look.sh", LOOK),
+    ("attrs.sh", ATTRS),
+    ("write.sh", WRITE),
+    ("mkdir.sh", MKDIR),
+    ("remove.sh", REMOVE),
+    ("link.sh", LINK),
+    ("exec.sh", EXEC),
+    ("kill.sh", KILL),
+];
+
+const PRELUDE: &str = include_str!("prelude.sh");
+const STAT: &str = include_str!("stat.sh");
+const LIST: &str = include_str!("list.sh");
+const READ: &str = include_str!("read.sh");
+const LOOK: &str = include_str!("look.sh");
+const ATTRS: &str = include_str!("attrs.sh");
+const WRITE: &str = include_str!("write.sh");
+const MKDIR: &str = include_str!("mkdir.sh");
+const REMOVE: &str = include_str!("remove.sh");
+const LINK: &str = include_str!("link.sh");
+const EXEC: &str = include_str!("exec.sh");
+const KILL: &str = include_str!("kill.sh");
+
+/// The input of a command: the transport copies it to the standard input
+/// and then closes that.
+pub type Input = Box<dyn Read + Send>;
+
+/// What a [`Channel`] reports.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// A piece of an output, in its order.
+    Output(Stream, Vec<u8>),
+    /// The command ended. Both outputs reached their ends before.
+    Exit(Exit),
+    /// The channel ended without an exit status: the connection was lost.
+    Lost(String),
+}
+
+/// A command that runs on a machine.
+///
+/// Dropping a channel ends the command if it has not ended: a transport that
+/// can, ends the process, and every transport closes the channel.
+pub trait Channel: Send {
+    /// The next event, waiting at most `wait`, or forever for `None`. Gives
+    /// `None` if nothing came in time. After [`Event::Exit`] or
+    /// [`Event::Lost`] nothing follows.
+    fn next(&mut self, wait: Option<Duration>) -> Option<Event>;
+
+    /// Lets the command run to its end, without a reader.
+    fn detach(self: Box<Self>) {}
+}
+
+/// A way to start commands on a machine: the part of `ssh` and `sudo` that
+/// differs (design/runtime.md, section 4.3).
+pub trait Transport: Send + Sync {
+    /// Starts `command`, whose first element names the program, and copies
+    /// `input` to its standard input. The elements are fixed texts that hold
+    /// no value of a scenario.
+    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure>;
+
+    /// The failure of a command whose shell never reported that it started:
+    /// how it ended, and what it wrote to its standard error.
+    fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {
+        let how = match exit {
+            Some(Exit::Code(n)) => format!("ended with the exit code {n}"),
+            Some(Exit::Signal(n)) => format!("was ended by the signal {n}"),
+            Some(Exit::Unknown) | None => "ended".to_owned(),
+        };
+        Failure::new(
+            Code::START_FAILED,
+            Progress::NotStarted,
+            with_said(
+                format!("the shell sh of the machine {how} before it ran"),
+                said,
+            ),
+        )
+    }
+}
+
+impl<T: Transport + ?Sized> Transport for Arc<T> {
+    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
+        (**self).start(command, input)
+    }
+
+    fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {
+        (**self).refused(exit, said)
+    }
+}
+
+/// A machine behind a transport.
+pub struct Posix {
+    name: String,
+    transport: Arc<dyn Transport>,
+}
+
+impl Posix {
+    /// The machine with the name `name` behind `transport`.
+    pub fn new(name: &str, transport: Arc<dyn Transport>) -> Posix {
+        Posix {
+            name: name.to_owned(),
+            transport,
+        }
+    }
+
+    /// Runs a script of a call that is not `exec` or `read` to its end.
+    fn run(
+        &self,
+        body: &str,
+        script: Script,
+        input: Input,
+        watch: Option<&Watch<'_>>,
+    ) -> Result<Done, Failure> {
+        let call = Call::start(&*self.transport, &script.finish(body), input, Kind::Plain)?;
+        call.finish(&*self.transport, watch)
+    }
+
+    /// Describes `path` as the script `stat.sh` gives it.
+    fn entry(&self, path: &str) -> Result<Option<Entry>, Failure> {
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(entry_path(path)));
+        let done = self
+            .run(STAT, script, empty(), None)
+            .map_err(|f| about(f, path))?;
+        let line = text(&done.stdout);
+        let line = line.trim_end_matches('\n');
+        if line == "none" {
+            return Ok(None);
+        }
+        Entry::parse(line).map(Some).ok_or_else(|| unreadable(path))
+    }
+}
+
+impl Machine for Posix {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let Some(name) = request.cmd.first() else {
+            return Err(Failure::new(
+                Code::PROGRAM_NOT_FOUND,
+                Progress::NotStarted,
+                "the command is empty",
+            ));
+        };
+        let mut script = Script::new();
+        script.var("rcl_prog", name);
+        if let Some(dir) = &request.workdir {
+            script.var("rcl_dir", &relative(dir));
+        }
+        let mut assignments = String::new();
+        for (key, value) in &request.env {
+            settable(key)?;
+            assignments.push_str(key);
+            assignments.push('=');
+            assignments.push_str(&quote(value));
+            assignments.push(' ');
+        }
+        if let Some((_, path)) = request.env.iter().rev().find(|(k, _)| k == "PATH") {
+            script.var("rcl_haspath", "1");
+            script.var("rcl_path", path);
+        }
+        script.var("rcl_env", &assignments);
+        script.args(&request.cmd[1..]);
+        for value in request.cmd.iter().chain(request.env.iter().map(|(_, v)| v)) {
+            no_nul(value)?;
+        }
+        let input: Input = Box::new(Cursor::new(request.stdin.clone()));
+        let call = Call::start(&*self.transport, &script.finish(EXEC), input, Kind::Program)?;
+        call.exec(&*self.transport, name, watch, output)
+    }
+
+    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+        Ok(self.entry(path)?.map(|e| e.info(path)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(path));
+        let done = self
+            .run(LIST, script, empty(), None)
+            .map_err(|f| about(f, path))?;
+        let mut infos = Vec::new();
+        let mut rest = &done.stdout[..];
+        while !rest.is_empty() {
+            let Some(nul) = rest.iter().position(|b| *b == 0) else {
+                return Err(unreadable(path));
+            };
+            let name = &rest[..nul];
+            rest = &rest[nul + 1..];
+            let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+            let line = text(&rest[..end]);
+            rest = rest.get(end + 1..).unwrap_or_default();
+            if line == "gone" {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(name) else {
+                return Err(Failure::new(
+                    Code::NOT_TEXT,
+                    Progress::Completed,
+                    format!(
+                        "{path} holds a name that is not valid UTF-8: {}",
+                        String::from_utf8_lossy(name)
+                    ),
+                ));
+            };
+            let entry = Entry::parse(&line).ok_or_else(|| unreadable(path))?;
+            let full = if path.ends_with('/') {
+                format!("{path}{name}")
+            } else {
+                format!("{path}/{name}")
+            };
+            let mut info = entry.info(&full);
+            name.clone_into(&mut info.name);
+            infos.push(info);
+        }
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(infos)
+    }
+
+    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(path));
+        let call = Call::start(
+            &*self.transport,
+            &script.finish(READ),
+            empty(),
+            Kind::Content,
+        )?;
+        call.reader(Arc::clone(&self.transport))
+            .map_err(|f| about(f, path))
+    }
+
+    fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        write(self, request, watch)
+    }
+
+    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
+        let path = &request.path;
+        match self.entry(path)? {
+            Some(entry) if entry.kind == FileKind::Directory => {
+                let change = Change::of(
+                    &entry,
+                    request.owner.as_deref(),
+                    request.group.as_deref(),
+                    request.mode,
+                    0o777,
+                );
+                if change.is_none() {
+                    return Ok(false);
+                }
+                self.attributes(path, &change)?;
+                Ok(true)
+            }
+            Some(entry) => Err(wrong_kind(path, entry.kind, "a directory")),
+            None => {
+                let mut script = Script::new();
+                script.var("rcl_p", &operand(path));
+                script.var(
+                    "rcl_own",
+                    &owner_spec(request.owner.as_deref(), request.group.as_deref()),
+                );
+                script.var(
+                    "rcl_mode",
+                    &format!("{:04o}", request.mode.unwrap_or(0o755)),
+                );
+                self.run(MKDIR, script, empty(), None)
+                    .map_err(|f| about(f, path))?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(path));
+        script.var(
+            "rcl_k",
+            match removal {
+                Removal::File => "file",
+                Removal::Directory => "dir",
+            },
+        );
+        let done = self
+            .run(REMOVE, script, empty(), None)
+            .map_err(|f| about(f, path))?;
+        Ok(text(&done.stdout).trim_end() == "removed")
+    }
+
+    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
+        no_nul(target)?;
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(path));
+        script.var("rcl_to", target);
+        let done = self
+            .run(LINK, script, empty(), None)
+            .map_err(|f| about(f, path))?;
+        Ok(text(&done.stdout).trim_end() == "changed")
+    }
+}
+
+impl Posix {
+    /// Gives an entry the owner, the group and the mode of `change`.
+    fn attributes(&self, path: &str, change: &Change) -> Result<(), Failure> {
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(path));
+        script.var("rcl_own", change.owner.as_deref().unwrap_or_default());
+        script.var("rcl_mode", change.mode.as_deref().unwrap_or_default());
+        self.run(ATTRS, script, empty(), None)
+            .map_err(|f| about(f, path))?;
+        Ok(())
+    }
+}
+
+/// `write` (operations.md, section 4.2): look at the target, compare, and
+/// then set the attributes in place or replace the file.
+fn write(machine: &Posix, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+    let path = &request.path;
+    let size = request
+        .content
+        .as_ref()
+        .map_or_else(|| "-1".to_owned(), |c| c.len().to_string());
+    let mut script = Script::new();
+    script.var("rcl_p", &operand(path));
+    script.var("rcl_size", &size);
+    let done = machine
+        .run(LOOK, script, empty(), None)
+        .map_err(|f| about(f, path))?;
+    let look = Look::parse(&done.stdout).ok_or_else(|| unreadable(path))?;
+    let target = look.target.as_str();
+    let linked = target != operand(path);
+    let unchanged = Written::default();
+    let changed = Written {
+        changed: true,
+        warnings: Vec::new(),
+    };
+    let Some(old) = look.entry else {
+        if !look.directory {
+            return Err(Failure::new(
+                Code::FILE_NOT_FOUND,
+                Progress::Completed,
+                format!("the directory of {target} does not exist"),
+            ));
+        }
+        let Some(content) = &request.content else {
+            return Err(Failure::new(
+                Code::FILE_NOT_FOUND,
+                Progress::Completed,
+                format!("nothing has the path {path}"),
+            ));
+        };
+        if request.compare {
+            return Ok(changed);
+        }
+        let mode = request
+            .mode
+            .unwrap_or(if request.sensitive { 0o600 } else { 0o644 });
+        let new = New {
+            target,
+            old: None,
+            owner: owner_spec(request.owner.as_deref(), request.group.as_deref()),
+            mode,
+        };
+        return new.write(machine, content, request, None, watch);
+    };
+    if old.kind != FileKind::File {
+        return Err(wrong_kind(target, old.kind, "a regular file"));
+    }
+    let same = match &request.content {
+        None => true,
+        Some(content) => look.content.as_deref() == Some(content.as_slice()),
+    };
+    if same {
+        let change = Change::of(
+            &old,
+            request.owner.as_deref(),
+            request.group.as_deref(),
+            request.mode,
+            0o7777,
+        );
+        if change.is_none() {
+            return Ok(unchanged);
+        }
+        if !request.compare {
+            machine.attributes(target, &change)?;
+        }
+        return Ok(changed);
+    }
+    if request.compare {
+        return Ok(changed);
+    }
+    let owner = request.owner.clone().unwrap_or_else(|| old.uid.to_string());
+    let group = request.group.clone().unwrap_or_else(|| old.gid.to_string());
+    let new = New {
+        target,
+        old: Some(&old),
+        owner: format!("{owner}:{group}"),
+        mode: request.mode.unwrap_or(old.mode & 0o7777),
+    };
+    let backup = request.backup.as_deref().map(|path| Backup {
+        path,
+        mode: if linked { 0o600 } else { old.mode & 0o7777 },
+    });
+    let content = request.content.as_deref().unwrap_or_default();
+    new.write(machine, content, request, backup, watch)
+}
+
+/// A copy of the old content for `backup`.
+struct Backup<'a> {
+    path: &'a str,
+    mode: u32,
+}
+
+/// A file that takes the place of `target`.
+struct New<'a> {
+    target: &'a str,
+    old: Option<&'a Entry>,
+    /// The argument of `chown`, or empty.
+    owner: String,
+    mode: u32,
+}
+
+impl New<'_> {
+    fn write(
+        &self,
+        machine: &Posix,
+        content: &[u8],
+        request: &WriteRequest,
+        backup: Option<Backup<'_>>,
+        watch: &Watch<'_>,
+    ) -> Result<Written, Failure> {
+        let target = self.target;
+        let mut script = Script::new();
+        script.var("rcl_p", target);
+        script.var("rcl_old", if self.old.is_some() { "1" } else { "0" });
+        script.var("rcl_size", &content.len().to_string());
+        script.var("rcl_own", &self.owner);
+        script.var("rcl_mode", &format!("{:04o}", self.mode));
+        if let Some(cmd) = &request.validate {
+            for arg in cmd {
+                no_nul(arg)?;
+            }
+            script.var("rcl_val", "1");
+            script.args(cmd);
+        }
+        if let (Some(backup), Some(old)) = (&backup, self.old) {
+            no_nul(backup.path)?;
+            script.var("rcl_bk", &operand(backup.path));
+            script.var("rcl_bkmode", &format!("{:04o}", backup.mode));
+            script.var("rcl_osize", &old.size.to_string());
+        }
+        let input: Input = Box::new(Cursor::new(content.to_vec()));
+        let done = machine
+            .run(WRITE, script, input, Some(watch))
+            .map_err(|f| {
+                let f = about(f, target);
+                match (&request.validate, f.code) {
+                    (Some(cmd), Code::VALIDATION_FAILED) => refused_by(cmd, f),
+                    _ => f,
+                }
+            })?;
+        let dir = parent(target);
+        let mut warnings = Vec::new();
+        for (kind, reason) in done.warnings {
+            let backup = backup.as_ref().map_or("", |b| b.path);
+            warnings.push(match kind.as_str() {
+                "label" => format!("{target} did not get the SELinux label of its path: {reason}"),
+                "label-backup" => {
+                    format!("{backup} did not get the SELinux label of its path: {reason}")
+                }
+                "sync-backup" => format!(
+                    "the directory {} of {backup} was not flushed: {reason}",
+                    parent(backup)
+                ),
+                _ => format!("the directory {dir} of {target} was not flushed: {reason}"),
+            });
+        }
+        Ok(Written {
+            changed: true,
+            warnings,
+        })
+    }
+}
+
+/// The failure of `validate` with the command that refused the file.
+fn refused_by(cmd: &[String], failure: Failure) -> Failure {
+    let program = cmd.first().map_or("validate", String::as_str);
+    let Some(rest) = failure.message.split_once(" status ").map(|(_, r)| r) else {
+        return failure;
+    };
+    let (status, said) = rest.split_once(": ").unwrap_or((rest, ""));
+    let message = if said.is_empty() {
+        format!("{program} refused the new file: it ended with the exit status {status}")
+    } else {
+        format!("{program} refused the new file: it ended with the exit status {status}: {said}")
+    };
+    Failure { message, ..failure }
+}
+
+/// What the script `look.sh` found.
+struct Look {
+    /// The path after the links at its end.
+    target: String,
+    /// The entry there, if there is one.
+    entry: Option<Entry>,
+    /// Whether the directory of the target exists, when nothing is there.
+    directory: bool,
+    /// The content, if the target is a regular file of the size asked for.
+    content: Option<Vec<u8>>,
+}
+
+impl Look {
+    fn parse(out: &[u8]) -> Option<Look> {
+        let nul = out.iter().position(|b| *b == 0)?;
+        let target = String::from_utf8(out[..nul].to_vec()).ok()?;
+        let rest = &out[nul + 1..];
+        let end = rest.iter().position(|b| *b == b'\n')?;
+        let line = std::str::from_utf8(&rest[..end]).ok()?;
+        let rest = &rest[end + 1..];
+        match line {
+            "dir" | "nodir" => Some(Look {
+                target,
+                entry: None,
+                directory: line == "dir",
+                content: None,
+            }),
+            _ => {
+                let entry = Entry::parse(line)?;
+                let content = rest.strip_prefix(b"content\n").map(<[u8]>::to_vec);
+                Some(Look {
+                    target,
+                    entry: Some(entry),
+                    directory: true,
+                    content,
+                })
+            }
+        }
+    }
+}
+
+/// An entry as the line of `rcl_stat` describes it.
+#[derive(Clone, Debug)]
+struct Entry {
+    kind: FileKind,
+    /// The mode with the kind.
+    mode: u32,
+    size: u64,
+    modified: i64,
+    uid: u32,
+    gid: u32,
+    user: String,
+    group: String,
+}
+
+impl Entry {
+    /// Reads `g MODE SIZE MTIME uid:gid:user:group`, with the mode in
+    /// hexadecimal, or the same with `b` and the mode in octal.
+    fn parse(line: &str) -> Option<Entry> {
+        let mut fields = line.splitn(5, ' ');
+        let radix = match fields.next()? {
+            "g" => 16,
+            "b" => 8,
+            _ => return None,
+        };
+        let mode = u32::from_str_radix(fields.next()?, radix).ok()?;
+        let size = fields.next()?.parse().ok()?;
+        let modified = fields.next()?.parse().ok()?;
+        let mut ids = fields.next()?.splitn(4, ':');
+        let uid = ids.next()?.parse().ok()?;
+        let gid = ids.next()?.parse().ok()?;
+        let user = ids.next()?.to_owned();
+        let group = ids.next()?.to_owned();
+        let kind = match mode & 0o170_000 {
+            0o100_000 => FileKind::File,
+            0o040_000 => FileKind::Directory,
+            0o120_000 => FileKind::Link,
+            _ => FileKind::Other,
+        };
+        Some(Entry {
+            kind,
+            mode,
+            size,
+            modified,
+            uid,
+            gid,
+            user,
+            group,
+        })
+    }
+
+    fn info(&self, path: &str) -> FileInfo {
+        let entry = entry_path(path);
+        FileInfo {
+            name: entry.rsplit('/').next().unwrap_or_default().to_owned(),
+            path: path.to_owned(),
+            kind: self.kind,
+            size: if self.kind == FileKind::File {
+                self.size
+            } else {
+                0
+            },
+            modified: self.modified,
+            mode: self.mode & 0o7777,
+        }
+    }
+
+    fn owned_by(&self, owner: &str) -> bool {
+        match owner.parse::<u32>() {
+            Ok(id) if owner.bytes().all(|b| b.is_ascii_digit()) => id == self.uid,
+            _ => owner == self.user,
+        }
+    }
+
+    fn in_group(&self, group: &str) -> bool {
+        match group.parse::<u32>() {
+            Ok(id) if group.bytes().all(|b| b.is_ascii_digit()) => id == self.gid,
+            _ => group == self.group,
+        }
+    }
+}
+
+/// The changes that give an entry an owner, a group and a mode.
+struct Change {
+    /// The argument of `chown`, if the owner or the group differs.
+    owner: Option<String>,
+    /// The argument of `chmod`, if the mode differs or `chown` runs, which
+    /// can clear the set-user-ID and set-group-ID bits.
+    mode: Option<String>,
+}
+
+impl Change {
+    /// Compares `entry` with what a call asks for. `bits` are the bits of
+    /// the mode that count; the others are kept.
+    fn of(
+        entry: &Entry,
+        owner: Option<&str>,
+        group: Option<&str>,
+        mode: Option<u32>,
+        bits: u32,
+    ) -> Change {
+        let owner = owner.filter(|o| !entry.owned_by(o));
+        let group = group.filter(|g| !entry.in_group(g));
+        let old = entry.mode & bits;
+        let want = mode.map_or(old, |m| m & bits);
+        let chown = owner.is_some() || group.is_some();
+        Change {
+            owner: chown.then(|| owner_spec(owner, group)),
+            mode: (chown || want != old)
+                .then(|| format!("{:04o}", (entry.mode & 0o7777 & !bits) | want)),
+        }
+    }
+
+    fn is_none(&self) -> bool {
+        self.owner.is_none() && self.mode.is_none()
+    }
+}
+
+/// The argument of `chown` for an owner and a group, or empty.
+fn owner_spec(owner: Option<&str>, group: Option<&str>) -> String {
+    match (owner, group) {
+        (Some(o), Some(g)) => format!("{o}:{g}"),
+        (Some(o), None) => o.to_owned(),
+        (None, Some(g)) => format!(":{g}"),
+        (None, None) => String::new(),
+    }
+}
+
+/// A script for one call: the prelude, the values of the call as variables,
+/// and the script of the call.
+struct Script {
+    text: String,
+}
+
+impl Script {
+    fn new() -> Script {
+        Script {
+            text: PRELUDE.to_owned(),
+        }
+    }
+
+    /// Sets the variable `name` to `value`.
+    fn var(&mut self, name: &str, value: &str) {
+        self.text.push_str(name);
+        self.text.push('=');
+        self.text.push_str(&quote(value));
+        self.text.push('\n');
+    }
+
+    /// Sets the positional parameters.
+    fn args(&mut self, args: &[String]) {
+        self.text.push_str("set --");
+        for arg in args {
+            self.text.push(' ');
+            self.text.push_str(&quote(arg));
+        }
+        self.text.push('\n');
+    }
+
+    fn finish(mut self, body: &str) -> String {
+        self.text.push_str(body);
+        if !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        self.text
+    }
+}
+
+/// A word of the shell with the text `s`.
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A path that no program takes for an option.
+fn operand(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_owned()
+    }
+}
+
+/// A working directory that `cd` does not look up in `CDPATH`.
+fn relative(dir: &str) -> String {
+    if dir.starts_with('/') || dir.starts_with("./") || dir.starts_with("../") {
+        dir.to_owned()
+    } else {
+        format!("./{dir}")
+    }
+}
+
+/// The path without the slashes at its end, which would make the system
+/// follow a link at its end; `/` stays.
+fn entry_path(path: &str) -> &str {
+    let entry = path.trim_end_matches('/');
+    if entry.is_empty() && !path.is_empty() {
+        "/"
+    } else {
+        entry
+    }
+}
+
+/// The directory of a path, `.` for a bare name.
+fn parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) => "/",
+        Some(i) => &path[..i],
+        None => ".",
+    }
+}
+
+/// Variables that the shell does not let a script set, or that mean
+/// something to it, so that the program would not get the value.
+const RESERVED: [&str; 19] = [
+    "_",
+    "BASHOPTS",
+    "BASHPID",
+    "BASH_ARGV0",
+    "DIRSTACK",
+    "EUID",
+    "FUNCNAME",
+    "GROUPS",
+    "HISTCMD",
+    "LINENO",
+    "OPTIND",
+    "PIPESTATUS",
+    "PPID",
+    "RANDOM",
+    "SECONDS",
+    "SHELLOPTS",
+    "SRANDOM",
+    "UID",
+    "EPOCHREALTIME",
+];
+
+/// Fails for a variable that the shell cannot give to a program.
+fn settable(name: &str) -> Result<(), Failure> {
+    let mut chars = name.chars();
+    let identifier = chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+    if identifier && !RESERVED.contains(&name) {
+        return Ok(());
+    }
+    Err(Failure::new(
+        Code::OPERATION_FAILED,
+        Progress::NotStarted,
+        format!(
+            "the shell of the machine cannot give the variable {name:?} to a program: \
+             only a name of letters, digits and _ that the shell does not reserve works"
+        ),
+    ))
+}
+
+fn no_nul(value: &str) -> Result<(), Failure> {
+    if value.contains('\0') {
+        return Err(Failure::new(
+            Code::INVALID_ARGUMENT,
+            Progress::NotStarted,
+            "a value contains U+0000",
+        ));
+    }
+    Ok(())
+}
+
+fn empty() -> Input {
+    Box::new(std::io::empty())
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// A failure whose text follows the path of the call.
+fn about(failure: Failure, path: &str) -> Failure {
+    if failure.code.0 / 100 != 52 {
+        return failure;
+    }
+    Failure {
+        message: format!("{path} {}", failure.message),
+        ..failure
+    }
+}
+
+fn wrong_kind(path: &str, kind: FileKind, wanted: &str) -> Failure {
+    let is = match kind {
+        FileKind::File => "a regular file",
+        FileKind::Directory => "a directory",
+        FileKind::Link => "a symbolic link",
+        FileKind::Other => "neither a file nor a directory",
+    };
+    Failure::new(
+        Code::WRONG_FILE_KIND,
+        Progress::Completed,
+        format!("{path} is {is}, not {wanted}"),
+    )
+}
+
+fn unreadable(path: &str) -> Failure {
+    Failure::new(
+        Code::FILE_ERROR,
+        Progress::Completed,
+        format!("the machine described {path} in a form that the runtime does not know"),
+    )
+}
+
+/// A message with what a program wrote before it failed.
+fn with_said(message: String, said: &str) -> String {
+    let said = said.trim();
+    if said.is_empty() {
+        message
+    } else {
+        format!("{message}: {said}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bootstrap_survives_another_login_shell() {
+        for bad in ['\n', '!', '\''] {
+            assert!(!BOOTSTRAP.contains(bad), "{bad:?}");
+        }
+        assert!(!BOOTSTRAP.contains("\\\\") && !BOOTSTRAP.contains("\\'"));
+    }
+
+    #[test]
+    fn lines_of_stat_in_both_forms() {
+        let gnu = Entry::parse("g 81a4 12 1700000000 1000:100:alice:users").unwrap();
+        assert_eq!(gnu.kind, FileKind::File);
+        assert_eq!(gnu.mode & 0o7777, 0o644);
+        assert_eq!((gnu.size, gnu.modified), (12, 1_700_000_000));
+        assert_eq!((gnu.uid, gnu.gid), (1000, 100));
+        assert!(gnu.owned_by("alice") && gnu.owned_by("1000") && !gnu.owned_by("bob"));
+        assert!(gnu.in_group("users") && gnu.in_group("100"));
+        let bsd = Entry::parse("b 40755 64 1 0:0:root:wheel").unwrap();
+        assert_eq!(bsd.kind, FileKind::Directory);
+        assert_eq!(bsd.mode & 0o7777, 0o755);
+        let link = Entry::parse("g a1ff 7 1 0:0:root:root").unwrap();
+        assert_eq!(link.kind, FileKind::Link);
+        assert!(Entry::parse("x 1 2 3 4:5:a:b").is_none());
+        assert!(Entry::parse("g 81a4 12").is_none());
+    }
+
+    #[test]
+    fn a_change_keeps_the_bits_that_do_not_count() {
+        let dir = Entry::parse("g 45ed 0 0 0:0:root:root").unwrap();
+        assert_eq!(dir.mode & 0o7777, 0o2755);
+        let same = Change::of(&dir, None, None, Some(0o755), 0o777);
+        assert!(same.is_none());
+        let other = Change::of(&dir, None, None, Some(0o700), 0o777);
+        assert_eq!(other.mode.as_deref(), Some("2700"));
+        let owner = Change::of(&dir, Some("alice"), Some("0"), None, 0o777);
+        assert_eq!(owner.owner.as_deref(), Some("alice"));
+        assert_eq!(owner.mode.as_deref(), Some("2755"));
+    }
+
+    #[test]
+    fn values_become_words_of_the_shell() {
+        assert_eq!(quote("a b"), "'a b'");
+        assert_eq!(quote("it's"), "'it'\\''s'");
+        assert_eq!(operand("-x"), "./-x");
+        assert_eq!(relative("dir"), "./dir");
+        assert_eq!(relative("/dir"), "/dir");
+        assert_eq!(parent("/a"), "/");
+        assert_eq!(parent("a/b/c"), "a/b");
+        assert_eq!(parent("a"), ".");
+        assert!(settable("PATH").is_ok());
+        assert!(settable("A.B").is_err());
+        assert!(settable("UID").is_err());
+        assert!(settable("1A").is_err());
+    }
+}

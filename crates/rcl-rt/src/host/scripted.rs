@@ -47,6 +47,7 @@ impl ExecEntry {
                 stdout: stdout.as_bytes().to_vec(),
                 stderr: stderr.as_bytes().to_vec(),
                 stopped: None,
+                alone: false,
             }),
             duration: 0,
         }
@@ -177,6 +178,7 @@ impl Machine for Scripted {
             stdout: Vec::new(),
             stderr: Vec::new(),
             stopped: Some(stopped),
+            alone: false,
         })
     }
 }

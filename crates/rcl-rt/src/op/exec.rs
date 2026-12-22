@@ -221,12 +221,19 @@ pub(crate) fn process(
                 Exit::Signal(_) | Exit::Unknown => Value::NULL,
             },
             result.stopped.map(|code| {
-                let why = if code == Code::CANCELED {
-                    "the run was canceled while it ran"
-                } else {
-                    "it did not end before its deadline"
+                let why = match code {
+                    Code::CANCELED => "the run was canceled while it ran",
+                    Code::CONNECTION_LOST => "the connection to its machine was lost",
+                    _ => "it did not end before its deadline",
                 };
-                Failure::new(code, Progress::Unknown, format!("{name} was ended: {why}"))
+                let mut message = format!("{name} was ended: {why}");
+                if result.alone {
+                    message.push_str(
+                        "; the machine could end only the process, \
+                         and what it started can go on",
+                    );
+                }
+                Failure::new(code, Progress::Unknown, message)
             }),
         ),
         Exit::Code(code) if accepts(code.into()) => (Value::int(code.into()), None),
