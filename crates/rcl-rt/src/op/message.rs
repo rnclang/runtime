@@ -17,6 +17,7 @@ pub static MESSAGE_INFO: OpInfo = OpInfo {
     result: &MESSAGE_RESULT,
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: true,
+    form_of: None,
 };
 
 /// The operation `message`.

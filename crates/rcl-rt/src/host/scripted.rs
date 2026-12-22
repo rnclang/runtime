@@ -8,14 +8,15 @@
 //!
 //! An entry can take time: the call sleeps on the clock of the run for its
 //! duration, so a scripted clock moves forward at once. If the deadline of
-//! the execution comes first, the call sleeps until the deadline and gives
-//! the result of a process that the machine ended there. A process that
+//! the execution or the cancellation of the run comes first, the call
+//! sleeps until that moment and gives the result of a process that the
+//! machine ended there. A process that
 //! ends gives each of its outputs as one piece, if it is not empty.
 
 use std::sync::Mutex;
 
 use super::{ExecRequest, ExecResult, Exit, Failure, Machine, Stream};
-use crate::clock::Watch;
+use crate::clock::{Waited, Watch};
 use crate::diag::Code;
 
 /// An entry of the script for `exec`.
@@ -153,23 +154,29 @@ impl Machine for Scripted {
                 }
             }
         };
-        if watch.wait(duration) {
-            if let Ok(r) = &answer {
-                for (stream, bytes) in [(Stream::Stdout, &r.stdout), (Stream::Stderr, &r.stderr)] {
-                    if !bytes.is_empty() {
-                        output(stream, bytes);
+        let stopped = match watch.wait(duration) {
+            Waited::Done => {
+                if let Ok(r) = &answer {
+                    for (stream, bytes) in
+                        [(Stream::Stdout, &r.stdout), (Stream::Stderr, &r.stderr)]
+                    {
+                        if !bytes.is_empty() {
+                            output(stream, bytes);
+                        }
                     }
                 }
+                return answer;
             }
-            return answer;
-        }
-        // The machine ends the process at the deadline: it has no exit code
-        // and printed nothing.
+            Waited::Deadline => Code::TIMEOUT,
+            Waited::Canceled => Code::CANCELED,
+        };
+        // The machine ends the process at the deadline or at the
+        // cancellation: it has no exit code and printed nothing.
         Ok(ExecResult {
             exit: Exit::Signal(9),
             stdout: Vec::new(),
             stderr: Vec::new(),
-            stopped: Some(Code::TIMEOUT),
+            stopped: Some(stopped),
         })
     }
 }

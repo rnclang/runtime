@@ -48,7 +48,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-127 functions, 2 operation symbols and 14 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+127 functions, 5 operation symbols and 14 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -270,6 +270,9 @@ Pass the address of the operation symbol in a step. Each result starts with `sta
 |---|---|---|---|---|
 | `rcl_op_message` | `core/message` | `text` | | Print a message to the progress stream. |
 | `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes`, `stdin`, `creates`, `removes` | `stdout`, `stderr`, `exitCode`, `text` | Run a local program and check its exit code. Write the bytes of `stdin` unchanged, then close the pipe. An omitted input gives immediate EOF. Skip the command if `creates` exists or `removes` is absent. Check `creates` first and count dangling links as present. |
+| `rcl_op_probe` | `core/probe` | `cmd`, `env`, `workdir`, `stdin`, `creates`, `removes` | `stdout`, `stderr`, `exitCode`, `text`, `ok` | Run a program as `exec` with `readOnly: true` and accept every exit code. `ok` is true for the exit code 0 and absent without an exit code. Events name the operation `exec`. |
+| `rcl_op_sleep` | `core/sleep` | `duration` | | Wait on the clock of the run. Have no default deadline, and do not wait in a dry run. Fail with `RCL5003` at the deadline of the step and with `RCL5004` on cancellation. |
+| `rcl_op_fail` | `core/fail` | `text`, `code` | | Fail with `RCL5001`, or with the code that `code` names, and the text as the message. Never try again. |
 
 ### Tables
 

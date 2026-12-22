@@ -1,6 +1,10 @@
 //! Clocks. The engine and the sinks of events take a clock as a parameter,
 //! so that a test can fix the time, and a scripted clock moves only when
 //! the engine waits.
+//!
+//! A cancellation happens at a moment of the clock of the run: a scripted
+//! clock can be told the moment (conformance/README.md, "Cancellation"). A
+//! wait that would pass it stops there.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,8 +28,15 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
 
     /// Waits for `nanos` nanoseconds. A value of zero or less returns at
-    /// once.
-    fn sleep(&self, nanos: i64);
+    /// once. Returns false if the run was canceled before the wait was
+    /// over; the wait then ends at the moment of the cancellation. A wait
+    /// that ends at that very moment keeps its result.
+    fn sleep(&self, nanos: i64) -> bool;
+
+    /// Whether the run was canceled.
+    fn canceled(&self) -> bool {
+        false
+    }
 }
 
 /// The clock of the operating system.
@@ -64,10 +75,11 @@ impl Clock for SystemClock {
         }
     }
 
-    fn sleep(&self, nanos: i64) {
+    fn sleep(&self, nanos: i64) -> bool {
         if let Ok(nanos) = u64::try_from(nanos) {
             std::thread::sleep(Duration::from_nanos(nanos));
         }
+        true
     }
 }
 
@@ -77,6 +89,8 @@ impl Clock for SystemClock {
 pub struct ManualClock {
     nanos: AtomicI64,
     epoch: Timestamp,
+    /// The moment of the cancellation, or `None`.
+    cancel_at: Option<i64>,
 }
 
 impl ManualClock {
@@ -85,7 +99,16 @@ impl ManualClock {
         ManualClock {
             nanos: AtomicI64::new(0),
             epoch,
+            cancel_at: None,
         }
+    }
+
+    /// The same clock, on which the run is canceled when it reaches
+    /// `nanos`: the field `cancelAt` of a run case.
+    #[must_use]
+    pub fn canceling_at(mut self, nanos: i64) -> ManualClock {
+        self.cancel_at = Some(nanos);
+        self
     }
 
     /// Moves the clock forward by `nanos` nanoseconds.
@@ -106,8 +129,23 @@ impl Clock for ManualClock {
         Timestamp { secs, nanos }
     }
 
-    fn sleep(&self, nanos: i64) {
-        self.advance(nanos.max(0));
+    fn sleep(&self, nanos: i64) -> bool {
+        let now = self.elapsed();
+        let end = now.saturating_add(nanos.max(0));
+        match self.cancel_at {
+            Some(at) if at < end => {
+                self.advance(at.saturating_sub(now).max(0));
+                false
+            }
+            _ => {
+                self.advance(end - now);
+                true
+            }
+        }
+    }
+
+    fn canceled(&self) -> bool {
+        self.cancel_at.is_some_and(|at| self.elapsed() >= at)
     }
 }
 
@@ -135,20 +173,34 @@ impl Watch<'_> {
         self.remaining() == Some(0)
     }
 
-    /// Waits for `nanos` nanoseconds, or until the deadline if it comes
-    /// first. Returns false if the deadline cut the wait short.
-    pub fn wait(&self, nanos: i64) -> bool {
-        match self.remaining() {
-            Some(left) if left < nanos => {
-                self.clock.sleep(left);
-                false
-            }
-            _ => {
-                self.clock.sleep(nanos);
-                true
-            }
+    /// Waits for `nanos` nanoseconds, or until the deadline or the
+    /// cancellation of the run if one comes first. A cancellation at the
+    /// moment of the deadline wins (conformance/README.md,
+    /// "Cancellation").
+    pub fn wait(&self, nanos: i64) -> Waited {
+        let (span, cut) = match self.remaining() {
+            Some(left) if left < nanos => (left, true),
+            _ => (nanos, false),
+        };
+        if !self.clock.sleep(span) || (cut && self.clock.canceled()) {
+            Waited::Canceled
+        } else if cut {
+            Waited::Deadline
+        } else {
+            Waited::Done
         }
     }
+}
+
+/// How a wait of [`Watch::wait`] ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Waited {
+    /// The whole time passed.
+    Done,
+    /// The deadline came first.
+    Deadline,
+    /// The run was canceled first.
+    Canceled,
 }
 
 impl std::fmt::Debug for Watch<'_> {

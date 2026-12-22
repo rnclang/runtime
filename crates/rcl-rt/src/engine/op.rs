@@ -32,6 +32,10 @@ pub struct OpInfo {
     /// The capability `reconciliation`: another try is safe after an
     /// unknown outcome (operations.md, section 2.1).
     pub reconciliation: bool,
+    /// The operation of which this one is a form, the contract key
+    /// `formOf`: `exec` for `probe`. Events name that operation, as the
+    /// calls of a conformance case do (conformance/README.md).
+    pub form_of: Option<&'static str>,
 }
 
 /// The default deadline of an operation whose contract names none: 10
@@ -43,6 +47,12 @@ impl OpInfo {
     /// operation, such as `core/exec`.
     pub fn plan_name(&self) -> String {
         format!("{}/{}", self.contract, self.name)
+    }
+
+    /// The name of the operation in events: the operation of which it is a
+    /// form, or its own name.
+    pub fn event_name(&self) -> &'static str {
+        self.form_of.unwrap_or(self.name)
     }
 
     /// The index of the argument `name` in the order of the contract.
@@ -198,6 +208,10 @@ pub struct OpCx<'a> {
     pub deadline: Option<i64>,
     /// Takes the pieces of the outputs of a process while it runs.
     pub output: &'a mut dyn FnMut(Stream, &[u8]),
+    /// Whether the run is a dry run. The mode decided to perform the
+    /// operation; an operation such as `sleep` then does its work without
+    /// waiting (operations.md, section 5).
+    pub dry_run: bool,
 }
 
 impl<'a> OpCx<'a> {

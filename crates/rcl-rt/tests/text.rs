@@ -27,6 +27,7 @@ static WORK_INFO: OpInfo = OpInfo {
     result: &WORK_RESULT,
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: false,
+    form_of: None,
 };
 
 /// Takes a while, and changes something if its argument says so.

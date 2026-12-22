@@ -614,7 +614,7 @@ fn the_tables_name_their_fields() {
 /// `output`.
 #[test]
 fn the_operations_name_their_arguments_and_results() {
-    let want: [(&str, &str, &[&str], &[&str]); 2] = [
+    let want: [(&str, &str, &[&str], &[&str]); 5] = [
         ("rcl_op_message", "core/message", &["text"], &[]),
         (
             "rcl_op_exec",
@@ -624,6 +624,14 @@ fn the_operations_name_their_arguments_and_results() {
             ],
             &["stdout", "stderr", "exitCode", "text"],
         ),
+        (
+            "rcl_op_probe",
+            "core/probe",
+            &["cmd", "env", "workdir", "stdin", "creates", "removes"],
+            &["stdout", "stderr", "exitCode", "text", "ok"],
+        ),
+        ("rcl_op_sleep", "core/sleep", &["duration"], &[]),
+        ("rcl_op_fail", "core/fail", &["text", "code"], &[]),
     ];
     let ops = operations();
     assert_eq!(ops.len(), want.len());

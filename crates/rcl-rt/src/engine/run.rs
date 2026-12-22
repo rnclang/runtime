@@ -1,7 +1,7 @@
 //! One run of a scenario: binding the parameters, the steps in their order,
 //! and the output.
 
-use crate::clock::{Clock, Watch};
+use crate::clock::{Clock, Waited, Watch};
 use crate::diag::{Code, EvalError};
 use crate::engine::mode::{Action, Mode};
 use crate::engine::op::{self, Args, Failure, OpCx, OpInfo, Outcome, Progress};
@@ -258,7 +258,7 @@ impl Engine<'_, '_> {
             step: StepInfo {
                 title,
                 machine: machine.as_deref(),
-                ..StepInfo::new(&at, info.name, depth)
+                ..StepInfo::new(&at, info.event_name(), depth)
             },
             attempt,
             result,
@@ -438,7 +438,7 @@ impl Engine<'_, '_> {
         let step = StepInfo {
             title,
             machine: machine.as_deref(),
-            ..StepInfo::new(&at, info.name, frame.depth())
+            ..StepInfo::new(&at, info.event_name(), frame.depth())
         };
         let watch = Watch {
             clock: self.env.clock,
@@ -490,6 +490,7 @@ impl Engine<'_, '_> {
                         machine: self.env.target,
                         deadline: bound.deadline,
                         output: &mut output,
+                        dry_run: self.env.mode.dry_run(),
                     };
                     let outcome = inv.op.perform(&mut cx, &args);
                     if let Some(p) = pieces {
@@ -516,11 +517,12 @@ impl Engine<'_, '_> {
 
             // `failedWhen` judges a try that did its work: a success, or a
             // process whose exit code is not accepted (execution.md,
-            // section 3.3).
+            // section 3.3). `fail` with the code of that failure is not a
+            // process.
             let did_work = outcome
                 .failure
                 .as_ref()
-                .is_none_or(|f| f.code == Code::UNACCEPTED_EXIT_CODE);
+                .is_none_or(|f| f.code == Code::UNACCEPTED_EXIT_CODE && !f.explicit);
             let mut outcome = outcome;
             if did_work {
                 let duration = self.env.clock.elapsed() - started;
@@ -553,6 +555,7 @@ impl Engine<'_, '_> {
                 Some(f) => {
                     i64::from(tries) < bound.attempts
                         && retried(f.code)
+                        && !f.explicit
                         && (f.progress != Progress::Unknown || inv.op.safe_to_repeat(&args))
                 }
             };
@@ -573,9 +576,16 @@ impl Engine<'_, '_> {
                     wait: bound.delay,
                     session: None,
                 });
-                if !watch.wait(bound.delay) {
-                    last = Some(expired(last));
-                    break;
+                match watch.wait(bound.delay) {
+                    Waited::Done => {}
+                    Waited::Deadline => {
+                        last = Some(expired(last));
+                        break;
+                    }
+                    Waited::Canceled => {
+                        last = Some(canceled(last));
+                        break;
+                    }
                 }
             }
         }
@@ -702,6 +712,22 @@ fn expired(last: Option<Outcome>) -> Outcome {
             Code::TIMEOUT,
             progress,
             "the deadline passed before the next try",
+        )),
+        changed,
+        fields,
+    }
+}
+
+/// The end of an execution whose run was canceled while it waited for the
+/// next try: `RCL5004` with the outcome `unknown` (operations.md, section
+/// 7) and the fields of the last try.
+fn canceled(last: Option<Outcome>) -> Outcome {
+    let (changed, fields) = last.map_or((Some(false), Vec::new()), |o| (o.changed, o.fields));
+    Outcome {
+        failure: Some(Failure::new(
+            Code::CANCELED,
+            Progress::Unknown,
+            "the run was canceled before the next try",
         )),
         changed,
         fields,

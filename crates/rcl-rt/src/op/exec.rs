@@ -4,8 +4,11 @@
 //! operation checks the arguments, applies `okCodes` and `readOnly`, decodes
 //! the outputs and makes the result fields. The compiler encodes a text
 //! input as UTF-8 before the operation receives it. A process that the
-//! machine ended at the deadline fails with `RCL5003` and keeps what it
-//! printed until then (operations.md, section 3.5).
+//! machine ended at the deadline fails with `RCL5003`, and one that it ended
+//! at a cancellation with `RCL5004`; both keep what the process printed
+//! until then (operations.md, section 3.5).
+//!
+//! `sh` has no code here: the plan holds the `exec` of section 3.7.
 
 use crate::diag::Code;
 use crate::engine::op::{ArgError, DEFAULT_TIMEOUT};
@@ -19,14 +22,14 @@ crate::result_type!(
     ["stdout", "stderr", "exitCode", "text"]
 );
 
-const CMD: usize = 0;
-const ENV: usize = 1;
-const WORKDIR: usize = 2;
-const READ_ONLY: usize = 3;
+pub(crate) const CMD: usize = 0;
+pub(crate) const ENV: usize = 1;
+pub(crate) const WORKDIR: usize = 2;
+pub(crate) const READ_ONLY: usize = 3;
 const OK_CODES: usize = 4;
-const STDIN: usize = 5;
-const CREATES: usize = 6;
-const REMOVES: usize = 7;
+pub(crate) const STDIN: usize = 5;
+pub(crate) const CREATES: usize = 6;
+pub(crate) const REMOVES: usize = 7;
 
 /// The facts of `exec`.
 pub static EXEC_INFO: OpInfo = OpInfo {
@@ -39,6 +42,7 @@ pub static EXEC_INFO: OpInfo = OpInfo {
     result: &EXEC_RESULT,
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: false,
+    form_of: None,
 };
 
 /// The operation `exec`.
@@ -155,23 +159,6 @@ impl Operation for Exec {
     }
 
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
-        let cmd = strings(args.get(CMD));
-        let request = ExecRequest {
-            cmd,
-            env: args
-                .get(ENV)
-                .as_map()
-                .map(|env| {
-                    env.iter()
-                        .map(|(k, v)| (k.to_owned(), v.as_str().unwrap_or_default().to_owned()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            workdir: args.get(WORKDIR).as_str().map(str::to_owned),
-            stdin: args.get(STDIN).as_bytes().unwrap_or_default().to_vec(),
-        };
-        let read_only = self.read_only(args);
-        let changed = if read_only { Some(false) } else { None };
         let ok_codes: Vec<i64> = match args.get(OK_CODES).kind() {
             Kind::List => args
                 .get(OK_CODES)
@@ -182,65 +169,92 @@ impl Operation for Exec {
                 .collect(),
             _ => vec![0],
         };
+        let read_only = self.read_only(args);
+        process(cx, args, read_only, &|code| ok_codes.contains(&code))
+    }
+}
 
-        let watch = cx.watch();
-        let result = match cx.machine.exec(&request, &watch, cx.output) {
-            Ok(result) => result,
-            Err(failure) => {
-                let changed = match failure.progress {
-                    Progress::NotStarted => Some(false),
-                    _ => changed,
-                };
-                return Outcome::failure(failure, changed);
-            }
-        };
-        let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
-        let text = stdout.trim_end_matches(is_space).to_owned();
-        let name = &request.cmd[0];
-        let (exit_code, failure) = match result.exit {
-            exit if result.stopped.is_some() => (
-                match exit {
-                    Exit::Code(code) => Value::int(code.into()),
-                    Exit::Signal(_) => Value::NULL,
-                },
-                result.stopped.map(|code| {
-                    Failure::new(
-                        code,
-                        Progress::Unknown,
-                        format!("{name} did not end before its deadline"),
-                    )
-                }),
-            ),
-            Exit::Code(code) if ok_codes.contains(&i64::from(code)) => {
-                (Value::int(code.into()), None)
-            }
-            Exit::Code(code) => (
-                Value::int(code.into()),
-                Some(Failure::new(
-                    Code::UNACCEPTED_EXIT_CODE,
-                    Progress::Completed,
-                    format!("{name} ended with the exit code {code}"),
-                )),
-            ),
-            Exit::Signal(signal) => (
-                Value::NULL,
-                Some(Failure::new(
-                    Code::ENDED_BY_SIGNAL,
-                    Progress::Completed,
-                    format!("{name} was ended by the signal {signal}"),
-                )),
-            ),
-        };
-        Outcome {
-            failure,
-            changed,
-            fields: vec![
-                Value::string(stdout),
-                Value::string(stderr),
-                exit_code,
-                Value::string(text),
-            ],
+/// Performs the process of `exec` with the arguments of `exec`: `accepts`
+/// says which exit codes succeed, and `read_only` makes `changed` false.
+pub(crate) fn process(
+    cx: &mut OpCx<'_>,
+    args: &Args,
+    read_only: bool,
+    accepts: &dyn Fn(i64) -> bool,
+) -> Outcome {
+    let cmd = strings(args.get(CMD));
+    let request = ExecRequest {
+        cmd,
+        env: args
+            .get(ENV)
+            .as_map()
+            .map(|env| {
+                env.iter()
+                    .map(|(k, v)| (k.to_owned(), v.as_str().unwrap_or_default().to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        workdir: args.get(WORKDIR).as_str().map(str::to_owned),
+        stdin: args.get(STDIN).as_bytes().unwrap_or_default().to_vec(),
+    };
+    let changed = if read_only { Some(false) } else { None };
+
+    let watch = cx.watch();
+    let result = match cx.machine.exec(&request, &watch, cx.output) {
+        Ok(result) => result,
+        Err(failure) => {
+            let changed = match failure.progress {
+                Progress::NotStarted => Some(false),
+                _ => changed,
+            };
+            return Outcome::failure(failure, changed);
         }
+    };
+    let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    let text = stdout.trim_end_matches(is_space).to_owned();
+    let name = &request.cmd[0];
+    let (exit_code, failure) = match result.exit {
+        exit if result.stopped.is_some() => (
+            match exit {
+                Exit::Code(code) => Value::int(code.into()),
+                Exit::Signal(_) => Value::NULL,
+            },
+            result.stopped.map(|code| {
+                let why = if code == Code::CANCELED {
+                    "the run was canceled while it ran"
+                } else {
+                    "it did not end before its deadline"
+                };
+                Failure::new(code, Progress::Unknown, format!("{name} was ended: {why}"))
+            }),
+        ),
+        Exit::Code(code) if accepts(code.into()) => (Value::int(code.into()), None),
+        Exit::Code(code) => (
+            Value::int(code.into()),
+            Some(Failure::new(
+                Code::UNACCEPTED_EXIT_CODE,
+                Progress::Completed,
+                format!("{name} ended with the exit code {code}"),
+            )),
+        ),
+        Exit::Signal(signal) => (
+            Value::NULL,
+            Some(Failure::new(
+                Code::ENDED_BY_SIGNAL,
+                Progress::Completed,
+                format!("{name} was ended by the signal {signal}"),
+            )),
+        ),
+    };
+    Outcome {
+        failure,
+        changed,
+        fields: vec![
+            Value::string(stdout),
+            Value::string(stderr),
+            exit_code,
+            Value::string(text),
+        ],
     }
 }
