@@ -547,10 +547,15 @@ fields in the same order and the same marks, and nothing else. An operation
 in `abi.json` has the keys `symbol`, `name`, `args` and `result` and no
 other, and its `result` starts with the common fields and `output`.
 
-It links `crates/rcl-rt-pack/tests/record.ll` to check record binding from
+Every function of `abi.json` must be named by one of the modules in
+`crates/rcl-rt-pack/tests`, or the task fails. It links
+`crates/rcl-rt-pack/tests/record.ll` to check record binding from
 YAML and JSON, including a list, a field default, null and an optional field.
 It links `crates/rcl-rt-pack/tests/suite.ll` to check empty, passing and
 failing test programs, including an evaluation error followed by a mismatch.
+It links `crates/rcl-rt-pack/tests/functions.ll`, a test program that calls
+each standard function once with arguments decoded from JSON and compares
+the result with an expected JSON document.
 Then it links `crates/rcl-rt-pack/tests/abi.ll`, a scenario written by hand
 that calls the other functions, against the pack, as `runcil build` and
 `runcil run` will: the triple and the data layout of the pack and its
