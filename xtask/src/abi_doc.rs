@@ -87,6 +87,13 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
     let (_, operations) = section(doc, "Symbols of operations")?
         .split_once("\n| Symbol |")
         .ok_or("docs/abi.md has no operation table")?;
+    let (_, results) = section(doc, RESULTS)?
+        .split_once("\n| Name |")
+        .ok_or("docs/abi.md has no table of results without an operation")?;
+    let frames = section(doc, "Frames")?
+        .strip_prefix("Frames\n")
+        .unwrap_or_default()
+        .trim();
     let mut out = format!(
         "## ABI {version}\n\n{} functions, {} operation symbols and {} tables. \
          All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. \
@@ -95,6 +102,9 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
          {groups}\n\n### Operations\n\n\
          Pass the address of the operation symbol in a step. Each result starts with {}. \
          Operation-specific fields follow in the order shown.\n\n| Symbol |{}\n\n\
+         ### Results without an operation\n\n\
+         These results have the same leading fields. `abi.json` gives them under `results`.\n\n\
+         | Name |{}\n\n\
          ### Tables\n\n\
          Each field takes one pointer-sized word. The first word has index 0. \
          A `?` marks an optional word that can be zero. \
@@ -104,7 +114,8 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
         ops.len(),
         layouts.len(),
         names(&LEADING_FIELDS),
-        operations.trim_end()
+        operations.trim_end(),
+        results.trim_end()
     );
     let descriptions = section(doc, "Tables")?;
     for table in layouts {
@@ -155,8 +166,13 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
             labels.join(", ")
         ));
     }
+    out.push_str(&format!("\n### Frames\n\n{frames}\n"));
     Ok(out)
 }
+
+/// The section of docs/abi.md with the results that belong to no
+/// operation.
+const RESULTS: &str = "Results without an operation";
 
 fn names(fields: &[&str]) -> String {
     fields
@@ -202,6 +218,13 @@ fn compare(abi: &Value, doc: &str) -> Result<()> {
         tables(abi),
         documented_tables(doc, &abi["kinds"])?,
         false,
+    );
+    check("results", results(abi)?, documented_results(doc)?, true);
+    check(
+        "slots of the frame of a step",
+        step_frame(abi)?,
+        documented_step_frame(doc)?,
+        true,
     );
     if errors.is_empty() {
         Ok(())
@@ -275,6 +298,42 @@ fn operations(abi: &Value) -> Result<Vec<String>> {
         ));
     }
     Ok(out)
+}
+
+/// The results of `abi.json` that belong to no operation, as `sequence ->
+/// items, iterations`: the fields after the leading ones.
+fn results(abi: &Value) -> Result<Vec<String>> {
+    let map = abi["results"]
+        .as_object()
+        .ok_or("abi.json has no results")?;
+    let mut out = Vec::new();
+    for (name, fields) in map {
+        let fields = strings(fields);
+        let head = fields.len().min(LEADING_FIELDS.len());
+        if fields[..head] != LEADING_FIELDS {
+            return Err(format!(
+                "abi.json: the result {name} does not start with {LEADING_FIELDS:?}: {fields:?}"
+            ));
+        }
+        out.push(format!("{name} -> {}", fields[head..].join(", ")));
+    }
+    Ok(out)
+}
+
+/// The slots of the frame of a step of `abi.json`, as `result 2`.
+fn step_frame(abi: &Value) -> Result<Vec<String>> {
+    let map = abi["step_frame"]
+        .as_object()
+        .filter(|m| !m.is_empty())
+        .ok_or("abi.json has no step_frame")?;
+    map.iter()
+        .map(|(name, slot)| {
+            let slot = slot
+                .as_u64()
+                .ok_or_else(|| format!("abi.json: invalid step_frame.{name}"))?;
+            Ok(format!("{name} {slot}"))
+        })
+        .collect()
 }
 
 /// The fields with which every result starts: the common fields as
@@ -460,6 +519,53 @@ fn documented_operations(doc: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// The rows of the table of the section "Results without an operation" of
+/// docs/abi.md, as [`results`] writes them.
+fn documented_results(doc: &str) -> Result<Vec<String>> {
+    let (_, rows) = section(doc, RESULTS)?
+        .split_once("\n| Name | Extra result fields | Meaning |\n|---|---|---|\n")
+        .ok_or("docs/abi.md: missing the header of the table of results")?;
+    let mut out = Vec::new();
+    for line in rows.lines().take_while(|l| l.starts_with('|')) {
+        let row = cells(line).ok_or_else(|| format!("docs/abi.md: invalid result row {line:?}"))?;
+        let [name, fields, meaning] = row[..] else {
+            return Err(format!("docs/abi.md: expected three cells in {line:?}"));
+        };
+        if meaning.is_empty() {
+            return Err(format!("docs/abi.md: missing description for {name}"));
+        }
+        out.push(format!(
+            "{} -> {}",
+            inline(name)?,
+            field_names(fields)?.join(", ")
+        ));
+    }
+    Ok(out)
+}
+
+/// The rows of the table of slots in the section "Frames" of docs/abi.md,
+/// as [`step_frame`] writes them.
+fn documented_step_frame(doc: &str) -> Result<Vec<String>> {
+    let (_, rows) = section(doc, "Frames")?
+        .split_once("\n| Slot | Name | Holds |\n|---|---|---|\n")
+        .ok_or("docs/abi.md: missing the header of the table of slots")?;
+    let mut out = Vec::new();
+    for line in rows.lines().take_while(|l| l.starts_with('|')) {
+        let row = cells(line).ok_or_else(|| format!("docs/abi.md: invalid slot row {line:?}"))?;
+        let [slot, name, holds] = row[..] else {
+            return Err(format!("docs/abi.md: expected three cells in {line:?}"));
+        };
+        if holds.is_empty() {
+            return Err(format!("docs/abi.md: missing description for {name}"));
+        }
+        let slot: u64 = slot
+            .parse()
+            .map_err(|_| format!("docs/abi.md: {slot:?} is not a slot"))?;
+        out.push(format!("{} {slot}", inline(name)?));
+    }
+    Ok(out)
+}
+
 /// The fields of the tables of the section "Tables" of docs/abi.md: under
 /// each heading such as ``### `rcl_step` ``, the rows that start with the
 /// number of a word.
@@ -467,24 +573,19 @@ fn documented_tables(doc: &str, kinds: &Value) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for part in section(doc, "Tables")?.split("\n### ").skip(1) {
         let name = ticks(part.lines().next().unwrap_or_default()).concat();
+        // The columns after `Optional`: in `rcl_step`, one for each kind.
+        let mut columns = Vec::new();
         for line in part.lines() {
             let Some(row) = cells(line) else { continue };
+            if row[0] == "Word" {
+                columns = row.iter().skip(3).map(|c| ticks(c).concat()).collect();
+            }
             let Ok(word) = row[0].parse::<usize>() else {
                 continue;
             };
             let field = inline(row.get(1).copied().unwrap_or_default())?;
             if name == "rcl_step" && field == "kind" {
-                if row.len() != 5 {
-                    return Err("docs/abi.md: expected two step kinds".into());
-                }
-                for (key, text) in [("value", row[3]), ("invocation", row[4])] {
-                    if kinds[key].as_u64().is_none_or(|n| n.to_string() != text) {
-                        return Err(format!(
-                            "docs/abi.md: rcl_step.kind for {key} is {text}, abi.json gives {}",
-                            kinds[key]
-                        ));
-                    }
-                }
+                check_kinds(&columns, row.get(3..).unwrap_or_default(), kinds)?;
             }
             let mark = match row.get(2).copied().unwrap_or_default() {
                 "yes" => "optional",
@@ -499,4 +600,28 @@ fn documented_tables(doc: &str, kinds: &Value) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// Checks the row `kind` of `rcl_step` in docs/abi.md: a column for each
+/// kind of `abi.json`, named by the kind, with its number.
+fn check_kinds(columns: &[String], cells: &[&str], kinds: &Value) -> Result<()> {
+    let map = kinds.as_object().ok_or("abi.json has no kinds")?;
+    let mut named: Vec<&str> = columns.iter().map(String::as_str).collect();
+    named.sort_unstable();
+    let mut want: Vec<&str> = map.keys().map(String::as_str).collect();
+    want.sort_unstable();
+    if named != want || cells.len() != columns.len() {
+        return Err(format!(
+            "docs/abi.md: rcl_step has the kind columns {columns:?}, abi.json gives {want:?}"
+        ));
+    }
+    for (key, text) in columns.iter().zip(cells) {
+        if kinds[key].as_u64().is_none_or(|n| n.to_string() != *text) {
+            return Err(format!(
+                "docs/abi.md: rcl_step.kind for {key} is {text}, abi.json gives {}",
+                kinds[key]
+            ));
+        }
+    }
+    Ok(())
 }

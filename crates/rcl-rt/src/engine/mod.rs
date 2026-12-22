@@ -10,13 +10,23 @@
 //! The engine publishes results into frames and reports events to a sink. It
 //! takes its clock, its sink and its mode as parameters and has no global.
 //!
-//! This part of the engine runs a sequence of `values` entries and
-//! invocations. An invocation is executed by the steps of execution.md,
-//! section 2, without hooks and repetition: the guard, the title, the
-//! policies, the arguments, the tries with their waits, deadline and
-//! `failedWhen`, then `changedWhen` and the output, and the publication. The
-//! first failure that `allowFail` does not tolerate ends the run.
+//! Every sequence of steps is a [`Sequence`]: the entry scenario, a module,
+//! the steps of a group, a hook, a case of a `match` step and a handler
+//! (design/runtime.md, section 13). One function runs every sequence: its
+//! steps in their order, then the handlers that its steps notified, then
+//! its output. An invocation of an operation, a module invocation and a
+//! group are one execution by the steps of execution.md, section 2: the
+//! guard, the title, the policies, the arguments, the tries, `changedWhen`
+//! and the output, the hooks, and the publication. They differ in what a
+//! try performs, the body of the execution.
+//!
+//! Frames alternate. A run of a sequence has a frame for the names that the
+//! sequence binds. An execution of a step has a frame of three slots
+//! ([`STEP_FRAME`]): the names of `each` and `result`. Every expression of a
+//! step receives the frame of the step.
 
+mod control;
+mod exec;
 mod frame;
 pub mod mode;
 pub mod op;
@@ -24,15 +34,16 @@ mod output;
 mod run;
 
 use std::fmt;
+use std::sync::Arc;
 
 pub use frame::Frame;
 pub use mode::Mode;
 pub use op::{Args, DEFAULT_TIMEOUT, Failure, OpCx, OpInfo, Operation, Outcome, Progress};
-pub use run::{Env, RunResult, run};
+pub use run::{CLEANUP_LIMIT, Env, RunResult, Settings, run};
 
 use crate::diag::{EvalError, Pos};
 use crate::event::Position;
-use crate::value::Value;
+use crate::value::{RecordType, Value};
 
 /// Format a template call chain only when reporting the error. The
 /// diagnostic keeps its original position inside the template.
@@ -102,6 +113,36 @@ impl Cx {
 /// frame and gives a value, an error, or Unknown.
 pub type Thunk = Box<dyn Fn(&mut Cx, &Frame<'_>) -> Result<Value, Stop> + Send + Sync>;
 
+/// The slots of the frame of a step by name, the key `step_frame` of
+/// `abi.json` (design/runtime.md, section 13.3).
+pub const STEP_FRAME: [(&str, usize); 3] = [
+    ("first", FIRST_SLOT),
+    ("element", ELEMENT_SLOT),
+    ("result", RESULT_SLOT),
+];
+
+/// The slot of the frame of a step that holds the index or the key of an
+/// iteration.
+pub const FIRST_SLOT: usize = 0;
+
+/// The slot of the frame of a step that holds the element of an iteration.
+pub const ELEMENT_SLOT: usize = 1;
+
+/// The slot of the frame of a step that holds `result`.
+pub const RESULT_SLOT: usize = 2;
+
+/// The number of slots of the frame of a step.
+pub const STEP_SLOTS: usize = 3;
+
+crate::result_type!(SEQUENCE_RESULT, "sequence", []);
+
+/// The layout of the result of a group, of a `match` step and of a module
+/// invocation: the common fields and `output` (design/runtime.md, section
+/// 13.2). It is `results.sequence` of `abi.json`.
+pub fn sequence_result() -> &'static RecordType {
+    &SEQUENCE_RESULT
+}
+
 /// A program: the positions of its source and its entry scenario.
 pub struct Program {
     /// The table of positions. A [`Pos`] is an index into it.
@@ -118,26 +159,129 @@ impl Program {
     }
 }
 
-/// A scenario: its parameters, its steps and its output.
+/// The entry scenario: its parameters and its sequence.
 pub struct Scenario {
-    /// The parameters, in the order in which their defaults are evaluated.
+    /// The parameters, in the order of their declarations.
     pub params: Vec<Param>,
-    /// The number of slots of the frame of the scenario.
+    /// The steps, the handlers and the output.
+    pub seq: Sequence,
+}
+
+/// A sequence of steps: the entry scenario, a module, the steps of a
+/// group, a hook, a case of a `match` step, or a handler.
+#[derive(Default)]
+pub struct Sequence {
+    /// The number of slots of the frame of a run of the sequence.
     pub slots: usize,
-    /// The steps.
+    /// The steps, in their order.
     pub steps: Vec<Step>,
-    /// The output, if the scenario declares one.
+    /// The handlers that the sequence declares, in the order of the
+    /// declarations.
+    pub handlers: Vec<Handler>,
+    /// The output, evaluated with the frame of the sequence after its steps
+    /// and its handlers.
     pub output: Option<Expr>,
+}
+
+impl Sequence {
+    /// A sequence with `slots` slots and the steps, without handlers and
+    /// output.
+    pub fn new(slots: usize, steps: Vec<Step>) -> Sequence {
+        Sequence {
+            slots,
+            steps,
+            handlers: Vec::new(),
+            output: None,
+        }
+    }
+
+    /// Sets the output.
+    #[must_use]
+    pub fn output(mut self, expr: Expr) -> Sequence {
+        self.output = Some(expr);
+        self
+    }
+
+    /// Adds a handler, after the handlers added before.
+    #[must_use]
+    pub fn handler(mut self, name: &str, pos: Pos, seq: Arc<Sequence>) -> Sequence {
+        self.handlers.push(Handler {
+            name: name.to_owned(),
+            pos,
+            seq,
+        });
+        self
+    }
+}
+
+/// A handler of a sequence (language.md, section 27).
+pub struct Handler {
+    /// The name, for the event `handler`.
+    pub name: String,
+    /// The position of the name in the declaration.
+    pub pos: Pos,
+    /// Its steps. Its frame stands in the frame of the sequence that
+    /// declares it.
+    pub seq: Arc<Sequence>,
+}
+
+/// A module, as the head of an invocation names it.
+pub struct Module {
+    /// The head of the invocation, or the name of the operation that the
+    /// module is: the field `operation` of events.
+    pub name: String,
+    /// The file of the module: the field `module` of events.
+    pub file: String,
+    /// The parameters, in the order of their declarations.
+    pub params: Vec<Param>,
+    /// The steps, the handlers and the output of its scenario.
+    pub seq: Arc<Sequence>,
+    /// Whether the module is an operation (language.md, section 13.16).
+    pub operation: bool,
+    /// The default deadline of such an operation: the key `timeout` of the
+    /// manifest. It reads no variable.
+    pub timeout: Option<Expr>,
+}
+
+impl Module {
+    /// The index of the parameter `name`.
+    pub fn param_index(&self, name: &str) -> Option<usize> {
+        self.params.iter().position(|p| p.name == name)
+    }
 }
 
 /// A parameter, as the engine binds it.
 pub struct Param {
-    /// The name, for messages.
+    /// The name, for messages and events.
     pub name: String,
     /// The slot of the frame of the scenario that holds its value.
     pub slot: usize,
     /// The default, evaluated when the caller gives no value.
     pub default: Option<Expr>,
+    /// The parameters whose values the default reads, as indexes into the
+    /// same table. The default is evaluated after those of them that are
+    /// not bound.
+    pub reads: Vec<usize>,
+}
+
+impl Param {
+    /// A parameter without a default.
+    pub fn new(name: &str, slot: usize) -> Param {
+        Param {
+            name: name.to_owned(),
+            slot,
+            default: None,
+            reads: Vec::new(),
+        }
+    }
+
+    /// Sets the default and the parameters that it reads.
+    #[must_use]
+    pub fn default(mut self, expr: Expr, reads: Vec<usize>) -> Param {
+        self.default = Some(expr);
+        self.reads = reads;
+        self
+    }
 }
 
 /// An expression with its position.
@@ -172,23 +316,48 @@ impl fmt::Debug for Expr {
 /// A step of a sequence.
 pub enum Step {
     /// One entry of a `values` block: the value of the expression goes into
-    /// the slot.
+    /// the slot of the frame of the sequence.
     Value {
-        /// The slot of the current frame.
+        /// The slot of the frame of the sequence.
         slot: usize,
         /// The expression.
         expr: Expr,
     },
-    /// An invocation of an operation.
+    /// An invocation of an operation or of a module, or a group.
     Invoke(Invocation),
+    /// A `match` step.
+    Match(Match),
 }
 
-/// An invocation of an operation.
+/// What a try of an execution performs (design/runtime.md, section 13.6).
+#[derive(Clone)]
+pub enum Body {
+    /// An operation of the runtime.
+    Op(&'static dyn Operation),
+    /// A module.
+    Module(Arc<Module>),
+    /// A group: the sequence of its `steps`.
+    Group(Arc<Sequence>),
+}
+
+/// A handler that a step notifies, resolved when the program is loaded: the
+/// sequence that declares it, as a number of sequences outward from the
+/// sequence that holds the step, and its index there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Notify {
+    /// 0 for the sequence that holds the step, 1 for the sequence around
+    /// it.
+    pub outward: usize,
+    /// The index of the handler in that sequence.
+    pub index: usize,
+}
+
+/// An invocation of an operation or of a module, or a group.
 pub struct Invocation {
-    /// The operation.
-    pub op: &'static dyn Operation,
+    /// What a try performs.
+    pub body: Body,
     /// The position of the head of the step: the first name of the
-    /// operation.
+    /// operation, or the word `group`.
     pub pos: Pos,
     /// The guard, `when`.
     pub guard: Option<Expr>,
@@ -200,10 +369,15 @@ pub struct Invocation {
     pub output: Option<Expr>,
     /// The policies, in the order of the source.
     pub policies: Vec<(Policy, Expr)>,
-    /// The slot of the current frame that receives the result. It is set
-    /// when the step has a name after `as`, or an output or a condition
-    /// that reads `result`: these see the result of the try in this slot.
+    /// The slot of the frame of the sequence that receives the result, for
+    /// the name after `as`.
     pub slot: Option<usize>,
+    /// The steps of `on failure`.
+    pub on_failure: Option<Arc<Sequence>>,
+    /// The steps of `always`.
+    pub always: Option<Arc<Sequence>>,
+    /// The handlers that the step notifies.
+    pub notify: Vec<Notify>,
 }
 
 /// A policy of an invocation (execution.md, section 3.1).
@@ -225,18 +399,20 @@ pub enum Policy {
 
 /// An argument of an invocation.
 pub struct Arg {
-    /// The index of the argument in the order of the contract.
+    /// The index of the argument in the order of the contract, or of the
+    /// parameter in the table of the module.
     pub index: usize,
     /// The expression. Its position is the position of the value, where an
     /// argument outside its limits is reported.
     pub expr: Expr,
 }
 
-/// An argument name that the contract of the operation does not have.
+/// An argument name that the contract of the operation, or the module,
+/// does not have.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct UnknownArg {
-    /// The operation.
-    pub operation: &'static str,
+    /// The operation or the module.
+    pub operation: String,
     /// The name.
     pub name: String,
 }
@@ -257,8 +433,23 @@ impl Invocation {
     /// An invocation of `op` at `pos` without guard, title,
     /// arguments, output or slot.
     pub fn new(op: &'static dyn Operation, pos: Pos) -> Invocation {
+        Invocation::of(Body::Op(op), pos)
+    }
+
+    /// An invocation of `module` at `pos`.
+    pub fn module(module: Arc<Module>, pos: Pos) -> Invocation {
+        Invocation::of(Body::Module(module), pos)
+    }
+
+    /// A group with the sequence of its `steps`, at the position of the
+    /// word `group`.
+    pub fn group(steps: Arc<Sequence>, pos: Pos) -> Invocation {
+        Invocation::of(Body::Group(steps), pos)
+    }
+
+    fn of(body: Body, pos: Pos) -> Invocation {
         Invocation {
-            op,
+            body,
             pos,
             guard: None,
             title: None,
@@ -266,14 +457,21 @@ impl Invocation {
             output: None,
             policies: Vec::new(),
             slot: None,
+            on_failure: None,
+            always: None,
+            notify: Vec::new(),
         }
     }
 
     /// Adds the argument `name`, after the arguments added before.
     pub fn arg(mut self, name: &str, expr: Expr) -> Result<Invocation, UnknownArg> {
-        let info = self.op.info();
-        let index = info.arg_index(name).ok_or_else(|| UnknownArg {
-            operation: info.name,
+        let (operation, index) = match &self.body {
+            Body::Op(op) => (op.info().name.to_owned(), op.info().arg_index(name)),
+            Body::Module(module) => (module.name.clone(), module.param_index(name)),
+            Body::Group(_) => ("group".to_owned(), None),
+        };
+        let index = index.ok_or_else(|| UnknownArg {
+            operation,
             name: name.to_owned(),
         })?;
         self.args.push(Arg { index, expr });
@@ -281,32 +479,74 @@ impl Invocation {
     }
 
     /// Sets the guard.
+    #[must_use]
     pub fn guard(mut self, expr: Expr) -> Invocation {
         self.guard = Some(expr);
         self
     }
 
     /// Sets the title.
+    #[must_use]
     pub fn title(mut self, expr: Expr) -> Invocation {
         self.title = Some(expr);
         self
     }
 
     /// Sets the output.
+    #[must_use]
     pub fn output(mut self, expr: Expr) -> Invocation {
         self.output = Some(expr);
         self
     }
 
     /// Adds a policy, after the policies added before.
+    #[must_use]
     pub fn policy(mut self, policy: Policy, expr: Expr) -> Invocation {
         self.policies.push((policy, expr));
         self
     }
 
     /// Sets the slot that receives the result.
+    #[must_use]
     pub fn slot(mut self, slot: usize) -> Invocation {
         self.slot = Some(slot);
         self
     }
+
+    /// Sets the steps of `on failure`.
+    #[must_use]
+    pub fn on_failure(mut self, seq: Arc<Sequence>) -> Invocation {
+        self.on_failure = Some(seq);
+        self
+    }
+
+    /// Sets the steps of `always`.
+    #[must_use]
+    pub fn always(mut self, seq: Arc<Sequence>) -> Invocation {
+        self.always = Some(seq);
+        self
+    }
+
+    /// Adds a handler that the step notifies: the handler `index` of the
+    /// sequence `outward` sequences around the one that holds the step.
+    #[must_use]
+    pub fn notify(mut self, outward: usize, index: usize) -> Invocation {
+        self.notify.push(Notify { outward, index });
+        self
+    }
+}
+
+/// A `match` step (execution.md, section 7).
+pub struct Match {
+    /// The position of the word `match`.
+    pub pos: Pos,
+    /// The subject.
+    pub subject: Expr,
+    /// The cases: one row for each pattern, in the order of the source. The
+    /// alternatives of one case share its sequence.
+    pub cases: Vec<(Expr, Arc<Sequence>)>,
+    /// The steps of `else`.
+    pub otherwise: Option<Arc<Sequence>>,
+    /// The slot of the frame of the sequence that receives the result.
+    pub slot: Option<usize>,
 }

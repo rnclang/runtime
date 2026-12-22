@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 
 use rcl_rt::cli::{self, ArgError, Bound, Parameter, bind, exit, option_name};
-use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Step};
+use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::text::Style;
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
@@ -523,6 +523,7 @@ Parameters:
 Options:
   --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json
   -h, --help          Print this help
+  --run-handlers      Make every handler of the run count as notified
   --verbose           Show the output of processes
   --version           Print the program name and runtime version
 ";
@@ -532,7 +533,7 @@ Options:
 /// `exec [cmd...]` whose output is the text of its result.
 fn program() -> Program {
     let inv = Invocation::new(&EXEC, Pos(0))
-        .arg("cmd", Expr::new(Pos(1), |_, f| Ok(f.get(0, 0).clone())))
+        .arg("cmd", Expr::new(Pos(1), |_, f| Ok(f.get(1, 0).clone())))
         .unwrap()
         .slot(1);
     Program {
@@ -541,24 +542,23 @@ fn program() -> Program {
             Position::new("main.rcl", 3, 6),
         ],
         scenario: Scenario {
-            params: vec![rcl_rt::engine::Param {
-                name: "cmd".into(),
-                slot: 0,
-                default: None,
-            }],
-            slots: 2,
-            steps: vec![Step::Invoke(inv)],
-            output: Some(Expr::new(Pos(0), |_, f| {
-                let r = f.get(0, 1).as_record().unwrap();
-                match r.field("text") {
-                    Some(t) => Ok(t.clone()),
-                    None => Err(rcl_rt::engine::Stop::Error(EvalError::new(
-                        Code::OPERATION_FAILED,
-                        Pos(0),
-                        "no text",
-                    ))),
-                }
-            })),
+            params: vec![rcl_rt::engine::Param::new("cmd", 0)],
+            seq: Sequence {
+                slots: 2,
+                steps: vec![Step::Invoke(inv)],
+                handlers: Vec::new(),
+                output: Some(Expr::new(Pos(0), |_, f| {
+                    let r = f.get(0, 1).as_record().unwrap();
+                    match r.field("text") {
+                        Some(t) => Ok(t.clone()),
+                        None => Err(rcl_rt::engine::Stop::Error(EvalError::new(
+                            Code::OPERATION_FAILED,
+                            Pos(0),
+                            "no text",
+                        ))),
+                    }
+                })),
+            },
         },
     }
 }

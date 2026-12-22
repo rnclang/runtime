@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use rcl_rt::clock::{Clock, ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
-    Env, Expr, Failure, Invocation, Policy, Program, Progress, Scenario, Step, run,
+    Env, Expr, Failure, Invocation, Policy, Program, Progress, RESULT_SLOT, Scenario, Sequence,
+    Settings, Step, run,
 };
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
@@ -131,10 +132,16 @@ fn lit(pos: u32, v: Value) -> Expr {
     Expr::new(Pos(pos), move |_, _| Ok(v.clone()))
 }
 
-/// `result.text == want`, at `pos`: the result of the try is in slot 0.
+/// `result.text == want`, at `pos`: the result of the try is in the slot
+/// `result` of the frame of the step.
 fn text_is(pos: u32, want: &'static str) -> Expr {
     Expr::new(Pos(pos), move |_, f| {
-        let text = f.get(0, 0).as_record().unwrap().field("text").unwrap();
+        let text = f
+            .get(0, RESULT_SLOT)
+            .as_record()
+            .unwrap()
+            .field("text")
+            .unwrap();
         Ok(Value::bool(text.as_str() == Some(want)))
     })
 }
@@ -167,9 +174,12 @@ fn program(cmd: &str, args: Vec<(&str, Value)>, policies: Vec<(Policy, Expr)>) -
         positions: (1..=9).map(|l| Position::new("main.rcl", l, 1)).collect(),
         scenario: Scenario {
             params: vec![],
-            slots: 1,
-            steps: vec![Step::Invoke(inv), Step::Invoke(after)],
-            output: None,
+            seq: Sequence {
+                slots: 1,
+                steps: vec![Step::Invoke(inv), Step::Invoke(after)],
+                handlers: Vec::new(),
+                output: None,
+            },
         },
     }
 }
@@ -681,6 +691,7 @@ fn tries_waits_conditions_and_deadlines() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                settings: Settings::default(),
             },
             vec![],
         );
@@ -720,9 +731,12 @@ fn sleep_has_a_deadline_only_from_its_step() {
             positions: vec![Position::new("main.rcl", 1, 1)],
             scenario: Scenario {
                 params: vec![],
-                slots: 0,
-                steps: vec![Step::Invoke(inv)],
-                output: None,
+                seq: Sequence {
+                    slots: 0,
+                    steps: vec![Step::Invoke(inv)],
+                    handlers: Vec::new(),
+                    output: None,
+                },
             },
         };
         let clock = ManualClock::new(Timestamp::default());
@@ -735,6 +749,7 @@ fn sleep_has_a_deadline_only_from_its_step() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                settings: Settings::default(),
             },
             vec![],
         );
@@ -766,6 +781,7 @@ fn the_deadline_covers_the_check_of_a_path() {
             sink: &mut sink,
             mode: &Run,
             target: &machine,
+            settings: Settings::default(),
         },
         vec![],
     );

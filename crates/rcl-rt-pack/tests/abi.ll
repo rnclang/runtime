@@ -29,8 +29,11 @@
 ; lists: the plain words before it, `words`, and the plain word after it.
 ; Every result of `exec` has `output` after the common fields, so `text` is
 ; the field 13 and `exitCode` the field 12. The guard, the title and
-; the policies are properties of the step; `failedWhen` reads the result of
-; each try in the slot of `shown`, so the name `nobody` fails both tries.
+; the policies are properties of the step. The expressions of the step
+; receive the frame of the step: the names of the scenario are one frame
+; outward, and `failedWhen` reads the result of each try in the slot
+; `result` (2) of the frame of the step, so the name `nobody` fails both
+; tries.
 ;
 ; The task puts the target triple and the data layout of the pack before it,
 ; and then abi.ll of the pack with the declarations of the functions and of
@@ -42,11 +45,11 @@
 %record = type { ptr, i64, ptr, i64 }
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr }
-%prop = type { i64, i64, ptr }
-%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr }
+%prop = type { i64, i64, ptr, ptr }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr }
 %type = type { i64, ptr, ptr, ptr }
-%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr }
+%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.name = private unnamed_addr constant [4 x i8] c"name"
@@ -103,9 +106,9 @@
 @type.labels = private constant %type { i64 10, ptr @type.string, ptr null, ptr null }
 
 @params = private constant [3 x %param] [
-  %param { ptr @s.name, i64 4, ptr @s.name, i64 4, ptr @type.string, ptr @s.string, i64 6, ptr @s.world.text, i64 7, ptr @s.doc, i64 19, i64 1, i64 0, ptr @default.name },
-  %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @type.int, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count },
-  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @type.labels, ptr @s.map, i64 11, ptr @s.empty, i64 18, ptr null, i64 0, i64 0, i64 5, ptr @default.label }
+  %param { ptr @s.name, i64 4, ptr @s.name, i64 4, ptr @type.string, ptr @s.string, i64 6, ptr @s.world.text, i64 7, ptr @s.doc, i64 19, i64 1, i64 0, ptr @default.name, ptr null, i64 0 },
+  %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @type.int, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count, ptr null, i64 0 },
+  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @type.labels, ptr @s.map, i64 11, ptr @s.empty, i64 18, ptr null, i64 0, i64 0, i64 5, ptr @default.label, ptr null, i64 0 }
 ]
 
 @args.message = private constant [1 x %arg] [
@@ -124,17 +127,17 @@
 ; The keys come from `properties` of abi.json: when = 0, title = 1,
 ; policy.attempts = 4, policy.failedWhen = 8.
 @props.exec = private constant [4 x %prop] [
-  %prop { i64 0, i64 3, ptr @guard },
-  %prop { i64 1, i64 2, ptr @title },
-  %prop { i64 4, i64 10, ptr @policy.attempts },
-  %prop { i64 8, i64 11, ptr @policy.failedWhen }
+  %prop { i64 0, i64 3, ptr @guard, ptr null },
+  %prop { i64 1, i64 2, ptr @title, ptr null },
+  %prop { i64 4, i64 10, ptr @policy.attempts, ptr null },
+  %prop { i64 8, i64 11, ptr @policy.failedWhen, ptr null }
 ]
 
 @steps = private constant [4 x %step] [
-  %step { i64 0, ptr null, i64 6, i64 2, ptr null, i64 0, ptr null, i64 0, ptr @value.greeting },
-  %step { i64 0, ptr null, i64 8, i64 3, ptr null, i64 0, ptr null, i64 0, ptr @value.words },
-  %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null },
-  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 4, ptr null }
+  %step { i64 0, ptr null, i64 6, i64 2, ptr null, i64 0, ptr null, i64 0, ptr @value.greeting, ptr null },
+  %step { i64 0, ptr null, i64 8, i64 3, ptr null, i64 0, ptr null, i64 0, ptr @value.words, ptr null },
+  %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null, ptr null },
+  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 4, ptr null, ptr null }
 ]
 
 @program = private constant %program {
@@ -142,7 +145,8 @@
   ptr @params, i64 3,
   i64 6,
   ptr @steps, i64 4,
-  ptr @output
+  ptr @output,
+  ptr null, i64 0
 }
 
 define i32 @main(i32 %argc, ptr %argv) {
@@ -200,7 +204,7 @@ entry:
 ; message greeting
 define internal i32 @arg.text(ptr %ctx, ptr %frame, ptr %out) {
 entry:
-  %greeting = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 2)
+  %greeting = call ptr @rcl_frame_get(ptr %frame, i64 1, i64 2)
   call void @rcl_v_copy(ptr %greeting, ptr %out)
   ret i32 0
 }
@@ -227,7 +231,7 @@ entry:
   call void @rcl_v_str(ptr @s.script, i64 31, ptr %h2)
   call void @rcl_v_str(ptr @s.sh, i64 2, ptr %h3)
   call void @rcl_list_new(ptr %head, i64 4, ptr %p0)
-  %words = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 3)
+  %words = call ptr @rcl_frame_get(ptr %frame, i64 1, i64 3)
   call void @rcl_v_copy(ptr %words, ptr %p1)
   call void @rcl_v_str(ptr @s.word.three, i64 5, ptr %tail)
   call void @rcl_list_new(ptr %tail, i64 1, ptr %p2)
@@ -251,7 +255,7 @@ entry:
   %k0 = getelementptr [2 x %v], ptr %entries, i64 0, i64 0
   %v0 = getelementptr [2 x %v], ptr %entries, i64 0, i64 1
   call void @rcl_v_str(ptr @s.GREETING, i64 8, ptr %k0)
-  %greeting = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 2)
+  %greeting = call ptr @rcl_frame_get(ptr %frame, i64 1, i64 2)
   call void @rcl_v_copy(ptr %greeting, ptr %v0)
   %status = call i32 @rcl_map_new(ptr %ctx, ptr @keys.env, ptr %entries, i64 1, ptr %out)
   call void @rcl_v_drop(ptr %k0)
@@ -277,7 +281,7 @@ entry:
   store %v zeroinitializer, ptr %t1
   store %v zeroinitializer, ptr %t2
   store %v zeroinitializer, ptr %t3
-  %count = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 1)
+  %count = call ptr @rcl_frame_get(ptr %frame, i64 1, i64 1)
   call void @rcl_v_int(i64 1, ptr %t0)
   %sum = call i32 @rcl_int_add(ptr %ctx, i32 3, ptr %count, ptr %t0, ptr %t1)
   %failed = icmp ne i32 %sum, 0
@@ -323,7 +327,7 @@ entry:
   %want = alloca %v
   store %v zeroinitializer, ptr %text
   store %v zeroinitializer, ptr %want
-  %result = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 4)
+  %result = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 2)
   call void @rcl_rec_get(ptr %result, i64 13, ptr %text)
   call void @rcl_v_str(ptr @s.nobody, i64 27, ptr %want)
   call void @rcl_eq(ptr %text, ptr %want, ptr %out)
@@ -340,7 +344,7 @@ entry:
   %p0 = getelementptr [2 x %v], ptr %parts, i64 0, i64 0
   %p1 = getelementptr [2 x %v], ptr %parts, i64 0, i64 1
   call void @rcl_v_str(ptr @s.print, i64 6, ptr %p0)
-  %name = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 0)
+  %name = call ptr @rcl_frame_get(ptr %frame, i64 1, i64 0)
   call void @rcl_v_copy(ptr %name, ptr %p1)
   %status = call i32 @rcl_str_build(ptr %ctx, i32 2, ptr %parts, i64 2, ptr %out)
   call void @rcl_v_drop(ptr %p0)

@@ -22,13 +22,28 @@ The common fields are `status`, `outcome`, `succeeded`, `failed`, `skipped`,
 |---|---|---|---|---|
 | `rcl_op_echo` | `core/echo` | `text` | | Display the text. |
 
+## Results without an operation
+
+| Name | Extra result fields | Meaning |
+|---|---|---|
+| `sequence` | | The result of a group. |
+
+## Frames
+
+A step has its own frame.
+
+| Slot | Name | Holds |
+|---|---|---|
+| 0 | `first` | The index. |
+| 2 | `result` | The result. |
+
 ## Tables
 
 ### `rcl_step`
 
 Describe a step.
 
-| Word | Field | Optional | An entry of `values` | An invocation |
+| Word | Field | Optional | `value` | `invocation` |
 |---|---|---|---|---|
 | 0 | `kind` | | 0 | 1 |
 | 1 | `op` | yes | null | Pass the symbol. |
@@ -49,7 +64,9 @@ fn pack() -> Value {
         ]}],
         "kinds": {"value": 0, "invocation": 1},
         "properties": {"when": 0, "policy.attempts": 4},
-        "type_kinds": {"int": 3, "list": 9}
+        "type_kinds": {"int": 3, "list": 9},
+        "results": {"sequence": LEADING_FIELDS},
+        "step_frame": {"first": 0, "result": 2}
     })
 }
 
@@ -65,6 +82,9 @@ fn the_readme_lists_named_parameters_operations_and_word_offsets() {
         "`invocation = 1`",
         "Property keys in `rcl_prop.key` are `policy.attempts = 4`, `when = 0`.",
         "Type kinds in `rcl_type.kind` are `int = 3`, `list = 9`.",
+        "| `sequence` | | The result of a group. |",
+        "### Frames\n\nA step has its own frame.",
+        "| 2 | `result` | The result. |",
     ] {
         assert!(contract.contains(row), "missing {row}");
     }
@@ -85,6 +105,10 @@ fn the_reference_must_match_the_fresh_pack() {
         ("/operations/0/result", json!(["result"])),
         ("/tables/0/fields/1/optional", json!(false)),
         ("/tables/0/fields/0/name", json!("renamed")),
+        ("/results", json!({})),
+        ("/results/sequence", json!(["result"])),
+        ("/step_frame/result", json!(1)),
+        ("/step_frame", json!({"first": 0})),
     ] {
         let mut abi = pack();
         *abi.pointer_mut(field).unwrap() = replacement;
@@ -99,6 +123,8 @@ fn every_group_and_entry_needs_documentation() {
         "Read a value.",
         "Display the text.",
         "Describe a step.",
+        "The result of a group.",
+        "The index.",
     ] {
         let doc = REFERENCE.replace(phrase, "");
         assert!(contract(&pack(), &doc).is_err(), "{phrase}");
@@ -157,6 +183,13 @@ fn the_kind_row_matches_both_values_in_the_pack() {
         let doc = REFERENCE.replace("| 0 | 1 |", change);
         assert!(contract(&pack(), &doc).is_err(), "{change}");
     }
+    let doc = REFERENCE.replace("| `value` | `invocation` |", "| `value` | `group` |");
+    assert!(
+        contract(&pack(), &doc).is_err(),
+        "a column names another kind"
+    );
+    let doc = REFERENCE.replace("| 0 | `kind` | | 0 | 1 |", "| 0 | `kind` |");
+    assert!(contract(&pack(), &doc).is_err(), "a row without the kinds");
     let mut abi = pack();
     abi["kinds"]["value"] = json!(2);
     assert!(contract(&abi, REFERENCE).is_err());

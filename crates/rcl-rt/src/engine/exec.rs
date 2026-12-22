@@ -1,0 +1,1014 @@
+//! One execution: an invocation of an operation, a module invocation or a
+//! group (execution.md, section 2; design/runtime.md, section 13.6).
+//!
+//! The three share one function. They differ in their body, what a try
+//! performs: an operation of the runtime, the sequence of a module in a
+//! frame of its own, or the sequence of the steps of a group in a frame
+//! inside the frame of the step. The guard, the title, the policies, the
+//! output of the invocation, the hooks, `notify` and the publication are
+//! the same code for all of them.
+
+use crate::clock::{Waited, Watch};
+use crate::diag::{Code, EvalError};
+use crate::engine::control::Control;
+use crate::engine::mode::Action;
+use crate::engine::op::{
+    self, Args, COMMON_FIELDS, DEFAULT_TIMEOUT, Failure, OpCx, Outcome, Progress,
+};
+use crate::engine::output::Pieces;
+use crate::engine::run::{Engine, Fault, Scope, SeqEnd, Tally, aggregate};
+use crate::engine::{Body, Frame, Invocation, Policy, RESULT_SLOT, STEP_SLOTS, sequence_result};
+use crate::event::{Event, Position, StepInfo, Stream};
+use crate::host::Machine;
+use crate::ops;
+use crate::value::{RecordType, Value};
+
+/// The common fields of a result (operations.md, section 1.1).
+struct Common {
+    status: &'static str,
+    progress: Progress,
+    changed: Option<bool>,
+    attempts: i64,
+    duration: i64,
+    error: Value,
+}
+
+impl Common {
+    fn skipped(duration: i64) -> Common {
+        Common {
+            status: "skipped",
+            progress: Progress::NotStarted,
+            changed: Some(false),
+            attempts: 0,
+            duration,
+            error: Value::NULL,
+        }
+    }
+
+    fn not_started(fault: &Fault, duration: i64) -> Common {
+        Common {
+            status: "failed",
+            progress: Progress::NotStarted,
+            changed: Some(false),
+            attempts: 0,
+            duration,
+            error: op::error_value(fault.code, &fault.message),
+        }
+    }
+
+    fn of(outcome: &Outcome, attempts: i64, duration: i64) -> Common {
+        match &outcome.failure {
+            None => Common {
+                status: "success",
+                progress: Progress::Completed,
+                changed: outcome.changed,
+                attempts,
+                duration,
+                error: Value::NULL,
+            },
+            Some(f) => Common {
+                status: "failed",
+                progress: f.progress,
+                changed: outcome.changed,
+                attempts,
+                duration,
+                error: op::error_value(f.code, &f.message),
+            },
+        }
+    }
+}
+
+/// Builds a result record of the layout `ty`: the common fields, `output`,
+/// then the result fields of a contract. `output` is Missing for a step
+/// without an output, and before the output is evaluated. `fields` holds
+/// the result fields of the contract, or nothing if all are absent.
+fn record(ty: &'static RecordType, common: Common, output: Value, fields: Vec<Value>) -> Value {
+    let mut values = Vec::with_capacity(ty.len());
+    values.push(Value::from_static(common.status));
+    values.push(Value::from_static(common.progress.as_str()));
+    values.push(Value::bool(common.status == "success"));
+    values.push(Value::bool(common.status == "failed"));
+    values.push(Value::bool(common.status == "skipped"));
+    values.push(common.changed.map_or(Value::NULL, Value::bool));
+    values.push(Value::int(common.attempts));
+    values.push(Value::duration(common.duration));
+    values.push(common.error);
+    values.push(output);
+    let count = ty.len() - COMMON_FIELDS - 1;
+    if fields.is_empty() {
+        values.extend(std::iter::repeat_n(Value::MISSING, count));
+    } else {
+        assert_eq!(
+            fields.len(),
+            count,
+            "an operation gave {} result fields, its contract has {count}",
+            fields.len()
+        );
+        values.extend(fields);
+    }
+    Value::record(ty, values)
+}
+
+/// What the body of an execution is, for its events and its result.
+struct Shape<'p> {
+    /// The layout of its results.
+    ty: &'static RecordType,
+    /// The field `operation` of its events.
+    operation: &'p str,
+    /// The field `module` of its events.
+    module: Option<&'p str>,
+    /// Whether it is a group.
+    group: bool,
+    /// Whether its events name a machine.
+    host: bool,
+    /// Whether the policies decide its tries. A group and a module that is
+    /// not an operation are tried once.
+    tries: bool,
+}
+
+fn shape(body: &Body) -> Shape<'_> {
+    match body {
+        Body::Op(op) => {
+            let info = op.info();
+            Shape {
+                ty: info.result,
+                operation: info.event_name(),
+                module: None,
+                group: false,
+                host: info.host,
+                tries: true,
+            }
+        }
+        Body::Module(m) => Shape {
+            ty: sequence_result(),
+            operation: &m.name,
+            module: (!m.operation).then_some(m.file.as_str()),
+            group: false,
+            host: false,
+            tries: m.operation,
+        },
+        Body::Group(_) => Shape {
+            ty: sequence_result(),
+            operation: "group",
+            module: None,
+            group: true,
+            host: false,
+            tries: false,
+        },
+    }
+}
+
+/// The policies of one execution after step 3.
+struct Bound {
+    attempts: i64,
+    delay: i64,
+    allow_fail: bool,
+    /// The deadline of the execution, as a value of
+    /// [`Clock::elapsed`](crate::clock::Clock).
+    deadline: Option<i64>,
+}
+
+/// What the binding of the arguments gives the tries.
+enum Bind {
+    /// The arguments of an operation, by the index of the contract.
+    Op(Args),
+    /// The frame of a module with its parameters bound. Every try runs the
+    /// sequence of the module in a copy of it.
+    Module(Frame<'static>),
+    /// A group has no arguments.
+    Group,
+}
+
+/// What one try gave.
+struct TryEnd {
+    outcome: Outcome,
+    /// What the body gave as its output: the output of the module or of
+    /// the group, or Missing.
+    output: Value,
+    /// Where the failure of a sequence happened.
+    inner: Option<Fault>,
+}
+
+impl TryEnd {
+    fn of(outcome: Outcome) -> TryEnd {
+        TryEnd {
+            outcome,
+            output: Value::MISSING,
+            inner: None,
+        }
+    }
+
+    /// The end of a run of a sequence as the end of a try: the aggregate of
+    /// `changed` inside, and the outcome of language.md, section 13.14.
+    fn ended(end: SeqEnd) -> TryEnd {
+        match end.result {
+            Ok(output) => TryEnd {
+                outcome: Outcome::success(end.tally.changed, Vec::new()),
+                output,
+                inner: None,
+            },
+            Err(fault) => TryEnd {
+                outcome: Outcome::failure(
+                    Failure::new(fault.code, end.tally.outcome(&fault), fault.message.clone()),
+                    end.tally.changed,
+                ),
+                output: Value::MISSING,
+                inner: Some(fault),
+            },
+        }
+    }
+}
+
+/// Whether a failure of the operation with `code` can be tried again
+/// (execution.md, section 3.2).
+fn retried(code: Code) -> bool {
+    ![
+        Code::EXPLICIT_FAILURE,
+        Code::TIMEOUT,
+        Code::CANCELED,
+        Code::UNSUPPORTED_SYSTEM,
+    ]
+    .contains(&code)
+}
+
+/// The end of an execution whose deadline, or whose control, stopped it
+/// when no try was running: the code of the stop with the fields of the
+/// last try. A deadline keeps the outcome of the last try; a cancellation
+/// has the outcome `unknown` (operations.md, section 7).
+fn expired(last: Option<TryEnd>, code: Code) -> TryEnd {
+    let message = if code == Code::TIMEOUT {
+        "the deadline passed before the next try"
+    } else {
+        "the run was canceled before the next try"
+    };
+    let (progress, changed, fields) = match last {
+        Some(t) => (
+            t.outcome
+                .failure
+                .as_ref()
+                .map_or(Progress::Completed, |f| f.progress),
+            t.outcome.changed,
+            t.outcome.fields,
+        ),
+        None => (Progress::NotStarted, Some(false), Vec::new()),
+    };
+    let progress = if code == Code::CANCELED {
+        Progress::Unknown
+    } else {
+        progress
+    };
+    TryEnd::of(Outcome {
+        failure: Some(Failure::new(code, progress, message)),
+        changed,
+        fields,
+    })
+}
+
+impl Engine<'_, '_> {
+    /// Performs one execution of `inv` in a new frame of the step inside
+    /// `frame`. Gives the result to publish, and whether the sequence goes
+    /// on: an error for a failure that `allowFail` does not cover, or for a
+    /// hook step that failed. Adds the result and what its hooks did to
+    /// `tally`.
+    pub(super) fn execute(
+        &mut self,
+        inv: &Invocation,
+        frame: &Frame<'_>,
+        scope: &Scope<'_>,
+        control: &Control,
+        tally: &mut Tally,
+    ) -> (Value, Result<(), Fault>) {
+        let started = self.now();
+        let shape = shape(&inv.body);
+        let mut step = Frame::child(frame, STEP_SLOTS);
+
+        // 1. The guard. A false guard and a guard that cannot be evaluated
+        // run no hook.
+        if let Some(guard) = &inv.guard {
+            match self.eval(guard, &step) {
+                Ok(v) if ops::truth(&v) => {}
+                Ok(_) => return self.skip(inv, &shape, control, None, started, tally),
+                Err(e) => {
+                    let fault = self.fault(e, Progress::NotStarted);
+                    let r = record(
+                        shape.ty,
+                        Common::not_started(&fault, self.now() - started),
+                        Value::MISSING,
+                        Vec::new(),
+                    );
+                    self.finished(inv, &shape, control, None, 0, &r, Some(&fault));
+                    tally.add(&r);
+                    return (r, Err(fault));
+                }
+            }
+        }
+        let found = self.now();
+
+        // 2 to 4. The title, the policies and the arguments. A failure of
+        // the binding runs the hooks, and `allowFail` does not cover it.
+        let mut title = None;
+        let (bound, bind, named) = match self.binding(inv, &step, found, control, &mut title) {
+            Ok(bound) => bound,
+            Err(fault) => {
+                let r = record(
+                    shape.ty,
+                    Common::not_started(&fault, self.now() - started),
+                    Value::MISSING,
+                    Vec::new(),
+                );
+                // The execution failed and is not tolerated, so the run ends
+                // with its error, whatever the hooks do (section 4).
+                let (_, cleanup) =
+                    self.hooks(inv, &mut step, &r, true, None, scope, control, tally);
+                let mut fault = fault;
+                fault.cleanup = cleanup;
+                self.finished(inv, &shape, control, title.as_deref(), 0, &r, Some(&fault));
+                tally.add(&r);
+                return (r, Err(fault));
+            }
+        };
+        let title = title.as_deref();
+        let attempts = if shape.tries { bound.attempts } else { 1 };
+
+        // 5. The tries. A try runs until the earliest of the deadline of
+        // the execution and the moments of its control.
+        let limit = [bound.deadline, control.limit()]
+            .into_iter()
+            .flatten()
+            .min();
+        let watch = Watch {
+            clock: self.env.clock,
+            deadline: limit,
+        };
+        let stop_code =
+            |engine: &Engine<'_, '_>| control.stopped(engine.now()).unwrap_or(Code::TIMEOUT);
+        let mut tries: u32 = 0;
+        // `changed` over the tries before the last one.
+        let mut before = Some(false);
+        let mut last: Option<TryEnd> = None;
+        // An error of evaluation after a try: it has its own position.
+        let mut cause: Option<EvalError> = None;
+        loop {
+            if watch.passed() {
+                last = Some(expired(last, stop_code(self)));
+                break;
+            }
+            // The paths of the contract are checked before each try
+            // (operations.md, section 3.6). A check that fails starts no
+            // try, and its failure ends the execution. The deadline also
+            // covers the check.
+            if let (Body::Op(op), Bind::Op(args)) = (&inv.body, &bind) {
+                match op.should_skip(self.env.target, args) {
+                    Ok(false) if watch.passed() => {
+                        last = Some(expired(last, stop_code(self)));
+                        break;
+                    }
+                    Ok(false) => {}
+                    Ok(true) if last.is_none() => {
+                        return self.skip(inv, &shape, control, title, started, tally);
+                    }
+                    Ok(true) => break,
+                    Err(failure) => {
+                        if let Some(previous) = &last {
+                            before = aggregate(before, previous.outcome.changed);
+                        }
+                        last = Some(TryEnd::of(Outcome::failure(failure, Some(false))));
+                        break;
+                    }
+                }
+            }
+            tries += 1;
+            let mut end = self.perform(
+                inv, &shape, &bind, &named, title, tries, &bound, limit, &step, scope, control,
+            );
+            if let Some(previous) = &last {
+                before = aggregate(before, previous.outcome.changed);
+            }
+
+            // `failedWhen` judges a try that did its work: a success, or a
+            // process whose exit code is not accepted (execution.md,
+            // section 3.3). `fail` with the code of that failure is not a
+            // process.
+            let did_work = end
+                .outcome
+                .failure
+                .as_ref()
+                .is_none_or(|f| f.code == Code::UNACCEPTED_EXIT_CODE && !f.explicit);
+            if did_work {
+                let r = record(
+                    shape.ty,
+                    Common::of(&end.outcome, tries.into(), self.now() - started),
+                    end.output.clone(),
+                    end.outcome.fields.clone(),
+                );
+                match self.condition(inv, Policy::FailedWhen, &mut step, r) {
+                    None => {}
+                    Some(Ok(true)) => {
+                        end.outcome.failure = Some(Failure::new(
+                            Code::CONDITION_FAILED,
+                            Progress::Completed,
+                            "the condition failedWhen is true",
+                        ));
+                        end.inner = None;
+                    }
+                    Some(Ok(false)) => {
+                        end.outcome.failure = None;
+                        end.inner = None;
+                    }
+                    Some(Err(e)) => {
+                        end.outcome.failure = Some(Failure::new(e.code, Progress::Completed, ""));
+                        cause = Some(e);
+                    }
+                }
+            }
+
+            let again = match &end.outcome.failure {
+                None => false,
+                Some(_) if cause.is_some() => false,
+                Some(f) => {
+                    i64::from(tries) < attempts
+                        && retried(f.code)
+                        && !f.explicit
+                        && (f.progress != Progress::Unknown || self.safe_to_repeat(inv, &bind))
+                }
+            };
+            last = Some(end);
+            if !again {
+                break;
+            }
+            if watch.passed() {
+                last = Some(expired(last, stop_code(self)));
+                break;
+            }
+            if bound.delay > 0 {
+                if !control.quiet {
+                    let at = self.position(inv.pos).clone();
+                    let target = self.env.target;
+                    let time = self.env.clock.now();
+                    self.env.sink.event(&Event::Waiting {
+                        time,
+                        step: step_info(&shape, &at, control, target, title),
+                        attempt: tries,
+                        wait: bound.delay,
+                        session: None,
+                    });
+                }
+                match watch.wait(bound.delay) {
+                    Waited::Done => {}
+                    Waited::Deadline => {
+                        last = Some(expired(last, stop_code(self)));
+                        break;
+                    }
+                    Waited::Canceled => {
+                        last = Some(expired(last, Code::CANCELED));
+                        break;
+                    }
+                }
+            }
+        }
+        let mut last = last.expect("a try was made or the deadline passed");
+
+        // 6. `changedWhen` and the output, after a success. Both read the
+        // result of the try, and the step publishes a new record with the
+        // output.
+        let mut output = last.output.clone();
+        if last.outcome.failure.is_none() {
+            let r = record(
+                shape.ty,
+                Common::of(&last.outcome, tries.into(), self.now() - started),
+                last.output.clone(),
+                last.outcome.fields.clone(),
+            );
+            match self.condition(inv, Policy::ChangedWhen, &mut step, r) {
+                None => {}
+                Some(Ok(changed)) => {
+                    last.outcome.changed = Some(changed && !self.read_only(inv, &bind));
+                }
+                Some(Err(e)) => {
+                    last.outcome.failure = Some(Failure::new(e.code, Progress::Completed, ""));
+                    cause = Some(e);
+                }
+            }
+        }
+        if last.outcome.failure.is_none()
+            && let Some(expr) = &inv.output
+        {
+            let r = record(
+                shape.ty,
+                Common::of(&last.outcome, tries.into(), self.now() - started),
+                last.output.clone(),
+                last.outcome.fields.clone(),
+            );
+            step.set(RESULT_SLOT, r);
+            match self.eval(expr, &step) {
+                Ok(v) => output = v,
+                Err(e) => {
+                    last.outcome.failure = Some(Failure::new(e.code, Progress::Completed, ""));
+                    cause = Some(e);
+                }
+            }
+        }
+        if last.outcome.failure.is_some() {
+            output = Value::MISSING;
+        }
+
+        // The result as it will be published.
+        let mut fault = match (cause, &last.outcome.failure) {
+            (Some(e), _) => Some(self.fault(e, Progress::Completed)),
+            (None, Some(f)) => Some(match last.inner.take() {
+                Some(inner) => self.leave(inv, inner),
+                None => self.fault_at(f.code, inv.pos, &f.message, f.progress),
+            }),
+            (None, None) => None,
+        };
+        let mut common = Common::of(&last.outcome, tries.into(), self.now() - started);
+        common.changed = aggregate(before, last.outcome.changed);
+        if let Some(f) = &fault {
+            common.error = op::error_value(f.code, &f.message);
+        }
+        let changed = common.changed;
+        let r = record(shape.ty, common, output, last.outcome.fields);
+        // The stop of the control decides whether `allowFail` covers a
+        // failure: it is judged when the failure happened, before the
+        // hooks.
+        let stopped = control.stopped(self.now()).is_some();
+
+        // `notify`, after the output and before `always`.
+        if fault.is_none() && changed == Some(true) {
+            for n in &inv.notify {
+                scope.notify(*n);
+            }
+        }
+
+        // 7 and 8. The hooks. A cleanup that ran inside the execution
+        // bounds them, and the failure carries the end of their cleanup
+        // outward.
+        let carried = fault.as_ref().and_then(|f| f.cleanup);
+        let (hook, cleanup) = self.hooks(
+            inv,
+            &mut step,
+            &r,
+            fault.is_some(),
+            carried,
+            scope,
+            control,
+            tally,
+        );
+        if let Some(f) = &mut fault {
+            f.cleanup = cleanup;
+        }
+
+        // 9. The publication.
+        self.finished(inv, &shape, control, title, tries, &r, fault.as_ref());
+        tally.add(&r);
+        let end = match fault {
+            Some(f)
+                if !bound.allow_fail
+                    || f.code == Code::CANCELED
+                    || (f.code == Code::TIMEOUT && stopped) =>
+            {
+                Err(f)
+            }
+            _ => hook.map_or(Ok(()), Err),
+        };
+        (r, end)
+    }
+
+    /// Publishes the result of a skipped execution: a false guard, or a
+    /// path of the contract that says that the work is done.
+    fn skip(
+        &mut self,
+        inv: &Invocation,
+        shape: &Shape<'_>,
+        control: &Control,
+        title: Option<&str>,
+        started: i64,
+        tally: &mut Tally,
+    ) -> (Value, Result<(), Fault>) {
+        let r = record(
+            shape.ty,
+            Common::skipped(self.now() - started),
+            Value::MISSING,
+            Vec::new(),
+        );
+        self.finished(inv, shape, control, title, 0, &r, None);
+        tally.add(&r);
+        (r, Ok(()))
+    }
+
+    /// Steps 2 to 4 of execution.md, section 2: the title, the policies,
+    /// and the arguments with the limits of the contract or the defaults
+    /// of the module. The deadline counts from `found`, the moment when the
+    /// guard was found true.
+    #[allow(clippy::type_complexity)] // The three parts of a binding, once.
+    fn binding<'p>(
+        &mut self,
+        inv: &'p Invocation,
+        step: &Frame<'_>,
+        found: i64,
+        control: &Control,
+        title: &mut Option<String>,
+    ) -> Result<(Bound, Bind, Vec<(&'p str, Value)>), Fault> {
+        let not_started = |engine: &Engine<'_, '_>, e| engine.fault(e, Progress::NotStarted);
+        if let Some(expr) = &inv.title {
+            let value = self.eval(expr, step).map_err(|e| not_started(self, e))?;
+            *title = Some(value.as_str().expect("a title is a string").to_owned());
+        }
+        let (mut bound, timeout) = self.policies(inv, step).map_err(|e| not_started(self, e))?;
+        // Inside an operation that is a module, only a policy gives a
+        // deadline (language.md, section 13.16).
+        let timeout = match (&inv.body, timeout) {
+            (_, Some(t)) => Some(t),
+            (_, None) if control.quiet => None,
+            (Body::Op(op), None) => op.info().timeout,
+            (Body::Module(m), None) if m.operation => match &m.timeout {
+                None => Some(DEFAULT_TIMEOUT),
+                Some(expr) => {
+                    let value = self.eval(expr, step).map_err(|e| not_started(self, e))?;
+                    Some(value.as_duration().expect("a timeout is a duration"))
+                }
+            },
+            (_, None) => None,
+        };
+        bound.deadline = timeout.map(|t| found.saturating_add(t));
+
+        let mut named: Vec<(&'p str, Value)> = Vec::with_capacity(inv.args.len());
+        let bind = match &inv.body {
+            Body::Op(op) => {
+                let info = op.info();
+                let mut args = Args::new(info.args.len());
+                for arg in &inv.args {
+                    let value = self
+                        .eval(&arg.expr, step)
+                        .map_err(|e| not_started(self, e))?;
+                    args.set(arg.index, value.clone());
+                    named.push((info.args[arg.index], value));
+                }
+                if let Err(bad) = op.check(&args) {
+                    let pos = inv
+                        .args
+                        .iter()
+                        .find(|a| a.index == bad.index)
+                        .map_or(inv.pos, |a| a.expr.pos);
+                    return Err(self.fault_at(
+                        Code::INVALID_ARGUMENT,
+                        pos,
+                        &bad.message,
+                        Progress::NotStarted,
+                    ));
+                }
+                match self.env.mode.action(info) {
+                    Action::Perform => {}
+                    other => {
+                        panic!("the mode asked for {other:?}, which this engine does not do yet")
+                    }
+                }
+                Bind::Op(args)
+            }
+            Body::Module(m) => {
+                // The arguments in the frame of the step, then the defaults
+                // in the frame of the module. A Missing value leaves its
+                // parameter unbound.
+                let mut values = vec![None; m.params.len()];
+                for arg in &inv.args {
+                    let value = self
+                        .eval(&arg.expr, step)
+                        .map_err(|e| not_started(self, e))?;
+                    if !value.is_missing() {
+                        values[arg.index] = Some(value);
+                    }
+                }
+                let mut frame = Frame::root(m.seq.slots);
+                self.bind(&m.params, &mut frame, values).map_err(|e| {
+                    let fault = not_started(self, e);
+                    self.leave(inv, fault)
+                })?;
+                named.extend(
+                    m.params
+                        .iter()
+                        .map(|p| (p.name.as_str(), frame.get(0, p.slot).clone())),
+                );
+                Bind::Module(frame)
+            }
+            Body::Group(_) => Bind::Group,
+        };
+        Ok((bound, bind, named))
+    }
+
+    /// Step 3 of execution.md, section 2: the policies in the order of the
+    /// source, except `changedWhen` and `failedWhen`. A value outside its
+    /// limits is `RCL4005` at the value. Gives the policy `timeout` apart.
+    fn policies(
+        &mut self,
+        inv: &Invocation,
+        step: &Frame<'_>,
+    ) -> Result<(Bound, Option<i64>), EvalError> {
+        let mut timeout = None;
+        let mut bound = Bound {
+            attempts: 1,
+            delay: 0,
+            allow_fail: false,
+            deadline: None,
+        };
+        for (policy, expr) in &inv.policies {
+            if matches!(policy, Policy::ChangedWhen | Policy::FailedWhen) {
+                continue;
+            }
+            let value = self.eval(expr, step)?;
+            let outside = |message: &str| EvalError::new(Code::INVALID_ARGUMENT, expr.pos, message);
+            match policy {
+                Policy::Timeout => {
+                    let t = value.as_duration().expect("timeout is a duration");
+                    if t <= 0 {
+                        return Err(outside("the policy timeout must be above 0s"));
+                    }
+                    timeout = Some(t);
+                }
+                Policy::Attempts => {
+                    let n = value.as_int().expect("attempts is an int");
+                    if n < 1 {
+                        return Err(outside("the policy attempts must be at least 1"));
+                    }
+                    bound.attempts = n;
+                }
+                Policy::Delay => {
+                    let d = value.as_duration().expect("delay is a duration");
+                    if d < 0 {
+                        return Err(outside("the policy delay must not be negative"));
+                    }
+                    bound.delay = d;
+                }
+                Policy::AllowFail => {
+                    bound.allow_fail = value.as_bool().expect("allowFail is a bool");
+                }
+                Policy::ChangedWhen | Policy::FailedWhen => {}
+            }
+        }
+        Ok((bound, timeout))
+    }
+
+    /// The condition `policy` of the invocation, evaluated with the result
+    /// `r` of the try in the slot `result` of the frame of the step.
+    fn condition(
+        &mut self,
+        inv: &Invocation,
+        policy: Policy,
+        step: &mut Frame<'_>,
+        r: Value,
+    ) -> Option<Result<bool, EvalError>> {
+        let (_, expr) = inv.policies.iter().find(|(p, _)| *p == policy)?;
+        step.set(RESULT_SLOT, r);
+        Some(self.eval(expr, step).map(|v| ops::truth(&v)))
+    }
+
+    /// Whether another try is safe after a try whose outcome is unknown.
+    fn safe_to_repeat(&self, inv: &Invocation, bind: &Bind) -> bool {
+        match (&inv.body, bind) {
+            (Body::Op(op), Bind::Op(args)) => op.safe_to_repeat(args),
+            _ => false,
+        }
+    }
+
+    /// Whether the invocation only reads, so that its `changed` is always
+    /// false.
+    fn read_only(&self, inv: &Invocation, bind: &Bind) -> bool {
+        match (&inv.body, bind) {
+            (Body::Op(op), Bind::Op(args)) => op.read_only(args),
+            _ => false,
+        }
+    }
+
+    /// One try: the operation, or a run of the sequence of the module or
+    /// of the group.
+    #[allow(clippy::too_many_arguments)] // What a try needs from its execution.
+    fn perform(
+        &mut self,
+        inv: &Invocation,
+        shape: &Shape<'_>,
+        bind: &Bind,
+        named: &[(&str, Value)],
+        title: Option<&str>,
+        attempt: u32,
+        bound: &Bound,
+        limit: Option<i64>,
+        step: &Frame<'_>,
+        scope: &Scope<'_>,
+        control: &Control,
+    ) -> TryEnd {
+        let at = self.position(inv.pos).clone();
+        let info = step_info(shape, &at, control, self.env.target, title);
+        if !control.quiet {
+            let time = self.env.clock.now();
+            self.env.sink.event(&Event::Started {
+                time,
+                step: info,
+                attempt,
+                args: named,
+            });
+        }
+        match (&inv.body, bind) {
+            (Body::Op(op), Bind::Op(args)) => {
+                let clock = self.env.clock;
+                let mut pieces = (!control.quiet && self.env.sink.wants_output())
+                    .then(|| Pieces::new(&mut *self.env.sink, clock, info, attempt));
+                let mut output = |stream: Stream, bytes: &[u8]| {
+                    if let Some(p) = &mut pieces {
+                        p.take(stream, bytes);
+                    }
+                };
+                let mut cx = OpCx {
+                    clock,
+                    machine: self.env.target,
+                    deadline: limit,
+                    output: &mut output,
+                    dry_run: self.env.mode.dry_run(),
+                };
+                let mut outcome = op.perform(&mut cx, args);
+                if let Some(p) = pieces {
+                    p.finish();
+                }
+                // A try that the stop of its control ended fails with the
+                // code of that stop.
+                if let Some(f) = &mut outcome.failure
+                    && f.code == Code::TIMEOUT
+                    && let Some(code) = control.stopped(self.now())
+                {
+                    f.code = code;
+                }
+                TryEnd::of(outcome)
+            }
+            (Body::Module(m), Bind::Module(template)) => {
+                let mut frame = template.clone();
+                let inner = if m.operation {
+                    control.quiet().with_deadline(bound.deadline)
+                } else {
+                    control.deeper().with_deadline(bound.deadline)
+                };
+                let end = self.sequence(&m.seq, &mut frame, None, &inner);
+                // An operation that is a module keeps the result of a try
+                // that ended, as every operation does.
+                self.ended(end, bound.deadline.filter(|_| !m.operation))
+            }
+            (Body::Group(seq), Bind::Group) => {
+                let mut frame = Frame::child(step, seq.slots);
+                let inner = control.deeper().with_deadline(bound.deadline);
+                let end = self.sequence(seq, &mut frame, Some(scope), &inner);
+                self.ended(end, bound.deadline)
+            }
+            _ => unreachable!("the binding fits the body"),
+        }
+    }
+
+    /// The end of a run of the sequence of a group or a module invocation
+    /// as the end of its try. When the `deadline` of the owner has passed
+    /// and no step of the sequence would start next, the owner fails with
+    /// `RCL5003` at its head (rnclang/rnclang#221).
+    fn ended(&self, end: SeqEnd, deadline: Option<i64>) -> TryEnd {
+        if end.result.is_ok() && deadline.is_some_and(|d| d <= self.now()) {
+            let progress = if end.tally.started {
+                Progress::Completed
+            } else {
+                Progress::NotStarted
+            };
+            return TryEnd::of(Outcome::failure(
+                Failure::new(Code::TIMEOUT, progress, "the deadline passed"),
+                end.tally.changed,
+            ));
+        }
+        TryEnd::ended(end)
+    }
+
+    /// A failure that leaves the sequence of a module or of a group. An
+    /// invocation of a module adds its position to the frames of the
+    /// failure. An operation that is a module reports it at the invocation,
+    /// and the position inside the module becomes a detail of the message.
+    fn leave(&self, inv: &Invocation, mut fault: Fault) -> Fault {
+        let here = self.position(inv.pos).clone();
+        match &inv.body {
+            Body::Module(m) if m.operation => {
+                if let Some(at) = fault.at.take() {
+                    fault.message = format!("{} (at {at})", fault.message);
+                }
+                fault.at = Some(here);
+                fault.frames.clear();
+            }
+            Body::Module(_) => fault.frames.push(here),
+            Body::Op(_) | Body::Group(_) => {}
+        }
+        fault
+    }
+
+    /// Steps 7 and 8: `on failure` after a failure, then `always`, each in a
+    /// frame inside the frame of the step, where `result` is the result as
+    /// it will be published. A hook of an execution whose control is
+    /// stopped runs under a cleanup control. Gives the failure of the first
+    /// hook step that failed.
+    #[allow(clippy::too_many_arguments)] // What a hook needs from its execution.
+    ///
+    /// `ran` is the end of a cleanup that ran inside the execution. Gives
+    /// also the end of the cleanup that ran so far, for the failure to
+    /// carry outward.
+    fn hooks(
+        &mut self,
+        inv: &Invocation,
+        step: &mut Frame<'_>,
+        result: &Value,
+        failed: bool,
+        mut ran: Option<i64>,
+        scope: &Scope<'_>,
+        control: &Control,
+        tally: &mut Tally,
+    ) -> (Option<Fault>, Option<i64>) {
+        let on_failure = inv.on_failure.as_ref().filter(|_| failed);
+        if on_failure.is_none() && inv.always.is_none() {
+            return (None, ran);
+        }
+        step.set(RESULT_SLOT, result.clone());
+        let earliest = |a: Option<i64>, b: Option<i64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let mut first = None;
+        for seq in [on_failure, inv.always.as_ref()].into_iter().flatten() {
+            let now = self.now();
+            let hook = match control.stopped(now) {
+                Some(_) => control.for_cleanup(now, self.env.settings.cleanup, ran),
+                None => control.clone(),
+            }
+            .deeper();
+            ran = earliest(ran, hook.cleanup());
+            let mut frame = Frame::child(step, seq.slots);
+            let end = self.sequence(seq, &mut frame, Some(scope), &hook);
+            tally.merge(end.tally);
+            if let Err(fault) = end.result {
+                ran = earliest(ran, fault.cleanup);
+                first.get_or_insert(fault);
+            }
+        }
+        (first, ran)
+    }
+
+    /// Reports the end of an execution, unless its control is quiet.
+    #[allow(clippy::too_many_arguments)] // The fields of the event.
+    fn finished(
+        &mut self,
+        inv: &Invocation,
+        shape: &Shape<'_>,
+        control: &Control,
+        title: Option<&str>,
+        attempt: u32,
+        result: &Value,
+        fault: Option<&Fault>,
+    ) {
+        if control.quiet {
+            return;
+        }
+        let time = self.env.clock.now();
+        let at = self.position(inv.pos).clone();
+        let target = self.env.target;
+        self.env.sink.event(&Event::Finished {
+            time,
+            step: step_info(shape, &at, control, target, title),
+            attempt,
+            result,
+            error_at: fault.and_then(|f| f.at.as_ref()),
+        });
+    }
+}
+
+/// The fields of the events of an execution.
+fn step_info<'a>(
+    shape: &Shape<'a>,
+    at: &'a Position,
+    control: &Control,
+    target: &'a dyn Machine,
+    title: Option<&'a str>,
+) -> StepInfo<'a> {
+    StepInfo {
+        module: shape.module,
+        group: shape.group,
+        title,
+        machine: shape.host.then(|| target.name()),
+        ..StepInfo::new(at, shape.operation, control.depth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_is_never_tried_again() {
+        for code in [Code::TIMEOUT, Code::CANCELED, Code::EXPLICIT_FAILURE] {
+            assert!(!retried(code), "{code}");
+        }
+        assert!(retried(Code::UNACCEPTED_EXIT_CODE));
+    }
+
+    #[test]
+    fn a_sequence_has_one_layout() {
+        let ty = sequence_result();
+        assert_eq!(ty.len(), COMMON_FIELDS + 1);
+        assert_eq!(ty.index("output"), Some(COMMON_FIELDS));
+    }
+}

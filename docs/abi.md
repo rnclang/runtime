@@ -39,7 +39,9 @@ The compiler lowers lazy `default` to branches and uses `rcl_render` for templat
 ## Functions of the module
 
 A module defines one function for each expression: a guard, a title, a
-policy, an argument, an output, a default, an entry of `values`.
+policy, an argument, an output, a default, an entry of `values`, the
+subject and the patterns of a `match` step, the default deadline of an
+operation that is a module.
 
 ```text
 i32 thunk(ptr ctx, ptr frame, ptr out)
@@ -48,7 +50,7 @@ i32 thunk(ptr ctx, ptr frame, ptr out)
 It returns 0 with its value in `out`, 1 for an error that a runtime function
 stored in `ctx`, or 2 for Unknown in a dry run. It reads bound values with
 `rcl_frame_get` and supplied arguments with `rcl_frame_arg`. It never
-writes to a frame.
+writes to a frame. The section "Frames" says which frame it receives.
 
 `main` of the module calls `rcl_abi_1` and then `rcl_run` for a scenario
 or `rcl_run_tests` for a test program.
@@ -323,6 +325,49 @@ of the script after them.
 | `rcl_op_sleep` | `core/sleep` | `duration` | | Wait on the clock of the run. Have no default deadline, and do not wait in a dry run. Fail with `RCL5003` at the deadline of the step and with `RCL5004` on cancellation. |
 | `rcl_op_fail` | `core/fail` | `text`, `code` | | Fail with `RCL5001`, or with the code that `code` names, and the text as the message. Never try again. |
 
+## Results without an operation
+
+A group, a `match` step and a module invocation have a result that belongs
+to no operation. It has one layout, as the result of an operation has: the
+common fields and `output`, then the fields below. `abi.json` gives every
+such layout under `results`, with all fields in their order.
+
+| Name | Extra result fields | Meaning |
+|---|---|---|
+| `sequence` | | The result of a group, a `match` step and a module invocation. `output` is the output of the sequence that ran, or Missing |
+
+## Frames
+
+A run of a sequence has a frame with the slots of its table: its
+parameters, its entries of `values` and the results with a name after
+`as`. An execution of an invocation, a group or a `match` step has a frame
+of three slots, the frame of the step. Frames alternate: the frame of a
+step is inside the frame of the sequence that holds the step, and the
+steps of a group, a hook and a case run in a frame inside the frame of
+their step. A handler runs in a frame inside the frame of the sequence
+that declares it. A module and the entry scenario have a frame with no
+frame around it. `abi.json` gives the slots of the frame of a step under
+`step_frame`.
+
+| Slot | Name | Holds |
+|---|---|---|
+| 0 | `first` | The index or the key of the iteration. Missing in a step without `each` |
+| 1 | `element` | The element of the iteration. Missing in a step without `each` |
+| 2 | `result` | `result`: the result of the try for `policy.failedWhen`, `policy.changedWhen` and `output`, and the result as it is published in the hooks. Missing before |
+
+The default of a parameter, an entry of `values` and the output of a
+sequence (`output` of `rcl_program` and `rcl_seq`) receive the frame of the
+sequence. An argument and a property, also a subject and a pattern,
+receive the frame of the step: a name of the sequence is at depth 1 there.
+`timeout` of `rcl_module` reads no variable.
+
+Version 1 of the interface changed once without a new number, with groups,
+`match` steps, handlers and modules: the expressions of a step receive the
+frame of the step, and `result` moved there from a slot of the sequence. A
+module that the older generator wrote reads its names at the wrong depth,
+so build it again with a generator that knows `step_frame`
+(rnclang/runcil#28).
+
 ## Tables
 
 All fields are words: a pointer or an unsigned integer of pointer size. A
@@ -338,7 +383,13 @@ declares the tables and marks the optional fields.
 
 The loader turns the tables of a sequence into the structures of the engine
 once, by the address of the table, when the program starts. It evaluates
-nothing while it loads.
+nothing while it loads. The address of an `rcl_seq` names its sequence, so
+the generator writes these tables as constants with a significant address,
+without `unnamed_addr`. The loader refuses a table that the generator does
+not write: a key that the kind of the step does not have or that stands
+twice, a group without `steps`, an invocation with both or neither of `op`
+and `module`, a `notify` that names no handler of a sequence around the
+step, two handlers with one table.
 
 ### `rcl_position`
 
@@ -364,91 +415,171 @@ Pass a named argument and its expression to an invocation.
 
 ### `rcl_prop`
 
-Give an invocation one of its optional parts: a guard, a title, an output or a policy.
+Give a step one of its optional parts, such as a guard or a policy, or one of its sequences.
 
 `properties` in `abi.json` gives the number of each key. A step lists its
-properties in the order of the source, each key once. The engine evaluates
-the guard first and the title second, then the policies in the
-order of the list, except `policy.changedWhen` and `policy.failedWhen`
-(execution.md, section 2).
+properties in the order of the source, each key once except `case` and
+`notify`. The engine evaluates the guard first and the title second, then
+the policies in the order of the list, except `policy.changedWhen` and
+`policy.failedWhen` (execution.md, section 2).
 
-| Key | Value | When the engine evaluates it |
-|---|---|---|
-| `when` | `bool` | First. False skips the step |
-| `title` | `string` | After the guard, once for all tries. The events of the step carry it |
-| `output` | The output | After a success and `policy.changedWhen` |
-| `policy.timeout` | `duration` above `0s` | With the policies. It replaces the default deadline of the contract |
-| `policy.attempts` | `int` of at least 1 | With the policies |
-| `policy.delay` | `duration`, not negative | With the policies. The wait before each new try |
-| `policy.allowFail` | `bool` | With the policies |
-| `policy.changedWhen` | `bool` | After a try that succeeded, before the output |
-| `policy.failedWhen` | `bool` | After each try that did its work |
+| Key | `thunk` | `seq` | When the engine evaluates it |
+|---|---|---|---|
+| `when` | `bool` | | First. False skips the step |
+| `title` | `string` | | After the guard, once for all tries. The events of the step carry it |
+| `output` | The output | | After a success and `policy.changedWhen` |
+| `policy.timeout` | `duration` above `0s` | | With the policies. It replaces the default deadline of the contract |
+| `policy.attempts` | `int` of at least 1 | | With the policies |
+| `policy.delay` | `duration`, not negative | | With the policies. The wait before each new try |
+| `policy.allowFail` | `bool` | | With the policies |
+| `policy.changedWhen` | `bool` | | After a try that succeeded, before the output |
+| `policy.failedWhen` | `bool` | | After each try that did its work |
+| `steps` | | The steps of a group | Exactly once in a group |
+| `on failure` | | The steps of the hook | After the step failed |
+| `always` | | The steps of the hook | After the step ended, also after `on failure` |
+| `subject` | The subject of a `match` step | | When the step starts. `RCL4010` at `pos` if no case fits and the step has no `else` |
+| `case` | One pattern: a function that gives the constant | The steps of the case | After the subject, in the order of the list. One row for each pattern; the alternatives of one case name the same table |
+| `else` | | The steps of the case | When no pattern fits |
+| `notify` | | The table of the handler | After the step succeeded with `changed` true. One row for each handler that the step names |
 
 A policy value outside its limits fails the step with `RCL4005` at the
 position of the property. `output`, `policy.changedWhen` and
-`policy.failedWhen` read the result of the try in the slot of the result,
-so a step that has one of them and reads `result` has a slot.
+`policy.failedWhen` read the result of the try in the slot `result` of the
+frame of the step (section "Frames"). `pos` of a row is the position of its
+value: for a sequence the first word of the block, for `case` the pattern,
+for `notify` the name of the handler.
 
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
 | 0 | `key` | | The number of the key |
 | 1 | `pos` | | The index of the position of the value |
-| 2 | `thunk` | | The function of the value |
+| 2 | `thunk` | yes | The function of the value; null for a key without one |
+| 3 | `seq` | yes | The `rcl_seq` of the key; null for a key without one |
 
 ### `rcl_step`
 
-Evaluate a value or invoke an operation and store its result.
+Evaluate a value, invoke an operation or a module, run a group or select a case, and store its result.
 
-The two entries in the `kind` row come from `kinds.value` and
-`kinds.invocation` in `abi.json`, in that order.
+The entries in the `kind` row come from `kinds` in `abi.json`. An
+invocation names exactly one of an operation and a module. A group takes
+the keys `when`, `title`, `policy.timeout`, `policy.allowFail`, `steps`,
+`on failure` and `always`; a `match` step takes `subject`, `case` and
+`else`. A module invocation takes the policies `timeout` and `allowFail`
+only, unless the module is an operation. Its arguments are named by the
+parameters of the module.
 
-| Word | Field | Optional | An entry of `values` | An invocation |
-|---|---|---|---|---|
-| 0 | `kind` | | 0 | 1 |
-| 1 | `op` | yes | null | The address of `rcl_op_…` |
-| 2 | `pos` | | The position of the entry | The position of the head |
-| 3 | `slot` | | The slot of the value | The slot of the result plus 1, or 0 |
-| 4 | `args` | yes | null | The arguments, in the order of the source |
-| 5 | `arg_count` | yes | 0 | Their number |
-| 6 | `props` | yes | null | The `rcl_prop` rows, in the order of the source |
-| 7 | `prop_count` | yes | 0 | Their number |
-| 8 | `expr` | yes | The expression | null |
+| Word | Field | Optional | `value` | `invocation` | `group` | `match` |
+|---|---|---|---|---|---|---|
+| 0 | `kind` | | 0 | 1 | 2 | 3 |
+| 1 | `op` | yes | null | The address of `rcl_op_…`, or null | null | null |
+| 2 | `pos` | | The position of the entry | The position of the head | The position of the head | The position of the head |
+| 3 | `slot` | | The slot of the value | The slot of the result plus 1, or 0 | The same | The same |
+| 4 | `args` | yes | null | The arguments, in the order of the source | null | null |
+| 5 | `arg_count` | yes | 0 | Their number | 0 | 0 |
+| 6 | `props` | yes | null | The `rcl_prop` rows, in the order of the source | The same | The same |
+| 7 | `prop_count` | yes | 0 | Their number | The same | The same |
+| 8 | `expr` | yes | The expression | null | null | null |
+| 9 | `module` | yes | null | The `rcl_module`, or null | null | null |
 
 ### `rcl_param`
 
-Describe a command-line parameter, its type and its default.
+Describe a parameter of the entry scenario or of a module, its type and its default.
+
+The rows stand in the order of the declarations. The engine evaluates the
+default of a row after the defaults of the rows in `reads` that are not
+bound, and otherwise in the order of the rows (language.md, section 13.14).
+Only the command line reads `option`, `type_ref` and `ty`, so they are
+zero in a module that is not the entry scenario.
 
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
 | 0 | `name` | | The parameter name |
 | 1 | `name_len` | | The name length in bytes |
-| 2 | `option` | | Without `--` |
-| 3 | `option_len` | | The option name length in bytes |
-| 4 | `type_ref` | | Pointer to the binding rules in `rcl_type` |
-| 5 | `ty` | | Display text for help, such as `list[string]` |
-| 6 | `ty_len` | | The type name length in bytes |
+| 2 | `option` | yes | Without `--` |
+| 3 | `option_len` | yes | The option name length in bytes |
+| 4 | `type_ref` | yes | Pointer to the binding rules in `rcl_type` |
+| 5 | `ty` | yes | Display text for help, such as `list[string]` |
+| 6 | `ty_len` | yes | The type name length in bytes |
 | 7 | `default_text` | yes | The default as the source writes it; null for a required parameter |
 | 8 | `default_len` | yes | The default expression length in bytes |
 | 9 | `doc` | yes | The documentation comment; null for none |
 | 10 | `doc_len` | yes | The documentation length in bytes |
 | 11 | `primary` | | 0 or 1 |
-| 12 | `slot` | | The slot in the frame of the scenario |
+| 12 | `slot` | | The slot in the frame of the scenario or the module |
 | 13 | `default` | yes | The function of the default; null for a required parameter |
+| 14 | `reads` | yes | The parameters that the default reads, as indexes of rows of the same table |
+| 15 | `read_count` | yes | Their number |
 
 ### `rcl_program`
 
-Locate the entry frame, its steps, parameters and output.
+Locate the entry frame, its steps, parameters, output and handlers.
+
+The entry scenario stays in the program table. The loader reads it like an
+`rcl_seq`.
 
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
 | 0 | `positions` | | The table of positions. A position index is an index into it |
 | 1 | `position_count` | | The number of source positions |
-| 2 | `params` | yes | The parameters, in the order in which their defaults are evaluated |
+| 2 | `params` | yes | The parameters, in the order of their declarations |
 | 3 | `param_count` | yes | The number of parameters |
 | 4 | `slots` | | The number of slots of the frame of the entry scenario |
 | 5 | `steps` | yes | The steps of the entry scenario in source order |
 | 6 | `step_count` | yes | The number of steps |
 | 7 | `output` | yes | The function of the output; null for none |
+| 8 | `handlers` | yes | The handlers of the entry scenario, in the order of their declarations |
+| 9 | `handler_count` | yes | Their number |
+
+### `rcl_seq`
+
+Hold the steps, handlers and output of a module, a group, a hook, a case or a handler.
+
+The generator writes one table for each sequence of the source and one for
+each module. A module invoked in ten places is one table.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `slots` | | The number of slots of the frame of the sequence |
+| 1 | `steps` | yes | The steps in source order |
+| 2 | `step_count` | yes | The number of steps |
+| 3 | `handlers` | yes | The handlers, in the order of their declarations |
+| 4 | `handler_count` | yes | Their number |
+| 5 | `output` | yes | The function of the output, called with the frame of the sequence; null for none |
+
+### `rcl_handler`
+
+Name a handler of a sequence and its steps.
+
+A step names a handler with a `notify` row whose `seq` is the table of the
+handler. The loader looks for it in the sequences around the step, from the
+innermost outward, up to the module or the entry scenario.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `name` | | The name of the handler, for the event `handler` |
+| 1 | `name_len` | | The name length in bytes |
+| 2 | `pos` | | The index of the position of the name in the declaration |
+| 3 | `seq` | | The `rcl_seq` of its steps. No other handler has this table |
+
+### `rcl_module`
+
+Name a module or an operation that is a module, with its parameters and its sequence.
+
+The generator writes one table for each pair of a module and a name, such
+as the head of an invocation or the name of an operation of a manifest. Two
+aliases of one module are two tables with the same `params` and `seq`.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `name` | | The name, the field `operation` of events |
+| 1 | `name_len` | | The name length in bytes |
+| 2 | `file` | | The file, the field `module` of events |
+| 3 | `file_len` | | The file length in bytes |
+| 4 | `params` | yes | The parameters, in the order of their declarations |
+| 5 | `param_count` | yes | Their number |
+| 6 | `seq` | | The steps, handlers and output of its scenario |
+| 7 | `operation` | yes | 1 for an operation that is a module, 0 otherwise |
+| 8 | `timeout` | yes | A function that gives the default deadline of such an operation, a duration; null for 10 minutes |
 
 ### `rcl_test`
 
@@ -571,7 +702,8 @@ The command builds a fresh pack and checks the signatures, operation
 arguments, result fields and table layouts before it updates the
 [README](../README.md). Keep a description in each function and operation
 row and a short paragraph under each table heading. The generator preserves
-the order of the groups and uses the field order, step kinds and type tags in the pack.
+the order of the groups and uses the field order, step kinds, type tags,
+results and slots of the frame of a step in the pack.
 
 Use `cargo xtask abi-doc --check` to report drift without editing the
 README. `cargo xtask abi-test` does the same check for its target.
@@ -584,7 +716,8 @@ engine through a table with functions of C linkage. `cargo xtask abi-test
 that its `abi.json` lists the functions of the section "Exported functions"
 with the same types, the operations of "Symbols of operations" with the same
 names, arguments and result fields, and the tables above with the same
-fields in the same order and the same marks, and nothing else. An operation
+fields in the same order and the same marks, the results without an
+operation and the slots of the frame of a step, and nothing else. An operation
 in `abi.json` has the keys `symbol`, `name`, `args` and `result` and no
 other, and its `result` starts with the common fields and `output`.
 

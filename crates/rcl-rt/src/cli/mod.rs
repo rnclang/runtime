@@ -29,7 +29,7 @@ use std::io::Write;
 
 use crate::clock::SystemClock;
 use crate::engine::mode::Run;
-use crate::engine::{self, Env, Program};
+use crate::engine::{self, Env, Program, Settings};
 use crate::event::RunStatus;
 use crate::event::text::{Style, Text};
 use crate::func::document::{DecodeError, Node, pointer, to_value};
@@ -57,7 +57,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 11] = [
+pub const TOOL_OPTIONS: [&str; 12] = [
     "help",
     "version",
     "args-file",
@@ -69,6 +69,7 @@ pub const TOOL_OPTIONS: [&str; 11] = [
     "verbose",
     "inventory",
     "limit",
+    "run-handlers",
 ];
 
 /// A row of the table of parameters.
@@ -163,6 +164,8 @@ impl fmt::Display for ArgError {
 pub struct Options {
     /// `--verbose`: show the output of processes.
     pub verbose: bool,
+    /// `--run-handlers`: every handler of the run counts as notified.
+    pub run_handlers: bool,
 }
 
 /// What the arguments ask for.
@@ -308,7 +311,8 @@ pub fn bind(
                 "help" if inline.is_none() => return Ok(Bound::Help),
                 "version" if inline.is_none() => return Ok(Bound::Version),
                 "verbose" if inline.is_none() => options.verbose = true,
-                "help" | "version" | "verbose" => {
+                "run-handlers" if inline.is_none() => options.run_handlers = true,
+                "help" | "version" | "verbose" | "run-handlers" => {
                     errors.push(ArgError::new(format!("the option --{name} takes no value")))
                 }
                 "args-file" => {
@@ -606,6 +610,10 @@ pub fn run_with(
         sink: &mut sink,
         mode: &Run,
         target,
+        settings: Settings {
+            run_handlers: options.run_handlers,
+            ..Settings::default()
+        },
     };
     let result = engine::run(program, &mut env, args);
     match result.status {

@@ -10,7 +10,7 @@ use rcl_rt::abi::tables::{self, RclArg, RclParam, RclPosition, RclProgram, RclSt
 use rcl_rt::abi::*;
 use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
-use rcl_rt::engine::{Cx, Env, Frame, run};
+use rcl_rt::engine::{Cx, Env, Frame, Settings, run};
 use rcl_rt::event::{Discard, Position, RunStatus};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::value::{RecordType, StrRef, Type, Value, notation};
@@ -20,10 +20,13 @@ fn every_field_of_a_table_is_a_word() {
     let want = [
         ("rcl_position", 4),
         ("rcl_arg", 4),
-        ("rcl_prop", 3),
-        ("rcl_step", 9),
-        ("rcl_param", 14),
-        ("rcl_program", 8),
+        ("rcl_prop", 4),
+        ("rcl_step", 10),
+        ("rcl_param", 16),
+        ("rcl_program", 10),
+        ("rcl_seq", 6),
+        ("rcl_handler", 4),
+        ("rcl_module", 9),
         ("rcl_test", 4),
         ("rcl_field", 2),
         ("rcl_record", 4),
@@ -40,8 +43,8 @@ fn every_field_of_a_table_is_a_word() {
         assert!(bad.is_empty(), "{name}: {bad:?} are not of pointer size");
         assert_eq!(words, want_words, "{name}");
     }
-    assert_eq!(size_of::<RclStep>(), 9 * size_of::<usize>());
-    assert_eq!(size_of::<RclParam>(), 14 * size_of::<usize>());
+    assert_eq!(size_of::<RclStep>(), 10 * size_of::<usize>());
+    assert_eq!(size_of::<RclParam>(), 16 * size_of::<usize>());
     assert_eq!(size_of::<Value>(), 16);
 }
 
@@ -77,7 +80,9 @@ unsafe extern "C" fn arg_cmd(ctx: *mut Cx, frame: *const Frame<'_>, out: *mut Va
     // string is a constant.
     unsafe {
         rcl_v_str(ECHO.as_ptr(), ECHO.len() as i64, &mut items[0]);
-        let m = rcl_frame_get(frame, 0, 1);
+        // An argument receives the frame of the step: `m` is a slot of
+        // the frame of the scenario, one frame outward.
+        let m = rcl_frame_get(frame, 1, 1);
         let status = rcl_str_build(ctx, 2, m, 1, &mut items[1]);
         if status != 0 {
             return status;
@@ -158,6 +163,8 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
         primary: 0,
         slot: 0,
         default: Some(default_n),
+        reads: null(),
+        read_count: 0,
     }]));
     let args: &'static [RclArg] = Box::leak(Box::new([RclArg {
         name: CMD.as_ptr(),
@@ -176,6 +183,7 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             props: null(),
             prop_count: 0,
             expr: Some(value_m),
+            module: null(),
         },
         RclStep {
             kind: tables::KIND_INVOCATION,
@@ -187,6 +195,7 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             props: null(),
             prop_count: 0,
             expr: None,
+            module: null(),
         },
     ]));
     Box::leak(Box::new(RclProgram {
@@ -198,6 +207,8 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
         steps: steps.as_ptr(),
         step_count: 2,
         output: Some(output),
+        handlers: null(),
+        handler_count: 0,
     }))
 }
 
@@ -217,6 +228,7 @@ fn execute(n: Option<i64>) -> rcl_rt::engine::RunResult {
         sink: &mut sink,
         mode: &Run,
         target: &machine,
+        settings: Settings::default(),
     };
     run(&program, &mut env, vec![n.map(Value::int)])
 }
@@ -371,6 +383,7 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         props: null(),
         prop_count: 0,
         expr: Some(thunk),
+        module: null(),
     }]));
     let table: &'static RclProgram = Box::leak(Box::new(RclProgram {
         positions: positions.as_ptr(),
@@ -381,6 +394,8 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         steps: steps.as_ptr(),
         step_count: 1,
         output: Some(slot_0),
+        handlers: null(),
+        handler_count: 0,
     }));
     // SAFETY: the table is built above and lives for the whole program.
     let (program, _) = unsafe { tables::load(table) };
@@ -392,6 +407,7 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         sink: &mut sink,
         mode: &Run,
         target: &machine,
+        settings: Settings::default(),
     };
     run(&program, &mut env, vec![])
 }
@@ -463,6 +479,7 @@ fn the_supplied_argument_stays_distinct_from_the_bound_parameter() {
         sink: &mut sink,
         mode: &Run,
         target: &machine,
+        settings: Settings::default(),
     };
     for (arg, supplied, bound) in [
         (None, Value::MISSING, Value::int(41)),
@@ -518,7 +535,11 @@ fn the_tables_name_their_fields() {
     let want: [(&str, &[&str], &[&str]); tables::TABLES.len()] = [
         ("rcl_position", &["file", "file_len", "line", "column"], &[]),
         ("rcl_arg", &["name", "name_len", "pos", "thunk"], &[]),
-        ("rcl_prop", &["key", "pos", "thunk"], &[]),
+        (
+            "rcl_prop",
+            &["key", "pos", "thunk", "seq"],
+            &["thunk", "seq"],
+        ),
         (
             "rcl_step",
             &[
@@ -531,8 +552,17 @@ fn the_tables_name_their_fields() {
                 "props",
                 "prop_count",
                 "expr",
+                "module",
             ],
-            &["op", "args", "arg_count", "props", "prop_count", "expr"],
+            &[
+                "op",
+                "args",
+                "arg_count",
+                "props",
+                "prop_count",
+                "expr",
+                "module",
+            ],
         ),
         (
             "rcl_param",
@@ -551,8 +581,23 @@ fn the_tables_name_their_fields() {
                 "primary",
                 "slot",
                 "default",
+                "reads",
+                "read_count",
             ],
-            &["default_text", "default_len", "doc", "doc_len", "default"],
+            &[
+                "option",
+                "option_len",
+                "type_ref",
+                "ty",
+                "ty_len",
+                "default_text",
+                "default_len",
+                "doc",
+                "doc_len",
+                "default",
+                "reads",
+                "read_count",
+            ],
         ),
         (
             "rcl_program",
@@ -565,8 +610,46 @@ fn the_tables_name_their_fields() {
                 "steps",
                 "step_count",
                 "output",
+                "handlers",
+                "handler_count",
             ],
-            &["params", "param_count", "steps", "step_count", "output"],
+            &[
+                "params",
+                "param_count",
+                "steps",
+                "step_count",
+                "output",
+                "handlers",
+                "handler_count",
+            ],
+        ),
+        (
+            "rcl_seq",
+            &[
+                "slots",
+                "steps",
+                "step_count",
+                "handlers",
+                "handler_count",
+                "output",
+            ],
+            &["steps", "step_count", "handlers", "handler_count", "output"],
+        ),
+        ("rcl_handler", &["name", "name_len", "pos", "seq"], &[]),
+        (
+            "rcl_module",
+            &[
+                "name",
+                "name_len",
+                "file",
+                "file_len",
+                "params",
+                "param_count",
+                "seq",
+                "operation",
+                "timeout",
+            ],
+            &["params", "param_count", "operation", "timeout"],
         ),
         ("rcl_test", &["pos", "name", "name_len", "check"], &[]),
         ("rcl_field", &["ptr", "len"], &[]),
@@ -606,7 +689,10 @@ fn the_tables_name_their_fields() {
             .collect();
         assert_eq!(got, optional, "{name}");
     }
-    assert_eq!(tables::KINDS, [("value", 0), ("invocation", 1)]);
+    assert_eq!(
+        tables::KINDS,
+        [("value", 0), ("invocation", 1), ("group", 2), ("match", 3)]
+    );
 }
 
 /// The operations of `abi.json`: the symbol, the name as a plan has it,

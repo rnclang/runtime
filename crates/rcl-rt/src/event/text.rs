@@ -10,6 +10,9 @@
 //! - the text of `message`, as it is;
 //! - for a failed step, a block with the code, the position, the message and
 //!   the end of the standard error of a process;
+//! - for an error inside a module, the module invocations that led to it;
+//! - at the end of a run, each handler that was notified and did not run,
+//!   with its name, its position and its machine;
 //! - a last line that counts the steps by status and gives the duration;
 //! - with `--verbose`, the output of processes while they run, as it is.
 //!
@@ -127,6 +130,8 @@ pub struct Text<W: Write + Send> {
     verbose: bool,
     /// The output of a process ended without a line end.
     open_line: bool,
+    /// The handlers that did not run: name, position and machine.
+    handlers: Vec<(String, Position, String)>,
 }
 
 impl Text<io::Stderr> {
@@ -147,6 +152,7 @@ impl<W: Write + Send> Text<W> {
             shown: None,
             verbose: false,
             open_line: false,
+            handlers: Vec::new(),
         }
     }
 
@@ -334,6 +340,13 @@ impl<W: Write + Send> Text<W> {
                 writeln!(self.out, "{word}")?;
                 self.block("", &code, e.code.name(), e.at.as_ref(), &e.message, None)?;
             }
+            for frame in &e.frames {
+                writeln!(self.out, "  in the module invoked at {frame}")?;
+            }
+        }
+        for (name, at, machine) in std::mem::take(&mut self.handlers) {
+            let word = self.paint(Status::Changed.color(), "pending");
+            writeln!(self.out, "{word} handler {name} at {at} on {machine}")?;
         }
         let [ok, changed, skipped, failed] = self.counts;
         let word = match status {
@@ -369,6 +382,13 @@ impl<W: Write + Send> Text<W> {
                 ..
             } => self.end(*status, *duration, *error),
             Event::Output { text, .. } => self.output(text),
+            Event::Handler {
+                at, name, machine, ..
+            } => {
+                self.handlers
+                    .push(((*name).to_owned(), (*at).clone(), (*machine).to_owned()));
+                Ok(())
+            }
             Event::Waiting { .. } | Event::Opening { .. } | Event::Closed { .. } => Ok(()),
         }
     }

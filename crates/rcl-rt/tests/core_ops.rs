@@ -5,7 +5,9 @@
 
 use rcl_rt::clock::{Clock, ManualClock, Timestamp};
 use rcl_rt::engine::mode::{Mode, Run};
-use rcl_rt::engine::{Env, Expr, Failure, Invocation, Operation, Policy, Program, Scenario, Step};
+use rcl_rt::engine::{
+    Env, Expr, Failure, Invocation, Operation, Policy, Program, Scenario, Sequence, Settings, Step,
+};
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
@@ -89,9 +91,12 @@ fn perform(inv: Invocation, clock: &ManualClock, mode: &dyn Mode, machine: &dyn 
         positions: (1..=6).map(|l| Position::new("main.rcl", l, 1)).collect(),
         scenario: Scenario {
             params: vec![],
-            slots: 0,
-            steps: vec![Step::Invoke(inv)],
-            output: None,
+            seq: Sequence {
+                slots: 0,
+                steps: vec![Step::Invoke(inv)],
+                handlers: Vec::new(),
+                output: None,
+            },
         },
     };
     let mut sink = Recorder::default();
@@ -102,6 +107,7 @@ fn perform(inv: Invocation, clock: &ManualClock, mode: &dyn Mode, machine: &dyn 
             sink: &mut sink,
             mode,
             target: machine,
+            settings: Settings::default(),
         },
         vec![],
     );
