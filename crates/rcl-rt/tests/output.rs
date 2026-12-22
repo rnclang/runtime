@@ -45,6 +45,7 @@ impl Machine for Printing {
             stdout,
             stderr,
             stopped: None,
+            alone: false,
         })
     }
 }

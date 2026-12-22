@@ -477,6 +477,7 @@ impl Machine for Paths {
             stdout: vec![],
             stderr: vec![],
             stopped: None,
+            alone: false,
         })
     }
 }

@@ -1,0 +1,519 @@
+//! One call of a [`Posix`](super::Posix) machine: the framing of its two
+//! outputs, how it ended, and the end of its process at a deadline or a
+//! cancellation.
+//!
+//! The standard output starts with the report of the bootstrap, the mark
+//! followed by the process id and whether the shell leads a group; the
+//! standard error starts with the mark alone. What comes before is not the
+//! call's. A script whose output is a program's, `exec` and `read`, prints
+//! the mark and `go` on both outputs when the program starts. A failure is
+//! one line on the standard error with the mark and `fail`.
+
+use std::hash::{BuildHasher, RandomState};
+use std::io::{Cursor, Read};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::{COMMAND, Channel, Event, Input, KILL, Script, Transport, empty, with_said};
+use crate::clock::Watch;
+use crate::diag::Code;
+use crate::host::{ExecResult, Exit, Failure, Progress, Stream};
+
+/// How often a call that waits looks at its deadline and the cancellation.
+const POLL: Duration = Duration::from_millis(20);
+
+/// How long the machine waits for the start of the script that ends a
+/// process.
+const KILLER_START: Duration = Duration::from_secs(10);
+
+/// How much text before the report of the bootstrap a call keeps, for the
+/// message of a transport that refused.
+const HEAD: usize = 64 * 1024;
+
+/// What the output of a script is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind {
+    /// The result of the call, read at its end.
+    Plain,
+    /// After `go`, the output of a program, kept for the result.
+    Program,
+    /// After `go`, the content of a file, handed on and not kept.
+    Content,
+}
+
+/// What a script that ended well printed.
+pub(super) struct Done {
+    /// Its standard output, without the lines of warnings.
+    pub(super) stdout: Vec<u8>,
+    /// The warnings: their kind and their reason.
+    pub(super) warnings: Vec<(String, String)>,
+}
+
+/// One output of a call.
+#[derive(Default)]
+struct Side {
+    /// What came before the head, while the head is not found.
+    head: Option<Vec<u8>>,
+    /// What came after the head, up to `go`.
+    body: Vec<u8>,
+    /// Whether `go` came.
+    go: bool,
+    /// What came after `go`, if it is kept.
+    program: Vec<u8>,
+}
+
+/// How a call ended.
+enum End {
+    Exit(Exit),
+    Lost(String),
+}
+
+/// A call that runs.
+pub(super) struct Call {
+    channel: Option<Box<dyn Channel>>,
+    mark: String,
+    kind: Kind,
+    out: Side,
+    err: Side,
+    /// The process id of the shell and whether it leads a group.
+    report: Option<(u32, bool)>,
+    end: Option<End>,
+}
+
+/// A mark that is new for each call.
+fn mark() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    // Each `RandomState` has keys of its own, which the system seeds.
+    let a = RandomState::new().hash_one(nanos);
+    let b = RandomState::new().hash_one((nanos, a));
+    format!("rclmark-{a:016x}{b:016x}")
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The text of the output of a program, without the space at its ends.
+fn said(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_owned()
+}
+
+impl Call {
+    /// Starts `script` with `payload` after it on the standard input.
+    pub(super) fn start(
+        transport: &dyn Transport,
+        script: &str,
+        payload: Input,
+        kind: Kind,
+    ) -> Result<Call, Failure> {
+        let mark = mark();
+        let lines = script.matches('\n').count();
+        let header = format!("{mark}\n{lines}\n{script}").into_bytes();
+        let input: Input = Box::new(Cursor::new(header).chain(payload));
+        let command: Vec<String> = COMMAND.iter().map(|s| (*s).to_owned()).collect();
+        let channel = transport.start(&command, input)?;
+        Ok(Call {
+            channel: Some(channel),
+            mark,
+            kind,
+            out: Side {
+                head: Some(Vec::new()),
+                ..Side::default()
+            },
+            err: Side {
+                head: Some(Vec::new()),
+                ..Side::default()
+            },
+            report: None,
+            end: None,
+        })
+    }
+
+    /// Takes the next event of the channel, waiting at most `wait`. Gives
+    /// the output of a program to `sink`. Gives false if nothing came.
+    fn step(&mut self, wait: Option<Duration>, sink: &mut dyn FnMut(Stream, &[u8])) -> bool {
+        let Some(channel) = &mut self.channel else {
+            return false;
+        };
+        match channel.next(wait) {
+            None => false,
+            Some(Event::Output(stream, bytes)) => {
+                self.feed(stream, &bytes, sink);
+                true
+            }
+            Some(Event::Exit(exit)) => {
+                self.end = Some(End::Exit(exit));
+                true
+            }
+            Some(Event::Lost(message)) => {
+                self.end = Some(End::Lost(message));
+                true
+            }
+        }
+    }
+
+    fn feed(&mut self, stream: Stream, bytes: &[u8], sink: &mut dyn FnMut(Stream, &[u8])) {
+        let side = match stream {
+            Stream::Stdout => &mut self.out,
+            Stream::Stderr => &mut self.err,
+        };
+        let Some(head) = &mut side.head else {
+            self.body(stream, bytes, sink);
+            return;
+        };
+        head.extend_from_slice(bytes);
+        let mark = self.mark.as_bytes();
+        let Some(at) = find(head, mark) else {
+            if head.len() > HEAD {
+                head.drain(..head.len() - HEAD);
+            }
+            return;
+        };
+        let after = &head[at + mark.len()..];
+        let rest = match stream {
+            Stream::Stdout => {
+                let Some(nl) = after.iter().position(|b| *b == b'\n') else {
+                    return;
+                };
+                let line = String::from_utf8_lossy(&after[..nl]).into_owned();
+                let mut words = line.split_whitespace();
+                let pid = words.next().and_then(|w| w.parse().ok());
+                let group = words.next() == Some("1");
+                self.report = pid.map(|pid| (pid, group));
+                after[nl + 1..].to_vec()
+            }
+            Stream::Stderr => after.strip_prefix(b"\n").unwrap_or(after).to_vec(),
+        };
+        side.head = None;
+        self.body(stream, &rest, sink);
+    }
+
+    /// Takes bytes after the head of an output.
+    fn body(&mut self, stream: Stream, bytes: &[u8], sink: &mut dyn FnMut(Stream, &[u8])) {
+        let kind = self.kind;
+        let go = format!("{} go\n", self.mark).into_bytes();
+        let side = match stream {
+            Stream::Stdout => &mut self.out,
+            Stream::Stderr => &mut self.err,
+        };
+        if kind == Kind::Plain {
+            side.body.extend_from_slice(bytes);
+            return;
+        }
+        if side.go {
+            if !bytes.is_empty() {
+                sink(stream, bytes);
+                if kind == Kind::Program {
+                    side.program.extend_from_slice(bytes);
+                }
+            }
+            return;
+        }
+        side.body.extend_from_slice(bytes);
+        let Some(at) = find(&side.body, &go) else {
+            return;
+        };
+        let program = side.body.split_off(at)[go.len()..].to_vec();
+        side.go = true;
+        if !program.is_empty() {
+            sink(stream, &program);
+            if kind == Kind::Program {
+                side.program = program;
+            }
+        }
+    }
+
+    /// The failure that a script reported, if it did.
+    fn record(&self) -> Option<Failure> {
+        let prefix = format!("{} fail ", self.mark).into_bytes();
+        let at = find(&self.err.body, &prefix)?;
+        let line = &self.err.body[at + prefix.len()..];
+        let line = line.split(|b| *b == b'\n').next().unwrap_or_default();
+        let line = String::from_utf8_lossy(line).into_owned();
+        let mut fields = line.splitn(3, ' ');
+        let code = fields.next()?.parse().ok()?;
+        let changed = fields.next() == Some("1");
+        let text = fields.next().unwrap_or_default();
+        let progress = match self.kind {
+            Kind::Program => Progress::NotStarted,
+            Kind::Plain | Kind::Content => Progress::Completed,
+        };
+        let message = with_said(text.to_owned(), &said(&self.err.body[..at]));
+        Some(Failure::new(Code(code), progress, message).after_change(changed))
+    }
+
+    /// The failure of a call that ended without `go` or without success:
+    /// a transport that refused, a failure that the script reported, a lost
+    /// connection, or a script that ended otherwise.
+    fn failure(&self, transport: &dyn Transport) -> Failure {
+        let exit = match &self.end {
+            Some(End::Exit(exit)) => Some(*exit),
+            _ => None,
+        };
+        if let Some(End::Lost(message)) = &self.end
+            && (self.out.head.is_some() || self.record().is_none())
+        {
+            return lost(message);
+        }
+        if self.out.head.is_some() {
+            let head = self.err.head.as_deref().unwrap_or(&self.err.body);
+            return transport.refused(exit, &said(head));
+        }
+        if let Some(failure) = self.record() {
+            return failure;
+        }
+        let how = match exit {
+            Some(Exit::Code(n)) => format!("ended with the exit code {n}"),
+            Some(Exit::Signal(n)) => format!("was ended by the signal {n}"),
+            Some(Exit::Unknown) | None => "ended".to_owned(),
+        };
+        let (code, progress) = match self.kind {
+            Kind::Program => (Code::START_FAILED, Progress::NotStarted),
+            Kind::Plain | Kind::Content => (Code::FILE_ERROR, Progress::Unknown),
+        };
+        Failure::new(
+            code,
+            progress,
+            with_said(
+                format!("the shell of the machine {how} in the middle of its script"),
+                &said(&self.err.body),
+            ),
+        )
+    }
+
+    fn succeeded(&self) -> bool {
+        matches!(self.end, Some(End::Exit(Exit::Code(0)))) && self.record().is_none()
+    }
+
+    /// Runs a script of the kind `Plain` to its end, or ends it at the
+    /// deadline of `watch`.
+    pub(super) fn finish(
+        mut self,
+        transport: &dyn Transport,
+        watch: Option<&Watch<'_>>,
+    ) -> Result<Done, Failure> {
+        while self.end.is_none() {
+            if let Some(code) = watch.and_then(stopped) {
+                let alone = self.kill(transport);
+                let mut message = format!("the call was ended: {}", why(code));
+                if alone {
+                    message.push_str("; what its process started can go on");
+                }
+                return Err(Failure::new(code, Progress::Unknown, message));
+            }
+            self.step(poll(watch), &mut |_, _| {});
+        }
+        if !self.succeeded() {
+            return Err(self.failure(transport));
+        }
+        let mark = format!("{} warn ", self.mark);
+        let text = String::from_utf8_lossy(&self.out.body).into_owned();
+        let mut warnings = Vec::new();
+        let mut stdout = Vec::new();
+        for line in text.split_inclusive('\n') {
+            if let Some(rest) = line.strip_prefix(&mark) {
+                let rest = rest.trim_end_matches('\n');
+                let (kind, reason) = rest.split_once(' ').unwrap_or((rest, ""));
+                warnings.push((kind.to_owned(), reason.to_owned()));
+            } else {
+                stdout.extend_from_slice(line.as_bytes());
+            }
+        }
+        if warnings.is_empty() {
+            stdout = std::mem::take(&mut self.out.body);
+        }
+        Ok(Done { stdout, warnings })
+    }
+
+    /// Runs the script of `exec` to its end, or ends its process at the
+    /// deadline of `watch` or at the cancellation.
+    pub(super) fn exec(
+        mut self,
+        transport: &dyn Transport,
+        name: &str,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        while self.end.is_none() {
+            if let Some(code) = stopped(watch) {
+                let started = self.out.go || self.err.go;
+                let alone = self.kill(transport) && started;
+                return Ok(ExecResult {
+                    exit: Exit::Unknown,
+                    stdout: std::mem::take(&mut self.out.program),
+                    stderr: std::mem::take(&mut self.err.program),
+                    stopped: Some(code),
+                    alone,
+                });
+            }
+            self.step(poll(Some(watch)), output);
+        }
+        let started = self.out.go || self.err.go;
+        match &self.end {
+            Some(End::Exit(exit)) if started && self.record().is_none() => Ok(ExecResult {
+                exit: *exit,
+                stdout: std::mem::take(&mut self.out.program),
+                stderr: std::mem::take(&mut self.err.program),
+                stopped: None,
+                alone: false,
+            }),
+            Some(End::Lost(_)) if started => Ok(ExecResult {
+                exit: Exit::Unknown,
+                stdout: std::mem::take(&mut self.out.program),
+                stderr: std::mem::take(&mut self.err.program),
+                stopped: Some(Code::CONNECTION_LOST),
+                alone: false,
+            }),
+            _ => {
+                let mut failure = self.failure(transport);
+                if self.record().is_some() {
+                    failure.message = format!("{name} {}", failure.message);
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    /// Waits until the program of a `read` starts, and gives a reader of
+    /// its output.
+    pub(super) fn reader(
+        mut self,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Box<dyn Read + Send>, Failure> {
+        let mut first = Vec::new();
+        while !self.out.go && self.end.is_none() {
+            self.step(None, &mut |stream, bytes| {
+                if stream == Stream::Stdout {
+                    first.extend_from_slice(bytes);
+                }
+            });
+        }
+        if !self.out.go {
+            return Err(self.failure(&*transport));
+        }
+        Ok(Box::new(Reader {
+            call: self,
+            transport,
+            buf: first,
+            pos: 0,
+        }))
+    }
+
+    /// Ends the process of the call: starts the script that sends `TERM`
+    /// and `KILL`, and waits until it has started. Without the report of
+    /// the shell, it can only close the channel. Gives whether the signals
+    /// go to the process alone and not to a group.
+    fn kill(&mut self, transport: &dyn Transport) -> bool {
+        let Some((pid, group)) = self.report else {
+            self.channel = None;
+            return false;
+        };
+        let target = if group {
+            format!("-{pid}")
+        } else {
+            pid.to_string()
+        };
+        let mut script = Script::new();
+        script.var("rcl_k", &target);
+        let started = match Call::start(transport, &script.finish(KILL), empty(), Kind::Plain) {
+            Ok(mut killer) => {
+                let until = Instant::now() + KILLER_START;
+                while killer.report.is_none() && killer.end.is_none() {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    killer.step(Some(left.min(POLL)), &mut |_, _| {});
+                }
+                let started = killer.report.is_some();
+                if let Some(channel) = killer.channel.take().filter(|_| started) {
+                    channel.detach();
+                }
+                started
+            }
+            Err(_) => false,
+        };
+        match self.channel.take() {
+            Some(channel) if started => channel.detach(),
+            _ => {}
+        }
+        !group
+    }
+}
+
+/// The failure of a lost connection.
+fn lost(message: &str) -> Failure {
+    Failure::new(
+        Code::CONNECTION_LOST,
+        Progress::Unknown,
+        format!("the connection to the machine was lost: {message}"),
+    )
+}
+
+/// The code of a call that must end now: the run was canceled, or the
+/// deadline passed. A cancellation at the moment of the deadline wins.
+fn stopped(watch: &Watch<'_>) -> Option<Code> {
+    if watch.clock.canceled() {
+        Some(Code::CANCELED)
+    } else if watch.passed() {
+        Some(Code::TIMEOUT)
+    } else {
+        None
+    }
+}
+
+fn why(code: Code) -> &'static str {
+    if code == Code::CANCELED {
+        "the run was canceled"
+    } else {
+        "it did not end before its deadline"
+    }
+}
+
+/// How long a call waits for the next event before it looks at its
+/// deadline and the cancellation again.
+fn poll(watch: Option<&Watch<'_>>) -> Option<Duration> {
+    let watch = watch?;
+    let left = watch.remaining().map_or(POLL, |n| {
+        Duration::from_nanos(u64::try_from(n).unwrap_or(0))
+    });
+    Some(left.min(POLL))
+}
+
+/// The output of `cat` in a `read`.
+struct Reader {
+    call: Call,
+    transport: Arc<dyn Transport>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.pos < self.buf.len() {
+                let n = out.len().min(self.buf.len() - self.pos);
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            self.buf.clear();
+            self.pos = 0;
+            if self.call.end.is_some() {
+                if self.call.succeeded() {
+                    return Ok(0);
+                }
+                let failure = self.call.failure(&*self.transport);
+                return Err(std::io::Error::other(failure));
+            }
+            let buf = &mut self.buf;
+            self.call.step(None, &mut |stream, bytes| {
+                if stream == Stream::Stdout {
+                    buf.extend_from_slice(bytes);
+                }
+            });
+        }
+    }
+}

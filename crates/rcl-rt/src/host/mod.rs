@@ -15,6 +15,10 @@
 //! | `remove`, `link` | Remove a path; make a symbolic link |
 //! | `name` | The name of the machine for events |
 //!
+//! `local` implements the calls against the operating system. `posix`
+//! implements them with scripts for a shell behind a transport, which
+//! `ssh` and `sudo` provide.
+//!
 //! The calls on files follow operations.md, chapter 4: each one checks the
 //! kind of the entry at its path and fails with the codes of that chapter,
 //! so an operation adds only its arguments and its result. `directory` is
@@ -23,6 +27,7 @@
 //! machine that does not have a call fails with `RCL5006`.
 
 pub mod local;
+pub mod posix;
 pub mod scripted;
 
 use std::fmt;
@@ -147,8 +152,12 @@ pub struct ExecResult {
     /// Its standard error, in the same way.
     pub stderr: Vec<u8>,
     /// The code of the failure if the machine ended the process before it
-    /// ended by itself: `RCL5003` when the deadline passed.
+    /// ended by itself: `RCL5003` when the deadline passed, `RCL5004` at a
+    /// cancellation, and `RCL5304` when the connection was lost.
     pub stopped: Option<Code>,
+    /// Whether the machine ended the process alone and not its process
+    /// group, so that what the process started can go on.
+    pub alone: bool,
 }
 
 /// A standard output of a process.

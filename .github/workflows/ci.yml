@@ -48,7 +48,15 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      # The scripts of host::posix run against dash, bash and the shell of
+      # BusyBox. With RCL_TEST_SHELLS=all a missing shell fails the tests.
+      - name: Install the shell of BusyBox
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y busybox
+
       - name: Test
+        env:
+          RCL_TEST_SHELLS: ${{ runner.os == 'Linux' && 'all' || '' }}
         run: cargo test --workspace --all-features
 
       - name: A JSON consumer links no YAML parser
