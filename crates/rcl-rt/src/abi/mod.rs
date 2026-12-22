@@ -83,16 +83,58 @@ pub static rcl_op_sleep: OpRef = &crate::op::SLEEP;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_fail: OpRef = &crate::op::FAIL;
 
+/// The operation `fs.read`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_fs_read: OpRef = &crate::op::FS_READ;
+
+/// The operation `fs.bytes`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_fs_bytes: OpRef = &crate::op::FS_BYTES;
+
+/// The operation `fs.stat`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_fs_stat: OpRef = &crate::op::FS_STAT;
+
+/// The operation `fs.list`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_fs_list: OpRef = &crate::op::FS_LIST;
+
+/// The operation `file`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_file: OpRef = &crate::op::FILE;
+
+/// The operation `directory`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_directory: OpRef = &crate::op::DIRECTORY;
+
+/// The operation `link`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_link: OpRef = &crate::op::LINK;
+
 /// The symbols of the operations with their facts, for `abi.json` of a
 /// pack. `cargo xtask pack` checks that the bitcode defines these symbols
 /// and no other.
-pub fn operations() -> [(&'static str, &'static OpInfo); 5] {
+pub fn operations() -> [(&'static str, &'static OpInfo); 12] {
     [
         ("rcl_op_message", rcl_op_message.info()),
         ("rcl_op_exec", rcl_op_exec.info()),
         ("rcl_op_probe", rcl_op_probe.info()),
         ("rcl_op_sleep", rcl_op_sleep.info()),
         ("rcl_op_fail", rcl_op_fail.info()),
+        ("rcl_op_fs_read", rcl_op_fs_read.info()),
+        ("rcl_op_fs_bytes", rcl_op_fs_bytes.info()),
+        ("rcl_op_fs_stat", rcl_op_fs_stat.info()),
+        ("rcl_op_fs_list", rcl_op_fs_list.info()),
+        ("rcl_op_file", rcl_op_file.info()),
+        ("rcl_op_directory", rcl_op_directory.info()),
+        ("rcl_op_link", rcl_op_link.info()),
     ]
 }
 

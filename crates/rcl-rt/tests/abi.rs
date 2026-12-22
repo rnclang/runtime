@@ -700,24 +700,43 @@ fn the_tables_name_their_fields() {
 /// `output`.
 #[test]
 fn the_operations_name_their_arguments_and_results() {
-    let want: [(&str, &str, &[&str], &[&str]); 5] = [
+    let want: [(&str, &str, &[&str], &[&str]); 12] = [
         ("rcl_op_message", "core/message", &["text"], &[]),
         (
             "rcl_op_exec",
             "core/exec",
             &[
-                "cmd", "env", "workdir", "readOnly", "okCodes", "stdin", "creates", "removes",
+                "cmd", "env", "stdin", "workdir", "okCodes", "readOnly", "creates", "removes",
             ],
             &["stdout", "stderr", "exitCode", "text"],
         ),
         (
             "rcl_op_probe",
             "core/probe",
-            &["cmd", "env", "workdir", "stdin", "creates", "removes"],
+            &["cmd", "env", "stdin", "workdir", "creates", "removes"],
             &["stdout", "stderr", "exitCode", "text", "ok"],
         ),
         ("rcl_op_sleep", "core/sleep", &["duration"], &[]),
         ("rcl_op_fail", "core/fail", &["text", "code"], &[]),
+        ("rcl_op_fs_read", "core/fs.read", &["path"], &[]),
+        ("rcl_op_fs_bytes", "core/fs.bytes", &["path", "limit"], &[]),
+        ("rcl_op_fs_stat", "core/fs.stat", &["path"], &[]),
+        ("rcl_op_fs_list", "core/fs.list", &["path", "kind"], &[]),
+        (
+            "rcl_op_file",
+            "core/file",
+            &[
+                "path", "content", "owner", "group", "mode", "state", "validate", "backup",
+            ],
+            &[],
+        ),
+        (
+            "rcl_op_directory",
+            "core/directory",
+            &["path", "owner", "group", "mode", "state"],
+            &[],
+        ),
+        ("rcl_op_link", "core/link", &["path", "to"], &[]),
     ];
     let ops = operations();
     assert_eq!(ops.len(), want.len());

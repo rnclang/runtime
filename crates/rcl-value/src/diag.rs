@@ -50,6 +50,8 @@ impl Code {
     /// `RCL5007`: a state operation has no tool for the operating system of
     /// the machine.
     pub const UNSUPPORTED_SYSTEM: Code = Code(5007);
+    /// `RCL5008`: data is larger than the limit of the operation.
+    pub const DATA_TOO_LARGE: Code = Code(5008);
     /// `RCL5101`: a process ended with an exit code that is not accepted.
     pub const UNACCEPTED_EXIT_CODE: Code = Code(5101);
     /// `RCL5102`: no program has the name or the path that the operation gives.

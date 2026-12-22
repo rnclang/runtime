@@ -5,42 +5,23 @@
 //! conformance case do (contracts/README.md, `formOf`). It is safe to
 //! repeat after an unknown outcome (execution.md, section 3.2).
 
-use crate::engine::op::{ArgError, DEFAULT_TIMEOUT};
+use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, Machine};
-use crate::op::exec::{
-    CMD, CREATES, ENV, EXEC, EXEC_INFO, READ_ONLY, REMOVES, STDIN, WORKDIR, process,
-};
+use crate::op::contract::{EXEC as EXEC_INFO, PROBE as PROBE_INFO, probe};
+use crate::op::exec::{CMD, CREATES, ENV, EXEC, READ_ONLY, REMOVES, STDIN, WORKDIR, process};
 use crate::value::Value;
 
-crate::result_type!(
-    PROBE_RESULT,
-    "probe",
-    ["stdout", "stderr", "exitCode", "text", "ok"]
-);
-
-/// The arguments of `probe`, and the index of each in the arguments of
-/// `exec`.
-const PROBE_ARGS: [(&str, usize); 6] = [
-    ("cmd", CMD),
-    ("env", ENV),
-    ("workdir", WORKDIR),
-    ("stdin", STDIN),
-    ("creates", CREATES),
-    ("removes", REMOVES),
+/// The arguments of `probe`, by their index, and the index of each in the
+/// arguments of `exec`.
+const PROBE_ARGS: [(usize, usize); 6] = [
+    (probe::CMD, CMD),
+    (probe::ENV, ENV),
+    (probe::WORKDIR, WORKDIR),
+    (probe::STDIN, STDIN),
+    (probe::CREATES, CREATES),
+    (probe::REMOVES, REMOVES),
 ];
-
-/// The facts of `probe`.
-pub static PROBE_INFO: OpInfo = OpInfo {
-    contract: "core",
-    name: "probe",
-    args: &["cmd", "env", "workdir", "stdin", "creates", "removes"],
-    host: true,
-    result: &PROBE_RESULT,
-    timeout: Some(DEFAULT_TIMEOUT),
-    reconciliation: false,
-    form_of: Some("exec"),
-};
 
 /// The operation `probe`.
 #[derive(Debug)]
@@ -53,8 +34,8 @@ pub static PROBE: Probe = Probe;
 /// `readOnly: true`.
 fn exec_args(args: &Args) -> Args {
     let mut exec = Args::new(EXEC_INFO.args.len());
-    for (index, (_, to)) in PROBE_ARGS.iter().enumerate() {
-        exec.set(*to, args.get(index).clone());
+    for (from, to) in PROBE_ARGS {
+        exec.set(to, args.get(from).clone());
     }
     exec.set(READ_ONLY, Value::bool(true));
     exec
@@ -69,8 +50,8 @@ impl Operation for Probe {
         EXEC.check(&exec_args(args)).map_err(|e| ArgError {
             index: PROBE_ARGS
                 .iter()
-                .position(|(_, to)| *to == e.index)
-                .unwrap_or(0),
+                .find(|(_, to)| *to == e.index)
+                .map_or(0, |(from, _)| *from),
             message: e.message,
         })
     }

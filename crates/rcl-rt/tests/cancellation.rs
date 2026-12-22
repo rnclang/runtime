@@ -467,9 +467,15 @@ static SLOW_CHECK_INFO: rcl_rt::engine::OpInfo = rcl_rt::engine::OpInfo {
     name: "slowCheck",
     args: &[],
     host: false,
+    sensitive: &[],
     result: &SLOW_CHECK_RESULT,
     timeout: None,
+    changed: rcl_rt::engine::Changed::Computed,
+    planning: rcl_rt::engine::Planning::No,
+    application: false,
     reconciliation: false,
+    cancellation: false,
+    diff: false,
     form_of: None,
 };
 

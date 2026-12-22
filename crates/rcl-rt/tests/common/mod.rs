@@ -14,6 +14,7 @@ use rcl_rt::engine::{
     Args, ELEMENT_SLOT, Env, Expr, FIRST_SLOT, Failure, Invocation, OpCx, OpInfo, Operation,
     Outcome, Program, Progress, RESULT_SLOT, RunResult, Scenario, Sequence, Settings, Step, Stop,
 };
+use rcl_rt::engine::{Changed, Planning};
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::scripted::Scripted;
 use rcl_rt::value::{Value, notation};
@@ -176,6 +177,12 @@ pub struct Ping;
 pub static PING: Ping = Ping;
 
 static PING_INFO: OpInfo = OpInfo {
+    sensitive: &[],
+    changed: Changed::Computed,
+    planning: Planning::No,
+    application: false,
+    cancellation: false,
+    diff: false,
     contract: "test",
     name: "ping",
     args: &["name", "time", "fail", "changed"],

@@ -10,6 +10,7 @@ use rcl_rt::engine::{
     Args, DEFAULT_TIMEOUT, Env, Expr, Invocation, OpCx, OpInfo, Operation, Outcome, Program,
     Scenario, Sequence, Settings, Step, Stop, run,
 };
+use rcl_rt::engine::{Changed, Planning};
 use rcl_rt::event::text::{Style, Text};
 use rcl_rt::event::{Event, Position, RunStatus, Sink, StepInfo};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
@@ -20,6 +21,12 @@ use rcl_rt::{Code, EvalError, Pos};
 rcl_rt::result_type!(WORK_RESULT, "work", []);
 
 static WORK_INFO: OpInfo = OpInfo {
+    sensitive: &[],
+    changed: Changed::Computed,
+    planning: Planning::No,
+    application: false,
+    cancellation: false,
+    diff: false,
     contract: "test",
     name: "work",
     args: &["changed"],
@@ -270,7 +277,7 @@ fn a_skipped_step_with_a_title() {
     ];
     // `output` and the four result fields of exec are Missing.
     fields.extend([Value::MISSING; 5]);
-    let result = Value::record(&rcl_rt::op::exec::EXEC_RESULT, fields);
+    let result = Value::record(&rcl_rt::op::contract::EXEC_RESULT, fields);
     let at = Position::new("deploy.rcl", 3, 5);
     let step = StepInfo {
         title: Some("Unpack the archive"),

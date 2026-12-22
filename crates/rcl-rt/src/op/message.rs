@@ -3,22 +3,7 @@
 //! The text is the argument `text` of the event `Started`, and a sink shows
 //! it. The operation always succeeds and changes nothing.
 
-use crate::engine::op::DEFAULT_TIMEOUT;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
-
-crate::result_type!(MESSAGE_RESULT, "message", []);
-
-/// The facts of `message`.
-pub static MESSAGE_INFO: OpInfo = OpInfo {
-    contract: "core",
-    name: "message",
-    args: &["text"],
-    host: false,
-    result: &MESSAGE_RESULT,
-    timeout: Some(DEFAULT_TIMEOUT),
-    reconciliation: true,
-    form_of: None,
-};
 
 /// The operation `message`.
 #[derive(Debug)]
@@ -29,7 +14,7 @@ pub static MESSAGE: Message = Message;
 
 impl Operation for Message {
     fn info(&self) -> &'static OpInfo {
-        &MESSAGE_INFO
+        &crate::op::contract::MESSAGE
     }
 
     fn perform(&self, _: &mut OpCx<'_>, _: &Args) -> Outcome {

@@ -605,7 +605,7 @@ fn the_facts_of_the_operations() {
     let rows: [(&dyn Operation, &str, Option<i64>, bool); 3] = [
         (&SLEEP, "sleep", None, true),
         (&FAIL, "fail", Some(10 * MINUTE), false),
-        (&PROBE, "exec", Some(10 * MINUTE), false),
+        (&PROBE, "exec", Some(10 * MINUTE), true),
     ];
     for (op, event, timeout, reconciliation) in rows {
         let info = op.info();

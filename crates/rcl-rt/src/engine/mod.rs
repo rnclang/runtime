@@ -39,7 +39,10 @@ use std::sync::Arc;
 
 pub use frame::Frame;
 pub use mode::Mode;
-pub use op::{Args, DEFAULT_TIMEOUT, Failure, OpCx, OpInfo, Operation, Outcome, Progress};
+pub use op::{
+    Args, Changed, DEFAULT_TIMEOUT, Diff, Failure, OpCx, OpInfo, Operation, Outcome, Planning,
+    Progress, Sensitive,
+};
 pub use run::{CLEANUP_LIMIT, Env, RunResult, Settings, run};
 
 use crate::diag::{EvalError, Pos};
