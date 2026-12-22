@@ -21,3 +21,6 @@ rcl-value = { path = "../rcl-value" }
 
 [build-dependencies]
 rcl-spec = { path = "../rcl-spec" }
+
+[dev-dependencies]
+rcl-spec = { path = "../rcl-spec" }

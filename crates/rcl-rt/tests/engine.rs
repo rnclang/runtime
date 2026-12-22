@@ -26,6 +26,7 @@ static ECHO_INFO: OpInfo = OpInfo {
     result: &ECHO_RESULT,
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: false,
+    form_of: None,
 };
 
 impl Operation for Echo {
@@ -61,6 +62,7 @@ static BREAK_INFO: OpInfo = OpInfo {
     result: &BREAK_RESULT,
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: false,
+    form_of: None,
 };
 
 impl Operation for Break {

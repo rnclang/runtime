@@ -8,13 +8,12 @@ use std::sync::Mutex;
 use rcl_rt::clock::{Clock, ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
-    Args, Env, Expr, Failure, Invocation, OpCx, OpInfo, Operation, Outcome, Policy, Program,
-    Progress, Scenario, Step, run,
+    Env, Expr, Failure, Invocation, Policy, Program, Progress, Scenario, Step, run,
 };
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::host::{ExecRequest, ExecResult, FileInfo, FileKind, Machine, Stream};
-use rcl_rt::op::{EXEC, MESSAGE};
+use rcl_rt::op::{EXEC, MESSAGE, SLEEP};
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, EvalError, Pos};
 
@@ -694,43 +693,8 @@ fn tries_waits_conditions_and_deadlines() {
     }
 }
 
-rcl_rt::result_type!(HOLD_RESULT, "hold", []);
-
-/// Waits for the duration of its argument, as `sleep` does. Its contract
-/// says `timeout: none`.
-struct Hold;
-
-static HOLD_INFO: OpInfo = OpInfo {
-    contract: "test",
-    name: "hold",
-    args: &["time"],
-    host: false,
-    result: &HOLD_RESULT,
-    timeout: None,
-    reconciliation: true,
-};
-
-impl Operation for Hold {
-    fn info(&self) -> &'static OpInfo {
-        &HOLD_INFO
-    }
-
-    fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
-        if cx.watch().wait(args.get(0).as_duration().unwrap()) {
-            Outcome::success(Some(false), vec![])
-        } else {
-            Outcome::failure(
-                Failure::new(Code::TIMEOUT, Progress::Unknown, "ended at the deadline"),
-                Some(false),
-            )
-        }
-    }
-}
-
-static HOLD: Hold = Hold;
-
 #[test]
-fn an_operation_with_timeout_none_has_a_deadline_only_from_its_step() {
+fn sleep_has_a_deadline_only_from_its_step() {
     let rows: [(&str, Option<i64>, Option<Code>, i64); 2] = [
         (
             "no timeout: it runs past 10 minutes",
@@ -746,8 +710,8 @@ fn an_operation_with_timeout_none_has_a_deadline_only_from_its_step() {
         ),
     ];
     for (name, timeout, code, elapsed) in rows {
-        let mut inv = Invocation::new(&HOLD, Pos(0))
-            .arg("time", lit(0, Value::duration(30 * MINUTE)))
+        let mut inv = Invocation::new(&SLEEP, Pos(0))
+            .arg("duration", lit(0, Value::duration(30 * MINUTE)))
             .unwrap();
         if let Some(t) = timeout {
             inv = inv.policy(Policy::Timeout, lit(0, Value::duration(t)));

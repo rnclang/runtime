@@ -310,10 +310,18 @@ field. A field therefore has the same index in every result of an
 operation, wherever the value came from, and `abi.json` gives one list,
 `result`, with all fields in their order.
 
+`sh` has no symbol. The module performs it as the `exec` of operations.md,
+section 3.7: `cmd` is `[shell, "-e", "-c", script]`, and `env` is the
+result of `rcl_fn_merge` with the entries of `env` first and the variables
+of the script after them.
+
 | Symbol | Operation | Arguments | Extra result fields | Meaning |
 |---|---|---|---|---|
 | `rcl_op_message` | `core/message` | `text` | | Print a message to the progress stream. |
 | `rcl_op_exec` | `core/exec` | `cmd`, `env`, `workdir`, `readOnly`, `okCodes`, `stdin`, `creates`, `removes` | `stdout`, `stderr`, `exitCode`, `text` | Run a local program and check its exit code. Write the bytes of `stdin` unchanged, then close the pipe. An omitted input gives immediate EOF. Skip the command if `creates` exists or `removes` is absent. Check `creates` first and count dangling links as present. |
+| `rcl_op_probe` | `core/probe` | `cmd`, `env`, `workdir`, `stdin`, `creates`, `removes` | `stdout`, `stderr`, `exitCode`, `text`, `ok` | Run a program as `exec` with `readOnly: true` and accept every exit code. `ok` is true for the exit code 0 and absent without an exit code. Events name the operation `exec`. |
+| `rcl_op_sleep` | `core/sleep` | `duration` | | Wait on the clock of the run. Have no default deadline, and do not wait in a dry run. Fail with `RCL5003` at the deadline of the step and with `RCL5004` on cancellation. |
+| `rcl_op_fail` | `core/fail` | `text`, `code` | | Fail with `RCL5001`, or with the code that `code` names, and the text as the message. Never try again. |
 
 ## Tables
 

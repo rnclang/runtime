@@ -59,6 +59,9 @@ pub struct Failure {
     pub message: String,
     /// The value of `outcome`.
     pub progress: Progress,
+    /// Whether this is the failure of the operation `fail`, which is never
+    /// tried again, whatever its code (execution.md, section 3.2).
+    pub explicit: bool,
 }
 
 impl Failure {
@@ -68,7 +71,15 @@ impl Failure {
             code,
             message: message.into(),
             progress,
+            explicit: false,
         }
+    }
+
+    /// The same failure as the failure of `fail`.
+    #[must_use]
+    pub fn explicit(mut self) -> Failure {
+        self.explicit = true;
+        self
     }
 }
 

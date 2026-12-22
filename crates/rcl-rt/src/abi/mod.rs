@@ -65,13 +65,31 @@ pub static rcl_op_message: OpRef = &crate::op::MESSAGE;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_exec: OpRef = &crate::op::EXEC;
 
+/// The operation `probe`, a form of `exec` that only reads.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_probe: OpRef = &crate::op::PROBE;
+
+/// The operation `sleep`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_sleep: OpRef = &crate::op::SLEEP;
+
+/// The operation `fail`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_fail: OpRef = &crate::op::FAIL;
+
 /// The symbols of the operations with their facts, for `abi.json` of a
 /// pack. `cargo xtask pack` checks that the bitcode defines these symbols
 /// and no other.
-pub fn operations() -> [(&'static str, &'static OpInfo); 2] {
+pub fn operations() -> [(&'static str, &'static OpInfo); 5] {
     [
         ("rcl_op_message", rcl_op_message.info()),
         ("rcl_op_exec", rcl_op_exec.info()),
+        ("rcl_op_probe", rcl_op_probe.info()),
+        ("rcl_op_sleep", rcl_op_sleep.info()),
+        ("rcl_op_fail", rcl_op_fail.info()),
     ]
 }
 
