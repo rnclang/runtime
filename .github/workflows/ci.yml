@@ -52,7 +52,9 @@ jobs:
       # BusyBox. With RCL_TEST_SHELLS=all a missing shell fails the tests.
       - name: Install the shell of BusyBox
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y busybox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox
 
       - name: Test
         env:
@@ -74,6 +76,52 @@ jobs:
             echo "The JSON example linked the YAML parser" >&2
             exit 1
           fi
+
+  sudo:
+    name: sudo and sudo-rs
+    # tests/sudo.rs needs a real sudo, users and rules for them. It runs in
+    # containers, as a user that is not root, once with sudo and once with
+    # sudo-rs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch the pinned files of the specification
+        run: cargo xtask spec
+
+      - name: Build the tests
+        run: |
+          mkdir -p sudo-test
+          cargo test -p rcl-rt --test sudo --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "sudo") | .executable' \
+            | xargs -I{} cp {} sudo-test/rcl-sudo-test
+          cp crates/rcl-rt/tests/sudo/setup.sh sudo-test/
+
+      - name: Run them with sudo and with sudo-rs
+        run: |
+          password=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
+          for row in "ubuntu:26.04 sudo /usr/bin/sudo.ws" "ubuntu:26.04 sudo-rs /usr/lib/cargo/bin/sudo"; do
+            set -- $row
+            echo "::group::$1 with $2"
+            docker run --rm -v "$PWD/sudo-test:/opt/rcl:ro" "$1" sh -euc "
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $2 >/dev/null
+              update-alternatives --set sudo $3 >/dev/null 2>&1
+              sudo --version | head -n 1
+              sh /opt/rcl/setup.sh '$password'
+              cd /tmp
+              runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD='$password' /opt/rcl/rcl-sudo-test
+            "
+            echo "::endgroup::"
+          done
 
   tsan:
     name: Thread sanitizer

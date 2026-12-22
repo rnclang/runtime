@@ -17,7 +17,7 @@
 //!
 //! `local` implements the calls against the operating system. `posix`
 //! implements them with scripts for a shell behind a transport, which
-//! `ssh` and `sudo` provide.
+//! `ssh` and `sudo` provide; `sudo` wraps the transport of another machine.
 //!
 //! The calls on files follow operations.md, chapter 4: each one checks the
 //! kind of the entry at its path and fails with the codes of that chapter,
@@ -29,6 +29,7 @@
 pub mod local;
 pub mod posix;
 pub mod scripted;
+pub mod sudo;
 
 use std::fmt;
 use std::io::Read;

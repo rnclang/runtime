@@ -1,0 +1,438 @@
+//! The machine `sudo`: the machine of another session, used as another user
+//! (design/runtime.md, section 4.5; sessions.md, section 4.3).
+//!
+//! [`Sudo`] is a [`Transport`] that wraps the transport of the machine below:
+//! it starts `sudo` there, and `sudo` starts the command of the call. The
+//! machine itself is [`Posix`](super::posix::Posix) over that transport. `sudo` over `ssh` and
+//! `sudo` over `local` are the same code; so is `sudo` over `sudo`.
+//!
+//! Without a password the command is `sudo -n`, which never asks. With one
+//! it is `sudo -S` with an empty prompt, and the password is the first line
+//! of the input. Both have `-k`: `sudo` ignores the credentials that it
+//! cached, so a wrong password and a missing one fail on every call, not
+//! only when the cache has expired. The rest of the input waits until the shell of the call
+//! has reported on its standard output: `sudo` then accepted the password
+//! or did not need it. Only the next line, the mark of the call, goes ahead,
+//! because the shell reads it before it reports. So a `sudo` that refuses
+//! the password and asks again reads the mark and then the end of the
+//! input, and never a line of the script, whose values can be secret. The
+//! wait has the limit `connectTimeout`.
+//!
+//! [`Sudo::test`] tests `sudo` once when the session opens, with the
+//! password line as the whole input, so a refused password fails at once.
+
+use std::io::{self, Read};
+use std::sync::atomic::{Ordering, compiler_fence};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::posix::{COMMAND, Channel, Event, Input, Transport};
+use super::{Exit, Failure, Progress, Stream};
+use crate::Code;
+use crate::clock::Watch;
+
+/// A transport that runs each command through `sudo` on the machine of
+/// another transport.
+pub struct Sudo {
+    via: Arc<dyn Transport>,
+    user: String,
+    password: Option<Wiped>,
+    limit: Duration,
+}
+
+impl Sudo {
+    /// `sudo` on the machine of `via`, as the user `user`. `password` is
+    /// what `sudo` asks for, if it asks. `limit` is `connectTimeout`: the
+    /// limit of the test when the session opens, and of the wait of a call
+    /// until `sudo` has accepted the password.
+    ///
+    /// A password that holds a line break, or that starts with the text
+    /// `rclmark-` of the marks of calls, cannot be sent as the first line of
+    /// the input; it fails with `RCL5305` before anything starts.
+    pub fn new(
+        via: Arc<dyn Transport>,
+        user: &str,
+        password: Option<&[u8]>,
+        limit: Duration,
+    ) -> Result<Sudo, Failure> {
+        if let Some(password) = password
+            && (password.contains(&b'\n')
+                || password.contains(&b'\r')
+                || password.starts_with(b"rclmark-"))
+        {
+            return Err(Failure::new(
+                Code::ELEVATION_FAILED,
+                Progress::NotStarted,
+                format!(
+                    "the password for sudo as the user {user} cannot be sent: it holds a line break or starts with rclmark-"
+                ),
+            ));
+        }
+        Ok(Sudo {
+            via,
+            user: user.to_owned(),
+            password: password.map(|p| Wiped(p.to_vec())),
+            limit,
+        })
+    }
+
+    /// The command line that runs `command` through `sudo`.
+    fn command(&self, command: &[String]) -> Vec<String> {
+        // -k: sudo ignores the credentials that it cached for the user, so
+        // whether a call needs the password does not depend on an earlier
+        // sudo on the machine, and the cache stays as it was.
+        let mut line: Vec<String> = match self.password {
+            None => vec!["sudo".into(), "-k".into(), "-n".into()],
+            Some(_) => vec![
+                "sudo".into(),
+                "-k".into(),
+                "-S".into(),
+                "-p".into(),
+                String::new(),
+            ],
+        };
+        line.extend(["-u".into(), self.user.clone(), "--".into()]);
+        line.extend(command.iter().cloned());
+        line
+    }
+}
+
+/// How often the test of `sudo` looks at the clock.
+const POLL: Duration = Duration::from_millis(20);
+
+/// The most of the standard error of the test that the message keeps.
+const SAID: usize = 4096;
+
+impl Sudo {
+    /// Tests `sudo` once, when the session opens (sessions.md, section 6.3).
+    ///
+    /// The test starts the shell of a call through `sudo`, with the password
+    /// line as the whole input. If `sudo` accepts, the shell reads the end
+    /// of the input where it waits for its mark, and ends with the exit code
+    /// 125 of its bootstrap. If `sudo` refuses the password, it reads the
+    /// end of the input when it asks again, and fails at once. Anything but
+    /// the exit code 125 within `connectTimeout` fails with `RCL5305`; a lost
+    /// connection below fails with `RCL5304`.
+    pub fn test(&self, watch: &Watch<'_>) -> Result<(), Failure> {
+        let command: Vec<String> = COMMAND.iter().map(|s| (*s).to_owned()).collect();
+        let input: Input = match &self.password {
+            None => Box::new(io::empty()),
+            Some(password) => {
+                let mut line = Wiped(Vec::with_capacity(password.0.len() + 1));
+                line.0.extend_from_slice(&password.0);
+                line.0.push(b'\n');
+                Box::new(Once { line, sent: 0 })
+            }
+        };
+        let mut channel = self
+            .via
+            .start(&self.command(&command), input)
+            .map_err(|f| {
+                if f.code == Code::CONNECTION_LOST {
+                    f
+                } else {
+                    self.failed(&f.message)
+                }
+            })?;
+        let until = Instant::now() + self.limit;
+        let mut said = Vec::new();
+        loop {
+            if watch.clock.canceled() {
+                return Err(Failure::new(
+                    Code::CANCELED,
+                    Progress::NotStarted,
+                    format!(
+                        "the run was canceled while sudo as the user {} was tested",
+                        self.user
+                    ),
+                ));
+            }
+            if Instant::now() >= until || watch.passed() {
+                return Err(self.failed(&format!(
+                    "it did not answer within {}s",
+                    self.limit.as_secs_f64()
+                )));
+            }
+            match channel.next(Some(POLL)) {
+                Some(Event::Output(Stream::Stderr, bytes)) => {
+                    let room = SAID.saturating_sub(said.len());
+                    said.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                }
+                Some(Event::Output(Stream::Stdout, _)) | None => {}
+                Some(Event::Exit(Exit::Code(125))) => return Ok(()),
+                Some(Event::Exit(exit)) => {
+                    return Err(self.refused(Some(exit), &String::from_utf8_lossy(&said)));
+                }
+                Some(Event::Lost(message)) => {
+                    return Err(Failure::new(
+                        Code::CONNECTION_LOST,
+                        Progress::NotStarted,
+                        format!(
+                            "the connection was lost while sudo as the user {} was tested: {message}",
+                            self.user
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn failed(&self, why: &str) -> Failure {
+        Failure::new(
+            Code::ELEVATION_FAILED,
+            Progress::NotStarted,
+            format!("sudo as the user {} failed its test: {why}", self.user),
+        )
+    }
+}
+
+/// A password line, then the end of the input.
+struct Once {
+    line: Wiped,
+    sent: usize,
+}
+
+impl Read for Once {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = &self.line.0[self.sent..];
+        let n = left.len().min(buf.len());
+        buf[..n].copy_from_slice(&left[..n]);
+        self.sent += n;
+        Ok(n)
+    }
+}
+
+impl Transport for Sudo {
+    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
+        let line = self.command(command);
+        let Some(password) = &self.password else {
+            return self.via.start(&line, input);
+        };
+        let gate = Arc::new(Gate::default());
+        let mut first = Wiped(Vec::with_capacity(password.0.len() + 1));
+        first.0.extend_from_slice(&password.0);
+        first.0.push(b'\n');
+        let reader = Gated {
+            first,
+            sent: 0,
+            inner: input,
+            phase: Phase::First,
+            head: Vec::with_capacity(8),
+            gate: Arc::clone(&gate),
+            until: Instant::now() + self.limit,
+        };
+        let channel = self.via.start(&line, Box::new(reader))?;
+        Ok(Box::new(Watched {
+            inner: Some(channel),
+            gate,
+        }))
+    }
+
+    fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {
+        let how = match exit {
+            Some(Exit::Code(n)) => format!(", exit code {n}"),
+            Some(Exit::Signal(n)) => format!(", signal {n}"),
+            Some(Exit::Unknown) | None => String::new(),
+        };
+        let said = said.trim();
+        let said = if said.is_empty() {
+            String::new()
+        } else {
+            format!(": {said}")
+        };
+        Failure::new(
+            Code::ELEVATION_FAILED,
+            Progress::NotStarted,
+            format!(
+                "sudo refused to run the shell as the user {}{how}{said}",
+                self.user
+            ),
+        )
+    }
+}
+
+/// Bytes that are overwritten with zeros when they are dropped
+/// (design/runtime.md, section 8).
+struct Wiped(Vec<u8>);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            // SAFETY: `b` is a valid, aligned reference to a byte of the
+            // vector, which this value owns.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Whether the input after the mark can go to `sudo`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum State {
+    /// The shell has not reported yet.
+    #[default]
+    Waiting,
+    /// The shell reported: `sudo` runs it.
+    Open,
+    /// The command ended, or its channel was dropped, before the report.
+    Closed,
+}
+
+#[derive(Default)]
+struct Gate {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn set(&self, to: State) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == State::Waiting {
+            *state = to;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits until the gate opens. False if it closed, or `until` passed.
+    fn wait(&self, until: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match *state {
+                State::Open => return true,
+                State::Closed => return false,
+                State::Waiting => {}
+            }
+            let now = Instant::now();
+            if now >= until {
+                *state = State::Closed;
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, until - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The password line.
+    First,
+    /// The input of the call up to the end of its mark line. A `sudo` below
+    /// this one adds its password line before the mark.
+    Mark,
+    /// The wait for the gate.
+    Wait,
+    /// The rest, once the gate opened.
+    Rest,
+    /// The end of the input.
+    End,
+}
+
+/// The input of a command through `sudo` with a password.
+struct Gated {
+    first: Wiped,
+    sent: usize,
+    inner: Input,
+    phase: Phase,
+    /// The first bytes of the current line of the input before the mark.
+    head: Vec<u8>,
+    gate: Arc<Gate>,
+    until: Instant,
+}
+
+impl Read for Gated {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.phase {
+                Phase::First => {
+                    let left = &self.first.0[self.sent..];
+                    let n = left.len().min(buf.len());
+                    buf[..n].copy_from_slice(&left[..n]);
+                    self.sent += n;
+                    if self.sent == self.first.0.len() {
+                        self.phase = Phase::Mark;
+                        self.first.0.fill(0);
+                    }
+                    return Ok(n);
+                }
+                Phase::Mark => {
+                    // One byte at a time, to stop at the end of the line
+                    // that starts with the mark. A line before it is the
+                    // password of a sudo below this one.
+                    let mut n = 0;
+                    let mut byte = [0u8];
+                    while n < buf.len() {
+                        if self.inner.read(&mut byte)? == 0 {
+                            self.phase = Phase::End;
+                            break;
+                        }
+                        buf[n] = byte[0];
+                        n += 1;
+                        if byte[0] == b'\n' {
+                            let mark = self.head == b"rclmark-";
+                            self.head.fill(0);
+                            self.head.clear();
+                            if mark {
+                                self.phase = Phase::Wait;
+                                break;
+                            }
+                        } else if self.head.len() < 8 {
+                            self.head.push(byte[0]);
+                        }
+                    }
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                }
+                Phase::Wait => {
+                    self.phase = if self.gate.wait(self.until) {
+                        Phase::Rest
+                    } else {
+                        Phase::End
+                    };
+                }
+                Phase::Rest => return self.inner.read(buf),
+                Phase::End => return Ok(0),
+            }
+        }
+    }
+}
+
+/// The channel of a command through `sudo` with a password: opens the gate
+/// of its input at the first output of the shell.
+struct Watched {
+    inner: Option<Box<dyn Channel>>,
+    gate: Arc<Gate>,
+}
+
+impl Channel for Watched {
+    fn next(&mut self, wait: Option<Duration>) -> Option<Event> {
+        let event = self.inner.as_mut()?.next(wait);
+        match &event {
+            Some(Event::Output(Stream::Stdout, bytes)) if !bytes.is_empty() => {
+                self.gate.set(State::Open);
+            }
+            Some(Event::Exit(_) | Event::Lost(_)) => self.gate.set(State::Closed),
+            _ => {}
+        }
+        event
+    }
+
+    fn detach(mut self: Box<Self>) {
+        if let Some(inner) = self.inner.take() {
+            inner.detach();
+        }
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.gate.set(State::Closed);
+    }
+}
