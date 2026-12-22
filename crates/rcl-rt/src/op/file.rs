@@ -88,7 +88,13 @@ fn combinations(args: &Args) -> Result<(), String> {
             }
         }
     }
-    if given(args, file::BACKUP) && text(args, file::BACKUP) == text(args, file::PATH) {
+    // `/etc/./app` and `/etc//app` name `/etc/app` as well. A link that
+    // leads from one to the other is found by the machine.
+    if let (Some(backup), Some(path)) = (text(args, file::BACKUP), text(args, file::PATH))
+        && std::path::Path::new(backup)
+            .components()
+            .eq(std::path::Path::new(path).components())
+    {
         return Err("backup of file must not be its path".to_owned());
     }
     Ok(())

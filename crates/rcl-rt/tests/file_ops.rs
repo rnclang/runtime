@@ -826,6 +826,18 @@ fn file_checks_path_and_backup_before_the_write() {
             ..Row::default()
         },
         Row {
+            name: "backup with another spelling of the path of the file",
+            op: &FILE,
+            args: &[
+                ("path", r#""/etc/app.conf""#),
+                ("content", r#""b""#),
+                ("backup", r#""/etc/./app.conf""#),
+            ],
+            error: Some((Code::INVALID_ARGUMENT, 1)),
+            result: r#"status="failed" outcome="notStarted" changed=false attempts=1"#,
+            ..Row::default()
+        },
+        Row {
             name: "failed backup leaves the file alone",
             op: &FILE,
             args: ARGS,
@@ -1473,5 +1485,46 @@ fn the_operations_work_on_the_local_machine() {
             assert_eq!(summary(&ran.result), want, "{} {args:?}", op.info().name);
         }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A backup that is the target itself, through a link at the path, keeps
+/// no old content: the write refuses it and changes neither file.
+#[test]
+fn a_backup_through_a_link_to_itself_is_refused() {
+    let dir = std::env::temp_dir().join(format!("rcl-file-alias-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let backup = dir.join("app.conf.bak");
+    let link = dir.join("app.conf");
+    std::fs::write(&backup, "old\n").unwrap();
+    std::os::unix::fs::symlink(&backup, &link).unwrap();
+    let q = |p: &std::path::Path| format!("{:?}", p.to_str().unwrap());
+    let args = [
+        ("path", q(&link)),
+        ("content", q(std::path::Path::new("new\n"))),
+        ("backup", q(&backup)),
+    ];
+    let mut inv = Invocation::new(&FILE, Pos(0));
+    for (i, (name, value)) in args.iter().enumerate() {
+        let value = parse(value);
+        let pos = Pos(u32::try_from(i).unwrap() + 1);
+        inv = inv
+            .arg(name, Expr::new(pos, move |_, _| Ok(value.clone())))
+            .unwrap();
+    }
+    let ran = run(inv, &Local);
+    assert_eq!(ran.error, Some((Code::INVALID_ARGUMENT, 1)));
+    assert_eq!(
+        summary(&ran.result),
+        r#"status="failed" outcome="notStarted" changed=false attempts=1"#
+    );
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), "old\n");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
