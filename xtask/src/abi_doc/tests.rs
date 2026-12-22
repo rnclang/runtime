@@ -48,6 +48,7 @@ fn pack() -> Value {
             {"name": "kind", "optional": false}, {"name": "op", "optional": true}
         ]}],
         "kinds": {"value": 0, "invocation": 1},
+        "properties": {"when": 0, "policy.attempts": 4},
         "type_kinds": {"int": 3, "list": 9}
     })
 }
@@ -62,6 +63,7 @@ fn the_readme_lists_named_parameters_operations_and_word_offsets() {
         "`rcl_op_echo` | `core/echo` | `text` | | Display the text.",
         "`rcl_step` | Describe a step. | `kind`, `op?`",
         "`invocation = 1`",
+        "Property keys in `rcl_prop.key` are `policy.attempts = 4`, `when = 0`.",
         "Type kinds in `rcl_type.kind` are `int = 3`, `list = 9`.",
     ] {
         assert!(contract.contains(row), "missing {row}");
@@ -73,6 +75,8 @@ fn the_reference_must_match_the_fresh_pack() {
     for (field, replacement) in [
         ("/abi", json!(2)),
         ("/type_kinds", json!({})),
+        ("/properties", json!({})),
+        ("/properties/when", json!(4)),
         ("/type_kinds/list", json!("nine")),
         ("/type_kinds/list", json!(3)),
         ("/functions/1/params/0", json!("i32")),

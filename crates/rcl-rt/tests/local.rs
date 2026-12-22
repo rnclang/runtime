@@ -1,8 +1,21 @@
 //! The machine `local` with real processes.
 
 use rcl_rt::Code;
+use rcl_rt::clock::{Clock, SystemClock, Watch};
 use rcl_rt::host::local::Local;
-use rcl_rt::host::{ExecRequest, Exit, Machine, Progress};
+use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Progress};
+
+/// Runs the request on the machine `local` without a deadline.
+fn run(request: &ExecRequest) -> Result<ExecResult, Failure> {
+    let clock = SystemClock::new();
+    Local.exec(
+        request,
+        &Watch {
+            clock: &clock,
+            deadline: None,
+        },
+    )
+}
 
 fn request(cmd: &[&str]) -> ExecRequest {
     ExecRequest {
@@ -30,7 +43,7 @@ fn exit_codes_and_outputs() {
         (&["sh", "-c", "kill -TERM $$"], Exit::Signal(15), b"", b""),
     ];
     for (cmd, exit, stdout, stderr) in rows {
-        let r = Local.exec(&request(cmd)).unwrap();
+        let r = run(&request(cmd)).unwrap();
         assert_eq!(r.exit, exit, "{cmd:?}");
         assert_eq!(r.stdout, stdout, "{cmd:?}");
         assert_eq!(r.stderr, stderr, "{cmd:?}");
@@ -78,7 +91,7 @@ fn programs_that_cannot_start() {
         ),
     ];
     for (name, req, code) in rows {
-        let failure = Local.exec(&req).unwrap_err();
+        let failure = run(&req).unwrap_err();
         assert_eq!(failure.code, code, "{name}: {failure}");
         assert_eq!(failure.progress, Progress::NotStarted, "{name}");
     }
@@ -88,19 +101,19 @@ fn programs_that_cannot_start() {
 fn the_working_directory_and_the_input() {
     let mut req = request(&["pwd"]);
     req.workdir = Some("/".into());
-    assert_eq!(Local.exec(&req).unwrap().stdout, b"/\n");
+    assert_eq!(run(&req).unwrap().stdout, b"/\n");
 
     let mut req = request(&["cat"]);
     req.stdin = b"some input".to_vec();
-    assert_eq!(Local.exec(&req).unwrap().stdout, b"some input");
+    assert_eq!(run(&req).unwrap().stdout, b"some input");
 
     // Without input, the process reads the end of the input at once.
-    assert_eq!(Local.exec(&request(&["cat"])).unwrap().stdout, b"");
+    assert_eq!(run(&request(&["cat"])).unwrap().stdout, b"");
 }
 
 #[test]
 fn output_that_is_not_utf8_is_kept_as_bytes() {
-    let r = Local.exec(&request(&["printf", "a\\377b"])).unwrap();
+    let r = run(&request(&["printf", "a\\377b"])).unwrap();
     assert_eq!(r.stdout, b"a\xffb");
 }
 
@@ -108,7 +121,7 @@ fn output_that_is_not_utf8_is_kept_as_bytes() {
 fn large_outputs_on_both_streams_do_not_block() {
     // More than a pipe holds, on both streams at once.
     let script = "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2";
-    let r = Local.exec(&request(&["sh", "-c", script])).unwrap();
+    let r = run(&request(&["sh", "-c", script])).unwrap();
     assert_eq!(r.exit, Exit::Code(0));
     assert_eq!(r.stdout.len(), 300_000);
     assert_eq!(r.stderr.len(), 300_000);
@@ -117,8 +130,55 @@ fn large_outputs_on_both_streams_do_not_block() {
 #[test]
 fn the_process_leads_a_new_group() {
     let script = "ps -o pgid= -p $$; echo $$";
-    let r = Local.exec(&request(&["sh", "-c", script])).unwrap();
+    let r = run(&request(&["sh", "-c", script])).unwrap();
     let text = String::from_utf8(r.stdout).unwrap();
     let mut lines = text.lines().map(str::trim);
     assert_eq!(lines.next(), lines.next(), "the group id is the process id");
+}
+
+#[test]
+fn the_deadline_ends_the_group_and_keeps_what_was_read() {
+    const SECOND: i64 = 1_000_000_000;
+    /// A script, its deadline, and what the call gives: the failure, the
+    /// exit, the standard output.
+    type Row = (&'static str, i64, Option<Code>, Exit, &'static [u8]);
+    let rows: [Row; 4] = [
+        (
+            "printf early; sleep 30 & wait",
+            SECOND / 3,
+            Some(Code::TIMEOUT),
+            Exit::Signal(9),
+            b"early",
+        ),
+        // The shell ended, and its child holds the pipe.
+        (
+            "printf early; sleep 30 &",
+            SECOND / 3,
+            Some(Code::TIMEOUT),
+            Exit::Code(0),
+            b"early",
+        ),
+        // A child that left the group holds the pipe: the call waits a
+        // limited time after the signal and keeps what it read.
+        (
+            "printf early; perl -e 'use POSIX; setsid(); sleep 5' &",
+            SECOND / 3,
+            Some(Code::TIMEOUT),
+            Exit::Code(0),
+            b"early",
+        ),
+        ("printf done", 30 * SECOND, None, Exit::Code(0), b"done"),
+    ];
+    for (script, nanos, stopped, exit, stdout) in rows {
+        let clock = SystemClock::new();
+        let watch = Watch {
+            clock: &clock,
+            deadline: Some(clock.elapsed() + nanos),
+        };
+        let r = Local.exec(&request(&["sh", "-c", script]), &watch).unwrap();
+        assert_eq!(r.stopped, stopped, "{script}");
+        assert_eq!(r.exit, exit, "{script}");
+        assert_eq!(r.stdout, stdout, "{script}");
+        assert!(clock.elapsed() < 3 * SECOND, "{script} took too long");
+    }
 }

@@ -3,6 +3,7 @@
 //! The text is the argument `text` of the event `Started`, and a sink shows
 //! it. The operation always succeeds and changes nothing.
 
+use crate::engine::op::DEFAULT_TIMEOUT;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 
 crate::result_type!(MESSAGE_RESULT, "message", []);
@@ -14,6 +15,8 @@ pub static MESSAGE_INFO: OpInfo = OpInfo {
     args: &["text"],
     host: false,
     result: &MESSAGE_RESULT,
+    timeout: Some(DEFAULT_TIMEOUT),
+    reconciliation: true,
 };
 
 /// The operation `message`.

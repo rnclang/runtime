@@ -43,8 +43,13 @@ impl Code {
     pub const TIMEOUT: Code = Code(5003);
     /// `RCL5004`: the run was canceled while an operation ran.
     pub const CANCELED: Code = Code(5004);
+    /// `RCL5005`: the condition `failedWhen` of an operation was true.
+    pub const CONDITION_FAILED: Code = Code(5005);
     /// `RCL5006`: an operation failed in a way that has no code of its own.
     pub const OPERATION_FAILED: Code = Code(5006);
+    /// `RCL5007`: a state operation has no tool for the operating system of
+    /// the machine.
+    pub const UNSUPPORTED_SYSTEM: Code = Code(5007);
     /// `RCL5101`: a process ended with an exit code that is not accepted.
     pub const UNACCEPTED_EXIT_CODE: Code = Code(5101);
     /// `RCL5102`: no program has the name or the path that the operation gives.

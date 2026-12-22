@@ -15,7 +15,7 @@ use crate::{Result, host_target, llvm_bin, root, run};
 
 /// What the test program must do for each command line: the arguments,
 /// the exit status, the standard output, and a text in the standard error.
-const CASES: [(&[&str], i32, &str, &str); 8] = [
+const CASES: [(&[&str], i32, &str, &str); 9] = [
     (
         &[],
         0,
@@ -45,6 +45,12 @@ const CASES: [(&[&str], i32, &str, &str); 8] = [
         1,
         "",
         "RCL4001 IntegerOverflow at main.rcl:11:17",
+    ),
+    (
+        &["nobody"],
+        1,
+        "",
+        "RCL5005 ConditionFailed at main.rcl:10:1",
     ),
     (
         &["--count=x"],

@@ -130,9 +130,10 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
             fields.join(", ")
         ));
     }
-    for (field, title, table) in [
-        ("kinds", "Step", "rcl_step"),
-        ("type_kinds", "Type", "rcl_type"),
+    for (field, title, place) in [
+        ("kinds", "Step kinds", "rcl_step.kind"),
+        ("properties", "Property keys", "rcl_prop.key"),
+        ("type_kinds", "Type kinds", "rcl_type.kind"),
     ] {
         let kinds = abi[field]
             .as_object()
@@ -150,7 +151,7 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
             labels.push(format!("`{name} = {code}`"));
         }
         out.push_str(&format!(
-            "\n{title} kinds in `{table}.kind` are {}.\n",
+            "\n{title} in `{place}` are {}.\n",
             labels.join(", ")
         ));
     }

@@ -7,8 +7,8 @@ use std::path::Path;
 use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
-    Args, Env, Expr, Invocation, OpCx, OpInfo, Operation, Outcome, Program, Scenario, Step, Stop,
-    run,
+    Args, DEFAULT_TIMEOUT, Env, Expr, Invocation, OpCx, OpInfo, Operation, Outcome, Program,
+    Scenario, Step, Stop, run,
 };
 use rcl_rt::event::text::{Style, Text};
 use rcl_rt::event::{Event, Position, RunStatus, Sink, StepInfo};
@@ -25,6 +25,8 @@ static WORK_INFO: OpInfo = OpInfo {
     args: &["changed"],
     host: false,
     result: &WORK_RESULT,
+    timeout: Some(DEFAULT_TIMEOUT),
+    reconciliation: false,
 };
 
 /// Takes a while, and changes something if its argument says so.

@@ -1,8 +1,9 @@
 //! The parts of `abi.json` that come from the declarations of the runtime:
-//! the tables, the step kinds and the operations (design/architecture.md,
-//! section 5.6). The generator of `runcil` builds a table by the names of
-//! its fields and names an operation, its arguments and its result fields
-//! by contract, so it holds no layout and no name of its own.
+//! the tables, the step kinds, the property keys and the operations
+//! (design/architecture.md, section 5.6). The generator of `runcil` builds
+//! a table by the names of its fields and names an operation, its arguments
+//! and its result fields by contract, so it holds no layout and no name of
+//! its own.
 
 use rcl_rt::abi::tables::Table;
 use rcl_rt::engine::OpInfo;
@@ -25,7 +26,7 @@ pub fn tables(tables: &[Table]) -> Value {
     Value::Array(list)
 }
 
-/// The numbers of the step or type kinds by name.
+/// The numbers of the step kinds, property keys or type kinds by name.
 pub fn kinds(kinds: &[(&str, usize)]) -> Value {
     let map: Map<String, Value> = kinds
         .iter()

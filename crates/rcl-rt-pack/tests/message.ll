@@ -10,7 +10,7 @@
 
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr }
-%step = type { i64, ptr, i64, i64, ptr, ptr, ptr, i64, ptr }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
@@ -27,7 +27,7 @@
 ]
 
 @steps = private constant [1 x %step] [
-  %step { i64 1, ptr @rcl_op_message, i64 0, i64 0, ptr null, ptr null, ptr @args.message, i64 1, ptr null }
+  %step { i64 1, ptr @rcl_op_message, i64 0, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null }
 ]
 
 @program = private constant %program {

@@ -15,7 +15,7 @@
 pub use rcl_value::layout::{Field, Table, is_word};
 
 use crate::cli::Parameter;
-use crate::engine::{self, Cx, Expr, Frame, Invocation, Program, Scenario, Step, Stop};
+use crate::engine::{self, Cx, Expr, Frame, Invocation, Policy, Program, Scenario, Step, Stop};
 use crate::event::Position;
 use crate::value::{RecordType, StrRef, Value};
 
@@ -35,6 +35,30 @@ pub const KIND_VALUE: usize = 0;
 
 /// The kind of a step that is an invocation.
 pub const KIND_INVOCATION: usize = 1;
+
+/// The keys of [`RclProp::key`] by name: the optional parts of an
+/// invocation, as the source spells them.
+pub const PROPERTIES: [(&str, usize); 9] = [
+    ("when", PROP_WHEN),
+    ("description", PROP_DESCRIPTION),
+    ("output", PROP_OUTPUT),
+    ("policy.timeout", PROP_TIMEOUT),
+    ("policy.attempts", PROP_ATTEMPTS),
+    ("policy.delay", PROP_DELAY),
+    ("policy.allowFail", PROP_ALLOW_FAIL),
+    ("policy.changedWhen", PROP_CHANGED_WHEN),
+    ("policy.failedWhen", PROP_FAILED_WHEN),
+];
+
+const PROP_WHEN: usize = 0;
+const PROP_DESCRIPTION: usize = 1;
+const PROP_OUTPUT: usize = 2;
+const PROP_TIMEOUT: usize = 3;
+const PROP_ATTEMPTS: usize = 4;
+const PROP_DELAY: usize = 5;
+const PROP_ALLOW_FAIL: usize = 6;
+const PROP_CHANGED_WHEN: usize = 7;
+const PROP_FAILED_WHEN: usize = 8;
 
 crate::table! {
     /// A position of the source: `file:line:column`.
@@ -65,6 +89,19 @@ crate::table! {
 }
 
 crate::table! {
+    /// An optional part of an invocation: its key from [`PROPERTIES`], the
+    /// position of its value, and the function of the value.
+    pub struct RclProp as rcl_prop {
+        /// The key, a number of `properties` in `abi.json`.
+        pub key: usize,
+        /// The index of the position of the value.
+        pub pos: usize,
+        /// The function of the value.
+        pub thunk: Thunk,
+    }
+}
+
+crate::table! {
     /// A step: an entry of `values` (kind 0) or an invocation (kind 1).
     pub struct RclStep as rcl_step {
         /// 0 for an entry of `values`, 1 for an invocation.
@@ -77,16 +114,15 @@ crate::table! {
         /// An entry of `values`: its slot. An invocation: the slot of its
         /// result plus 1, or 0 for none.
         pub slot: usize,
-        /// The guard, or null.
-        optional guard: Option<Thunk>,
-        /// The description, or null.
-        optional description: Option<Thunk>,
         /// The arguments, in the order of the source.
         optional args: *const RclArg,
         /// The number of arguments.
         optional arg_count: usize,
-        /// An entry of `values`: its expression. An invocation: its output,
-        /// or null.
+        /// The properties of an invocation, in the order of the source.
+        optional props: *const RclProp,
+        /// The number of properties.
+        optional prop_count: usize,
+        /// An entry of `values`: its expression. An invocation: null.
         optional expr: Option<Thunk>,
     }
 }
@@ -277,10 +313,13 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
         let mut steps = Vec::new();
         for s in items(table.steps, table.step_count) {
             match s.kind {
-                KIND_VALUE => steps.push(Step::Value {
-                    slot: s.slot,
-                    expr: wrap(s.pos, s.expr.expect("an entry of values has an expression")),
-                }),
+                KIND_VALUE => {
+                    assert_eq!(s.prop_count, 0, "an entry of values has no properties");
+                    steps.push(Step::Value {
+                        slot: s.slot,
+                        expr: wrap(s.pos, s.expr.expect("an entry of values has an expression")),
+                    });
+                }
                 KIND_INVOCATION => {
                     let op: OpRef = *s.op;
                     let mut inv = Invocation::new(op, pos_of(s.pos));
@@ -290,14 +329,31 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
                             .arg(name, wrap(a.pos, a.thunk))
                             .unwrap_or_else(|e| panic!("{e}"));
                     }
-                    if let Some(f) = s.guard {
-                        inv = inv.guard(wrap(s.pos, f));
-                    }
-                    if let Some(f) = s.description {
-                        inv = inv.description(wrap(s.pos, f));
-                    }
-                    if let Some(f) = s.expr {
-                        inv = inv.output(wrap(s.pos, f));
+                    assert!(
+                        s.expr.is_none(),
+                        "an invocation has its output as a property"
+                    );
+                    let mut seen = Vec::new();
+                    for p in items(s.props, s.prop_count) {
+                        assert!(
+                            !seen.contains(&p.key),
+                            "the property {} is given twice",
+                            p.key
+                        );
+                        seen.push(p.key);
+                        let expr = wrap(p.pos, p.thunk);
+                        inv = match p.key {
+                            PROP_WHEN => inv.guard(expr),
+                            PROP_DESCRIPTION => inv.description(expr),
+                            PROP_OUTPUT => inv.output(expr),
+                            PROP_TIMEOUT => inv.policy(Policy::Timeout, expr),
+                            PROP_ATTEMPTS => inv.policy(Policy::Attempts, expr),
+                            PROP_DELAY => inv.policy(Policy::Delay, expr),
+                            PROP_ALLOW_FAIL => inv.policy(Policy::AllowFail, expr),
+                            PROP_CHANGED_WHEN => inv.policy(Policy::ChangedWhen, expr),
+                            PROP_FAILED_WHEN => inv.policy(Policy::FailedWhen, expr),
+                            other => panic!("a property with the key {other}"),
+                        };
                     }
                     if s.slot > 0 {
                         inv = inv.slot(s.slot - 1);
@@ -322,9 +378,10 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
 }
 
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 13] = [
+pub const TABLES: [Table; 14] = [
     RclPosition::TABLE,
     RclArg::TABLE,
+    RclProp::TABLE,
     RclStep::TABLE,
     RclParam::TABLE,
     RclProgram::TABLE,
@@ -350,6 +407,11 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclArg::TABLE.name,
             RclArg::WORDS,
             RclArg::fields_not_words(),
+        ),
+        (
+            RclProp::TABLE.name,
+            RclProp::WORDS,
+            RclProp::fields_not_words(),
         ),
         (
             RclStep::TABLE.name,
