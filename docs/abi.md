@@ -133,6 +133,7 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 |---|---|
 | `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | Borrow a slot for reading. Depth 0 selects this frame, depth 1 its parent. |
 | `void rcl_frame_arg(ptr frame, i64 depth, i64 slot, ptr out)` | Copy the argument the caller supplied for a parameter. An omitted argument stays Missing even after binding a default. Explicit null stays null. |
+| `void rcl_run_record(ptr ctx, ptr out)` | Copy the predeclared record `run` of the run: `started`, a `datetime`, and `id`, a `string`, in this order. It is the same everywhere in one run, and a module sees the record of the run that invokes it. |
 | `void rcl_rec_new(ptr ty, ptr fields, ptr out)` | Borrow a constant `rcl_record` type and copy its field values in declaration order. Missing marks an absent field. The pointer to the values can be null for an empty record. |
 | `void rcl_rec_get(ptr rec, i64 index, ptr out)` | Read a record field by index. An absent field gives Missing. |
 
@@ -335,6 +336,9 @@ of the script after them.
 | `rcl_op_file` | `core/file` | `path`, `content`, `owner`, `group`, `mode`, `state`, `validate`, `backup` | | Make a file have the content, owner, group and mode, or remove a file or a link with `state: "absent"`. Take the content as a string in UTF-8 or as bytes. With `backup`, check `path` and `backup` with `stat` first; the write of the machine runs `validate` and makes the copy. Fail with `RCL4005` at the operation, without another try, for arguments that do not go together. Report each warning of the write as a `warning` event. |
 | `rcl_op_directory` | `core/directory` | `path`, `owner`, `group`, `mode`, `state` | | Make a directory exist with the owner, group and mode, creating the directories on the way, or remove an empty directory with `state: "absent"`. |
 | `rcl_op_link` | `core/link` | `path`, `to` | | Make a symbolic link that holds `to`, replacing a link that points elsewhere in one step. |
+| `rcl_op_prompt` | `core/prompt` | `text`, `default`, `allowEmpty` | | Ask `text` on the terminal of the program and give the line as `output`. An empty line gives `default`, the empty string with `allowEmpty`, or asks again. Without a terminal give `default`, or fail with `RCL5009` before the operation starts. Ask one prompt at a time, and have no default deadline. |
+| `rcl_op_prompt_secret` | `core/prompt.secret` | `text`, `default`, `confirm` | | Ask as `prompt` with the echo of the terminal off. With `confirm`, ask twice and ask both again if the answers differ. |
+| `rcl_op_random_string` | `core/random.string` | `length`, `alphabet`, `path`, `owner`, `group`, `mode` | | Give `length` characters of `alphabet` from the source of randomness of the system as `output`. With `path`, give the value of the file at the path, or create the file with the value and a line feed in one step through a new file and a hard link, with the mode `0o600` without `mode`. Fail with `RCL4005` at the operation for `owner`, `group` or `mode` without `path`. |
 
 ## Results without an operation
 

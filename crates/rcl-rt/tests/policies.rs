@@ -692,6 +692,8 @@ fn tries_waits_conditions_and_deadlines() {
                 mode: &Run,
                 target: &machine,
                 settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
             },
             vec![],
         );
@@ -750,6 +752,8 @@ fn sleep_has_a_deadline_only_from_its_step() {
                 mode: &Run,
                 target: &machine,
                 settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
             },
             vec![],
         );
@@ -782,6 +786,8 @@ fn the_deadline_covers_the_check_of_a_path() {
             mode: &Run,
             target: &machine,
             settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: rcl_rt::engine::RunInfo::default(),
         },
         vec![],
     );

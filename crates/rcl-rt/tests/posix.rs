@@ -20,8 +20,8 @@ use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
 use rcl_rt::host::posix::{COMMAND, Channel, Input, Posix, SCRIPTS, Transport};
 use rcl_rt::host::{
-    DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileKind, Machine, Progress, Removal,
-    WriteRequest,
+    CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileKind,
+    Machine, Progress, Removal, WriteRequest,
 };
 
 const SECOND: i64 = 1_000_000_000;
@@ -735,6 +735,55 @@ fn the_calls_on_files_give_what_local_gives() {
         // A shell with a mask that would make a new file readable to all.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         files(shell.name, &shell.machine(true), &dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// `create` makes a file once and then gives its content, on `local` and
+/// on every shell (operations.md, section 5.2).
+#[test]
+fn create_makes_a_file_once() {
+    let check = |name: &str, machine: &dyn Machine, dir: &Path| {
+        let p = |s: &str| dir.join(s).to_str().unwrap().to_owned();
+        let request = |path: &str| CreateRequest {
+            path: path.to_owned(),
+            content: b"value\n".to_vec(),
+            owner: None,
+            group: None,
+            mode: 0o640,
+        };
+        let made = machine.create(&request(&p("new"))).unwrap();
+        assert!(matches!(made, Created::New(_)), "{name}: {made:?}");
+        assert_eq!(fs::read(p("new")).unwrap(), b"value\n", "{name}");
+        let mode = fs::metadata(p("new")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640, "{name}");
+        let mut again = request(&p("new"));
+        again.content = b"other\n".to_vec();
+        assert_eq!(
+            machine.create(&again).unwrap(),
+            Created::Exists(b"value\n".to_vec()),
+            "{name}"
+        );
+        fs::create_dir(p("dir")).unwrap();
+        let code = |r: Result<Created, Failure>| r.unwrap_err().code;
+        assert_eq!(
+            code(machine.create(&request(&p("dir")))),
+            Code::WRONG_FILE_KIND,
+            "{name}"
+        );
+        assert_eq!(
+            code(machine.create(&request(&p("none/new")))),
+            Code::FILE_NOT_FOUND,
+            "{name}"
+        );
+        assert!(leftovers(dir).is_empty(), "{name}: {:?}", leftovers(dir));
+    };
+    let dir = scratch("create-local");
+    check("local", &Local, &dir);
+    let _ = fs::remove_dir_all(&dir);
+    for shell in shells("create") {
+        let dir = scratch(&format!("create-{}", shell.name));
+        check(shell.name, &shell.machine(false), &dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -352,7 +352,7 @@ entry:
   ret i32 %status
 }
 
-; [shown.text, shown.exitCode, count + 1, true, null, args]
+; [shown.text, shown.exitCode, count + 1, true, run.id != "", args]
 define internal i32 @output(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   %items = alloca [6 x %v]
@@ -362,8 +362,14 @@ entry:
   %a1 = getelementptr [3 x %v], ptr %args, i64 0, i64 1
   %a2 = getelementptr [3 x %v], ptr %args, i64 0, i64 2
   %one = alloca %v
+  %run = alloca %v
+  %id = alloca %v
+  %none = alloca %v
   store [6 x %v] zeroinitializer, ptr %items
   store %v zeroinitializer, ptr %one
+  store %v zeroinitializer, ptr %run
+  store %v zeroinitializer, ptr %id
+  store %v zeroinitializer, ptr %none
   %i0 = getelementptr [6 x %v], ptr %items, i64 0, i64 0
   %i1 = getelementptr [6 x %v], ptr %items, i64 0, i64 1
   %i2 = getelementptr [6 x %v], ptr %items, i64 0, i64 2
@@ -381,7 +387,10 @@ entry:
 
 rest:
   call void @rcl_v_bool(i32 1, ptr %i3)
-  call void @rcl_v_null(ptr %i4)
+  call void @rcl_run_record(ptr %ctx, ptr %run)
+  call void @rcl_rec_get(ptr %run, i64 1, ptr %id)
+  call void @rcl_v_str(ptr @s.file, i64 0, ptr %none)
+  call void @rcl_ne(ptr %id, ptr %none, ptr %i4)
   call void @rcl_frame_arg(ptr %frame, i64 0, i64 0, ptr %a0)
   call void @rcl_frame_arg(ptr %frame, i64 0, i64 1, ptr %a1)
   call void @rcl_frame_arg(ptr %frame, i64 0, i64 5, ptr %a2)
@@ -392,6 +401,9 @@ rest:
 exit:
   %status = phi i32 [ %sum, %entry ], [ 0, %rest ]
   call void @rcl_v_drop(ptr %one)
+  call void @rcl_v_drop(ptr %run)
+  call void @rcl_v_drop(ptr %id)
+  call void @rcl_v_drop(ptr %none)
   call void @rcl_v_drop(ptr %i0)
   call void @rcl_v_drop(ptr %i1)
   call void @rcl_v_drop(ptr %i2)

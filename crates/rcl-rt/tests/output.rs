@@ -204,6 +204,8 @@ fn output_events_come_between_start_and_end_and_join_to_the_fields() {
                 mode: &Run,
                 target: &machine,
                 settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
             },
             vec![],
         );
@@ -245,6 +247,8 @@ fn the_text_sink_shows_the_output_with_verbose_only() {
                 mode: &Run,
                 target: &machine,
                 settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
             },
             vec![],
         );

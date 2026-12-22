@@ -112,3 +112,47 @@ impl Drop for Wiped {
         wipe(&mut self.0);
     }
 }
+
+/// Fills `buf` from the source of randomness of the system, which is fit
+/// for keys: `getrandom(2)` on Linux, `getentropy(2)` on macOS.
+pub fn random(buf: &mut [u8]) -> std::io::Result<()> {
+    let mut rest = buf;
+    while !rest.is_empty() {
+        let n = random_part(rest)?;
+        rest = &mut rest[n..];
+    }
+    Ok(())
+}
+
+/// Fills a part of `buf` at the start, and gives its length.
+#[cfg(target_os = "linux")]
+fn random_part(buf: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: getrandom(2) writes at most `buf.len()` bytes into the
+    // buffer, which lives for the call.
+    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+    match usize::try_from(n) {
+        Ok(n) => Ok(n),
+        Err(_) => {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                Ok(0)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Fills a part of `buf` at the start, and gives its length.
+#[cfg(not(target_os = "linux"))]
+fn random_part(buf: &mut [u8]) -> std::io::Result<usize> {
+    // getentropy(2) gives at most 256 bytes for each call.
+    let n = buf.len().min(256);
+    // SAFETY: getentropy(2) writes `n` bytes into the buffer, which has at
+    // least that many and lives for the call.
+    if unsafe { libc::getentropy(buf.as_mut_ptr().cast(), n) } == 0 {
+        Ok(n)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}

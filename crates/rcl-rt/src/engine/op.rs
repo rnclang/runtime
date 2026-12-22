@@ -5,6 +5,7 @@ use crate::clock::{Clock, Watch};
 use crate::diag::Code;
 pub use crate::host::{Failure, Progress};
 use crate::host::{Machine, Stream};
+use crate::terminal::Terminal;
 use crate::value::{RecordType, Value};
 
 /// The facts about an operation that the engine needs. Each operation has
@@ -294,6 +295,8 @@ pub struct OpCx<'a> {
     /// operation; an operation such as `sleep` then does its work without
     /// waiting (operations.md, section 5).
     pub dry_run: bool,
+    /// The terminal that prompts ask on (operations.md, section 5.1).
+    pub terminal: &'a dyn Terminal,
 }
 
 impl<'a> OpCx<'a> {

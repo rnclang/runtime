@@ -18,6 +18,8 @@ pub mod fs;
 pub mod link;
 pub mod message;
 pub mod probe;
+pub mod prompt;
+pub mod random;
 pub mod sleep;
 
 pub use directory::DIRECTORY;
@@ -28,4 +30,6 @@ pub use fs::{FS_BYTES, FS_LIST, FS_READ, FS_STAT};
 pub use link::LINK;
 pub use message::MESSAGE;
 pub use probe::PROBE;
+pub use prompt::{PROMPT, PROMPT_SECRET};
+pub use random::RANDOM_STRING;
 pub use sleep::SLEEP;

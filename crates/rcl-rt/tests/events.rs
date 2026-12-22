@@ -114,6 +114,8 @@ fn the_stream_of_a_run() {
                 mode: &Run,
                 target: &machine,
                 settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
             },
             vec![],
         );
@@ -340,6 +342,8 @@ fn verbose_shows_a_step_that_its_guard_skipped() {
                 mode: &Run,
                 target: &machine,
                 settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
             },
             vec![],
         );

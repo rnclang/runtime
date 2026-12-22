@@ -90,6 +90,8 @@ fn events(program: &Program, machine: &dyn Machine) -> (String, Option<Code>) {
                 mode: &Run,
                 target: machine,
                 settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
             },
             vec![Some(Value::str(SECRET))],
         )

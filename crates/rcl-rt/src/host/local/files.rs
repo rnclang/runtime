@@ -16,7 +16,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -27,8 +27,8 @@ use super::{Local, ids};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{
-    DirectoryRequest, ExecRequest, Exit, Failure, FileInfo, FileKind, Machine, Progress, Removal,
-    WriteRequest, Written,
+    CreateRequest, Created, DirectoryRequest, ExecRequest, Exit, Failure, FileInfo, FileKind,
+    Machine, Progress, Removal, WriteRequest, Written,
 };
 
 /// The most symbolic links that `write` follows, as `SYMLOOP_MAX` of Linux.
@@ -58,6 +58,9 @@ pub enum Step {
     Backup,
     /// It takes the place of the target.
     Rename,
+    /// It is linked to the path as a hard link: the step of `create` in the
+    /// place of the rename.
+    Link,
     /// A path that had no file gets the label of the policy.
     Restorecon,
     /// The directory of the target is flushed.
@@ -901,6 +904,111 @@ impl Drop for Temp {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// `create` (operations.md, section 5.2): a new file next to the path,
+/// with its content, owner, group and mode, flushed, and then a hard link
+/// to the path. The new file is removed under its own name after the link,
+/// and after a failure.
+pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Created, Failure> {
+    let path = Path::new(&request.path);
+    if let Some(content) = existing(path)? {
+        return Ok(Created::Exists(content));
+    }
+    let dir = parent(path);
+    match fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(no_directory(path)),
+        Err(e) if missing(&e) => return Err(no_directory(path)),
+        Err(e) => return Err(system(&e, "examine", dir)),
+    }
+    let wanted = Wanted::resolve(
+        request.owner.as_deref(),
+        request.group.as_deref(),
+        Some(request.mode),
+    )?;
+    let mut temp = Temp::create(sys, dir, path)?;
+    let step = |step: Step, temp: &Temp| sys.before(step, &temp.path);
+
+    step(Step::Content, &temp)
+        .and_then(|()| temp.file.write_all(&request.content))
+        .map_err(|e| system(&e, "write", &temp.path))?;
+
+    step(Step::Owner, &temp)
+        .and_then(|()| {
+            let now = temp.file.metadata()?;
+            let uid = wanted.uid.filter(|u| *u != now.uid());
+            let gid = wanted.gid.filter(|g| *g != now.gid());
+            if uid.is_some() || gid.is_some() {
+                std::os::unix::fs::fchown(&temp.file, uid, gid)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| system(&e, "give the owner and the group to", &temp.path))?;
+
+    step(Step::Mode, &temp)
+        .and_then(|()| {
+            temp.file
+                .set_permissions(fs::Permissions::from_mode(request.mode))
+        })
+        .map_err(|e| system(&e, "change the mode of", &temp.path))?;
+
+    step(Step::FlushFile, &temp)
+        .and_then(|()| flush(&temp.file))
+        .map_err(|e| system(&e, "flush", &temp.path))?;
+
+    match step(Step::Link, &temp).and_then(|()| fs::hard_link(&temp.path, path)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            drop(temp);
+            // Another run made the file first: its value counts.
+            return match existing(path)? {
+                Some(content) => Ok(Created::Exists(content)),
+                None => Err(fail(
+                    Code::FILE_ERROR,
+                    format!("{} was removed while it was created", path.display()),
+                )),
+            };
+        }
+        Err(e) => return Err(system(&e, "link a new file to", path)),
+    }
+    drop(temp);
+    let mut warnings = Vec::new();
+    if let Err(e) = sys
+        .before(Step::FlushDirectory, path)
+        .and_then(|()| flush_directory(dir))
+        && !cannot_flush_directory(&e)
+    {
+        warnings.push(format!(
+            "the directory {} of {} was not flushed: {e}",
+            dir.display(),
+            path.display()
+        ));
+    }
+    Ok(Created::New(warnings))
+}
+
+/// The content of the regular file at `path`, through a symbolic link, or
+/// `None` if nothing has the path.
+fn existing(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Err(no_directory(path)),
+        Err(e) => return Err(system(&e, "examine", path)),
+    };
+    let found = if metadata.file_type().is_symlink() {
+        // A link that leads nowhere is a link, not a file.
+        fs::metadata(path).map_err(|_| wrong_kind(path, &metadata, "a regular file"))?
+    } else {
+        metadata
+    };
+    if !found.is_file() {
+        return Err(wrong_kind(path, &found, "a regular file"));
+    }
+    fs::read(path)
+        .map(Some)
+        .map_err(|e| system(&e, "read", path))
 }
 
 pub(super) fn directory(request: &DirectoryRequest) -> Result<bool, Failure> {

@@ -40,8 +40,8 @@ use std::time::Duration;
 use call::{Call, Done, Kind};
 
 use super::{
-    DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine,
-    Progress, Removal, Stream, WriteRequest, Written,
+    CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo,
+    FileKind, Machine, Progress, Removal, Stream, WriteRequest, Written,
 };
 use crate::clock::Watch;
 use crate::diag::Code;
@@ -70,7 +70,7 @@ pub const BOOTSTRAP: &str = concat!(
 pub const COMMAND: [&str; 5] = ["sh", "-c", "eval \"$1\"", "rcl", BOOTSTRAP];
 
 /// The scripts, by name, for tests that read them.
-pub const SCRIPTS: [(&str, &str); 12] = [
+pub const SCRIPTS: [(&str, &str); 13] = [
     ("prelude.sh", PRELUDE),
     ("stat.sh", STAT),
     ("list.sh", LIST),
@@ -81,6 +81,7 @@ pub const SCRIPTS: [(&str, &str); 12] = [
     ("mkdir.sh", MKDIR),
     ("remove.sh", REMOVE),
     ("link.sh", LINK),
+    ("create.sh", CREATE),
     ("exec.sh", EXEC),
     ("kill.sh", KILL),
 ];
@@ -95,6 +96,7 @@ const WRITE: &str = include_str!("write.sh");
 const MKDIR: &str = include_str!("mkdir.sh");
 const REMOVE: &str = include_str!("remove.sh");
 const LINK: &str = include_str!("link.sh");
+const CREATE: &str = include_str!("create.sh");
 const EXEC: &str = include_str!("exec.sh");
 const KILL: &str = include_str!("kill.sh");
 
@@ -369,6 +371,10 @@ impl Machine for Posix {
         Ok(text(&done.stdout).trim_end() == "removed")
     }
 
+    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
+        self.create_file(request)
+    }
+
     fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
         no_nul(target)?;
         let mut script = Script::new();
@@ -382,6 +388,38 @@ impl Machine for Posix {
 }
 
 impl Posix {
+    /// `create` (operations.md, section 5.2) with the script `create.sh`.
+    fn create_file(&self, request: &CreateRequest) -> Result<Created, Failure> {
+        let path = &request.path;
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(path));
+        script.var("rcl_size", &request.content.len().to_string());
+        script.var(
+            "rcl_own",
+            &owner_spec(request.owner.as_deref(), request.group.as_deref()),
+        );
+        script.var("rcl_mode", &format!("{:04o}", request.mode));
+        let input: Input = Box::new(Cursor::new(request.content.clone()));
+        let done = self
+            .run(CREATE, script, input, None)
+            .map_err(|f| about(f, path))?;
+        if let Some(content) = done.stdout.strip_prefix(b"exists\n") {
+            return Ok(Created::Exists(content.to_vec()));
+        }
+        if done.stdout != b"new\n" {
+            return Err(unreadable(path));
+        }
+        let dir = parent(path);
+        Ok(Created::New(
+            done.warnings
+                .into_iter()
+                .map(|(_, reason)| {
+                    format!("the directory {dir} of {path} was not flushed: {reason}")
+                })
+                .collect(),
+        ))
+    }
+
     /// Gives an entry the owner, the group and the mode of `change`.
     fn attributes(&self, path: &str, change: &Change) -> Result<(), Failure> {
         let mut script = Script::new();

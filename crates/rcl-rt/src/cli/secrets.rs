@@ -14,7 +14,7 @@
 //! and all that cannot be obtained are reported together.
 
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::FromRawFd;
 
 use super::{ArgError, Parameter, base};
@@ -104,60 +104,15 @@ impl Outside for System {
             .write(true)
             .open("/dev/tty")
             .ok()?;
-        Some(ask_hidden(&tty, question))
-    }
-}
-
-/// Writes the question on the terminal, reads a line with the echo turned
-/// off, and turns it on again.
-pub(crate) fn ask_hidden(tty: &std::fs::File, question: &str) -> io::Result<Wiped> {
-    use std::os::fd::AsRawFd;
-    let fd = tty.as_raw_fd();
-    // SAFETY: a termios is plain data, for which all zeros is a value.
-    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: tcgetattr(3) fills the structure, which lives for the call.
-    if unsafe { libc::tcgetattr(fd, &raw mut saved) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut quiet = saved;
-    quiet.c_lflag &= !libc::ECHO;
-    quiet.c_lflag |= libc::ECHONL;
-    let mut out = tty;
-    write!(out, "{question}: ")?;
-    out.flush()?;
-    // SAFETY: tcsetattr(3) reads the structure, which lives for the call.
-    if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw const quiet) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let line = read_line(tty);
-    // SAFETY: as above; the saved state is restored also after an error.
-    unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw const saved) };
-    line
-}
-
-/// Reads one line, byte by byte so that nothing after it is taken, and
-/// gives it without its end.
-fn read_line(mut input: &std::fs::File) -> io::Result<Wiped> {
-    let mut line = Wiped::default();
-    let mut byte = [0u8];
-    loop {
-        match input.read(&mut byte)? {
-            0 if line.0.is_empty() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the terminal was closed",
-                ));
-            }
-            0 => break,
-            _ if byte[0] == b'\n' => break,
-            _ => line.0.push(byte[0]),
+        match crate::terminal::ask(&tty, question, true, None) {
+            Ok(Some(line)) => Some(Ok(line)),
+            Ok(None) => Some(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the terminal was closed",
+            ))),
+            Err(f) => Some(Err(io::Error::other(f.message))),
         }
     }
-    if line.0.last() == Some(&b'\r') {
-        line.0.pop();
-    }
-    secure::wipe(&mut byte);
-    Ok(line)
 }
 
 /// How a value came, for its rules.

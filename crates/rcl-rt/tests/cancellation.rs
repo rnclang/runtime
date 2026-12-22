@@ -307,6 +307,8 @@ fn run_requested(p: &Program, requests: &[Duration]) -> (RunResult, Duration) {
         mode: &Run,
         target: &Local,
         settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
     };
     let start = Instant::now();
     let result = rcl_rt::engine::run(p, &mut env, vec![]);

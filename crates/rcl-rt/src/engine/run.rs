@@ -3,7 +3,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use crate::clock::Clock;
+use crate::clock::{Clock, Timestamp};
 use crate::diag::{Code, EvalError, Pos};
 use crate::engine::control::Control;
 use crate::engine::mode::Mode;
@@ -16,7 +16,8 @@ use crate::engine::{
 use crate::event::{Event, Position, RunError, RunStatus, Sink};
 use crate::host::Machine;
 use crate::ops;
-use crate::value::{Value, notation};
+use crate::terminal::Terminal;
+use crate::value::{RecordType, StrRef, Value, notation};
 
 /// The time limit of a cleanup without a setting: 30 seconds (execution.md,
 /// section 8).
@@ -55,6 +56,61 @@ pub struct Env<'a> {
     pub target: &'a dyn Machine,
     /// The settings of the engine.
     pub settings: Settings,
+    /// The terminal that prompts ask on (operations.md, section 5.1).
+    pub terminal: &'a dyn Terminal,
+    /// When the run started, and its id: the record `run`.
+    pub run: RunInfo,
+}
+
+/// The values of the predeclared record `run` (language.md, section 6.4):
+/// when the run started, and the id of the run. The record of the run has
+/// both (tool.md, "The record of a run").
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct RunInfo {
+    /// The moment at which the run started.
+    pub started: Timestamp,
+    /// The id: 1 to 64 lower-case ASCII letters, digits and hyphens, not
+    /// starting with a hyphen.
+    pub id: String,
+}
+
+/// The fields of the record `run`, in their order (docs/abi.md,
+/// `rcl_run_record`).
+static RUN_FIELDS: [StrRef; 2] = [StrRef::new("started"), StrRef::new("id")];
+
+static RUN_TYPE: RecordType = RecordType::new("run", &RUN_FIELDS);
+
+impl RunInfo {
+    /// A run that starts now on `clock`, with a random UUID of version 4 in
+    /// lower case as its id (tool.md, "The file").
+    pub fn start(clock: &dyn Clock) -> std::io::Result<RunInfo> {
+        let mut bytes = [0u8; 16];
+        crate::secure::random(&mut bytes)?;
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let mut id = String::with_capacity(36);
+        for (i, b) in bytes.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                id.push('-');
+            }
+            id.push_str(&format!("{b:02x}"));
+        }
+        Ok(RunInfo {
+            started: clock.now(),
+            id,
+        })
+    }
+
+    /// The record `run` as a value.
+    pub fn value(&self) -> Value {
+        Value::record(
+            &RUN_TYPE,
+            vec![
+                Value::datetime(self.started.secs, self.started.nanos).unwrap_or(Value::NULL),
+                Value::str(&self.id),
+            ],
+        )
+    }
 }
 
 /// The end of a run.
@@ -89,6 +145,8 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         mode: env.mode,
         target: env.target,
         settings: env.settings,
+        terminal: env.terminal,
+        run: env.run.value(),
         sink: Mutex::new(&mut *env.sink),
         unknown_position: Position::new("", 0, 0),
     };
@@ -137,6 +195,9 @@ pub(super) struct Shared<'r> {
     pub mode: &'r dyn Mode,
     pub target: &'r dyn Machine,
     pub settings: Settings,
+    pub terminal: &'r dyn Terminal,
+    /// The record `run`, which expressions read.
+    pub run: Value,
     sink: Mutex<&'r mut dyn Sink>,
     pub unknown_position: Position,
 }
@@ -188,7 +249,7 @@ impl<'s, 'r> Engine<'s, 'r> {
     pub fn new(env: &'s Shared<'r>) -> Engine<'s, 'r> {
         Engine {
             env,
-            cx: Cx::new(env.mode.dry_run()),
+            cx: Cx::new(env.mode.dry_run()).with_run(env.run.clone()),
         }
     }
 }
