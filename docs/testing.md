@@ -51,3 +51,26 @@ RCL_TEST_SHELLS=all cargo test -p rcl-rt --test posix
 
 In a container whose first process does not wait for orphans, the processes
 that a test ends stay as zombies; the test counts them as ended.
+
+## sudo and sudo-rs
+
+`crates/rcl-rt/tests/sudo.rs` tests the machine `sudo` in two parts. The
+first runs on every host, with a shell script that stands in for `sudo` and
+records each line that it reads as a password. The tests whose names start
+with `real_` need a real `sudo`: without a password, with one, with a wrong
+one, for a user that may not be used, and for a user that may not use
+`sudo`. They run only when `RCL_TEST_SUDO_PASSWORD` is set.
+
+The job `sudo and sudo-rs` of CI runs them in containers of Ubuntu 26.04,
+once with `sudo` and once with `sudo-rs`. To run them by hand, build the
+test program, then in a container of the same release, as root:
+
+```sh
+sh crates/rcl-rt/tests/sudo/setup.sh "$password"
+runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD="$password" ./rcl-sudo-test
+```
+
+`setup.sh` makes the users and the rules of sudoers that the tests expect.
+On some hosts of Docker, PAM in a container of Ubuntu 25.10 or later cannot
+run `unix_chkpwd`, and every `sudo` fails with "account validation failure";
+that is the host, not the test.

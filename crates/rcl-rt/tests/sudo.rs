@@ -1,0 +1,520 @@
+//! The machine `sudo` (sessions.md, section 4.3; design/runtime.md,
+//! section 4.5).
+//!
+//! The first tests run on every host, with a stand-in for `sudo`: a shell
+//! script that takes `-n`, `-S`, `-p` and `-u` as `sudo` does, asks for the
+//! password three times, and records each line that it reads as a password.
+//!
+//! The tests named `real_` need a real `sudo` and the users that
+//! `tests/sudo/setup.sh` makes. They run when `RCL_TEST_SUDO_PASSWORD` holds
+//! the password of the user that runs them, as in the containers of CI.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rcl_rt::Code;
+use rcl_rt::clock::{Clock, SystemClock, Watch};
+use rcl_rt::host::local::spawn::Spawn;
+use rcl_rt::host::posix::{Channel, Input, Posix, Transport};
+use rcl_rt::host::sudo::Sudo;
+use rcl_rt::host::{ExecRequest, Exit, Failure, Machine, Progress, WriteRequest};
+
+const SECOND: i64 = 1_000_000_000;
+
+const FAKE: &str = r#"#!/bin/sh
+# A stand-in for sudo -k -n and sudo -k -S -p '' -u USER -- COMMAND.
+log=$RCL_FAKE_LOG
+ask=0
+while [ $# -gt 0 ]; do
+    case $1 in
+    -k | -n) shift ;;
+    -S) ask=1; shift ;;
+    -p) shift 2 ;;
+    -u) printf 'user %s\n' "$2" >>"$log"; shift 2 ;;
+    --) shift; break ;;
+    *) echo "sudo: unknown option $1" >&2; exit 1 ;;
+    esac
+done
+if [ -z "$RCL_FAKE_PASSWORD" ]; then
+    : # No password is needed, as with NOPASSWD.
+elif [ "$ask" = 1 ]; then
+    tries=0
+    while :; do
+        if ! IFS= read -r line; then
+            echo "sudo: no password was provided" >&2
+            exit 1
+        fi
+        printf 'try %s\n' "$line" >>"$log"
+        [ "$line" = "$RCL_FAKE_PASSWORD" ] && break
+        tries=$((tries + 1))
+        if [ "$tries" -ge 3 ]; then
+            echo "sudo: 3 incorrect password attempts" >&2
+            exit 1
+        fi
+        echo "Sorry, try again." >&2
+    done
+else
+    echo "sudo: a password is required" >&2
+    exit 1
+fi
+exec "$@"
+"#;
+
+/// A directory with the stand-in as `sudo`, and the log of what it read.
+struct Fake {
+    dir: PathBuf,
+}
+
+impl Fake {
+    fn new(test: &str) -> Fake {
+        let dir = std::env::temp_dir().join(format!("rcl-sudo-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sudo = dir.join("sudo");
+        fs::write(&sudo, FAKE).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).unwrap();
+        Fake { dir }
+    }
+
+    /// A local transport whose `sudo` is the stand-in, which wants
+    /// `password`.
+    fn transport(&self, password: &str) -> Spawn {
+        let path = format!(
+            "{}:{}",
+            self.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Spawn::new()
+            .env("PATH", &path)
+            .env("RCL_FAKE_LOG", self.log_path().to_str().unwrap())
+            .env("RCL_FAKE_PASSWORD", password)
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.dir.join("log")
+    }
+
+    fn log(&self) -> Vec<String> {
+        fs::read_to_string(self.log_path())
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn watch(clock: &SystemClock, nanos: i64) -> Watch<'_> {
+    Watch {
+        clock,
+        deadline: Some(clock.elapsed() + nanos),
+    }
+}
+
+fn exec(machine: &dyn Machine, cmd: &[&str], env: &[(&str, &str)], stdin: &[u8]) -> Vec<u8> {
+    let clock = SystemClock::new();
+    let request = ExecRequest {
+        cmd: cmd.iter().map(|s| (*s).to_owned()).collect(),
+        env: env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        stdin: stdin.to_vec(),
+        ..ExecRequest::default()
+    };
+    let r = machine
+        .exec(&request, &watch(&clock, 30 * SECOND), &mut |_, _| {})
+        .unwrap();
+    assert_eq!(
+        r.exit,
+        Exit::Code(0),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    r.stdout
+}
+
+fn sudo(via: impl Transport + 'static, user: &str, password: Option<&str>) -> Sudo {
+    Sudo::new(
+        Arc::new(via),
+        user,
+        password.map(str::as_bytes),
+        Duration::from_secs(2),
+    )
+    .unwrap()
+}
+
+fn tested(transport: &Sudo) -> Result<(), Failure> {
+    let clock = SystemClock::new();
+    transport.test(&watch(&clock, 30 * SECOND))
+}
+
+#[test]
+fn the_test_accepts_and_refuses() {
+    type Row = (&'static str, Option<&'static str>, Option<&'static str>);
+    let rows: [Row; 5] = [
+        ("no password needed", None, None),
+        ("the password", Some("pw 1"), Some("pw 1")),
+        ("a password that is not needed", None, Some("unused")),
+        ("a wrong password", Some("pw 1"), Some("wrong")),
+        ("no password", Some("pw 1"), None),
+    ];
+    for (name, wanted, given) in rows {
+        let fake = Fake::new("test");
+        let transport = sudo(fake.transport(wanted.unwrap_or("")), "root", given);
+        let start = Instant::now();
+        let result = tested(&transport);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{name}: took too long"
+        );
+        if wanted.is_some() && wanted != given {
+            let failure = result.unwrap_err();
+            assert_eq!(failure.code, Code::ELEVATION_FAILED, "{name}: {failure}");
+            assert_eq!(failure.progress, Progress::NotStarted, "{name}");
+            assert!(failure.message.contains("sudo: "), "{name}: {failure}");
+        } else {
+            result.unwrap();
+        }
+        assert!(fake.log().contains(&"user root".to_owned()), "{name}");
+    }
+}
+
+#[test]
+fn calls_run_through_sudo_with_and_without_a_password() {
+    for password in [None, Some("pw 2")] {
+        let fake = Fake::new("calls");
+        let transport = sudo(fake.transport(password.unwrap_or("")), "app", password);
+        tested(&transport).unwrap();
+        let machine = Posix::new("sudo", Arc::new(transport));
+        let out = exec(
+            &machine,
+            &["sh", "-c", "printf '%s|' \"$A\"; cat"],
+            &[("A", "secret value")],
+            b"line one\nline two\n",
+        );
+        assert_eq!(out, b"secret value|line one\nline two\n", "{password:?}");
+        let file = fake.dir.join("file");
+        let clock = SystemClock::new();
+        let written = machine
+            .write(
+                &WriteRequest {
+                    path: file.to_str().unwrap().to_owned(),
+                    content: Some(b"content\n".to_vec()),
+                    ..WriteRequest::default()
+                },
+                &watch(&clock, 30 * SECOND),
+            )
+            .unwrap();
+        assert!(written.changed);
+        assert_eq!(fs::read(&file).unwrap(), b"content\n");
+        let mut text = String::new();
+        machine
+            .read(file.to_str().unwrap())
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "content\n");
+        // Each call gave the password once, and it was the only try.
+        for line in fake.log() {
+            if let Some(tried) = line.strip_prefix("try ") {
+                assert_eq!(Some(tried), password, "{line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_password_never_reads_the_script() {
+    // The password changed after the test: every call is refused.
+    let fake = Fake::new("refused");
+    let transport = sudo(fake.transport("new"), "root", Some("old"));
+    let machine = Posix::new("sudo", Arc::new(transport));
+    let clock = SystemClock::new();
+    let start = Instant::now();
+    let request = ExecRequest {
+        cmd: vec!["true".into()],
+        env: vec![("TOKEN".into(), "s3cr3t".into())],
+        stdin: b"s3cr3t input".to_vec(),
+        ..ExecRequest::default()
+    };
+    let failure = machine
+        .exec(&request, &watch(&clock, 30 * SECOND), &mut |_, _| {})
+        .unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "the wait has its limit"
+    );
+    assert_eq!(failure.code, Code::ELEVATION_FAILED, "{failure}");
+    let tries: Vec<String> = fake
+        .log()
+        .into_iter()
+        .filter_map(|l| l.strip_prefix("try ").map(str::to_owned))
+        .collect();
+    assert_eq!(tries.len(), 2, "{tries:?}");
+    assert_eq!(tries[0], "old");
+    assert!(tries[1].starts_with("rclmark-"), "only the mark: {tries:?}");
+}
+
+#[test]
+fn sudo_over_sudo_gives_each_password_to_its_own_sudo() {
+    // Both stand-ins want the same password, which the variable of the
+    // stand-in holds; each reads its own line.
+    let fake = Fake::new("nested");
+    let below = sudo(fake.transport("outer"), "first", Some("outer"));
+    let above = Sudo::new(
+        Arc::new(below),
+        "second",
+        Some(b"outer"),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    tested(&above).unwrap();
+    let machine = Posix::new("sudo", Arc::new(above));
+    let out = exec(&machine, &["cat"], &[], b"data");
+    assert_eq!(out, b"data");
+    let log = fake.log();
+    assert!(log.contains(&"user first".to_owned()), "{log:?}");
+    assert!(log.contains(&"user second".to_owned()), "{log:?}");
+    assert!(
+        log.iter()
+            .all(|l| !l.starts_with("try ") || l == "try outer"),
+        "{log:?}"
+    );
+}
+
+/// A transport that records the command lines that it starts.
+struct Recording {
+    inner: Spawn,
+    lines: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl Transport for Recording {
+    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
+        self.lines.lock().unwrap().push(command.to_vec());
+        self.inner.start(command, input)
+    }
+}
+
+#[test]
+fn the_password_is_never_on_a_command_line() {
+    let fake = Fake::new("line");
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let recording = Recording {
+        inner: fake.transport("p4ssw0rd"),
+        lines: Arc::clone(&lines),
+    };
+    let transport = sudo(recording, "app", Some("p4ssw0rd"));
+    tested(&transport).unwrap();
+    let machine = Posix::new("sudo", Arc::new(transport));
+    exec(&machine, &["true"], &[], b"");
+    let lines = lines.lock().unwrap();
+    assert!(lines.len() >= 2);
+    for line in lines.iter() {
+        assert_eq!(&line[..7], ["sudo", "-k", "-S", "-p", "", "-u", "app"]);
+        assert!(line.iter().all(|w| !w.contains("p4ssw0rd")), "{line:?}");
+    }
+}
+
+#[test]
+fn a_password_that_cannot_be_a_line_is_refused() {
+    for password in [&b"a\nb"[..], b"a\rb", b"rclmark-x"] {
+        let fake = Fake::new("line-break");
+        let failure = Sudo::new(
+            Arc::new(fake.transport("")),
+            "root",
+            Some(password),
+            Duration::from_secs(2),
+        )
+        .map(drop)
+        .unwrap_err();
+        assert_eq!(failure.code, Code::ELEVATION_FAILED);
+    }
+}
+
+#[test]
+fn a_missing_sudo_fails_the_test() {
+    let transport = sudo(Spawn::new().env("PATH", "/no/such/directory"), "root", None);
+    let failure = tested(&transport).unwrap_err();
+    assert_eq!(failure.code, Code::ELEVATION_FAILED, "{failure}");
+}
+
+#[test]
+fn a_call_through_sudo_ends_at_its_deadline() {
+    let fake = Fake::new("deadline");
+    let transport = sudo(fake.transport("pw"), "root", Some("pw"));
+    let machine = Posix::new("sudo", Arc::new(transport));
+    let pids = fake.dir.join("pids");
+    let script = format!("sleep 300 & echo $$ $! > '{}'; wait", pids.display());
+    let clock = SystemClock::new();
+    let request = ExecRequest {
+        cmd: vec!["sh".into(), "-c".into(), script],
+        ..ExecRequest::default()
+    };
+    let r = machine
+        .exec(&request, &watch(&clock, SECOND), &mut |_, _| {})
+        .unwrap();
+    assert_eq!(r.stopped, Some(Code::TIMEOUT));
+    gone(&read_pids(&pids), r.alone);
+}
+
+fn read_pids(file: &Path) -> Vec<i32> {
+    let text = fs::read_to_string(file).unwrap();
+    text.split_whitespace()
+        .map(|w| w.parse().unwrap())
+        .collect()
+}
+
+/// Waits until the processes ended: both, or the first alone without a
+/// process group.
+fn gone(pids: &[i32], alone: bool) {
+    let pids = if alone { &pids[..1] } else { pids };
+    let until = Instant::now() + Duration::from_secs(8);
+    while pids.iter().any(|p| alive(*p)) {
+        assert!(Instant::now() < until, "a process is left: {pids:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: kill(2) with the signal 0 sends nothing and touches no memory.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    !stat
+        .rsplit(')')
+        .next()
+        .unwrap_or_default()
+        .trim_start()
+        .starts_with('Z')
+}
+
+/// The password of the user that runs the tests with a real `sudo`.
+fn real() -> Option<String> {
+    std::env::var("RCL_TEST_SUDO_PASSWORD").ok()
+}
+
+fn real_sudo(user: &str, password: Option<&str>) -> Sudo {
+    sudo(Spawn::new(), user, password)
+}
+
+#[test]
+fn real_without_and_with_a_password() {
+    let Some(password) = real() else {
+        eprintln!("skipped: RCL_TEST_SUDO_PASSWORD is not set");
+        return;
+    };
+    for (user, given) in [("rcl-free", None), ("rcl-asks", Some(password.as_str()))] {
+        let transport = real_sudo(user, given);
+        tested(&transport).unwrap();
+        let machine = Posix::new("sudo", Arc::new(transport));
+        let out = exec(&machine, &["id", "-un"], &[], b"");
+        assert_eq!(String::from_utf8_lossy(&out).trim(), user);
+        let out = exec(&machine, &["cat"], &[], b"input\n");
+        assert_eq!(out, b"input\n", "{user}");
+        let dir = format!("/tmp/rcl-sudo-{user}-{}", std::process::id());
+        let clock = SystemClock::new();
+        machine
+            .write(
+                &WriteRequest {
+                    path: dir.clone(),
+                    content: Some(b"x".to_vec()),
+                    ..WriteRequest::default()
+                },
+                &watch(&clock, 30 * SECOND),
+            )
+            .unwrap();
+        let owner = exec(&machine, &["stat", "-c", "%U", &dir], &[], b"");
+        assert_eq!(String::from_utf8_lossy(&owner).trim(), user);
+        exec(&machine, &["rm", "-f", &dir], &[], b"");
+    }
+}
+
+#[test]
+fn real_refusals() {
+    let Some(password) = real() else {
+        eprintln!("skipped: RCL_TEST_SUDO_PASSWORD is not set");
+        return;
+    };
+    let wrong = format!("{password}-wrong");
+    let rows = [
+        ("a wrong password", real_sudo("rcl-asks", Some(&wrong))),
+        (
+            "no password where one is needed",
+            real_sudo("rcl-asks", None),
+        ),
+        (
+            "a user that may not be used",
+            real_sudo("rcl-none", Some(&password)),
+        ),
+        // rcl-free may not use sudo at all.
+        (
+            "a user that may not use sudo",
+            sudo(real_sudo("rcl-free", None), "root", None),
+        ),
+    ];
+    for (name, transport) in rows {
+        let start = Instant::now();
+        let failure = tested(&transport).unwrap_err();
+        assert_eq!(failure.code, Code::ELEVATION_FAILED, "{name}: {failure}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{name}: took too long"
+        );
+    }
+}
+
+#[test]
+fn real_sudo_over_sudo_and_a_deadline() {
+    let Some(password) = real() else {
+        eprintln!("skipped: RCL_TEST_SUDO_PASSWORD is not set");
+        return;
+    };
+    // rcl-asks may run commands as rcl-free without a password.
+    let below = real_sudo("rcl-asks", Some(&password));
+    let above = sudo(below, "rcl-free", None);
+    tested(&above).unwrap();
+    let machine = Posix::new("sudo", Arc::new(above));
+    let out = exec(&machine, &["id", "-un"], &[], b"");
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "rcl-free");
+
+    let pids = format!("/tmp/rcl-sudo-pids-{}", std::process::id());
+    let script = format!("sleep 300 & echo $$ $! > {pids}; chmod 644 {pids}; wait");
+    let clock = SystemClock::new();
+    let request = ExecRequest {
+        cmd: vec!["sh".into(), "-c".into(), script],
+        ..ExecRequest::default()
+    };
+    let r = machine
+        .exec(&request, &watch(&clock, SECOND), &mut |_, _| {})
+        .unwrap();
+    assert_eq!(r.stopped, Some(Code::TIMEOUT));
+    assert!(!r.alone, "setsid gives the shell a group");
+    let ids = read_pids(Path::new(&pids));
+    let until = Instant::now() + Duration::from_secs(8);
+    // The processes belong to another user: kill(2) cannot see them, so
+    // look at /proc.
+    while ids.iter().any(|p| {
+        fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|s| {
+            !s.rsplit(')')
+                .next()
+                .unwrap_or_default()
+                .trim_start()
+                .starts_with('Z')
+        })
+    }) {
+        assert!(Instant::now() < until, "a process is left: {ids:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    exec(&machine, &["rm", "-f", &pids], &[], b"");
+}
