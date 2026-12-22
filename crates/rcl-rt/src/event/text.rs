@@ -10,7 +10,8 @@
 //! - the text of `message`, as it is;
 //! - for a failed step, a block with the code, the position, the message and
 //!   the end of the standard error of a process;
-//! - a last line that counts the steps by status and gives the duration.
+//! - a last line that counts the steps by status and gives the duration;
+//! - with `--verbose`, the output of processes while they run, as it is.
 //!
 //! Steps are indented by their depth. On a terminal the step that is running
 //! is shown, and its line is rewritten when it ends. Without a terminal only
@@ -122,6 +123,10 @@ pub struct Text<W: Write + Send> {
     counts: [u64; 4],
     /// The failure that a block already showed: its code and position.
     shown: Option<(String, Position)>,
+    /// The output of processes is shown.
+    verbose: bool,
+    /// The output of a process ended without a line end.
+    open_line: bool,
 }
 
 impl Text<io::Stderr> {
@@ -140,7 +145,17 @@ impl<W: Write + Send> Text<W> {
             pending: false,
             counts: [0; 4],
             shown: None,
+            verbose: false,
+            open_line: false,
         }
+    }
+
+    /// The same sink, showing the output of processes or not: the option
+    /// `--verbose`.
+    #[must_use]
+    pub fn verbose(mut self, on: bool) -> Text<W> {
+        self.verbose = on;
+        self
     }
 
     /// The output.
@@ -161,13 +176,28 @@ impl<W: Write + Send> Text<W> {
         format!("{}{}", self.paint(color, word), " ".repeat(pad))
     }
 
-    /// Removes the line of a running step.
+    /// Removes the line of a running step, or ends a line of output.
     fn clear(&mut self) -> io::Result<()> {
         if self.pending {
             self.pending = false;
             self.out.write_all(b"\r\x1b[2K")?;
         }
+        if self.open_line {
+            self.open_line = false;
+            self.out.write_all(b"\n")?;
+        }
         Ok(())
+    }
+
+    /// A piece of the output of a process.
+    fn output(&mut self, text: &str) -> io::Result<()> {
+        if self.pending {
+            self.pending = false;
+            self.out.write_all(b"\r\x1b[2K")?;
+        }
+        self.out.write_all(text.as_bytes())?;
+        self.open_line = !text.ends_with('\n');
+        self.out.flush()
     }
 
     fn started(
@@ -338,6 +368,7 @@ impl<W: Write + Send> Text<W> {
                 error,
                 ..
             } => self.end(*status, *duration, *error),
+            Event::Output { text, .. } => self.output(text),
             Event::Waiting { .. } | Event::Opening { .. } | Event::Closed { .. } => Ok(()),
         }
     }
@@ -346,6 +377,10 @@ impl<W: Write + Send> Text<W> {
 impl<W: Write + Send> Sink for Text<W> {
     fn event(&mut self, event: &Event<'_>) {
         let _ = self.write(event);
+    }
+
+    fn wants_output(&self) -> bool {
+        self.verbose
     }
 }
 

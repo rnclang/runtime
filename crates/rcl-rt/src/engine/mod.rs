@@ -20,6 +20,7 @@
 mod frame;
 pub mod mode;
 pub mod op;
+mod output;
 mod run;
 
 use std::fmt;

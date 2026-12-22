@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::clock::Timestamp;
 use crate::diag::Code;
+pub use crate::host::Stream;
 use crate::value::Value;
 
 /// A position in a source file, as `file:line:column`.
@@ -145,6 +146,21 @@ pub enum Event<'a> {
         /// source. For `message`, the argument `text` is the text to show.
         args: &'a [(&'a str, Value)],
     },
+    /// A piece of an output of a process, while it runs. Only a sink that
+    /// asks for them gets these events ([`Sink::wants_output`]).
+    Output {
+        /// When it happened.
+        time: Timestamp,
+        /// The step.
+        step: StepInfo<'a>,
+        /// The number of the try.
+        attempt: u32,
+        /// The stream that the piece comes from.
+        stream: Stream,
+        /// The piece, decoded as UTF-8 without splitting a character. The
+        /// pieces of one stream of one try join to its result field.
+        text: &'a str,
+    },
     /// The engine waits before the next try of an operation, or before it
     /// opens a session again.
     Waiting {
@@ -210,6 +226,12 @@ pub enum Event<'a> {
 pub trait Sink: Send {
     /// Takes one event. Events arrive in the order in which they happened.
     fn event(&mut self, event: &Event<'_>);
+
+    /// Whether the sink wants the output of processes as [`Event::Output`].
+    /// A tool asks for it with `--verbose` (events.md, section 3).
+    fn wants_output(&self) -> bool {
+        false
+    }
 }
 
 /// A sink that drops every event.

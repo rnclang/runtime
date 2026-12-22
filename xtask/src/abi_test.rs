@@ -15,7 +15,7 @@ use crate::{Result, host_target, llvm_bin, root, run};
 
 /// What the test program must do for each command line: the arguments,
 /// the exit status, the standard output, and a text in the standard error.
-const CASES: [(&[&str], i32, &str, &str); 9] = [
+const CASES: [(&[&str], i32, &str, &str); 10] = [
     (
         &[],
         0,
@@ -33,6 +33,12 @@ const CASES: [(&[&str], i32, &str, &str); 9] = [
         0,
         "[\"Hello, world one two three\",0,3,true,null,{\"label\":{\"a\":\"x=y\",\"env\":\"prod\"}}]\n",
         "Hello, world\n",
+    ),
+    (
+        &["--verbose", "Ann"],
+        0,
+        "[\"Hello, Ann one two three\",0,3,true,null,{\"name\":\"Ann\"}]\n",
+        "Hello, Ann one two three\nok      Print Ann",
     ),
     (
         &["--label=env=prod", "--label=env=prod"],

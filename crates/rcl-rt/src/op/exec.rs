@@ -183,7 +183,8 @@ impl Operation for Exec {
             _ => vec![0],
         };
 
-        let result = match cx.machine.exec(&request, &cx.watch()) {
+        let watch = cx.watch();
+        let result = match cx.machine.exec(&request, &watch, cx.output) {
             Ok(result) => result,
             Err(failure) => {
                 let changed = match failure.progress {

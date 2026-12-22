@@ -9,11 +9,12 @@
 //! An entry can take time: the call sleeps on the clock of the run for its
 //! duration, so a scripted clock moves forward at once. If the deadline of
 //! the execution comes first, the call sleeps until the deadline and gives
-//! the result of a process that the machine ended there.
+//! the result of a process that the machine ended there. A process that
+//! ends gives each of its outputs as one piece, if it is not empty.
 
 use std::sync::Mutex;
 
-use super::{ExecRequest, ExecResult, Exit, Failure, Machine};
+use super::{ExecRequest, ExecResult, Exit, Failure, Machine, Stream};
 use crate::clock::Watch;
 use crate::diag::Code;
 
@@ -125,7 +126,12 @@ impl Machine for Scripted {
         &self.name
     }
 
-    fn exec(&self, request: &ExecRequest, watch: &Watch<'_>) -> Result<ExecResult, Failure> {
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
         let (answer, duration) = {
             let mut state = self.state.lock().expect("the script");
             state.calls.push(request.clone());
@@ -148,6 +154,13 @@ impl Machine for Scripted {
             }
         };
         if watch.wait(duration) {
+            if let Ok(r) = &answer {
+                for (stream, bytes) in [(Stream::Stdout, &r.stdout), (Stream::Stderr, &r.stderr)] {
+                    if !bytes.is_empty() {
+                        output(stream, bytes);
+                    }
+                }
+            }
             return answer;
         }
         // The machine ends the process at the deadline: it has no exit code

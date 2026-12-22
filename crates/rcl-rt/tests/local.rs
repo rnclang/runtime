@@ -14,6 +14,7 @@ fn run(request: &ExecRequest) -> Result<ExecResult, Failure> {
             clock: &clock,
             deadline: None,
         },
+        &mut |_, _| {},
     )
 }
 
@@ -175,7 +176,9 @@ fn the_deadline_ends_the_group_and_keeps_what_was_read() {
             clock: &clock,
             deadline: Some(clock.elapsed() + nanos),
         };
-        let r = Local.exec(&request(&["sh", "-c", script]), &watch).unwrap();
+        let r = Local
+            .exec(&request(&["sh", "-c", script]), &watch, &mut |_, _| {})
+            .unwrap();
         assert_eq!(r.stopped, stopped, "{script}");
         assert_eq!(r.exit, exit, "{script}");
         assert_eq!(r.stdout, stdout, "{script}");

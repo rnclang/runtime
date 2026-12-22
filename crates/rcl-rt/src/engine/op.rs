@@ -3,8 +3,8 @@
 
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
-use crate::host::Machine;
 pub use crate::host::{Failure, Progress};
+use crate::host::{Machine, Stream};
 use crate::value::{RecordType, StrRef, Value};
 
 /// The facts about an operation that the engine needs. Each operation has
@@ -196,11 +196,13 @@ pub struct OpCx<'a> {
     /// The deadline of the execution, as a value of [`Clock::elapsed`], or
     /// `None`. A try that is still running then is ended.
     pub deadline: Option<i64>,
+    /// Takes the pieces of the outputs of a process while it runs.
+    pub output: &'a mut dyn FnMut(Stream, &[u8]),
 }
 
-impl OpCx<'_> {
+impl<'a> OpCx<'a> {
     /// What a blocking call of the try watches.
-    pub fn watch(&self) -> Watch<'_> {
+    pub fn watch(&self) -> Watch<'a> {
         Watch {
             clock: self.clock,
             deadline: self.deadline,

@@ -6,7 +6,7 @@
 //! group. Two threads read its standard output and standard error to their
 //! ends, a third waits for the process, and a fourth writes its input, if
 //! there is one, and closes the pipe. The calling thread collects what they
-//! report. When the deadline of the execution passes before the process
+//! report and hands each piece of an output on as it arrives. When the deadline of the execution passes before the process
 //! ended and both outputs reached their ends, the process group gets
 //! `SIGKILL`, and the call gives what was read until then.
 
@@ -21,7 +21,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
-use super::{ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress};
+use super::{
+    ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress, Stream,
+};
 
 /// How long the outputs may stay open after the process group got
 /// `SIGKILL`. Only a process that left the group can hold them longer; the
@@ -87,13 +89,6 @@ fn find_program(name: &str, path: Option<&OsStr>, workdir: &Path) -> Result<Path
         }
     }
     Err(not_found(format!("no program {name} in PATH")))
-}
-
-/// The two outputs of a process.
-#[derive(Clone, Copy)]
-enum Stream {
-    Stdout,
-    Stderr,
 }
 
 /// What the threads of a process tell the thread that waits for it.
@@ -194,9 +189,15 @@ impl Collected {
 }
 
 /// Takes the reports of a process until it ended and both outputs reached
-/// their ends. If the deadline of `watch` passes first, sends `SIGKILL` to
-/// the process group and waits [`DRAIN`] at most for the rest.
-fn collect(group: libc::pid_t, reports: &Receiver<Report>, watch: &Watch<'_>) -> Collected {
+/// their ends, and gives each piece to `output` as it arrives. If the
+/// deadline of `watch` passes first, sends `SIGKILL` to the process group
+/// and waits [`DRAIN`] at most for the rest.
+fn collect(
+    group: libc::pid_t,
+    reports: &Receiver<Report>,
+    watch: &Watch<'_>,
+    output: &mut dyn FnMut(Stream, &[u8]),
+) -> Collected {
     let mut got = Collected {
         stdout: Ok(Vec::new()),
         stderr: Ok(Vec::new()),
@@ -221,6 +222,7 @@ fn collect(group: libc::pid_t, reports: &Receiver<Report>, watch: &Watch<'_>) ->
         };
         match report {
             Ok(Report::Piece(stream, bytes)) => {
+                output(stream, &bytes);
                 if let (Ok(buffer), _) = got.output(stream) {
                     buffer.extend_from_slice(&bytes);
                 }
@@ -306,7 +308,12 @@ impl Machine for Local {
         }))
     }
 
-    fn exec(&self, request: &ExecRequest, watch: &Watch<'_>) -> Result<ExecResult, Failure> {
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
         let Some(name) = request.cmd.first() else {
             return Err(not_found("the command is empty".to_owned()));
         };
@@ -360,7 +367,7 @@ impl Machine for Local {
         thread::spawn(move || {
             let _ = to.send(Report::Exited(child.wait()));
         });
-        let got = collect(group, &reports, watch);
+        let got = collect(group, &reports, watch, output);
         let stopped = got.stopped;
         let (stdout, stderr) = (got.stdout, got.stderr);
         let status = got
