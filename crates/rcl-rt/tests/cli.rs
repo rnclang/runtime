@@ -238,8 +238,8 @@ fn errors_of_options() {
         ),
         (
             "a tool option that is not there yet",
-            &["r", "--dry-run"],
-            "error: the option --dry-run is not supported yet",
+            &["r", "--exit-code"],
+            "error: the option --exit-code is not supported yet",
         ),
         (
             "--help with a value",
@@ -537,6 +537,7 @@ Parameters:
 
 Options:
   --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json
+  --dry-run           Go through the scenario and change nothing
   --events <format>   Report the run as text, or as JSON lines with json
   -h, --help          Print this help
   --run-handlers      Make every handler of the run count as notified

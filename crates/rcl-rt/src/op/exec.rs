@@ -123,6 +123,10 @@ impl Operation for Exec {
         Ok(false)
     }
 
+    fn checks_machine(&self, args: &Args) -> bool {
+        !args.get(CREATES).is_missing() || !args.get(REMOVES).is_missing()
+    }
+
     fn read_only(&self, args: &Args) -> bool {
         args.get(READ_ONLY).as_bool().unwrap_or(false)
     }

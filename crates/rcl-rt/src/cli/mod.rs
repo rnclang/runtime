@@ -34,7 +34,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use crate::clock::{Clock, SystemClock};
-use crate::engine::mode::Run;
+use crate::engine::mode::{DryRun, Mode, Run};
 use crate::engine::{self, Env, Program, RunInfo, Settings};
 use crate::event::json::Json;
 use crate::event::text::{Style, Text};
@@ -189,6 +189,8 @@ pub struct Options {
     pub verbose: bool,
     /// `--run-handlers`: every handler of the run counts as notified.
     pub run_handlers: bool,
+    /// `--dry-run`: make a dry run (dry-run.md).
+    pub dry_run: bool,
     /// `--events`: what the run reports on standard error.
     pub events: Events,
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
@@ -351,7 +353,8 @@ pub fn bind(
                 "version" if inline.is_none() => return Ok(Bound::Version),
                 "verbose" if inline.is_none() => options.verbose = true,
                 "run-handlers" if inline.is_none() => options.run_handlers = true,
-                "help" | "version" | "verbose" | "run-handlers" => {
+                "dry-run" if inline.is_none() => options.dry_run = true,
+                "help" | "version" | "verbose" | "run-handlers" | "dry-run" => {
                     errors.push(ArgError::new(format!("the option --{name} takes no value")))
                 }
                 "events" => {
@@ -872,14 +875,19 @@ fn run_bound(
         run_handlers: options.run_handlers,
         ..Settings::default()
     };
-    let result = run_beating(program, args, clock, sink, target, settings, run);
+    let mode: &dyn Mode = if options.dry_run { &DryRun } else { &Run };
+    let result = run_beating(program, args, clock, sink, mode, target, settings, run);
     match result.status {
         RunStatus::Success => {
-            if let Some(output) = &result.output {
-                let line = match written {
-                    Written::Json => json::encode(output),
-                    Written::Notation => notation::write(output),
-                };
+            // A dry run of a tool writes no output as a run does (tool.md,
+            // section "Dry run"). A program of cases writes it for the
+            // case to compare.
+            let line = match written {
+                Written::Json if options.dry_run => None,
+                Written::Json => result.output.as_ref().map(json::encode),
+                Written::Notation => result.output.as_ref().map(notation::write),
+            };
+            if let Some(line) = line {
                 let _ = writeln!(stdout, "{line}");
                 let _ = stdout.flush();
             }
@@ -916,11 +924,13 @@ fn lock<'a, 's>(sink: &'a Mutex<&'s mut dyn Sink>) -> std::sync::MutexGuard<'a, 
 /// Runs the entry scenario with `sink`, and gives the sink the time about
 /// once a second from a second thread while the run goes on, so that the
 /// progress can report a step that runs long.
+#[allow(clippy::too_many_arguments)] // The parts of the environment of a run.
 fn run_beating(
     program: &Program,
     args: Vec<Option<Value>>,
     clock: &SystemClock,
     sink: &mut dyn Sink,
+    mode: &dyn Mode,
     target: &dyn Machine,
     settings: Settings,
     run: RunInfo,
@@ -939,7 +949,7 @@ fn run_beating(
         let mut env = Env {
             clock,
             sink: &mut Locked(shared),
-            mode: &Run,
+            mode,
             target,
             settings,
             terminal: &terminal,
