@@ -8,6 +8,7 @@ use rcl_rt::engine::{
     Args, DEFAULT_TIMEOUT, Env, Expr, Failure, Invocation, OpCx, OpInfo, Operation, Outcome, Param,
     Program, Progress, RESULT_SLOT, Scenario, Sequence, Settings, Step, Stop, run,
 };
+use rcl_rt::engine::{Changed, Planning};
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::scripted::Scripted;
 use rcl_rt::value::{Value, notation};
@@ -19,6 +20,12 @@ rcl_rt::result_type!(ECHO_RESULT, "echo", ["text", "n"]);
 struct Echo;
 
 static ECHO_INFO: OpInfo = OpInfo {
+    sensitive: &[],
+    changed: Changed::Computed,
+    planning: Planning::No,
+    application: false,
+    cancellation: false,
+    diff: false,
     contract: "test",
     name: "echo",
     args: &["text", "n"],
@@ -55,6 +62,12 @@ rcl_rt::result_type!(BREAK_RESULT, "break", []);
 struct Break;
 
 static BREAK_INFO: OpInfo = OpInfo {
+    sensitive: &[],
+    changed: Changed::Computed,
+    planning: Planning::No,
+    application: false,
+    cancellation: false,
+    diff: false,
     contract: "test",
     name: "break",
     args: &[],

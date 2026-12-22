@@ -201,10 +201,12 @@ struct TryEnd {
 }
 
 impl TryEnd {
-    fn of(outcome: Outcome) -> TryEnd {
+    /// The end of a try of an operation, with the output of its contract.
+    fn of(mut outcome: Outcome) -> TryEnd {
+        let output = std::mem::replace(&mut outcome.output, Value::MISSING);
         TryEnd {
             outcome,
-            output: Value::MISSING,
+            output,
             inner: None,
         }
     }
@@ -234,6 +236,9 @@ impl TryEnd {
 /// (execution.md, section 3.2).
 fn retried(code: Code) -> bool {
     ![
+        // A combination of arguments that an operation refuses before it
+        // starts is a failure of the binding (operations.md, section 4.2).
+        Code::INVALID_ARGUMENT,
         Code::EXPLICIT_FAILURE,
         Code::TIMEOUT,
         Code::CANCELED,
@@ -269,9 +274,8 @@ fn expired(last: Option<TryEnd>, code: Code) -> TryEnd {
         progress
     };
     TryEnd::of(Outcome {
-        failure: Some(Failure::new(code, progress, message)),
-        changed,
         fields,
+        ..Outcome::failure(Failure::new(code, progress, message), changed)
     })
 }
 
@@ -898,6 +902,15 @@ impl Engine<'_, '_> {
                 let mut outcome = op.perform(&mut cx, args);
                 if let Some(p) = pieces {
                     p.finish();
+                }
+                // A warning belongs to no step, so a quiet control reports
+                // it too. Its text names the step (events.md, section 7).
+                for warning in std::mem::take(&mut outcome.warnings) {
+                    let message = format!("{at}: {warning}");
+                    sink.event(&Event::Warning {
+                        time: clock.now(),
+                        message: &message,
+                    });
                 }
                 // A try that the stop of its control ended fails with the
                 // code of that stop.

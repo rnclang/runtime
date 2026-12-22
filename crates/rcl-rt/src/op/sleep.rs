@@ -11,20 +11,6 @@ use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, Progress};
 
-crate::result_type!(SLEEP_RESULT, "sleep", []);
-
-/// The facts of `sleep`.
-pub static SLEEP_INFO: OpInfo = OpInfo {
-    contract: "core",
-    name: "sleep",
-    args: &["duration"],
-    host: false,
-    result: &SLEEP_RESULT,
-    timeout: None,
-    reconciliation: true,
-    form_of: None,
-};
-
 /// The operation `sleep`.
 #[derive(Debug)]
 pub struct Sleep;
@@ -34,7 +20,7 @@ pub static SLEEP: Sleep = Sleep;
 
 impl Operation for Sleep {
     fn info(&self) -> &'static OpInfo {
-        &SLEEP_INFO
+        &crate::op::contract::SLEEP
     }
 
     fn check(&self, args: &Args) -> Result<(), ArgError> {

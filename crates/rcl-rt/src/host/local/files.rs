@@ -711,6 +711,22 @@ fn copy(
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Err(no_directory(path)),
         Err(e) => return Err(system(&e, "examine", path)),
     };
+    // A backup that is the target itself, through a link at `path` or
+    // another spelling of it, would keep no old content.
+    if let Some(m) = &old
+        && m.dev() == metadata.dev()
+        && m.ino() == metadata.ino()
+    {
+        return Err(Failure::new(
+            Code::INVALID_ARGUMENT,
+            Progress::NotStarted,
+            format!(
+                "the backup {} is the file {} itself",
+                path.display(),
+                target.display()
+            ),
+        ));
+    }
     if old.is_none() {
         match fs::metadata(parent(path)) {
             Ok(m) if m.is_dir() => {}

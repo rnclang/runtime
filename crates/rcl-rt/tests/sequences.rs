@@ -12,6 +12,7 @@ use rcl_rt::engine::{
     Outcome, Param, Policy, Program, Progress, RESULT_SLOT, RunResult, Scenario, Sequence,
     Settings, Step, Stop, run,
 };
+use rcl_rt::engine::{Changed, Planning};
 use rcl_rt::event::text::{Style, Text};
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::scripted::Scripted;
@@ -28,6 +29,12 @@ rcl_rt::result_type!(NOTE_RESULT, "note", ["text"]);
 struct Note;
 
 static NOTE_INFO: OpInfo = OpInfo {
+    sensitive: &[],
+    changed: Changed::Computed,
+    planning: Planning::No,
+    application: false,
+    cancellation: false,
+    diff: false,
     contract: "test",
     name: "note",
     args: &["text", "changed"],
@@ -55,6 +62,12 @@ rcl_rt::result_type!(BREAK_RESULT, "break", []);
 struct Break;
 
 static BREAK_INFO: OpInfo = OpInfo {
+    sensitive: &[],
+    changed: Changed::Computed,
+    planning: Planning::No,
+    application: false,
+    cancellation: false,
+    diff: false,
     contract: "test",
     name: "break",
     args: &[],
@@ -89,6 +102,12 @@ rcl_rt::result_type!(HOLD_RESULT, "hold", []);
 struct Hold;
 
 static HOLD_INFO: OpInfo = OpInfo {
+    sensitive: &[],
+    changed: Changed::Computed,
+    planning: Planning::No,
+    application: false,
+    cancellation: false,
+    diff: false,
     contract: "test",
     name: "hold",
     args: &["time"],

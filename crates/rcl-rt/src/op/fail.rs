@@ -6,26 +6,11 @@
 //! 3.2). A dry run performs it too.
 
 use crate::diag::Code;
-use crate::engine::op::{ArgError, DEFAULT_TIMEOUT};
+use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, Progress};
 
-crate::result_type!(FAIL_RESULT, "fail", []);
-
-const TEXT: usize = 0;
-const CODE: usize = 1;
-
-/// The facts of `fail`.
-pub static FAIL_INFO: OpInfo = OpInfo {
-    contract: "core",
-    name: "fail",
-    args: &["text", "code"],
-    host: false,
-    result: &FAIL_RESULT,
-    timeout: Some(DEFAULT_TIMEOUT),
-    reconciliation: false,
-    form_of: None,
-};
+use crate::op::contract::fail::{CODE, TEXT};
 
 /// The operation `fail`.
 #[derive(Debug)]
@@ -47,7 +32,7 @@ fn code(text: &str) -> Option<Code> {
 
 impl Operation for Fail {
     fn info(&self) -> &'static OpInfo {
-        &FAIL_INFO
+        &crate::op::contract::FAIL
     }
 
     fn check(&self, args: &Args) -> Result<(), ArgError> {

@@ -5,11 +5,13 @@ use crate::clock::{Clock, Watch};
 use crate::diag::Code;
 pub use crate::host::{Failure, Progress};
 use crate::host::{Machine, Stream};
-use crate::value::{RecordType, StrRef, Value};
+use crate::value::{RecordType, Value};
 
 /// The facts about an operation that the engine needs. Each operation has
 /// one constant of this type next to its code. The contract file of the
-/// operation is the source of these facts; the engine has no list of names.
+/// operation is the source of these facts: the build script generates the
+/// constants of `contracts/core.yaml` into [`crate::op::contract`]. The
+/// engine has no list of names.
 #[derive(Debug)]
 pub struct OpInfo {
     /// The name of the contract of the operation, such as `core`.
@@ -18,6 +20,9 @@ pub struct OpInfo {
     pub name: &'static str,
     /// The names of the arguments, in the order of the contract.
     pub args: &'static [&'static str],
+    /// The sensitive mark of each argument, in the same order: the sinks
+    /// that keep a sensitive value protected (contracts/README.md).
+    pub sensitive: &'static [Sensitive],
     /// Whether the operation belongs to the interface `host`, so that its
     /// events name a machine.
     pub host: bool,
@@ -29,13 +34,61 @@ pub struct OpInfo {
     /// `timeout`: [`DEFAULT_TIMEOUT`] when the contract names none, and
     /// `None` for `timeout: none` (execution.md, section 3.5).
     pub timeout: Option<i64>,
+    /// The value of `changed` after a success, before policies.
+    pub changed: Changed,
+    /// The capability `planning`: how a dry run treats the operation
+    /// (operations.md, section 2.1).
+    pub planning: Planning,
+    /// The capability `application`: with planning, a dry run compares
+    /// and leaves the change out.
+    pub application: bool,
     /// The capability `reconciliation`: another try is safe after an
     /// unknown outcome (operations.md, section 2.1).
     pub reconciliation: bool,
+    /// The capability `cancellation`: work that runs can be stopped.
+    pub cancellation: bool,
+    /// The capability `diff`: the operation can describe its change.
+    pub diff: bool,
     /// The operation of which this one is a form, the contract key
     /// `formOf`: `exec` for `probe`. Events name that operation, as the
     /// calls of a conformance case do (conformance/README.md).
     pub form_of: Option<&'static str>,
+}
+
+/// How an argument treats a sensitive value, the key `sensitive` of a
+/// contract.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sensitive {
+    /// It accepts none: `reject`, or no key.
+    Reject,
+    /// It keeps the value protected: `accept`.
+    Accept,
+    /// It passes the value on where it can be seen: `expose`.
+    Expose,
+}
+
+/// The contract key `changed`: the value of `changed` after a success.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Changed {
+    /// No success changes the machine.
+    False,
+    /// Every success changes the machine.
+    True,
+    /// The operation cannot tell: null.
+    Null,
+    /// The operation determines it for each invocation.
+    Computed,
+}
+
+/// The capability `planning`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Planning {
+    /// A dry run leaves the operation out.
+    No,
+    /// A dry run performs the operation, or compares with `application`.
+    Yes,
+    /// A dry run performs the operation if its argument `readOnly` is true.
+    Conditional,
 }
 
 /// The default deadline of an operation whose contract names none: 10
@@ -103,14 +156,8 @@ macro_rules! result_type {
     };
 }
 
-static ERROR_FIELDS: [StrRef; 3] = [
-    StrRef::new("code"),
-    StrRef::new("name"),
-    StrRef::new("message"),
-];
-
 /// The record type `Error` of operations.md, section 1.2.
-pub static ERROR_TYPE: RecordType = RecordType::new("Error", &ERROR_FIELDS);
+pub use crate::op::contract::ERROR_TYPE;
 
 /// Makes a value of the type `Error`.
 pub fn error_value(code: Code, message: &str) -> Value {
@@ -131,9 +178,17 @@ pub struct Outcome {
     pub failure: Option<Failure>,
     /// The value of `changed`; `None` is null.
     pub changed: Option<bool>,
-    /// The result fields of the contract, in its order. An absent field is
-    /// Missing. An empty vector means that every field is absent.
+    /// The result fields of the contract, in its order, without `output`.
+    /// An absent field is Missing. An empty vector means that every field
+    /// is absent.
     pub fields: Vec<Value>,
+    /// The output of the contract, the result field `output`, or Missing
+    /// for an operation without one.
+    pub output: Value,
+    /// Problems that do not change the result, such as a directory that
+    /// was not flushed after a write. The run reports each one as a
+    /// warning with the position of the step.
+    pub warnings: Vec<String>,
 }
 
 impl Outcome {
@@ -143,6 +198,16 @@ impl Outcome {
             failure: None,
             changed,
             fields,
+            output: Value::MISSING,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// A success that changed nothing, with the output of the contract.
+    pub fn output(output: Value) -> Outcome {
+        Outcome {
+            output,
+            ..Outcome::success(Some(false), Vec::new())
         }
     }
 
@@ -152,6 +217,8 @@ impl Outcome {
             failure: Some(failure),
             changed,
             fields: Vec::new(),
+            output: Value::MISSING,
+            warnings: Vec::new(),
         }
     }
 }
@@ -260,4 +327,26 @@ pub trait Operation: Send + Sync {
 
     /// Performs one try.
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome;
+
+    /// Compares the machine with what the operation would make it, for a
+    /// dry run of an operation with the capabilities `planning` and
+    /// `application` (dry-run.md). Reads and changes nothing else. Gives
+    /// the outcome that a run would have, with `changed` null where the
+    /// calls cannot tell, and the difference of the content if it can be
+    /// shown. An operation without the capability `application` is never
+    /// compared; by default the change is unknown.
+    fn compare(&self, cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
+        let _ = (cx, args);
+        (Outcome::success(None, Vec::new()), None)
+    }
+}
+
+/// The difference of the content of a file in a dry run: the field `diff`
+/// of the event of its end (operations.md, section 4.5).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Diff {
+    /// The content of the file, or `None` if a run creates the file.
+    pub before: Option<String>,
+    /// The new content.
+    pub after: String,
 }

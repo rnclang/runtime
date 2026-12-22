@@ -11,39 +11,14 @@
 //! `sh` has no code here: the plan holds the `exec` of section 3.7.
 
 use crate::diag::Code;
-use crate::engine::op::{ArgError, DEFAULT_TIMEOUT};
+use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{ExecRequest, Exit, Failure, Machine, Progress};
-use crate::value::{Kind, Value};
-
-crate::result_type!(
-    EXEC_RESULT,
-    "exec",
-    ["stdout", "stderr", "exitCode", "text"]
-);
-
-pub(crate) const CMD: usize = 0;
-pub(crate) const ENV: usize = 1;
-pub(crate) const WORKDIR: usize = 2;
-pub(crate) const READ_ONLY: usize = 3;
-const OK_CODES: usize = 4;
-pub(crate) const STDIN: usize = 5;
-pub(crate) const CREATES: usize = 6;
-pub(crate) const REMOVES: usize = 7;
-
-/// The facts of `exec`.
-pub static EXEC_INFO: OpInfo = OpInfo {
-    contract: "core",
-    name: "exec",
-    args: &[
-        "cmd", "env", "workdir", "readOnly", "okCodes", "stdin", "creates", "removes",
-    ],
-    host: true,
-    result: &EXEC_RESULT,
-    timeout: Some(DEFAULT_TIMEOUT),
-    reconciliation: false,
-    form_of: None,
+use crate::op::contract::EXEC as EXEC_INFO;
+pub(crate) use crate::op::contract::exec::{
+    CMD, CREATES, ENV, OK_CODES, READ_ONLY, REMOVES, STDIN, WORKDIR,
 };
+use crate::value::{Kind, Value};
 
 /// The operation `exec`.
 #[derive(Debug)]
@@ -263,14 +238,17 @@ pub(crate) fn process(
             )),
         ),
     };
-    Outcome {
-        failure,
-        changed,
-        fields: vec![
-            Value::string(stdout),
-            Value::string(stderr),
-            exit_code,
-            Value::string(text),
-        ],
+    let fields = vec![
+        Value::string(stdout),
+        Value::string(stderr),
+        exit_code,
+        Value::string(text),
+    ];
+    match failure {
+        None => Outcome::success(changed, fields),
+        Some(failure) => Outcome {
+            fields,
+            ..Outcome::failure(failure, changed)
+        },
     }
 }
