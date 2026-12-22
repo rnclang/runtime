@@ -34,7 +34,7 @@ use crate::event::text::Style;
 use crate::host::Machine;
 use crate::host::local::Local;
 use crate::value::json::{self, Json};
-use crate::value::{Kind, Value, notation};
+use crate::value::{Kind, Type, Value, notation};
 
 /// What standard input asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,12 +107,14 @@ pub fn bind_args(
         match notation::from_json(doc, ty) {
             // A marker that the reader accepts for every type is not a
             // value that a caller can give.
-            Ok(v) if matches!(v.kind(), Kind::Missing | Kind::Unknown | Kind::NotKept) => errors
-                .push(ArgError::new(format!(
-                    "args: {name}: {} is not a value of the type {ty}",
-                    notation::write(&v)
-                ))),
-            Ok(v) => values[index] = Some(v),
+            Ok(v) if v.kind() == Kind::Missing => errors.push(ArgError::new(format!(
+                "args: {name}: {} is not a value of the type {ty}",
+                notation::write(&v)
+            ))),
+            Ok(v) => match complete(v, ty, name) {
+                Ok(v) => values[index] = Some(v),
+                Err(e) => errors.push(ArgError::new(format!("args: {e}"))),
+            },
             Err(e) => errors.push(ArgError::new(format!("args: {name}: {e}"))),
         }
     }
@@ -128,6 +130,67 @@ pub fn bind_args(
         Ok(values)
     } else {
         Err(errors)
+    }
+}
+
+/// Applies the rules of a record type to every record of `value`, as an
+/// argument file does: a missing field gets its default, and a missing
+/// field without one is an error unless the field is optional. Rejects
+/// `$unknown` and `$redacted` at any depth, which no caller can give.
+/// `at` names the place in errors.
+fn complete(value: Value, ty: &Type, at: &str) -> Result<Value, String> {
+    if matches!(value.kind(), Kind::Unknown | Kind::NotKept) {
+        return Err(format!(
+            "{at}: {} is not a value of the type {ty}",
+            notation::write(&value)
+        ));
+    }
+    match ty {
+        Type::Nullable(inner) if !value.is_null() => complete(value, inner, at),
+        Type::List(item) => {
+            let items = value.as_list().unwrap_or_default();
+            let items = items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| complete(v.clone(), item, &format!("{at}[{i}]")))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::list(items))
+        }
+        Type::Map(item) => {
+            let Some(map) = value.as_map() else {
+                return Ok(value);
+            };
+            let entries = map
+                .iter()
+                .map(|(k, v)| {
+                    Ok((
+                        Value::str(k),
+                        complete(v.clone(), item, &format!("{at}.{k}"))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Value::map(entries)
+                .map_err(|k| format!("{at}: the key {} is repeated", notation::write(&k)))
+        }
+        Type::Record(rt, fields) => {
+            let Some(record) = value.as_record() else {
+                return Ok(value);
+            };
+            let mut values = Vec::with_capacity(fields.len());
+            for (i, field) in fields.iter().enumerate() {
+                let key = rt.fields()[i].as_str();
+                let v = record.get(i).cloned().unwrap_or(Value::MISSING);
+                let v = match (&field.default, v.is_missing()) {
+                    (_, false) => complete(v, &field.ty, &format!("{at}.{key}"))?,
+                    (Some(default), true) => default.clone(),
+                    (None, true) if field.optional => v,
+                    (None, true) => return Err(format!("{at}: the field {key} is missing")),
+                };
+                values.push(v);
+            }
+            Ok(Value::record(rt, values))
+        }
+        _ => Ok(value),
     }
 }
 
@@ -221,7 +284,21 @@ fn run_on(
     out: Output<'_>,
 ) -> i32 {
     // The parameters come from standard input, so the command line has
-    // options of the tool only.
+    // options of the tool only. A secret comes from its variable or the
+    // terminal: the options of its sources name a parameter.
+    if let Some(option) = argv.iter().find_map(|a| {
+        let a = a.to_str()?;
+        ["--secret-env", "--secret-file", "--secret-fd"]
+            .into_iter()
+            .find(|o| a == *o || a.starts_with(&format!("{o}=")))
+    }) {
+        let _ = writeln!(
+            out.stderr,
+            "{program_name}: {option} is not an option of a program of cases: \
+             give a secret as the variable RUNCIL_SECRET_name"
+        );
+        return exit::USAGE;
+    }
     let (_, options) = match arguments(program_name, &[], argv, out.stdout, out.stderr) {
         Ok(bound) => bound,
         Err(status) => return status,

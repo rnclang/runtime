@@ -199,7 +199,7 @@ fn run(argv: &[&str], input: &str) -> (i32, String, String) {
 
 #[test]
 fn a_case_writes_its_output_in_the_typed_notation() {
-    let rows: [(&str, &str); 7] = [
+    let rows: [(&str, &str); 8] = [
         (
             r#"{"case": 0, "args": {"data": {"$bytes": "AAE="}, "wait": {"$duration": "1m30s"}}}"#,
             r#"[{"$bytes":"AAE="},{"$duration":"1m30s"}]"#,
@@ -221,6 +221,11 @@ fn a_case_writes_its_output_in_the_typed_notation() {
         (
             r#"{"case": 1, "args": {"server": {"host": "db", "port": {"$int": "8080"}}}}"#,
             r#"{"host":"db","port":8080}"#,
+        ),
+        // A missing field gets its default, as in an argument file.
+        (
+            r#"{"case": 1, "args": {"server": {"host": "db"}}}"#,
+            r#"{"host":"db","port":80}"#,
         ),
         // A scenario without an output writes nothing.
         (r#"{"case": 2, "args": {}}"#, ""),
@@ -264,7 +269,12 @@ fn a_failed_case_ends_with_its_error() {
 /// and no event is written.
 #[test]
 fn a_request_that_cannot_run_is_a_usage_error() {
-    let rows: [(&[&str], &str, &str); 14] = [
+    let rows: [(&[&str], &str, &str); 15] = [
+        (
+            &["--secret-env=token=T"],
+            r#"{"case": 4, "args": {}}"#,
+            "cases: --secret-env is not an option of a program of cases: give a secret as the variable RUNCIL_SECRET_name\n",
+        ),
         (
             &[],
             r#"{"case": 5, "args": {}}"#,
@@ -328,10 +338,22 @@ fn a_request_that_cannot_run_is_a_usage_error() {
 
 #[test]
 fn a_required_parameter_needs_an_argument() {
-    let rows: [(&str, &str); 4] = [
+    let rows: [(&str, &str); 7] = [
         (
             r#"{"case": 0, "args": {}}"#,
             "cases: args: the parameter data is required\n",
+        ),
+        (
+            r#"{"case": 1, "args": {"server": {}}}"#,
+            "cases: args: server: the field host is missing\n",
+        ),
+        (
+            r#"{"case": 1, "args": {"server": {"host": {"$unknown": true}}}}"#,
+            "cases: args: server.host: {\"$unknown\":true} is not a value of the type string\n",
+        ),
+        (
+            r#"{"case": 1, "args": {"server": {"host": "db", "zone": {"$redacted": true}}}}"#,
+            "cases: args: server.zone: {\"$redacted\":true} is not a value of the type string\n",
         ),
         (
             r#"{"case": 0, "args": {"data": {"$missing": true}}}"#,

@@ -66,8 +66,11 @@ tables, in the order of the cases. The command line holds options of the
 tool only. Standard input holds one JSON object, `{"case": N, "args":
 {...}}`, with the arguments by parameter name in the notation of
 values.md, section 16. The runtime loads only table N, binds the
-arguments to its parameters by their type descriptions, obtains the
-secrets as a run does (a secret is never an argument), and runs it. After
+arguments to its parameters by their type descriptions, applies the
+field rules of a record type as an argument file does, obtains the
+secrets from `RUNCIL_SECRET_name` or the terminal (a secret is never an
+argument, and `--secret-env`, `--secret-file` and `--secret-fd` are not
+options of such a program), and runs it. After
 a run that succeeded, standard output holds the output in the same
 notation on one line, and nothing for a scenario without an output. With
 `--events json`, the error of a failed run is the `error` of the event
