@@ -1,8 +1,9 @@
 //! Clocks. The engine and the sinks of events take a clock as a parameter,
-//! so that a test can fix the time.
+//! so that a test can fix the time, and a scripted clock moves only when
+//! the engine waits.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A moment on the wall clock: seconds and nanoseconds since 1970 in UTC.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -21,6 +22,10 @@ pub trait Clock: Send + Sync {
 
     /// The time of day, for the field `time` of events.
     fn now(&self) -> Timestamp;
+
+    /// Waits for `nanos` nanoseconds. A value of zero or less returns at
+    /// once.
+    fn sleep(&self, nanos: i64);
 }
 
 /// The clock of the operating system.
@@ -58,9 +63,16 @@ impl Clock for SystemClock {
             Err(_) => Timestamp::default(),
         }
     }
+
+    fn sleep(&self, nanos: i64) {
+        if let Ok(nanos) = u64::try_from(nanos) {
+            std::thread::sleep(Duration::from_nanos(nanos));
+        }
+    }
 }
 
-/// A clock that moves only when it is told to. Tests use it.
+/// A clock that moves only when it is told to, or when something sleeps on
+/// it: [`Clock::sleep`] moves it forward at once. Tests use it.
 #[derive(Debug, Default)]
 pub struct ManualClock {
     nanos: AtomicI64,
@@ -92,5 +104,58 @@ impl Clock for ManualClock {
         let secs = self.epoch.secs + i64::try_from(total.div_euclid(1_000_000_000)).unwrap_or(0);
         let nanos = u32::try_from(total.rem_euclid(1_000_000_000)).unwrap_or(0);
         Timestamp { secs, nanos }
+    }
+
+    fn sleep(&self, nanos: i64) {
+        self.advance(nanos.max(0));
+    }
+}
+
+/// What a blocking call watches: the clock of the run and the deadline of
+/// the execution that makes the call (execution.md, section 3.5).
+#[derive(Clone, Copy)]
+pub struct Watch<'a> {
+    /// The clock of the run.
+    pub clock: &'a dyn Clock,
+    /// The deadline, as a value of [`Clock::elapsed`], or `None` for an
+    /// execution without one.
+    pub deadline: Option<i64>,
+}
+
+impl Watch<'_> {
+    /// The nanoseconds until the deadline, zero once it has passed, or
+    /// `None` without a deadline.
+    pub fn remaining(&self) -> Option<i64> {
+        self.deadline
+            .map(|d| d.saturating_sub(self.clock.elapsed()).max(0))
+    }
+
+    /// Whether the deadline has passed.
+    pub fn passed(&self) -> bool {
+        self.remaining() == Some(0)
+    }
+
+    /// Waits for `nanos` nanoseconds, or until the deadline if it comes
+    /// first. Returns false if the deadline cut the wait short.
+    pub fn wait(&self, nanos: i64) -> bool {
+        match self.remaining() {
+            Some(left) if left < nanos => {
+                self.clock.sleep(left);
+                false
+            }
+            _ => {
+                self.clock.sleep(nanos);
+                true
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Watch<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Watch")
+            .field("elapsed", &self.clock.elapsed())
+            .field("deadline", &self.deadline)
+            .finish()
     }
 }

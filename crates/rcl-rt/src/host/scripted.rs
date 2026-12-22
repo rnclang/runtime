@@ -5,10 +5,17 @@
 //! test applies `okCodes` and `readOnly` and decides how the run goes on.
 //! A call is answered by the first entry that was not used before and that
 //! has its arguments. A call without such an entry fails with `RCL5006`.
+//!
+//! An entry can take time: the call sleeps on the clock of the run for its
+//! duration, so a scripted clock moves forward at once. If the deadline of
+//! the execution comes first, the call sleeps until the deadline and gives
+//! the result of a process that the machine ended there.
 
 use std::sync::Mutex;
 
 use super::{ExecRequest, ExecResult, Exit, Failure, Machine};
+use crate::clock::Watch;
+use crate::diag::Code;
 
 /// An entry of the script for `exec`.
 #[derive(Clone, Debug)]
@@ -21,6 +28,9 @@ pub struct ExecEntry {
     pub workdir: Option<String>,
     /// The answer of the machine.
     pub answer: Result<ExecResult, Failure>,
+    /// How long the call takes, in nanoseconds of the clock of the run.
+    /// `i64::MAX` stands for a process that never ends.
+    pub duration: i64,
 }
 
 impl ExecEntry {
@@ -34,7 +44,9 @@ impl ExecEntry {
                 exit: Exit::Code(code),
                 stdout: stdout.as_bytes().to_vec(),
                 stderr: stderr.as_bytes().to_vec(),
+                stopped: None,
             }),
+            duration: 0,
         }
     }
 
@@ -45,7 +57,15 @@ impl ExecEntry {
             env: None,
             workdir: None,
             answer: Err(failure),
+            duration: 0,
         }
+    }
+
+    /// The same entry, taking `nanos` nanoseconds.
+    #[must_use]
+    pub fn taking(mut self, nanos: i64) -> ExecEntry {
+        self.duration = nanos;
+        self
     }
 
     fn matches(&self, request: &ExecRequest) -> bool {
@@ -105,23 +125,38 @@ impl Machine for Scripted {
         &self.name
     }
 
-    fn exec(&self, request: &ExecRequest) -> Result<ExecResult, Failure> {
-        let mut state = self.state.lock().expect("the script");
-        state.calls.push(request.clone());
-        let entry = state
-            .entries
-            .iter_mut()
-            .find(|(e, used)| !used && e.matches(request));
-        match entry {
-            Some((e, used)) => {
-                *used = true;
-                e.answer.clone()
+    fn exec(&self, request: &ExecRequest, watch: &Watch<'_>) -> Result<ExecResult, Failure> {
+        let (answer, duration) = {
+            let mut state = self.state.lock().expect("the script");
+            state.calls.push(request.clone());
+            let entry = state
+                .entries
+                .iter_mut()
+                .find(|(e, used)| !used && e.matches(request));
+            match entry {
+                Some((e, used)) => {
+                    *used = true;
+                    (e.answer.clone(), e.duration)
+                }
+                None => {
+                    return Err(Failure::new(
+                        Code::OPERATION_FAILED,
+                        super::Progress::NotStarted,
+                        format!("the script has no entry for exec {:?}", request.cmd),
+                    ));
+                }
             }
-            None => Err(Failure::new(
-                crate::diag::Code::OPERATION_FAILED,
-                super::Progress::NotStarted,
-                format!("the script has no entry for exec {:?}", request.cmd),
-            )),
+        };
+        if watch.wait(duration) {
+            return answer;
         }
+        // The machine ends the process at the deadline: it has no exit code
+        // and printed nothing.
+        Ok(ExecResult {
+            exit: Exit::Signal(9),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stopped: Some(Code::TIMEOUT),
+        })
     }
 }

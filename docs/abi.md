@@ -39,7 +39,7 @@ The compiler lowers lazy `default` to branches and uses `rcl_render` for templat
 ## Functions of the module
 
 A module defines one function for each expression: a guard, a description,
-an argument, an output, a default, an entry of `values`.
+a policy, an argument, an output, a default, an entry of `values`.
 
 ```text
 i32 thunk(ptr ctx, ptr frame, ptr out)
@@ -354,6 +354,39 @@ Pass a named argument and its expression to an invocation.
 | 2 | `pos` | | The index of the position of the value |
 | 3 | `thunk` | | The function of the value |
 
+### `rcl_prop`
+
+Give an invocation one of its optional parts: a guard, a description, an output or a policy.
+
+`properties` in `abi.json` gives the number of each key. A step lists its
+properties in the order of the source, each key once. The engine evaluates
+the guard first and the description second, then the policies in the
+order of the list, except `policy.changedWhen` and `policy.failedWhen`
+(execution.md, section 2).
+
+| Key | Value | When the engine evaluates it |
+|---|---|---|
+| `when` | `bool` | First. False skips the step |
+| `description` | `string` | After the guard |
+| `output` | The output | After a success and `policy.changedWhen` |
+| `policy.timeout` | `duration` above `0s` | With the policies. It replaces the default deadline of the contract |
+| `policy.attempts` | `int` of at least 1 | With the policies |
+| `policy.delay` | `duration`, not negative | With the policies. The wait before each new try |
+| `policy.allowFail` | `bool` | With the policies |
+| `policy.changedWhen` | `bool` | After a try that succeeded, before the output |
+| `policy.failedWhen` | `bool` | After each try that did its work |
+
+A policy value outside its limits fails the step with `RCL4005` at the
+position of the property. `output`, `policy.changedWhen` and
+`policy.failedWhen` read the result of the try in the slot of the result,
+so a step that has one of them and reads `result` has a slot.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `key` | | The number of the key |
+| 1 | `pos` | | The index of the position of the value |
+| 2 | `thunk` | | The function of the value |
+
 ### `rcl_step`
 
 Evaluate a value or invoke an operation and store its result.
@@ -367,11 +400,11 @@ The two entries in the `kind` row come from `kinds.value` and
 | 1 | `op` | yes | null | The address of `rcl_op_…` |
 | 2 | `pos` | | The position of the entry | The position of the head |
 | 3 | `slot` | | The slot of the value | The slot of the result plus 1, or 0 |
-| 4 | `guard` | yes | null | The guard, or null |
-| 5 | `description` | yes | null | The description, or null |
-| 6 | `args` | yes | null | The arguments, in the order of the source |
-| 7 | `arg_count` | yes | 0 | Their number |
-| 8 | `expr` | yes | The expression | The output, or null |
+| 4 | `args` | yes | null | The arguments, in the order of the source |
+| 5 | `arg_count` | yes | 0 | Their number |
+| 6 | `props` | yes | null | The `rcl_prop` rows, in the order of the source |
+| 7 | `prop_count` | yes | 0 | Their number |
+| 8 | `expr` | yes | The expression | null |
 
 ### `rcl_param`
 

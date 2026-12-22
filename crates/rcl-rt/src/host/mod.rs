@@ -7,7 +7,7 @@
 //!
 //! | Call | Does |
 //! |---|---|
-//! | `exec` | Starts a program with arguments, environment, working directory and input. Gives the exit code or the signal, and the two outputs |
+//! | `exec` | Starts a program with arguments, environment, working directory and input. Gives the exit code or the signal, and the two outputs. Ends the process when its deadline passes |
 //! | `stat`, `list` | Describe a path or the entries of a directory |
 //! | `read` | Opens a file and gives a reader |
 //! | `write` | Makes a file have a content, owner, group and mode, replacing it in one step. Says whether it changed anything. Can only compare |
@@ -24,6 +24,7 @@ pub mod scripted;
 use std::fmt;
 use std::io::Read;
 
+use crate::clock::Watch;
 use crate::diag::Code;
 
 /// How far an operation got: the field `outcome` of its result.
@@ -110,10 +111,14 @@ pub enum Exit {
 pub struct ExecResult {
     /// How it ended.
     pub exit: Exit,
-    /// Its standard output, complete.
+    /// Its standard output: complete, or what was read until the machine
+    /// ended the process.
     pub stdout: Vec<u8>,
-    /// Its standard error, complete.
+    /// Its standard error, in the same way.
     pub stderr: Vec<u8>,
+    /// The code of the failure if the machine ended the process before it
+    /// ended by itself: `RCL5003` when the deadline passed.
+    pub stopped: Option<Code>,
 }
 
 /// The kind of an entry of a file system.
@@ -177,12 +182,13 @@ pub trait Machine: Send + Sync {
     /// The name of the machine, for events.
     fn name(&self) -> &str;
 
-    /// Starts a program and waits for it.
+    /// Starts a program and waits for it, or ends it when the deadline of
+    /// `watch` passes (operations.md, section 3.5).
     ///
     /// A program that is not found is `RCL5102`; a program or a working
     /// directory that cannot be used is `RCL5103`. Both have the progress
     /// `NotStarted`.
-    fn exec(&self, request: &ExecRequest) -> Result<ExecResult, Failure>;
+    fn exec(&self, request: &ExecRequest, watch: &Watch<'_>) -> Result<ExecResult, Failure>;
 
     /// Describes a path, or gives `None` if nothing is there.
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {

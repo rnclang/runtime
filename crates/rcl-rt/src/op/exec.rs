@@ -3,10 +3,12 @@
 //! No shell is involved. The machine of the session starts the process; this
 //! operation checks the arguments, applies `okCodes` and `readOnly`, decodes
 //! the outputs and makes the result fields. The compiler encodes a text
-//! input as UTF-8 before the operation receives it.
+//! input as UTF-8 before the operation receives it. A process that the
+//! machine ended at the deadline fails with `RCL5003` and keeps what it
+//! printed until then (operations.md, section 3.5).
 
 use crate::diag::Code;
-use crate::engine::op::ArgError;
+use crate::engine::op::{ArgError, DEFAULT_TIMEOUT};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{ExecRequest, Exit, Failure, Machine, Progress};
 use crate::value::{Kind, Value};
@@ -35,6 +37,8 @@ pub static EXEC_INFO: OpInfo = OpInfo {
     ],
     host: true,
     result: &EXEC_RESULT,
+    timeout: Some(DEFAULT_TIMEOUT),
+    reconciliation: false,
 };
 
 /// The operation `exec`.
@@ -140,6 +144,16 @@ impl Operation for Exec {
         Ok(false)
     }
 
+    fn read_only(&self, args: &Args) -> bool {
+        args.get(READ_ONLY).as_bool().unwrap_or(false)
+    }
+
+    /// A process that only reads, or that `creates` or `removes` guards, is
+    /// safe to repeat after an unknown outcome.
+    fn safe_to_repeat(&self, args: &Args) -> bool {
+        self.read_only(args) || !args.get(CREATES).is_missing() || !args.get(REMOVES).is_missing()
+    }
+
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
         let cmd = strings(args.get(CMD));
         let request = ExecRequest {
@@ -156,7 +170,7 @@ impl Operation for Exec {
             workdir: args.get(WORKDIR).as_str().map(str::to_owned),
             stdin: args.get(STDIN).as_bytes().unwrap_or_default().to_vec(),
         };
-        let read_only = args.get(READ_ONLY).as_bool().unwrap_or(false);
+        let read_only = self.read_only(args);
         let changed = if read_only { Some(false) } else { None };
         let ok_codes: Vec<i64> = match args.get(OK_CODES).kind() {
             Kind::List => args
@@ -169,7 +183,7 @@ impl Operation for Exec {
             _ => vec![0],
         };
 
-        let result = match cx.machine.exec(&request) {
+        let result = match cx.machine.exec(&request, &cx.watch()) {
             Ok(result) => result,
             Err(failure) => {
                 let changed = match failure.progress {
@@ -184,6 +198,19 @@ impl Operation for Exec {
         let text = stdout.trim_end_matches(is_space).to_owned();
         let name = &request.cmd[0];
         let (exit_code, failure) = match result.exit {
+            exit if result.stopped.is_some() => (
+                match exit {
+                    Exit::Code(code) => Value::int(code.into()),
+                    Exit::Signal(_) => Value::NULL,
+                },
+                result.stopped.map(|code| {
+                    Failure::new(
+                        code,
+                        Progress::Unknown,
+                        format!("{name} did not end before its deadline"),
+                    )
+                }),
+            ),
             Exit::Code(code) if ok_codes.contains(&i64::from(code)) => {
                 (Value::int(code.into()), None)
             }

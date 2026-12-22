@@ -5,6 +5,8 @@
 //! operations.md, section 3.1, requires. The process leads a new process
 //! group. Two threads read its standard output and standard error to their
 //! ends; a third writes its input, if there is one, and closes the pipe.
+//! When the deadline of the execution passes, the process group gets
+//! `SIGKILL`, and the call gives what was read until then.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
@@ -12,10 +14,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
+use std::time::Duration;
 
 use super::{ExecRequest, ExecResult, Exit, Failure, FileInfo, FileKind, Machine, Progress};
+use crate::clock::Watch;
 use crate::diag::Code;
 
 /// The machine that runs the program.
@@ -127,6 +132,44 @@ fn write_input(mut pipe: ChildStdin, data: &[u8]) -> std::io::Result<()> {
     }
 }
 
+/// Waits for the child. If the deadline of `watch` passes first, sends
+/// `SIGKILL` to its process group, waits for it, and gives `RCL5003` with
+/// its status.
+fn wait(mut child: Child, watch: &Watch<'_>) -> (std::io::Result<ExitStatus>, Option<Code>) {
+    if watch.deadline.is_none() {
+        return (child.wait(), None);
+    }
+    let group = libc::pid_t::try_from(child.id()).unwrap_or(libc::pid_t::MAX);
+    let (done, ended) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let status = child.wait();
+        let _ = done.send(());
+        status
+    });
+    let mut stopped = None;
+    loop {
+        let left = u64::try_from(watch.remaining().unwrap_or(0)).unwrap_or(0);
+        match ended.recv_timeout(Duration::from_nanos(left)) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+            // The clock of the watch decides, not the timer of the channel.
+            Err(RecvTimeoutError::Timeout) if !watch.passed() => {}
+            Err(RecvTimeoutError::Timeout) => {
+                // SAFETY: kill(2) takes plain integers and touches no
+                // memory of this process. The child leads its own process
+                // group; if it ended a moment ago, the signal reaches the
+                // rest of the group or no process.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+                stopped = Some(Code::TIMEOUT);
+                break;
+            }
+        }
+    }
+    let status = waiter
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("the waiting thread failed")));
+    (status, stopped)
+}
+
 impl Machine for Local {
     fn name(&self) -> &str {
         "local"
@@ -182,7 +225,7 @@ impl Machine for Local {
         }))
     }
 
-    fn exec(&self, request: &ExecRequest) -> Result<ExecResult, Failure> {
+    fn exec(&self, request: &ExecRequest, watch: &Watch<'_>) -> Result<ExecResult, Failure> {
         let Some(name) = request.cmd.first() else {
             return Err(not_found("the command is empty".to_owned()));
         };
@@ -228,7 +271,7 @@ impl Machine for Local {
         let stdout = child.stdout.take().map(read_all);
         let stderr = child.stderr.take().map(read_all);
 
-        let status = child.wait();
+        let (status, stopped) = wait(child, watch);
         let collect = |h: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>| match h {
             Some(h) => h.join().unwrap_or_else(|_| Ok(Vec::new())),
             None => Ok(Vec::new()),
@@ -271,6 +314,7 @@ impl Machine for Local {
             exit,
             stdout,
             stderr,
+            stopped,
         })
     }
 }

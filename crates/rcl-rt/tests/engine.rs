@@ -5,8 +5,8 @@ use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::op::ArgError;
 use rcl_rt::engine::{
-    Args, Env, Expr, Failure, Invocation, OpCx, OpInfo, Operation, Outcome, Param, Program,
-    Progress, Scenario, Step, Stop, run,
+    Args, DEFAULT_TIMEOUT, Env, Expr, Failure, Invocation, OpCx, OpInfo, Operation, Outcome, Param,
+    Program, Progress, Scenario, Step, Stop, run,
 };
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::scripted::Scripted;
@@ -24,6 +24,8 @@ static ECHO_INFO: OpInfo = OpInfo {
     args: &["text", "n"],
     host: false,
     result: &ECHO_RESULT,
+    timeout: Some(DEFAULT_TIMEOUT),
+    reconciliation: false,
 };
 
 impl Operation for Echo {
@@ -57,6 +59,8 @@ static BREAK_INFO: OpInfo = OpInfo {
     args: &[],
     host: false,
     result: &BREAK_RESULT,
+    timeout: Some(DEFAULT_TIMEOUT),
+    reconciliation: false,
 };
 
 impl Operation for Break {

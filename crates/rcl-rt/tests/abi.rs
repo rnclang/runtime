@@ -20,6 +20,7 @@ fn every_field_of_a_table_is_a_word() {
     let want = [
         ("rcl_position", 4),
         ("rcl_arg", 4),
+        ("rcl_prop", 3),
         ("rcl_step", 9),
         ("rcl_param", 14),
         ("rcl_program", 8),
@@ -170,10 +171,10 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             op: null(),
             pos: 1,
             slot: 1,
-            guard: None,
-            description: None,
             args: null(),
             arg_count: 0,
+            props: null(),
+            prop_count: 0,
             expr: Some(value_m),
         },
         RclStep {
@@ -181,10 +182,10 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             op: &raw const rcl_op_exec,
             pos: 2,
             slot: 3,
-            guard: None,
-            description: None,
             args: args.as_ptr(),
             arg_count: 1,
+            props: null(),
+            prop_count: 0,
             expr: None,
         },
     ]));
@@ -365,10 +366,10 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         op: null(),
         pos: 0,
         slot: 0,
-        guard: None,
-        description: None,
         args: null(),
         arg_count: 0,
+        props: null(),
+        prop_count: 0,
         expr: Some(thunk),
     }]));
     let table: &'static RclProgram = Box::leak(Box::new(RclProgram {
@@ -517,6 +518,7 @@ fn the_tables_name_their_fields() {
     let want: [(&str, &[&str], &[&str]); tables::TABLES.len()] = [
         ("rcl_position", &["file", "file_len", "line", "column"], &[]),
         ("rcl_arg", &["name", "name_len", "pos", "thunk"], &[]),
+        ("rcl_prop", &["key", "pos", "thunk"], &[]),
         (
             "rcl_step",
             &[
@@ -524,13 +526,13 @@ fn the_tables_name_their_fields() {
                 "op",
                 "pos",
                 "slot",
-                "guard",
-                "description",
                 "args",
                 "arg_count",
+                "props",
+                "prop_count",
                 "expr",
             ],
-            &["op", "guard", "description", "args", "arg_count", "expr"],
+            &["op", "args", "arg_count", "props", "prop_count", "expr"],
         ),
         (
             "rcl_param",

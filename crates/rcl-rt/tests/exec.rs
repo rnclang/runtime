@@ -1,7 +1,7 @@
 //! The operations `exec` and `message` in the engine, against a scripted
 //! machine and against `local`. The step tables are built by hand.
 
-use rcl_rt::clock::{ManualClock, Timestamp};
+use rcl_rt::clock::{ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{Env, Expr, Invocation, Program, RunResult, Scenario, Step, run};
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
@@ -451,12 +451,13 @@ impl Machine for Paths {
         }
     }
 
-    fn exec(&self, _: &ExecRequest) -> Result<ExecResult, Failure> {
+    fn exec(&self, _: &ExecRequest, _: &Watch<'_>) -> Result<ExecResult, Failure> {
         self.0.lock().unwrap().push("exec".into());
         Ok(ExecResult {
             exit: Exit::Code(0),
             stdout: vec![],
             stderr: vec![],
+            stopped: None,
         })
     }
 }

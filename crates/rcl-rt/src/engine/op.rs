@@ -1,7 +1,7 @@
 //! The interface of an operation, and the result record that the engine
 //! builds around what an operation does (operations.md, section 1).
 
-use crate::clock::Clock;
+use crate::clock::{Clock, Watch};
 use crate::diag::Code;
 use crate::host::Machine;
 pub use crate::host::{Failure, Progress};
@@ -25,7 +25,18 @@ pub struct OpInfo {
     /// `output`, then the result fields of the contract. A step without an
     /// output has Missing in `output`.
     pub result: &'static RecordType,
+    /// The default deadline of the contract in nanoseconds, the key
+    /// `timeout`: [`DEFAULT_TIMEOUT`] when the contract names none, and
+    /// `None` for `timeout: none` (execution.md, section 3.5).
+    pub timeout: Option<i64>,
+    /// The capability `reconciliation`: another try is safe after an
+    /// unknown outcome (operations.md, section 2.1).
+    pub reconciliation: bool,
 }
+
+/// The default deadline of an operation whose contract names none: 10
+/// minutes.
+pub const DEFAULT_TIMEOUT: i64 = 10 * 60 * 1_000_000_000;
 
 impl OpInfo {
     /// The name of the operation as a plan has it: the contract and the
@@ -182,6 +193,19 @@ pub struct OpCx<'a> {
     pub clock: &'a dyn Clock,
     /// The machine that the operation works on: the target of the step.
     pub machine: &'a dyn Machine,
+    /// The deadline of the execution, as a value of [`Clock::elapsed`], or
+    /// `None`. A try that is still running then is ended.
+    pub deadline: Option<i64>,
+}
+
+impl OpCx<'_> {
+    /// What a blocking call of the try watches.
+    pub fn watch(&self) -> Watch<'_> {
+        Watch {
+            clock: self.clock,
+            deadline: self.deadline,
+        }
+    }
 }
 
 /// An operation: the primitive work of a step.
@@ -197,10 +221,25 @@ pub trait Operation: Send + Sync {
         Ok(())
     }
 
-    /// Checks the target after argument validation and before a try starts.
-    /// Returning true skips the operation without publishing a start event.
+    /// Checks the target before each try. Returning true before the first
+    /// try skips the operation without publishing a start event; before a
+    /// later try it ends the tries, and the failure of the last one stands.
+    /// A failure of the check starts no try and ends the execution.
     fn should_skip(&self, _machine: &dyn Machine, _args: &Args) -> Result<bool, Failure> {
         Ok(false)
+    }
+
+    /// Whether the invocation only reads, so that its `changed` is always
+    /// false, whatever `changedWhen` says (execution.md, section 3.3).
+    fn read_only(&self, _args: &Args) -> bool {
+        false
+    }
+
+    /// Whether another try is safe after a try whose outcome is unknown
+    /// (execution.md, section 3.2). By default the capability
+    /// `reconciliation` decides.
+    fn safe_to_repeat(&self, _args: &Args) -> bool {
+        self.info().reconciliation
     }
 
     /// Performs one try.

@@ -19,13 +19,18 @@
 ;       env:
 ;           GREETING: greeting
 ;       readOnly: true
+;       policy:
+;           attempts: 2
+;           failedWhen: result.text == "Hello, nobody one two three"
 ;
 ;   output [shown.text, shown.exitCode, count + 1, true, null, args]
 ;
 ; The command line spreads `words` into two words, so `cmd` joins three
 ; lists: the plain words before it, `words`, and the plain word after it.
 ; Every result of `exec` has `output` after the common fields, so `text` is
-; the field 13 and `exitCode` the field 12.
+; the field 13 and `exitCode` the field 12. The guard, the description and
+; the policies are properties of the step; `failedWhen` reads the result of
+; each try in the slot of `shown`, so the name `nobody` fails both tries.
 ;
 ; The task puts the target triple and the data layout of the pack before it,
 ; and then abi.ll of the pack with the declarations of the functions and of
@@ -37,7 +42,8 @@
 %record = type { ptr, i64, ptr, i64 }
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr }
-%step = type { i64, ptr, i64, i64, ptr, ptr, ptr, i64, ptr }
+%prop = type { i64, i64, ptr }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr }
@@ -64,6 +70,7 @@
 @s.word.one = private unnamed_addr constant [3 x i8] c"one"
 @s.word.two = private unnamed_addr constant [3 x i8] c"two"
 @s.word.three = private unnamed_addr constant [5 x i8] c"three"
+@s.nobody = private unnamed_addr constant [27 x i8] c"Hello, nobody one two three"
 
 @s.args = private unnamed_addr constant [4 x i8] c"Args"
 @s.label = private unnamed_addr constant [5 x i8] c"label"
@@ -76,7 +83,7 @@
 ]
 @args.ty = private constant %record { ptr @s.args, i64 4, ptr @fields, i64 3 }
 
-@positions = private constant [10 x %pos] [
+@positions = private constant [12 x %pos] [
   %pos { ptr @s.file, i64 8, i64 1, i64 1 },
   %pos { ptr @s.file, i64 8, i64 8, i64 1 },
   %pos { ptr @s.file, i64 8, i64 10, i64 1 },
@@ -86,7 +93,9 @@
   %pos { ptr @s.file, i64 8, i64 5, i64 5 },
   %pos { ptr @s.file, i64 8, i64 17, i64 41 },
   %pos { ptr @s.file, i64 8, i64 6, i64 5 },
-  %pos { ptr @s.file, i64 8, i64 14, i64 9 }
+  %pos { ptr @s.file, i64 8, i64 14, i64 9 },
+  %pos { ptr @s.file, i64 8, i64 18, i64 23 },
+  %pos { ptr @s.file, i64 8, i64 19, i64 25 }
 ]
 
 @type.int = private constant %type { i64 3, ptr null, ptr null, ptr null }
@@ -112,15 +121,24 @@
   %arg { ptr @s.readOnly, i64 8, i64 5, ptr @arg.readOnly }
 ]
 
+; The keys come from `properties` of abi.json: when = 0, description = 1,
+; policy.attempts = 4, policy.failedWhen = 8.
+@props.exec = private constant [4 x %prop] [
+  %prop { i64 0, i64 3, ptr @guard },
+  %prop { i64 1, i64 2, ptr @description },
+  %prop { i64 4, i64 10, ptr @policy.attempts },
+  %prop { i64 8, i64 11, ptr @policy.failedWhen }
+]
+
 @steps = private constant [4 x %step] [
-  %step { i64 0, ptr null, i64 6, i64 2, ptr null, ptr null, ptr null, i64 0, ptr @value.greeting },
-  %step { i64 0, ptr null, i64 8, i64 3, ptr null, ptr null, ptr null, i64 0, ptr @value.words },
-  %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr null, ptr null, ptr @args.message, i64 1, ptr null },
-  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @guard, ptr @description, ptr @args.exec, i64 3, ptr null }
+  %step { i64 0, ptr null, i64 6, i64 2, ptr null, i64 0, ptr null, i64 0, ptr @value.greeting },
+  %step { i64 0, ptr null, i64 8, i64 3, ptr null, i64 0, ptr null, i64 0, ptr @value.words },
+  %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null },
+  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 4, ptr null }
 ]
 
 @program = private constant %program {
-  ptr @positions, i64 10,
+  ptr @positions, i64 12,
   ptr @params, i64 3,
   i64 6,
   ptr @steps, i64 4,
@@ -289,6 +307,29 @@ exit:
   call void @rcl_v_drop(ptr %t2)
   call void @rcl_v_drop(ptr %t3)
   ret i32 %status
+}
+
+; attempts: 2
+define internal i32 @policy.attempts(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  call void @rcl_v_int(i64 2, ptr %out)
+  ret i32 0
+}
+
+; failedWhen: result.text == "Hello, nobody one two three"
+define internal i32 @policy.failedWhen(ptr %ctx, ptr %frame, ptr %out) {
+entry:
+  %text = alloca %v
+  %want = alloca %v
+  store %v zeroinitializer, ptr %text
+  store %v zeroinitializer, ptr %want
+  %result = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 4)
+  call void @rcl_rec_get(ptr %result, i64 13, ptr %text)
+  call void @rcl_v_str(ptr @s.nobody, i64 27, ptr %want)
+  call void @rcl_eq(ptr %text, ptr %want, ptr %out)
+  call void @rcl_v_drop(ptr %text)
+  call void @rcl_v_drop(ptr %want)
+  ret i32 0
 }
 
 ; "Print $(name)"

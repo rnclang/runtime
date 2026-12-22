@@ -12,9 +12,10 @@
 //!
 //! This part of the engine runs a sequence of `values` entries and
 //! invocations. An invocation is executed by the steps of execution.md,
-//! section 2, without policies, hooks and repetition: the guard, the
-//! description, the arguments, one try, the output, the publication. The
-//! first failure ends the run.
+//! section 2, without hooks and repetition: the guard, the description, the
+//! policies, the arguments, the tries with their waits, deadline and
+//! `failedWhen`, then `changedWhen` and the output, and the publication. The
+//! first failure that `allowFail` does not tolerate ends the run.
 
 mod frame;
 pub mod mode;
@@ -25,7 +26,7 @@ use std::fmt;
 
 pub use frame::Frame;
 pub use mode::Mode;
-pub use op::{Args, Failure, OpCx, OpInfo, Operation, Outcome, Progress};
+pub use op::{Args, DEFAULT_TIMEOUT, Failure, OpCx, OpInfo, Operation, Outcome, Progress};
 pub use run::{Env, RunResult, run};
 
 use crate::diag::{EvalError, Pos};
@@ -95,8 +96,8 @@ impl Cx {
     }
 }
 
-/// The function of one expression: a guard, a description, an argument, an
-/// output, a default, or an entry of `values`. It reads variables from the
+/// The function of one expression: a guard, a description, a policy, an
+/// argument, an output, a default, or an entry of `values`. It reads variables from the
 /// frame and gives a value, an error, or Unknown.
 pub type Thunk = Box<dyn Fn(&mut Cx, &Frame<'_>) -> Result<Value, Stop> + Send + Sync>;
 
@@ -196,10 +197,29 @@ pub struct Invocation {
     pub args: Vec<Arg>,
     /// The output of the invocation.
     pub output: Option<Expr>,
+    /// The policies, in the order of the source.
+    pub policies: Vec<(Policy, Expr)>,
     /// The slot of the current frame that receives the result. It is set
-    /// when the step has a name after `as`, or an output that reads
-    /// `result`: the output sees the result in this slot.
+    /// when the step has a name after `as`, or an output or a condition
+    /// that reads `result`: these see the result of the try in this slot.
     pub slot: Option<usize>,
+}
+
+/// A policy of an invocation (execution.md, section 3.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Policy {
+    /// `timeout`: a `duration` above `0s`.
+    Timeout,
+    /// `attempts`: an `int` of at least 1.
+    Attempts,
+    /// `delay`: a `duration` that is not negative.
+    Delay,
+    /// `allowFail`: a `bool`.
+    AllowFail,
+    /// `changedWhen`: a `bool` that can read `result`.
+    ChangedWhen,
+    /// `failedWhen`: a `bool` that can read `result`.
+    FailedWhen,
 }
 
 /// An argument of an invocation.
@@ -243,6 +263,7 @@ impl Invocation {
             description: None,
             args: Vec::new(),
             output: None,
+            policies: Vec::new(),
             slot: None,
         }
     }
@@ -273,6 +294,12 @@ impl Invocation {
     /// Sets the output.
     pub fn output(mut self, expr: Expr) -> Invocation {
         self.output = Some(expr);
+        self
+    }
+
+    /// Adds a policy, after the policies added before.
+    pub fn policy(mut self, policy: Policy, expr: Expr) -> Invocation {
+        self.policies.push((policy, expr));
         self
     }
 
