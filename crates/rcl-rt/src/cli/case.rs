@@ -1,0 +1,266 @@
+//! One case of a program of cases (conformance/README.md, "Starting a
+//! case").
+//!
+//! The conformance harness builds all cases of a file into one program, one
+//! entry scenario for each case, and starts the program once for each case.
+//! The command line holds options of the tool only, such as `--events json`.
+//! Standard input holds one JSON object and then ends:
+//!
+//! ```json
+//! {"case": 1, "args": {"data": {"$bytes": "AAE="}, "wait": {"$duration": "5s"}}}
+//! ```
+//!
+//! `case` is the number of the case, from 0. `args` holds the arguments by
+//! the names of the parameters, in the notation of values.md, section 16.
+//! After a run that succeeded, standard output holds the output of the
+//! scenario in the same notation on one line. A request that cannot be
+//! read, a case that the program does not have, and arguments that do not
+//! bind give the exit status 2 and a message on standard error.
+//!
+//! A secret is never an argument. The program obtains the secrets of the
+//! case as a run does, from its environment or the terminal.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+
+use super::{
+    ArgError, Output, Parameter, Written, arguments, exit, run_bound, scrub_environment, secrets,
+    signals,
+};
+use crate::clock::SystemClock;
+use crate::engine::Program;
+use crate::event::text::Style;
+use crate::host::Machine;
+use crate::host::local::Local;
+use crate::value::json::{self, Json};
+use crate::value::{Kind, Value, notation};
+
+/// What standard input asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    /// The number of the case, from 0.
+    pub case: usize,
+    /// The arguments by the names of the parameters, in the order of the
+    /// input, each in the notation of values.md, section 16.
+    pub args: Vec<(String, Json)>,
+}
+
+/// Reads the request of standard input: an object with exactly the keys
+/// `case`, an integer from 0, and `args`, an object.
+pub fn read_request(text: &str) -> Result<Request, ArgError> {
+    let fail = |message: String| ArgError::new(format!("standard input: {message}"));
+    let doc = json::parse(text).map_err(|e| fail(e.to_string()))?;
+    let Json::Object(members) = doc else {
+        return Err(fail("expected an object with case and args".to_owned()));
+    };
+    let mut case = None;
+    let mut args = None;
+    // The reader of JSON has rejected a key that occurs twice.
+    for (key, value) in members {
+        match key.as_str() {
+            "case" => case = Some(value),
+            "args" => args = Some(value),
+            _ => return Err(fail(format!("unknown key {key:?}"))),
+        }
+    }
+    let case = match case {
+        Some(Json::Number(text)) => text
+            .parse::<usize>()
+            .map_err(|_| fail(format!("the case {text} is not an integer from 0")))?,
+        Some(_) => return Err(fail("the case is not a number".to_owned())),
+        None => return Err(fail("the key case is missing".to_owned())),
+    };
+    let args = match args {
+        Some(Json::Object(members)) => members,
+        Some(_) => return Err(fail("args is not an object".to_owned())),
+        None => return Err(fail("the key args is missing".to_owned())),
+    };
+    Ok(Request { case, args })
+}
+
+/// Binds the arguments of a request to the parameters by their types. Gives
+/// one entry for each parameter: its value, or `None` for its default. Every
+/// error is collected; with an error, nothing runs.
+pub fn bind_args(
+    params: &[Parameter],
+    args: &[(String, Json)],
+) -> Result<Vec<Option<Value>>, Vec<ArgError>> {
+    let mut errors = Vec::new();
+    let mut values: Vec<Option<Value>> = vec![None; params.len()];
+    let mut given = BTreeSet::new();
+    for (name, doc) in args {
+        let Some(index) = params.iter().position(|p| &p.name == name) else {
+            errors.push(ArgError::new(format!(
+                "args: the scenario has no parameter {name:?}"
+            )));
+            continue;
+        };
+        given.insert(index);
+        if params[index].secret {
+            errors.push(ArgError::new(format!(
+                "args: {name} is a secret, which args never gives"
+            )));
+            continue;
+        }
+        let ty = &params[index].ty;
+        match notation::from_json(doc, ty) {
+            // A marker that the reader accepts for every type is not a
+            // value that a caller can give.
+            Ok(v) if matches!(v.kind(), Kind::Missing | Kind::Unknown | Kind::NotKept) => errors
+                .push(ArgError::new(format!(
+                    "args: {name}: {} is not a value of the type {ty}",
+                    notation::write(&v)
+                ))),
+            Ok(v) => values[index] = Some(v),
+            Err(e) => errors.push(ArgError::new(format!("args: {name}: {e}"))),
+        }
+    }
+    for (index, p) in params.iter().enumerate() {
+        if p.required() && !given.contains(&index) {
+            errors.push(ArgError::new(format!(
+                "args: the parameter {} is required",
+                p.name
+            )));
+        }
+    }
+    if errors.is_empty() {
+        Ok(values)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Loads the program of a case and the parameters of its command line.
+/// `rcl_run_case` loads only the case that a run asks for.
+pub type Load<'a> = dyn Fn(usize) -> (Program, Vec<Parameter>) + 'a;
+
+/// Runs the case that standard input names, of the `count` cases that
+/// `load` gives. Gives the exit status.
+///
+/// A signal cancels the run, and no process inherits a variable of a
+/// secret, as in [`super::main`].
+pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]) -> i32 {
+    let clock = SystemClock::new();
+    let status = run_on(
+        &clock,
+        &|| {
+            scrub_environment();
+            signals::watch(clock.canceler());
+        },
+        program_name,
+        count,
+        load,
+        argv,
+        &mut std::io::stdin().lock(),
+        &secrets::System,
+        Output {
+            program_name,
+            target: &Local,
+            stdout: &mut std::io::stdout(),
+            stderr: &mut std::io::stderr(),
+            style: Style::for_stderr(),
+            written: Written::Notation,
+        },
+    );
+    clock.finish();
+    status
+}
+
+/// [`main`] with standard input, the machine, the sources of secrets, the
+/// outputs and the style of the progress given, for tests.
+#[allow(clippy::too_many_arguments)] // One parameter for each thing a test replaces.
+pub fn run_with(
+    program_name: &str,
+    count: usize,
+    load: &Load<'_>,
+    argv: &[OsString],
+    stdin: &mut dyn Read,
+    target: &dyn Machine,
+    outside: &dyn secrets::Outside,
+    stdout: &mut dyn Write,
+    stderr: &mut (dyn Write + Send),
+    style: Style,
+) -> i32 {
+    let clock = SystemClock::new();
+    let status = run_on(
+        &clock,
+        &|| {},
+        program_name,
+        count,
+        load,
+        argv,
+        stdin,
+        outside,
+        Output {
+            program_name,
+            target,
+            stdout,
+            stderr,
+            style,
+            written: Written::Notation,
+        },
+    );
+    clock.finish();
+    status
+}
+
+/// Reads the options and the request, binds the arguments, obtains the
+/// secrets, calls `bound`, and runs. The options come first, so that
+/// `--version` and `--help` need no input.
+#[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock and `bound`.
+fn run_on(
+    clock: &SystemClock,
+    bound: &dyn Fn(),
+    program_name: &str,
+    count: usize,
+    load: &Load<'_>,
+    argv: &[OsString],
+    stdin: &mut dyn Read,
+    outside: &dyn secrets::Outside,
+    out: Output<'_>,
+) -> i32 {
+    // The parameters come from standard input, so the command line has
+    // options of the tool only.
+    let (_, options) = match arguments(program_name, &[], argv, out.stdout, out.stderr) {
+        Ok(bound) => bound,
+        Err(status) => return status,
+    };
+    let usage = |stderr: &mut (dyn Write + Send), errors: &[ArgError]| {
+        for e in errors {
+            let _ = writeln!(stderr, "{program_name}: {e}");
+        }
+        exit::USAGE
+    };
+    let mut text = String::new();
+    let request = match stdin
+        .read_to_string(&mut text)
+        .map_err(|e| ArgError::new(format!("standard input cannot be read: {e}")))
+        .and_then(|_| read_request(&text))
+    {
+        Ok(request) => request,
+        Err(e) => return usage(out.stderr, &[e]),
+    };
+    if request.case >= count {
+        let e = ArgError::new(format!(
+            "the case {} is not in the program, which has {count} cases",
+            request.case
+        ));
+        return usage(out.stderr, &[e]);
+    }
+    let (program, params) = load(request.case);
+    let mut args = match bind_args(&params, &request.args) {
+        Ok(args) => args,
+        Err(errors) => return usage(out.stderr, &errors),
+    };
+    match secrets::obtain(&params, &[], outside) {
+        Ok(values) => {
+            for (index, value) in values {
+                args[index] = Some(value);
+            }
+        }
+        Err(errors) => return usage(out.stderr, &errors),
+    }
+    bound();
+    run_bound(clock, &program, args, options, out)
+}

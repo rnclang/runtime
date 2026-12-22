@@ -19,6 +19,7 @@
 //! argument. All errors of the arguments are reported together, and nothing
 //! runs.
 
+pub mod case;
 mod help;
 pub mod secrets;
 mod signals;
@@ -43,7 +44,7 @@ use crate::func::{json, yaml};
 use crate::host::Machine;
 use crate::host::local::Local;
 use crate::terminal::Tty;
-use crate::value::{Type, Value};
+use crate::value::{Type, Value, notation};
 
 pub use help::help;
 
@@ -797,6 +798,56 @@ fn run_on(
         }
     }
     bound();
+    let output = Output {
+        program_name,
+        target,
+        stdout,
+        stderr,
+        style,
+        written: Written::Json,
+    };
+    run_bound(clock, program, args, options, output)
+}
+
+/// How a run writes the output of the entry scenario on standard output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Written {
+    /// As JSON, as `json(output)` gives it: the form of a built program.
+    Json,
+    /// In the notation of values.md, section 16, which keeps the type of
+    /// every value: the form of a program of cases.
+    Notation,
+}
+
+/// Where a run goes after its arguments are bound: the name of the
+/// program for messages, the machine, the outputs, the style of the
+/// progress and the form of the output.
+struct Output<'a> {
+    program_name: &'a str,
+    target: &'a dyn Machine,
+    stdout: &'a mut dyn Write,
+    stderr: &'a mut (dyn Write + Send),
+    style: Style,
+    written: Written,
+}
+
+/// Runs the entry scenario with bound arguments, reports it on standard
+/// error, and writes its output. Gives the exit status.
+fn run_bound(
+    clock: &SystemClock,
+    program: &Program,
+    args: Vec<Option<Value>>,
+    options: Options,
+    out: Output<'_>,
+) -> i32 {
+    let Output {
+        program_name,
+        target,
+        stdout,
+        stderr,
+        style,
+        written,
+    } = out;
     // The run starts here (tool.md, "The record of a run").
     let run = match RunInfo::start(clock) {
         Ok(run) => run,
@@ -825,7 +876,11 @@ fn run_on(
     match result.status {
         RunStatus::Success => {
             if let Some(output) = &result.output {
-                let _ = writeln!(stdout, "{}", json::encode(output));
+                let line = match written {
+                    Written::Json => json::encode(output),
+                    Written::Notation => notation::write(output),
+                };
+                let _ = writeln!(stdout, "{line}");
                 let _ = stdout.flush();
             }
             exit::SUCCESS

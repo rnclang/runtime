@@ -4,9 +4,10 @@
 //! the programs.
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -110,6 +111,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
     let suite = assemble(&bin, &pack, &manifest, &dir, "suite")?;
     let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
     let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
+    let cases = assemble(&bin, &pack, &manifest, &dir, "cases")?;
 
     let mut programs = Vec::new();
     for mode in MODES {
@@ -118,6 +120,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         let suite = link(&bin, &pack, &manifest, mode, &suite, &dir)?;
         let record = link(&bin, &pack, &manifest, mode, &record, &dir)?;
         let functions = link(&bin, &pack, &manifest, mode, &functions, &dir)?;
+        let cases = link(&bin, &pack, &manifest, mode, &cases, &dir)?;
         // The sample uses `exec`, so a symbol of it shows that the check
         // can see one.
         let used = exec_symbols(&bin, &program)?;
@@ -125,6 +128,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         unused.extend(exec_symbols(&bin, &suite)?);
         unused.extend(exec_symbols(&bin, &record)?);
         unused.extend(exec_symbols(&bin, &functions)?);
+        unused.extend(exec_symbols(&bin, &cases)?);
         if used.is_empty() {
             return Err(format!(
                 "{mode}: {} has no symbol of exec, so the symbol test cannot see one",
@@ -133,7 +137,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         }
         if !unused.is_empty() {
             return Err(format!(
-                "{mode}: a message, test, record or function program holds symbols of exec {unused:?}"
+                "{mode}: a message, test, record, function or case program holds symbols of exec {unused:?}"
             ));
         }
         // A shared dispatcher would retain every implementation in a
@@ -160,7 +164,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
             }
         }
         println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
-        programs.push((mode, program, lean, suite, record, functions));
+        programs.push((mode, program, lean, suite, record, functions, cases));
     }
 
     let host = host_target()?;
@@ -169,7 +173,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean, suite, record, functions) in &programs {
+    for (mode, program, lean, suite, record, functions, cases) in &programs {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
@@ -189,6 +193,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         run_suite(mode, suite)?;
         run_record(mode, record, &dir)?;
         run_functions(mode, functions)?;
+        run_program_of_cases(mode, cases)?;
         outputs.push(out);
     }
     if outputs.windows(2).any(|w| w[0] != w[1]) {
@@ -261,9 +266,90 @@ fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A program of cases runs the case that standard input names, binds the
+/// typed arguments, and writes the output in the typed notation: the
+/// standard input, the exit status, the standard output, and a text in the
+/// standard error (conformance/README.md, "Starting a case").
+const CASE_RUNS: [(&str, i32, &str, &str); 6] = [
+    (
+        r#"{"case":0,"args":{"data":{"$bytes":"AAE="},"wait":{"$duration":"1m30s"}}}"#,
+        0,
+        "[{\"$bytes\":\"AAE=\"},{\"$duration\":\"1m30s\"}]\n",
+        r#""event":"end""#,
+    ),
+    (
+        r#"{"case":0,"args":{"data":{"$bytes":""}}}"#,
+        0,
+        "[{\"$bytes\":\"\"},{\"$duration\":\"1s\"}]\n",
+        r#""status":"success""#,
+    ),
+    (
+        r#"{"args":{"server":{"zone":"eu","port":null,"host":"db"}},"case":1}"#,
+        0,
+        "{\"host\":\"db\",\"port\":null,\"zone\":\"eu\"}\n",
+        r#""event":"end""#,
+    ),
+    (
+        r#"{"case":2,"args":{}}"#,
+        2,
+        "",
+        "cases: the case 2 is not in the program, which has 2 cases",
+    ),
+    (
+        r#"{"case":1,"args":{"server":{"host":1}}}"#,
+        2,
+        "",
+        "cases: args: server: RCL6103 at /host",
+    ),
+    (
+        r#"{"case":0,"args":{"wait":"5s"}}"#,
+        2,
+        "",
+        "cases: args: the parameter data is required",
+    ),
+];
+
+/// Runs the program of cases with each row of [`CASE_RUNS`], with the
+/// option `--events json` as the harness passes it.
+fn run_program_of_cases(mode: &str, program: &Path) -> Result<()> {
+    let mut failed = Vec::new();
+    for (input, status, stdout, stderr) in CASE_RUNS {
+        let mut child = Command::new(program)
+            .arg0("cases")
+            .args(["--events", "json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{}: {e}", program.display()))?;
+        child
+            .stdin
+            .take()
+            .ok_or("the standard input of the program of cases is not a pipe")?
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("{}: {e}", program.display()))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{}: {e}", program.display()))?;
+        let got_out = String::from_utf8_lossy(&out.stdout);
+        let got_err = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(status) || got_out != stdout || !got_err.contains(stderr) {
+            failed.push(format!(
+                "{mode}: the program of cases with {input}: status {:?}, want {status}\nstdout: {got_out:?}\nwant:   {stdout:?}\nstderr: {got_err:?}\nwant a part: {stderr:?}",
+                out.status.code()
+            ));
+        }
+    }
+    if !failed.is_empty() {
+        return Err(failed.join("\n\n"));
+    }
+    println!("ok   {mode}: a program of cases runs the case that standard input names");
+    Ok(())
+}
+
 /// The modules of the test, without the extension, in
 /// `crates/rcl-rt-pack/tests`.
-const MODULES: [&str; 5] = ["abi", "message", "suite", "record", "functions"];
+const MODULES: [&str; 6] = ["abi", "message", "suite", "record", "functions", "cases"];
 
 /// Fails if a function of `abi.json` is named by no module of the test, so
 /// that each export is called at least once.
