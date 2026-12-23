@@ -190,6 +190,8 @@ struct Running {
     key: Option<Value>,
     /// The command of a process, for the block of its failure.
     command: Option<Value>,
+    /// The try ended, and the step waits for the next one.
+    waits: bool,
     indent: String,
     label: String,
     machine: Option<String>,
@@ -318,7 +320,10 @@ impl<W: Write + Send> Text<W> {
         self.clear()?;
         let indent = "  ".repeat(step.depth);
         if step.operation != "message" {
-            let command = args.iter().find(|(name, _)| *name == "cmd");
+            // A parameter of a module can have the name `cmd` too.
+            let command = args
+                .iter()
+                .find(|(name, _)| *name == "cmd" && step.module.is_none());
             self.stopped(step);
             self.running.push(Running {
                 thread: thread::current().id(),
@@ -326,6 +331,7 @@ impl<W: Write + Send> Text<W> {
                 index: step.index,
                 key: step.key.cloned(),
                 command: command.map(|(_, v)| v.clone()),
+                waits: false,
                 indent: indent.clone(),
                 label: step.title.unwrap_or(step.operation).to_owned(),
                 machine: step.machine.map(str::to_owned),
@@ -362,7 +368,7 @@ impl<W: Write + Send> Text<W> {
         self.out.flush()
     }
 
-    /// Takes the try of a step that runs no more.
+    /// Takes the last try of a step that ended.
     fn stopped(&mut self, step: &StepInfo<'_>) -> Option<Running> {
         let at = self.running.iter().position(|r| r.is(step))?;
         Some(self.running.remove(at))
@@ -595,8 +601,12 @@ impl<W: Write + Send> Text<W> {
                     .push(((*name).to_owned(), (*at).clone(), (*machine).to_owned()));
                 Ok(())
             }
+            // The step can fail while it waits, with the command of its
+            // last try.
             Event::Waiting { step, .. } => {
-                self.stopped(step);
+                if let Some(running) = self.running.iter_mut().find(|r| r.is(step)) {
+                    running.waits = true;
+                }
                 Ok(())
             }
             Event::Warning { message, .. } => {
@@ -627,7 +637,7 @@ impl<W: Write + Send> Text<W> {
             return Ok(());
         }
         let mut lines = Vec::new();
-        for running in &mut self.running {
+        for running in self.running.iter_mut().filter(|r| !r.waits) {
             let minutes = between(running.since, now) / 60_000_000_000;
             while running.minutes < minutes {
                 running.minutes += 1;
