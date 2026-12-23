@@ -1,7 +1,8 @@
 //! A built program gets a secret through `--secret-fd` or `--secret-env`,
 //! removes the variables that give secrets from the environment of its
 //! processes, and turns off its core dumps (secrets.md, section 8;
-//! design/runtime.md, section 8).
+//! design/runtime.md, section 8). A signal that ends it at the question for
+//! a secret leaves the terminal as it was.
 //!
 //! The test runs itself as the program: with the argument `--program`,
 //! this binary runs a scenario through `rcl_rt::cli::main` whose step
@@ -21,7 +22,7 @@ use rcl_rt::engine::{Expr, Invocation, Level, Param, Part, Program, Scenario, Se
 use rcl_rt::event::Position;
 use rcl_rt::event::record::Sources;
 use rcl_rt::host::local::Local;
-use rcl_rt::op::EXEC;
+use rcl_rt::op::{EXEC, PROMPT_SECRET};
 use rcl_rt::value::{Type, Value};
 
 const SCRIPT: &str =
@@ -32,15 +33,33 @@ const WITHOUT: &str = "--without-secret";
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|a| a == "--program") {
-        std::process::exit(program(&args[2], &args[3..]));
+    match args.get(1).and_then(|a| a.to_str()) {
+        Some("--program") => std::process::exit(program(&args[2], &args[3..])),
+        Some("--blocked") => {
+            // SAFETY: a zeroed sigset_t is a valid value for sigemptyset to
+            // fill, and the set lives for the calls.
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut set);
+                libc::sigaddset(&raw mut set, libc::SIGTSTP);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+            }
+            std::process::exit(program(&args[2], &args[3..]))
+        }
+        Some("--prompt") => std::process::exit(prompt()),
+        _ => {}
     }
+    // A program that waits for ever at its question fails the test.
+    // SAFETY: alarm(2) takes a number and touches no memory.
+    unsafe { libc::alarm(120) };
     a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does();
     println!("test a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does ... ok");
     a_variable_that_gave_a_secret_reaches_no_process();
     println!("test a_variable_that_gave_a_secret_reaches_no_process ... ok");
     every_program_turns_off_its_core_dumps();
     println!("test every_program_turns_off_its_core_dumps ... ok");
+    a_signal_at_the_question_leaves_the_terminal_as_it_was();
+    println!("test a_signal_at_the_question_leaves_the_terminal_as_it_was ... ok");
 }
 
 /// Whether the system writes no core dump of this process.
@@ -135,6 +154,24 @@ fn program(dir: &OsString, argv: &[OsString]) -> i32 {
     );
     std::fs::write(dumps, if has_no_core_dumps() { "off" } else { "on" }).unwrap();
     status
+}
+
+/// `prompt.secret text: "Secret token"`.
+fn prompt() -> i32 {
+    let ask = Invocation::new(&PROMPT_SECRET, Pos(0))
+        .arg(
+            "text",
+            Expr::new(Pos(0), |_, _| Ok(Value::str("Secret token"))),
+        )
+        .unwrap();
+    let program = Program {
+        positions: vec![Position::new("main.rcl", 1, 1)],
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(0, vec![Step::Invoke(ask)]),
+        },
+    };
+    rcl_rt::cli::main("prompt", &program, &Sources::default(), &[], &[], &Local)
 }
 
 fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
@@ -234,6 +271,120 @@ fn every_program_turns_off_its_core_dumps() {
             assert_eq!(read("core").trim(), "unlimited");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A shell runs the program on a new terminal, a person presses a key at the
+/// question, and the shell writes how the program ended and the settings of
+/// the terminal. A key that does not end the program gives a second question.
+/// Inside a run, the key cancels the run.
+fn a_signal_at_the_question_leaves_the_terminal_as_it_was() {
+    let rows = [
+        ("Ctrl-C", "--program", &["\x03"][..], "ended 130"),
+        ("Ctrl-\\", "--program", &["\x1c"], "ended 131"),
+        // The shell of the test has no job control, so nothing stops.
+        (
+            "Ctrl-Z and an answer",
+            "--program",
+            &["\x1a", "typed\n"],
+            "ended 0",
+        ),
+        // The program was started with the signal blocked, so it does not
+        // act, and the question is not asked again.
+        (
+            "a blocked Ctrl-Z and an answer",
+            "--blocked",
+            &["\x1atyped\n"],
+            "ended 0",
+        ),
+        ("Ctrl-C in a run", "--prompt", &["\x03"], "ended 1"),
+    ];
+    for (row, program, keys, want) in rows {
+        let dir = scratch("tty");
+        let (mut master, slave) = terminal();
+        let mut shell = Command::new("sh");
+        shell
+            // The shell itself goes on after the signals of the terminal.
+            .args([
+                "-c",
+                "trap : INT QUIT; \"$@\"; echo \"ended $?\"; stty -a",
+                "sh",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg(program)
+            .arg(&dir)
+            .env("RUNCIL_HISTORY", "off")
+            .env_remove("RUNCIL_SECRET_token")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        // SAFETY: setsid(2) and ioctl(2) are async-signal-safe. The new
+        // session gets the terminal of its standard input.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = shell.spawn().unwrap();
+        // The ends of the terminal that the command holds.
+        drop(shell);
+
+        let mut shown = String::new();
+        for (asked, key) in keys.iter().enumerate() {
+            while shown.matches("Secret token: ").count() <= asked {
+                assert!(show(&mut master, &mut shown), "{row}: {shown}");
+            }
+            std::io::Write::write_all(&mut master, key.as_bytes()).unwrap();
+        }
+        while show(&mut master, &mut shown) {}
+        child.wait().unwrap();
+
+        assert!(shown.contains(want), "{row}: {shown}");
+        assert!(!shown.contains("typed"), "{row}: {shown}");
+        let words: Vec<&str> = shown.split([' ', ';', '\r', '\n']).collect();
+        assert!(words.contains(&"echo"), "{row}: {shown}");
+        assert!(words.contains(&"-echonl"), "{row}: {shown}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A new terminal: the end of the person, and the end of the program.
+fn terminal() -> (std::fs::File, std::fs::File) {
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty(3) writes two descriptors; the name, the settings and
+    // the size are null, so it reads and writes nothing else.
+    let status = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: openpty gave both descriptors, and nothing else owns them.
+    unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    }
+}
+
+/// Adds to `shown` what the terminal shows next. False when no program has
+/// the terminal any more: Linux says so with an error.
+fn show(master: &mut std::fs::File, shown: &mut String) -> bool {
+    let mut buf = [0; 1024];
+    match std::io::Read::read(master, &mut buf) {
+        Ok(0) | Err(_) => false,
+        Ok(n) => {
+            shown.push_str(&String::from_utf8_lossy(&buf[..n]));
+            true
+        }
     }
 }
 

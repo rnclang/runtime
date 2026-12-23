@@ -20,8 +20,12 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::FromRawFd;
 
+use super::signals::Held;
 use super::{ArgError, Origin, Parameter, base};
+use crate::diag::Code;
+use crate::host::{Failure, Progress};
 use crate::secure::{self, Wiped};
+use crate::terminal;
 use crate::value::{Type, Value};
 
 /// The prefix of the environment variables that give secrets. A process of
@@ -69,7 +73,8 @@ pub trait Outside {
     /// The bytes of an open file descriptor, read to its end.
     fn fd(&self, fd: i32) -> io::Result<Wiped>;
     /// Asks on the terminal without echo and gives the line that was
-    /// typed, without its end. `None` if the program has no terminal.
+    /// typed, without its end. `None` if the program has no terminal. The
+    /// terminal is as before when a signal ends the program at the question.
     fn prompt(&self, question: &str) -> Option<io::Result<Wiped>>;
 
     /// The value of the secret `name` of the type `ty` from a source that
@@ -116,13 +121,32 @@ impl Outside for System {
             .write(true)
             .open("/dev/tty")
             .ok()?;
-        match crate::terminal::ask(&tty, question, true, None) {
-            Ok(Some(line)) => Some(Ok(line)),
-            Ok(None) => Some(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the terminal was closed",
-            ))),
-            Err(f) => Some(Err(io::Error::other(f.message))),
+        loop {
+            let held = Held::new();
+            let line = terminal::ask(&tty, question, true, &|| match held.came() {
+                false => Ok(terminal::SLICE),
+                true => Err(Failure::new(
+                    Code::CANCELED,
+                    Progress::NotStarted,
+                    "a signal ended the question",
+                )),
+            });
+            let again = line.is_err() && held.came();
+            // The terminal is as it was before the question. Here a signal
+            // ends the program.
+            drop(held);
+            if again {
+                // It only stopped the program, which goes on now.
+                continue;
+            }
+            return Some(match line {
+                Ok(Some(line)) => Ok(line),
+                Ok(None) => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the terminal was closed",
+                )),
+                Err(f) => Err(io::Error::other(f.message)),
+            });
         }
     }
 }

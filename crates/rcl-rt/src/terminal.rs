@@ -15,7 +15,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -27,8 +27,8 @@ use crate::host::{Failure, Progress};
 use crate::say;
 use crate::secure::{self, Wiped};
 
-/// How often a wait looks at the deadline and the cancellation.
-const SLICE: Duration = Duration::from_millis(50);
+/// How often a wait looks at what can end it.
+pub(crate) const SLICE: Duration = Duration::from_millis(50);
 
 /// A terminal that prompts ask on.
 pub trait Terminal: Send + Sync {
@@ -195,7 +195,12 @@ impl Dialog for Open<'_> {
         watch: &Watch<'_>,
     ) -> Result<Option<Wiped>, Failure> {
         match &self.file {
-            Some(file) => ask(file, question, hidden, Some(watch)),
+            Some(file) => ask(file, question, hidden, &|| {
+                stopped(watch)?;
+                Ok(watch.remaining().map_or(SLICE, |left| {
+                    SLICE.min(Duration::from_nanos(left.try_into().unwrap_or(0)))
+                }))
+            }),
             None => Ok(None),
         }
     }
@@ -220,13 +225,15 @@ fn broken(e: &io::Error) -> Failure {
 /// Writes `question` and `": "` on the terminal `tty` and reads one line.
 /// With `hidden`, the echo is off while the line is read: it is turned off
 /// before the question is written and turned on again after the line, also
-/// after a failure. Without `watch` the read waits as long as it takes.
-/// `None` if the input ends without a line.
+/// after a failure. `None` if the input ends without a line.
+///
+/// `more` is asked again and again while the read waits. It gives the time
+/// until it wants to be asked again, or the failure that ends the wait.
 pub(crate) fn ask(
     tty: &File,
     question: &str,
     hidden: bool,
-    watch: Option<&Watch<'_>>,
+    more: &dyn Fn() -> Result<Duration, Failure>,
 ) -> Result<Option<Wiped>, Failure> {
     let fd = tty.as_raw_fd();
     let mut saved = None;
@@ -252,7 +259,7 @@ pub(crate) fn ask(
     let line = write!(out, "{question}: ")
         .and_then(|()| out.flush())
         .map_err(|e| broken(&e))
-        .and_then(|()| read_line(tty, watch));
+        .and_then(|()| read_line(tty, more));
     if let Some(old) = saved {
         // SAFETY: as above. Input that was typed after the line stays for
         // the next question.
@@ -268,16 +275,16 @@ pub(crate) fn ask(
 /// Reads one line, byte by byte so that nothing after it is taken, and
 /// gives it without its line end: a line feed, or a carriage return and a
 /// line feed. `None` if the input ends before the first byte.
-fn read_line(tty: &File, watch: Option<&Watch<'_>>) -> Result<Option<Wiped>, Failure> {
+fn read_line(
+    tty: &File,
+    more: &dyn Fn() -> Result<Duration, Failure>,
+) -> Result<Option<Wiped>, Failure> {
     let mut line = Wiped::default();
     let mut byte = [0u8];
     let mut input = tty;
     loop {
-        if let Some(watch) = watch {
-            stopped(watch)?;
-            if !readable(tty, watch)? {
-                continue;
-            }
+        if !readable(tty, more()?)? {
+            continue;
         }
         match input.read(&mut byte) {
             Ok(0) if line.0.is_empty() => return Ok(None),
@@ -299,29 +306,65 @@ fn read_line(tty: &File, watch: Option<&Watch<'_>>) -> Result<Option<Wiped>, Fai
     Ok(Some(line))
 }
 
-/// Waits up to one slice, or less before the deadline, for input on the
-/// terminal. True if a read would not wait.
-fn readable(tty: &File, watch: &Watch<'_>) -> Result<bool, Failure> {
-    let slice = i64::try_from(SLICE.as_nanos()).unwrap_or(i64::MAX);
-    let nanos = watch.remaining().map_or(slice, |left| left.min(slice));
-    let millis = i32::try_from((nanos + 999_999) / 1_000_000).unwrap_or(i32::MAX);
+/// Waits up to `time` for input on the terminal. True if a read would not
+/// wait.
+fn readable(tty: &File, time: Duration) -> Result<bool, Failure> {
+    let millis = i32::try_from(time.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+    match wait(tty.as_raw_fd(), millis) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+        ready => ready.map_err(|e| broken(&e)),
+    }
+}
+
+/// Waits up to `millis` milliseconds for input on `fd`. False if the time
+/// passed.
+#[cfg(not(target_os = "macos"))]
+fn wait(fd: RawFd, millis: i32) -> io::Result<bool> {
     let mut poll = libc::pollfd {
-        fd: tty.as_raw_fd(),
+        fd,
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: poll(2) reads and writes one structure, which lives for the
     // call.
-    match unsafe { libc::poll(&raw mut poll, 1, millis) } {
-        -1 => {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                Ok(false)
-            } else {
-                Err(broken(&e))
-            }
-        }
-        0 => Ok(false),
-        _ => Ok(true),
+    let ready = unsafe { libc::poll(&raw mut poll, 1, millis) };
+    result(ready)
+}
+
+/// As above, with select(2): the poll(2) of macOS does not know `/dev/tty`
+/// and gives `POLLNVAL` at once.
+#[cfg(target_os = "macos")]
+fn wait(fd: RawFd, millis: i32) -> io::Result<bool> {
+    if usize::try_from(fd).is_ok_and(|fd| fd >= libc::FD_SETSIZE) {
+        // The set has no place for the descriptor.
+        return Err(io::Error::from_raw_os_error(libc::EMFILE));
     }
+    let mut time = libc::timeval {
+        tv_sec: (millis / 1000).into(),
+        tv_usec: millis % 1000 * 1000,
+    };
+    // SAFETY: a zeroed fd_set is a valid value for FD_ZERO to fill, and the
+    // descriptor is below FD_SETSIZE. select(2) reads and writes the set and
+    // the time, which live for the call.
+    let ready = unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_ZERO(&raw mut set);
+        libc::FD_SET(fd, &raw mut set);
+        libc::select(
+            fd + 1,
+            &raw mut set,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut time,
+        )
+    };
+    result(ready)
+}
+
+/// The result of `wait` from that of its system call.
+fn result(got: libc::c_int) -> io::Result<bool> {
+    if got == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(got > 0)
 }
