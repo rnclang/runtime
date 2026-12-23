@@ -55,8 +55,28 @@ stored in `ctx`, or 2 for Unknown in a dry run. It reads bound values with
 `rcl_frame_get` and supplied arguments with `rcl_frame_arg`. It never
 writes to a frame. The section "Frames" says which frame it receives.
 
-`main` of the module calls `rcl_abi_1` and then `rcl_run` for a scenario
-or `rcl_run_tests` for a test program.
+`main` of the module calls `rcl_abi_1` and then `rcl_run` for a scenario,
+`rcl_run_tests` for a test program, or `rcl_run_case` for a program of
+cases.
+
+A program of cases holds all evaluate or run cases of a conformance file,
+one entry scenario for each case (conformance/README.md, "Starting a
+case"). `rcl_run_case` takes an array of `count` pointers to `rcl_program`
+tables, in the order of the cases. The command line holds options of the
+tool only. Standard input holds one JSON object, `{"case": N, "args":
+{...}}`, with the arguments by parameter name in the notation of
+values.md, section 16. The runtime loads only table N, binds the
+arguments to its parameters by their type descriptions, applies the
+field rules of a record type as an argument file does, obtains the
+secrets from `RUNCIL_SECRET_name` or the terminal (a secret is never an
+argument, and `--secret-env`, `--secret-file` and `--secret-fd` are not
+options of such a program), and runs it. After
+a run that succeeded, standard output holds the output in the same
+notation on one line, and nothing for a scenario without an output. With
+`--events json`, the error of a failed run is the `error` of the event
+`end`. A request that cannot be read, a case outside the table, an unknown
+parameter, a missing required argument and a value that does not fit its
+type give status 2 and a message on standard error, and nothing runs.
 
 For a standard function the module supplies an array of `rcl_type` rows
 in type parameter order and an array of `count` values in argument order.
@@ -89,6 +109,7 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 |---|---|
 | `void rcl_abi_1()` | Require ABI version 1 at link time. |
 | `i32 rcl_run(i32 argc, ptr argv, ptr program)` | Bind arguments and run the entry scenario. Write progress to stderr and JSON output to stdout. Return 0 for success, 1 for failure or 2 for invalid arguments. |
+| `i32 rcl_run_case(i32 argc, ptr argv, ptr programs, i64 count)` | Read the case number and typed arguments from stdin and run that program of the `count` programs. Write progress to stderr and the output in the typed notation to stdout. Return 0 for success, 1 for failure or 2 for an invalid request, case or argument. |
 | `i32 rcl_run_tests(ptr positions, i64 position_count, ptr tests, i64 test_count)` | Run every compiled check in a fresh context and frame. Report failed tests and evaluation errors on stderr. Return 0 if all pass or the table is empty, 1 otherwise. |
 
 ### Values and ownership

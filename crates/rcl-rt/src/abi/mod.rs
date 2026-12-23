@@ -174,23 +174,64 @@ pub unsafe extern "C" fn rcl_run(
     argv: *const *const c_char,
     program: *const RclProgram,
 ) -> i32 {
+    // SAFETY: the caller passes `argc` valid C strings.
+    let (name, args) = unsafe { command_line(argc, argv) };
+    // SAFETY: the caller passes a valid program table.
+    let (program, params) = unsafe { tables::load(&*program) };
+    cli::main(&name, &program, &params, &args)
+}
+
+/// Runs one case of a program of cases: reads `{"case": N, "args": {...}}`
+/// from standard input, binds the arguments in the notation of values.md,
+/// section 16, to the parameters of program N, runs it, and writes its
+/// output in the same notation (conformance/README.md, "Starting a case").
+/// `main` of a module that the conformance harness builds calls it.
+///
+/// # Safety
+///
+/// `argv` holds `argc` C strings, as `main` receives them. `programs`
+/// points to `count` pointers to program tables, one for each case in the
+/// order of the cases, whose constants live for the whole run.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_run_case(
+    argc: i32,
+    argv: *const *const c_char,
+    programs: *const *const RclProgram,
+    count: i64,
+) -> i32 {
+    // SAFETY: the caller passes `argc` valid C strings.
+    let (name, args) = unsafe { command_line(argc, argv) };
+    let count = usize::try_from(count).unwrap_or(0);
+    let load = |case: usize| {
+        assert!(case < count, "the case {case} is outside the table");
+        // SAFETY: the caller passes `count` valid program tables.
+        unsafe { tables::load(&**programs.add(case)) }
+    };
+    cli::case::main(&name, count, &load, &args)
+}
+
+/// The name of a program and its arguments after the first one.
+///
+/// The program is named by its first argument as it is, so that
+/// `runcil run` can pass `runcil run <path>` there.
+///
+/// # Safety
+///
+/// `argv` holds `argc` valid C strings.
+unsafe fn command_line(argc: i32, argv: *const *const c_char) -> (String, Vec<OsString>) {
     let count = usize::try_from(argc).unwrap_or(0);
     let mut args = Vec::with_capacity(count);
     for i in 0..count {
-        // SAFETY: the caller passes `argc` valid C strings.
+        // SAFETY: by the contract of the function.
         let arg = unsafe { CStr::from_ptr(*argv.add(i)) };
         args.push(OsString::from_vec(arg.to_bytes().to_vec()));
     }
-    // The program is named by its first argument as it is, so that
-    // `runcil run` can pass `runcil run <path>` there.
     let name = args
         .first()
         .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_else(|| "program".to_owned());
-    // SAFETY: the caller passes a valid program table.
-    let (program, params) = unsafe { tables::load(&*program) };
-    let rest = args.get(1..).unwrap_or_default();
-    cli::main(&name, &program, &params, rest)
+    let rest = args.get(1..).unwrap_or_default().to_vec();
+    (name, rest)
 }
 
 /// Runs the checks of a test program. Return 1 if any check failed.
