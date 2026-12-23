@@ -202,13 +202,13 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 lean.display()
             ));
         }
-        // Only a program that takes an inventory holds the reader of its
-        // file.
-        let reader = |s: &str| s.contains("rcl_rt::cli::inventory::read");
-        let unused = symbols_matching(&bin, &lean, reader)?;
-        if !unused.is_empty() || symbols_matching(&bin, &inventory, reader)?.is_empty() {
+        // Only a program that takes an inventory holds the code of a run
+        // over hosts, which reaches the reader of the file.
+        let hosts = |s: &str| s.contains("rcl_rt::cli::hosts::");
+        let unused = symbols_matching(&bin, &lean, hosts)?;
+        if !unused.is_empty() || symbols_matching(&bin, &inventory, hosts)?.is_empty() {
             return Err(format!(
-                "{mode}: only a program that calls rcl_run_inventory holds the reader of inventory files: {} holds {unused:?}",
+                "{mode}: only a program that calls rcl_run_inventory holds the code of a run over hosts: {} holds {unused:?}",
                 lean.display()
             ));
         }

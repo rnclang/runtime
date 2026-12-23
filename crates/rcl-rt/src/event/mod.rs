@@ -74,6 +74,9 @@ pub struct StepInfo<'a> {
     pub key: Option<&'a str>,
     /// The machine of an operation of `host`.
     pub machine: Option<&'a str>,
+    /// Whether the step belongs to the wrapper of a run over an inventory
+    /// (inventory.md, section 5). Only the event stream has such a step.
+    pub wrapper: bool,
 }
 
 impl<'a> StepInfo<'a> {
@@ -90,6 +93,7 @@ impl<'a> StepInfo<'a> {
             index: None,
             key: None,
             machine: None,
+            wrapper: false,
         }
     }
 }
@@ -148,6 +152,43 @@ impl RunStatus {
         match self {
             RunStatus::Success => "success",
             RunStatus::Failed => "failed",
+        }
+    }
+}
+
+/// What a run over an inventory did on a host (inventory.md, section 7.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// The scenario succeeded and changed something.
+    Changed,
+    /// The scenario succeeded and changed nothing.
+    Unchanged,
+    /// The scenario failed, or a value of the host does not fit.
+    Failed,
+    /// No session of the host could be opened.
+    NotReached,
+    /// The scenario did not start.
+    NotStarted,
+}
+
+impl Outcome {
+    /// Every outcome, in the order of a list of hosts.
+    pub const ALL: [Outcome; 5] = [
+        Outcome::Changed,
+        Outcome::Unchanged,
+        Outcome::Failed,
+        Outcome::NotReached,
+        Outcome::NotStarted,
+    ];
+
+    /// The field `outcome` of the record of a run.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Changed => "changed",
+            Outcome::Unchanged => "unchanged",
+            Outcome::Failed => "failed",
+            Outcome::NotReached => "notReached",
+            Outcome::NotStarted => "notStarted",
         }
     }
 }
@@ -235,9 +276,9 @@ pub enum Event<'a> {
         attempt: u32,
         /// The result record of the operation.
         result: &'a Value,
-        /// Where the failure occurred. An argument or output can fail at
-        /// a different position from the head of the step.
-        error_at: Option<&'a Position>,
+        /// The failure of a step that failed. An argument or output can
+        /// fail at a different position from the head of the step.
+        error: Option<&'a RunError>,
         /// What a dry run adds to the end of a step. Empty in a run.
         dry: DryEnd<'a>,
     },
@@ -286,6 +327,35 @@ pub enum Event<'a> {
         time: Timestamp,
         /// A text for people.
         message: &'a str,
+    },
+    /// A line that only a run with `--verbose` reports to a person.
+    Detail {
+        /// When it happened.
+        time: Timestamp,
+        /// The line.
+        text: &'a str,
+    },
+    /// The outcome of a host of an inventory is known (inventory.md,
+    /// section 7.1). Every selected host has one before the end of the run.
+    Host {
+        /// When it was known.
+        time: Timestamp,
+        /// The name of the host.
+        name: &'a str,
+        /// What happened on it.
+        outcome: Outcome,
+        /// The failure of a host that failed or was not reached.
+        error: Option<&'a RunError>,
+    },
+    /// Every selected host of an inventory has an outcome. It comes once,
+    /// before the end of the run.
+    Hosts {
+        /// The hosts by outcome, each outcome in ascending order of the
+        /// names, with the code of a failure.
+        hosts: &'a [(&'a str, Outcome, Option<Code>)],
+        /// The value of `--limit` that selects the hosts where the scenario
+        /// did not succeed.
+        limit: Option<&'a str>,
     },
     /// The run ended. This is the last event.
     End {

@@ -52,6 +52,13 @@ impl<W: Write + Send> Json<W> {
 
 impl<W: Write + Send> Sink for Json<W> {
     fn event(&mut self, event: &Event<'_>) {
+        // The stream has no event for these (events.md, section 2).
+        if matches!(
+            event,
+            Event::Host { .. } | Event::Hosts { .. } | Event::Detail { .. }
+        ) {
+            return;
+        }
         let mut text = line(event);
         text.push('\n');
         let _ = self
@@ -322,6 +329,7 @@ pub fn line(event: &Event<'_>) -> String {
             o.str("machine", machine);
             o.end()
         }
+        Event::Host { .. } | Event::Hosts { .. } | Event::Detail { .. } => String::new(),
         Event::Warning { time, message } => {
             let mut o = head("warning", *time, None);
             o.str("message", message);

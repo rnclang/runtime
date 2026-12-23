@@ -23,9 +23,12 @@
 pub mod case;
 mod help;
 pub mod history;
+mod hosts;
 mod inventory;
 pub mod secrets;
 mod signals;
+
+pub use inventory::{Selected, Selection, Var};
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -119,26 +122,99 @@ pub struct Parameter {
 }
 
 /// Where the value of a parameter of an entry scenario comes from.
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// A scenario has parameters of the first two kinds only. The others are
+/// for the wrapper of a run over an inventory (inventory.md, section 5.3),
+/// which takes the place of the entry scenario.
+#[derive(Clone, Debug, Default)]
 pub enum Origin {
     /// The command line and the argument file; for a secret, its sources.
     #[default]
     Option,
     /// The file that `--inventory` names, through its reader. A program
     /// has the reader only if its scenario needs it.
-    Inventory(ReadHosts),
+    Inventory(&'static dyn OverHosts),
+    /// As [`Origin::Option`], or `vars` of each host: a parameter of the
+    /// scenario that the wrapper runs. [`Origin::Given`] holds these.
+    Host,
+    /// The default. The command line does not know the parameter.
+    Default,
+    /// What the command line and the argument file give to these
+    /// parameters, as a map by their names.
+    Given(Vec<Parameter>),
+    /// The option `--forks`.
+    Forks,
+    /// The option `--max-failures`.
+    MaxFailures,
+    /// The name of the user that runs the program.
+    User,
+    /// An answer on the terminal, and no other source. The documentation
+    /// comment of the secret is the question.
+    Prompt,
 }
 
-/// The value of a parameter of the type `Inventory`, given as its type, for
-/// the path and the text of a file and the value of `--limit`.
-pub type ReadHosts = fn(&Type, &str, &str, Option<&str>) -> Result<Value, Vec<ArgError>>;
+/// The code that only a program with a parameter of the type `Inventory`
+/// holds: the reader of inventory files, and what a run through the wrapper
+/// needs. Every other program is smaller without it.
+pub trait OverHosts: fmt::Debug + Sync {
+    /// The hosts, as a value of the type `ty`, `Inventory`, that `limit`
+    /// selects from the file at `path` with the content `text`.
+    fn read(
+        &self,
+        ty: &Type,
+        path: &str,
+        text: &str,
+        limit: Option<&str>,
+    ) -> Result<(Value, Selection), Vec<ArgError>>;
+
+    /// The parameters that the command line and the sources of secrets
+    /// bind: those of the scenario that the wrapper runs take the place of
+    /// the parameter that receives them. `None` for a program without a
+    /// wrapper.
+    fn shown(&self, params: &[Parameter]) -> Option<Vec<Parameter>>;
+
+    /// Binds the option `--forks` or `--max-failures`.
+    fn limit(
+        &self,
+        params: &[Parameter],
+        option: &str,
+        value: Option<&str>,
+        values: &mut [Option<Value>],
+    ) -> Result<(), ArgError>;
+
+    /// The arguments of the entry scenario from the values of the
+    /// parameters that [`OverHosts::shown`] gives. Those of a program
+    /// without a wrapper are the values.
+    fn arguments(&self, params: &[Parameter], values: Vec<Option<Value>>) -> Vec<Option<Value>>;
+
+    /// The parameters of the scenario that the wrapper runs, and the map of
+    /// the values that the command line gave them. `None` for a program
+    /// without a wrapper.
+    fn given<'p, 'v>(
+        &self,
+        params: &'p [Parameter],
+        args: &'v [Option<Value>],
+    ) -> Option<(&'p [Parameter], &'v Value)>;
+
+    /// The sink of a run through the wrapper `program` over the selected
+    /// hosts, before every other sink. `params` and `given` are what
+    /// [`OverHosts::given`] gives.
+    fn sink<'a>(
+        &self,
+        program: &Program,
+        params: &'a [Parameter],
+        given: Value,
+        selection: Selection,
+        sink: &'a mut dyn Sink,
+    ) -> Box<dyn Sink + 'a>;
+}
 
 /// Gives a parameter of the type `Inventory` the reader of inventory files.
-/// A program that calls this function holds the reader.
+/// A program that calls this function holds the code of a run over hosts.
 pub fn with_inventory(mut params: Vec<Parameter>) -> Vec<Parameter> {
     for p in &mut params {
         if inventory::binds(&p.ty) {
-            p.origin = Origin::Inventory(inventory::read);
+            p.origin = Origin::Inventory(&hosts::Wrapper);
         }
     }
     params
@@ -173,6 +249,14 @@ impl Parameter {
     /// Whether the parameter has no default and is not a secret.
     pub fn required(&self) -> bool {
         self.default.is_none() && !self.secret
+    }
+
+    /// Whether the command line knows the parameter by its name.
+    fn named(&self) -> bool {
+        matches!(
+            self.origin,
+            Origin::Option | Origin::Inventory(_) | Origin::Host
+        )
     }
 }
 
@@ -223,7 +307,7 @@ impl fmt::Display for ArgError {
 }
 
 /// The options of the tool that a run uses (tool.md).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     /// `--verbose`: show the output of processes.
     pub verbose: bool,
@@ -241,6 +325,8 @@ pub struct Options {
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
     /// give, by the index of the secret in the parameters.
     pub secrets: Vec<(usize, secrets::Source)>,
+    /// `--inventory` and `--limit`: the selected hosts.
+    pub hosts: Option<Selection>,
 }
 
 /// The value of `--events`.
@@ -382,6 +468,7 @@ fn bind_over(
     let mut history: Option<String> = None;
     let mut no_history = false;
     let inventory = params.iter().position(|p| inventory::binds(&p.ty));
+    let over = over_hosts(params);
     let mut hosts: Option<String> = None;
     let mut limit: Option<String> = None;
     let primary = params.iter().position(|p| p.primary);
@@ -427,7 +514,7 @@ fn bind_over(
         };
         let param = params
             .iter()
-            .position(|p| p.option == name && !inventory::binds(&p.ty));
+            .position(|p| p.option == name && p.named() && !inventory::binds(&p.ty));
         let Some(index) = param else {
             match name {
                 "help" if inline.is_none() => return Ok(Bound::Help),
@@ -471,6 +558,12 @@ fn bind_over(
                         }
                         Some(value) => *place = Some(value),
                     }
+                }
+                "forks" | "max-failures" if over.is_some() => {
+                    let over = over.expect("a run over hosts");
+                    let value = value_of(inline, &args, &mut i);
+                    let bound = over.limit(params, name, value.as_deref(), &mut values);
+                    errors.extend(bound.err());
                 }
                 "events" => {
                     let value = value_of(inline, &args, &mut i);
@@ -572,7 +665,10 @@ fn bind_over(
 
     if let (Some(index), Some(path)) = (inventory, &hosts) {
         match read_inventory(&params[index], path, limit.as_deref(), read) {
-            Ok(value) => values[index] = Some(value),
+            Ok((value, selection)) => {
+                values[index] = Some(value);
+                options.hosts = Some(selection);
+            }
             Err(e) => errors.extend(e),
         }
     } else if limit.is_some() {
@@ -645,7 +741,13 @@ fn bind_over(
     // reported again as missing.
     for (index, ((p, v), g)) in params.iter().zip(&values).zip(&given).enumerate() {
         let hosts_given = inventory == Some(index) && hosts.is_some();
-        if v.is_none() && p.required() && !g.by_option && !g.positional && !hosts_given {
+        if matches!(p.origin, Origin::Option | Origin::Inventory(_))
+            && v.is_none()
+            && p.required()
+            && !g.by_option
+            && !g.positional
+            && !hosts_given
+        {
             let how = if inventory == Some(index) {
                 "--inventory".to_owned()
             } else if p.primary {
@@ -674,7 +776,7 @@ fn read_inventory(
     path: &str,
     limit: Option<&str>,
     read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
-) -> Result<Value, Vec<ArgError>> {
+) -> Result<(Value, Selection), Vec<ArgError>> {
     let Origin::Inventory(hosts) = param.origin else {
         return Err(vec![ArgError::new(
             "the option --inventory is not supported: the program was built without the \
@@ -690,7 +792,7 @@ fn read_inventory(
             "the inventory {path} cannot be read: {e}"
         ))]
     })?;
-    hosts(&param.ty, path, &text, limit)
+    hosts.read(&param.ty, path, &text, limit)
 }
 
 /// Takes `--secret-env`, `--secret-file` or `--secret-fd` with its value
@@ -708,7 +810,10 @@ fn secret_option(
         )));
         return;
     };
-    let Some(index) = params.iter().position(|p| p.secret && p.name == name) else {
+    let Some(index) = params
+        .iter()
+        .position(|p| p.secret && p.named() && p.name == name)
+    else {
         errors.push(ArgError::new(format!(
             "--{option}: the scenario has no secret {name:?}"
         )));
@@ -768,7 +873,7 @@ fn read_args_file(
     // A key appears once: both readers reject a key that appears twice.
     for (key, node) in members {
         let at = pointer("", &key);
-        let Some(index) = params.iter().position(|p| p.name == key) else {
+        let Some(index) = params.iter().position(|p| p.named() && p.name == key) else {
             errors.push(ArgError::new(format!(
                 "the argument file {path}: {at}: the scenario has no parameter {key:?}"
             )));
@@ -1012,23 +1117,22 @@ fn run_on(
     stderr: &mut (dyn Write + Send),
     style: Style,
 ) -> i32 {
-    let (mut args, options) = match arguments(program_name, params, argv, stdout, stderr) {
+    let shown = over_hosts(params).and_then(|over| over.shown(params));
+    let shown = shown.as_deref().unwrap_or(params);
+    let bound_to = arguments(program_name, shown, argv, stdout, stderr);
+    let (args, options) = match bound_to {
         Ok(bound) => bound,
         Err(status) => return status,
     };
-    match secrets::obtain(params, &options.secrets, outside) {
-        Ok(values) => {
-            for (index, value) in values {
-                args[index] = Some(value);
-            }
-        }
+    let args = match with_secrets(params, shown, args, &options, outside) {
+        Ok(args) => args,
         Err(errors) => {
             for e in &errors {
                 let _ = writeln!(stderr, "{program_name}: {e}");
             }
             return exit::USAGE;
         }
-    }
+    };
     bound();
     let output = Output {
         program_name,
@@ -1040,7 +1144,25 @@ fn run_on(
         style,
         written: Written::Json,
     };
-    run_bound(clock, program, args, options, history, output)
+    run_bound(clock, program, params, args, options, history, output)
+}
+
+/// The arguments of the entry scenario from the values `args` of the
+/// parameters `shown` that the command line binds. Obtains the secrets.
+fn with_secrets(
+    params: &[Parameter],
+    shown: &[Parameter],
+    mut args: Vec<Option<Value>>,
+    options: &Options,
+    outside: &dyn secrets::Outside,
+) -> Result<Vec<Option<Value>>, Vec<ArgError>> {
+    for (index, value) in secrets::obtain(shown, &options.secrets, outside)? {
+        args[index] = Some(value);
+    }
+    Ok(match over_hosts(params) {
+        Some(over) => over.arguments(params, args),
+        None => args,
+    })
 }
 
 /// How a run writes the output of the entry scenario on standard output.
@@ -1074,6 +1196,7 @@ struct Output<'a> {
 fn run_bound(
     clock: &dyn Clock,
     program: &Program,
+    params: &[Parameter],
     args: Vec<Option<Value>>,
     options: Options,
     history: Option<History<'_>>,
@@ -1122,15 +1245,7 @@ fn run_bound(
     if let Some(history) = history.filter(|_| !options.dry_run)
         && let Some((dir, days)) = place(history.surroundings, &options.history, sink, run.started)
     {
-        // A secret is not a value that the command line gave.
-        let given: Vec<(&str, &Value)> = program
-            .scenario
-            .params
-            .iter()
-            .zip(&args)
-            .filter(|(param, _)| !param.secret)
-            .filter_map(|(param, value)| Some((param.name.as_str(), value.as_ref()?)))
-            .collect();
+        let given = given(params, &args);
         let start = Start {
             run: &run,
             sources: history.sources,
@@ -1146,9 +1261,21 @@ fn run_bound(
         ..Settings::default()
     };
     let mode: &dyn Mode = if options.dry_run { &DryRun } else { &Run };
-    let result = run_beating(
-        program, args, clock, terminal, sink, mode, target, provider, settings, run,
-    );
+    let result = {
+        let mut hosts;
+        let sink: &mut dyn Sink = match (options.hosts, over_hosts(params)) {
+            (Some(selection), Some(over))
+                if let Some((rows, given)) = over.given(params, &args) =>
+            {
+                hosts = over.sink(program, rows, given.clone(), selection, sink);
+                &mut *hosts
+            }
+            _ => sink,
+        };
+        run_beating(
+            program, args, clock, terminal, sink, mode, target, provider, settings, run,
+        )
+    };
     if let Some(report) = report {
         let _ = stdout
             .write_all(report.finish().as_bytes())
@@ -1174,6 +1301,27 @@ fn run_bound(
         }
         RunStatus::Failed => exit::FAILED,
     }
+}
+
+/// The code of a run over hosts, if the program holds it.
+fn over_hosts(params: &[Parameter]) -> Option<&'static dyn OverHosts> {
+    params.iter().find_map(|p| match p.origin {
+        Origin::Inventory(hosts) => Some(hosts),
+        _ => None,
+    })
+}
+
+/// The values that the command line gave, for the record of the run. A
+/// secret is not one of them, and neither is a parameter of the wrapper of
+/// a run over an inventory.
+fn given<'a>(params: &'a [Parameter], args: &'a [Option<Value>]) -> Vec<(&'a str, &'a Value)> {
+    let wrapped = over_hosts(params).and_then(|over| over.given(params, args));
+    if let Some(given) = wrapped.and_then(|(_, v)| v.as_map()) {
+        return given.iter().collect();
+    }
+    let rows = params.iter().zip(args).filter(|(p, _)| !p.secret);
+    rows.filter_map(|(p, value)| Some((p.name.as_str(), value.as_ref()?)))
+        .collect()
 }
 
 /// The directory of the record of a run and the days that old records are

@@ -17,11 +17,16 @@
 //!   the step, its machine and the time so far;
 //! - at the end of a run, each handler that was notified and did not run,
 //!   with its name, its position and its machine;
+//! - in a run over an inventory, a block for each host that failed, with its
+//!   name and its error, and at the end the hosts by outcome, with the value
+//!   of `--limit` that selects those where the scenario did not succeed;
 //! - a warning of the tool, on a line of its own;
 //! - a last line that counts the steps by status and gives the duration;
-//! - with `--verbose`, the output of processes while they run, as it is,
-//!   and a line for each step that its guard skipped: `skipped`, the name of
-//!   the operation and the position.
+//! - with `--verbose`, the output of processes while they run, as it is, a
+//!   line for each step that its guard skipped: `skipped`, the name of the
+//!   operation and the position, and in a run over an inventory a line for
+//!   each host that passed the check: where the value of each parameter
+//!   comes from.
 //!
 //! Steps are indented by their depth. On a terminal the step that is running
 //! is shown, and its line is rewritten when it ends. Without a terminal only
@@ -34,9 +39,11 @@
 
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
+use std::thread::{self, ThreadId};
 
-use super::{Event, Position, RunError, RunStatus, Sink, StepInfo, StepState};
+use super::{Event, Outcome, Position, RunError, RunStatus, Sink, StepInfo, StepState};
 use crate::clock::Timestamp;
+use crate::diag::Code;
 use crate::value::{Kind, Value, json};
 
 /// How many lines of the standard error a failure block shows.
@@ -44,6 +51,9 @@ const STDERR_LINES: usize = 10;
 
 /// The width of the status column.
 const STATUS_WIDTH: usize = 8;
+
+/// The width of the column of the outcome of a host.
+const HOST_WIDTH: usize = 13;
 
 /// How the text is written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -138,6 +148,17 @@ fn elapsed(nanos: i64) -> String {
     }
 }
 
+/// The outcome of a host for a person.
+fn label(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Changed => "changed",
+        Outcome::Unchanged => "unchanged",
+        Outcome::Failed => "failed",
+        Outcome::NotReached => "not reached",
+        Outcome::NotStarted => "not started",
+    }
+}
+
 /// The sink for a person.
 pub struct Text<W: Write + Send> {
     out: W,
@@ -153,21 +174,38 @@ pub struct Text<W: Write + Send> {
     open_line: bool,
     /// The handlers that did not run: name, position and machine.
     handlers: Vec<(String, Position, String)>,
-    /// The try that runs: what a line of each minute shows.
-    running: Option<Running>,
-    /// The command of the last try of a process, for the block of its
-    /// failure.
-    command: Option<Value>,
+    /// The tries that run: what a line of each minute shows.
+    running: Vec<Running>,
+    /// A block showed the failure of a host of an inventory.
+    host_failed: bool,
 }
 
 /// A try that runs, as the lines of each minute show it.
 struct Running {
+    /// The thread and the step: several run at the same time with
+    /// `concurrency`, and the thread of a try reports its start and its end.
+    thread: ThreadId,
+    at: Position,
+    index: Option<usize>,
+    key: Option<String>,
+    /// The command of a process, for the block of its failure.
+    command: Option<Value>,
     indent: String,
     label: String,
     machine: Option<String>,
     since: Timestamp,
     /// The minutes that a line already showed.
     minutes: i64,
+}
+
+impl Running {
+    fn is(&self, step: &StepInfo<'_>) -> bool {
+        self.thread == thread::current().id()
+            && self.at == *step.at
+            && self.index == step.index
+            && self.key.as_deref() == step.key
+            && self.machine.as_deref() == step.machine
+    }
 }
 
 /// The nanoseconds from `a` to `b`.
@@ -215,8 +253,8 @@ impl<W: Write + Send> Text<W> {
             verbose: false,
             open_line: false,
             handlers: Vec::new(),
-            running: None,
-            command: None,
+            running: Vec::new(),
+            host_failed: false,
         }
     }
 
@@ -279,12 +317,15 @@ impl<W: Write + Send> Text<W> {
     ) -> io::Result<()> {
         self.clear()?;
         let indent = "  ".repeat(step.depth);
-        self.command = args
-            .iter()
-            .find(|(name, _)| *name == "cmd")
-            .map(|(_, v)| v.clone());
         if step.operation != "message" {
-            self.running = Some(Running {
+            let command = args.iter().find(|(name, _)| *name == "cmd");
+            self.stopped(step);
+            self.running.push(Running {
+                thread: thread::current().id(),
+                at: step.at.clone(),
+                index: step.index,
+                key: step.key.map(str::to_owned),
+                command: command.map(|(_, v)| v.clone()),
                 indent: indent.clone(),
                 label: step.title.unwrap_or(step.operation).to_owned(),
                 machine: step.machine.map(str::to_owned),
@@ -321,15 +362,21 @@ impl<W: Write + Send> Text<W> {
         self.out.flush()
     }
 
+    /// Takes the try of a step that runs no more.
+    fn stopped(&mut self, step: &StepInfo<'_>) -> Option<Running> {
+        let at = self.running.iter().position(|r| r.is(step))?;
+        Some(self.running.remove(at))
+    }
+
     fn finished(
         &mut self,
         step: &StepInfo<'_>,
         result: &Value,
-        error_at: Option<&Position>,
+        error: Option<&RunError>,
         state: Option<StepState>,
     ) -> io::Result<()> {
         self.clear()?;
-        self.running = None;
+        let tried = self.stopped(step);
         let status = Status::of(result, state);
         self.counts[status as usize] += 1;
         let indent = "  ".repeat(step.depth);
@@ -357,22 +404,22 @@ impl<W: Write + Send> Text<W> {
         };
         writeln!(self.out, "{indent}{word}{label}{time}")?;
         if failed {
-            let error = field("error");
-            let error = error.as_ref().and_then(Value::as_record);
+            let failure = field("error");
+            let failure = failure.as_ref().and_then(Value::as_record);
             let text = |name| {
-                error
+                failure
                     .and_then(|e| e.field(name).and_then(Value::as_str).map(str::to_owned))
                     .unwrap_or_default()
             };
             let (code, name, message) = (text("code"), text("name"), text("message"));
             let stderr = field("stderr");
-            let at = error_at.unwrap_or(step.at);
+            let at = error.and_then(|e| e.at.as_ref()).unwrap_or(step.at);
             self.block(&indent, &code, &name, Some(at), &message, None)?;
             let inner = format!("{indent}  ");
             if let Some(machine) = step.machine {
                 writeln!(self.out, "{inner}machine: {machine}")?;
             }
-            if let Some(cmd) = self.command.take() {
+            if let Some(cmd) = tried.and_then(|t| t.command) {
                 writeln!(self.out, "{inner}command: {}", command(&cmd))?;
             }
             if let Some(code) = field("exitCode").as_ref().and_then(Value::as_int) {
@@ -423,6 +470,50 @@ impl<W: Write + Send> Text<W> {
         Ok(())
     }
 
+    /// The outcome of a host. A failure gets a block with the name of the
+    /// host, also after the block of the step: the step names its machine,
+    /// and two hosts can have one address.
+    fn host(&mut self, name: &str, outcome: Outcome, error: Option<&RunError>) -> io::Result<()> {
+        let Some(e) = error else { return Ok(()) };
+        self.clear()?;
+        self.host_failed = true;
+        let word = self.paint(Status::Failed.color(), label(outcome));
+        writeln!(self.out, "{word} {name}")?;
+        let code = e.code.to_string();
+        self.block("", &code, e.code.name(), e.at.as_ref(), &e.message, None)?;
+        self.out.flush()
+    }
+
+    /// The hosts by outcome, and the value of `--limit` that selects those
+    /// where the scenario did not succeed.
+    fn hosts(
+        &mut self,
+        hosts: &[(&str, Outcome, Option<Code>)],
+        limit: Option<&str>,
+    ) -> io::Result<()> {
+        self.clear()?;
+        writeln!(self.out, "Hosts:")?;
+        for (name, outcome, code) in hosts {
+            let color = match outcome {
+                Outcome::Changed => Status::Changed,
+                Outcome::Unchanged => Status::Ok,
+                Outcome::Failed | Outcome::NotReached => Status::Failed,
+                Outcome::NotStarted => Status::Skipped,
+            };
+            let pad = " ".repeat(HOST_WIDTH - label(*outcome).len());
+            let word = self.paint(color.color(), label(*outcome));
+            write!(self.out, "  {word}{pad}{name}")?;
+            match code {
+                Some(code) => writeln!(self.out, " ({code})")?,
+                None => writeln!(self.out)?,
+            }
+        }
+        match limit {
+            Some(limit) => writeln!(self.out, "Run again on the rest: --limit={limit}"),
+            None => Ok(()),
+        }
+    }
+
     fn end(
         &mut self,
         status: RunStatus,
@@ -436,7 +527,8 @@ impl<W: Write + Send> Text<W> {
                 (Some((c, p)), Some(at)) => *c == code && p == at,
                 _ => false,
             };
-            if !same {
+            // The failure of each host was shown when it happened.
+            if !same && !self.host_failed {
                 let word = self.paint(Status::Failed.color(), "error");
                 writeln!(self.out, "{word}")?;
                 self.block("", &code, e.code.name(), e.at.as_ref(), &e.message, None)?;
@@ -469,6 +561,7 @@ impl<W: Write + Send> Text<W> {
 
     fn write(&mut self, event: &Event<'_>) -> io::Result<()> {
         match event {
+            Event::Started { step, .. } | Event::Finished { step, .. } if step.wrapper => Ok(()),
             Event::Started {
                 time,
                 step,
@@ -478,10 +571,10 @@ impl<W: Write + Send> Text<W> {
             Event::Finished {
                 step,
                 result,
-                error_at,
+                error,
                 dry,
                 ..
-            } => self.finished(step, result, *error_at, dry.state),
+            } => self.finished(step, result, *error, dry.state),
             Event::End {
                 status,
                 duration,
@@ -496,8 +589,8 @@ impl<W: Write + Send> Text<W> {
                     .push(((*name).to_owned(), (*at).clone(), (*machine).to_owned()));
                 Ok(())
             }
-            Event::Waiting { .. } => {
-                self.running = None;
+            Event::Waiting { step, .. } => {
+                self.stopped(step);
                 Ok(())
             }
             Event::Warning { message, .. } => {
@@ -506,6 +599,17 @@ impl<W: Write + Send> Text<W> {
                 writeln!(self.out, "{word} {message}")?;
                 self.out.flush()
             }
+            Event::Host {
+                name,
+                outcome,
+                error,
+                ..
+            } => self.host(name, *outcome, *error),
+            Event::Detail { text, .. } => {
+                self.clear()?;
+                writeln!(self.out, "{text}")
+            }
+            Event::Hosts { hosts, limit } => self.hosts(hosts, *limit),
             Event::Opening { .. } | Event::Closed { .. } => Ok(()),
         }
     }
@@ -516,25 +620,24 @@ impl<W: Write + Send> Text<W> {
         if self.style.terminal {
             return Ok(());
         }
-        let Some(running) = &mut self.running else {
-            return Ok(());
-        };
-        let minutes = between(running.since, now) / 60_000_000_000;
         let mut lines = Vec::new();
-        while running.minutes < minutes {
-            running.minutes += 1;
-            let on = running
-                .machine
-                .as_deref()
-                .map(|m| format!(" on {m}"))
-                .unwrap_or_default();
-            lines.push(format!(
-                "{}{}{}{on} ({})",
-                running.indent,
-                format_args!("{:<STATUS_WIDTH$}", "running"),
-                running.label,
-                elapsed(running.minutes * 60_000_000_000)
-            ));
+        for running in &mut self.running {
+            let minutes = between(running.since, now) / 60_000_000_000;
+            while running.minutes < minutes {
+                running.minutes += 1;
+                let on = running
+                    .machine
+                    .as_deref()
+                    .map(|m| format!(" on {m}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "{}{}{}{on} ({})",
+                    running.indent,
+                    format_args!("{:<STATUS_WIDTH$}", "running"),
+                    running.label,
+                    elapsed(running.minutes * 60_000_000_000)
+                ));
+            }
         }
         if lines.is_empty() {
             return Ok(());

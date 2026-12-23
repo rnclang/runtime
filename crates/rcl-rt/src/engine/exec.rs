@@ -1153,7 +1153,7 @@ impl Engine<'_, '_> {
             step: StepInfo::new(&at, operation, control.depth),
             attempt: 0,
             result: &Value::UNKNOWN,
-            error_at: None,
+            error: None,
             dry: DryEnd {
                 state: Some(StepState::Unknown),
                 ..DryEnd::default()
@@ -1890,12 +1890,13 @@ impl Engine<'_, '_> {
         let time = self.env.clock.now();
         let at = self.position(inv.pos).clone();
         let shown = redact_fields(result, &inv.sensitive);
+        let error = fault.map(|f| f.clone().into_run_error());
         self.env.event(&Event::Finished {
             time,
             step: step_info(shape, &at, control, machine, title),
             attempt,
             result: shown.as_ref().unwrap_or(result),
-            error_at: fault.and_then(|f| f.at.as_ref()),
+            error: error.as_ref(),
             dry,
         });
     }

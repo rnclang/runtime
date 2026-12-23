@@ -21,7 +21,7 @@
 %record = type { ptr, i64, ptr, i64 }
 %member = type { ptr, i64, ptr, i64 }
 %type = type { i64, ptr, ptr, ptr }
-%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
+%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
 
 @main.rcl = private constant [8 x i8] c"main.rcl"
@@ -40,11 +40,11 @@
 @params.0 = private constant [2 x %param] [
   %param {
     ptr @data, i64 4, ptr @data, i64 4, ptr @type.bytes, ptr @bytes, i64 5,
-    ptr null, i64 0, ptr null, i64 0, i64 0, i64 0, ptr null, ptr null, i64 0, i64 0
+    ptr null, i64 0, ptr null, i64 0, i64 0, i64 0, ptr null, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0
   },
   %param {
     ptr @wait, i64 4, ptr @wait, i64 4, ptr @type.duration, ptr @duration, i64 8,
-    ptr @second, i64 2, ptr null, i64 0, i64 0, i64 1, ptr @wait.default, ptr null, i64 0, i64 0
+    ptr @second, i64 2, ptr null, i64 0, i64 0, i64 1, ptr @wait.default, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0
   }
 ]
 @program.0 = private constant %program {
@@ -77,7 +77,7 @@
 @params.1 = private constant [1 x %param] [
   %param {
     ptr @server, i64 6, ptr @server, i64 6, ptr @type.server, ptr @name, i64 6,
-    ptr null, i64 0, ptr null, i64 0, i64 0, i64 0, ptr null, ptr null, i64 0, i64 0
+    ptr null, i64 0, ptr null, i64 0, i64 0, i64 0, ptr null, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0
   }
 ]
 @program.1 = private constant %program {

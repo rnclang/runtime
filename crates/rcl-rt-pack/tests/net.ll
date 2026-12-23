@@ -25,7 +25,7 @@
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
 %type = type { i64, ptr, ptr, ptr }
-%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
+%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
@@ -52,9 +52,9 @@
 @type.string = private constant %type { i64 7, ptr null, ptr null, ptr null }
 
 @params = private constant [3 x %param] [
-  %param { ptr @s.url, i64 3, ptr @s.url, i64 3, ptr @type.string, ptr @s.string, i64 6, ptr null, i64 0, ptr null, i64 0, i64 0, i64 0, ptr null, ptr null, i64 0, i64 0 },
-  %param { ptr @s.to, i64 2, ptr @s.to, i64 2, ptr @type.string, ptr @s.string, i64 6, ptr null, i64 0, ptr null, i64 0, i64 0, i64 1, ptr null, ptr null, i64 0, i64 0 },
-  %param { ptr @s.digest, i64 6, ptr @s.digest, i64 6, ptr @type.string, ptr @s.string, i64 6, ptr null, i64 0, ptr null, i64 0, i64 0, i64 2, ptr null, ptr null, i64 0, i64 0 }
+  %param { ptr @s.url, i64 3, ptr @s.url, i64 3, ptr @type.string, ptr @s.string, i64 6, ptr null, i64 0, ptr null, i64 0, i64 0, i64 0, ptr null, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0 },
+  %param { ptr @s.to, i64 2, ptr @s.to, i64 2, ptr @type.string, ptr @s.string, i64 6, ptr null, i64 0, ptr null, i64 0, i64 0, i64 1, ptr null, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0 },
+  %param { ptr @s.digest, i64 6, ptr @s.digest, i64 6, ptr @type.string, ptr @s.string, i64 6, ptr null, i64 0, ptr null, i64 0, i64 0, i64 2, ptr null, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0 }
 ]
 
 @args.get = private constant [4 x %arg] [

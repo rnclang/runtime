@@ -811,7 +811,7 @@ impl Engine<'_, '_> {
             step: StepInfo::new(&at, "", control.depth),
             attempt: 0,
             result: &Value::UNKNOWN,
-            error_at: None,
+            error: None,
             dry: DryEnd {
                 state: Some(StepState::Unknown),
                 handler: Some(&handler.name),

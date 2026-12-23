@@ -107,6 +107,7 @@ impl Sink for Report {
             step, result, dry, ..
         } = event
             && let Some(state) = dry.state
+            && !step.wrapper
         {
             self.step(state, step, result, dry);
         }

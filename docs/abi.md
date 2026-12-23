@@ -646,6 +646,9 @@ zero in a module that is not the entry scenario.
 | 14 | `reads` | yes | The parameters that the default reads, as indexes of rows of the same table |
 | 15 | `read_count` | yes | Their number |
 | 16 | `secret` | yes | 1 for a secret, 0 otherwise |
+| 17 | `origin` | yes | Where the value comes from, a number of `param_origins` in `abi.json` |
+| 18 | `given` | yes | For the origin `given`: the `rcl_param` rows of the scenario that the wrapper runs |
+| 19 | `given_count` | yes | Their number |
 
 A secret (secrets.md, section 1) has `type_ref` with the kind `string` or
 `bytes`, `ty`, `doc` and `slot`, no option and no default, and is not
@@ -654,6 +657,28 @@ sources of secrets.md, section 8, in the order of the rows, before the first
 step; `--help` lists them without a value. A module binds its secret from
 the argument of the invocation that names it, and the event of the
 invocation redacts it.
+
+A scenario has parameters of the origin `option` only, 0: the options of
+the program give the value, or `--inventory` for the type `Inventory`, or
+the sources of a secret. The other origins are for the wrapper of a run
+over an inventory (inventory.md, section 5), which takes the place of the
+entry scenario:
+
+| Origin | The value |
+|---|---|
+| `default` | The default of the parameter. The command line does not know the name |
+| `given` | A map of the values that the command line gives to the parameters in the rows of `given`, by their names |
+| `forks` | The option `--forks` |
+| `maxFailures` | The option `--max-failures` |
+| `user` | The name of the user that runs the program |
+| `prompt` | For a secret: the answer on the terminal to the question in `doc`. No other source gives it |
+
+A program with a parameter of the origin `given` is a wrapper. Its first
+group with a position checks the hosts of the inventory, one iteration for
+each in their order, and its second group runs the scenario on the hosts
+that passed. The runtime reports the hosts by outcome from the ends of
+these iterations. It takes every position in the file of the first group
+for one of the wrapper, and never shows it as the place of an error.
 
 ### `rcl_program`
 

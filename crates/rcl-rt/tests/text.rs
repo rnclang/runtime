@@ -3,6 +3,7 @@
 //! again after a deliberate change.
 
 use std::path::Path;
+use std::sync::{Barrier, Mutex};
 
 use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
@@ -297,7 +298,7 @@ fn a_skipped_step_with_a_title() {
         step,
         attempt: 0,
         result: &result,
-        error_at: None,
+        error: None,
         dry: DryEnd::default(),
     });
     sink.event(&Event::End {
@@ -311,4 +312,70 @@ fn a_skipped_step_with_a_title() {
         got,
         "  skipped Unpack the archive\nSuccess: 0 ok, 0 changed, 1 skipped, 0 failed in 0.0s\n"
     );
+}
+
+/// Two iterations run the same step on machines of one name, each on a
+/// thread of its own. The block of a failure has the command of that try.
+#[test]
+fn a_failure_has_the_command_of_its_own_try() {
+    let at = Position::new("deploy.rcl", 3, 5);
+    let step = StepInfo {
+        machine: Some("10.0.0.1"),
+        ..StepInfo::new(&at, "exec", 0)
+    };
+    let mut fields = vec![
+        Value::from_static("failed"),
+        Value::from_static("completed"),
+        Value::FALSE,
+        Value::TRUE,
+        Value::FALSE,
+        Value::NULL,
+        Value::int(1),
+        Value::duration(0),
+        Value::NULL,
+    ];
+    fields.extend([Value::MISSING; 5]);
+    let result = Value::record(&rcl_rt::op::contract::EXEC_RESULT, fields);
+    let sink = Mutex::new(Text::new(Vec::new(), Style::default()));
+    let time = Timestamp::default();
+    let started = |word: &str| {
+        let cmd = Value::list(vec![Value::str(word)]);
+        sink.lock().unwrap().event(&Event::Started {
+            time,
+            step,
+            attempt: 1,
+            args: &[("cmd", cmd)],
+        });
+    };
+    let finished = || {
+        sink.lock().unwrap().event(&Event::Finished {
+            time,
+            step,
+            attempt: 1,
+            result: &result,
+            error: None,
+            dry: DryEnd::default(),
+        });
+    };
+    let turn = Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            started("first");
+            turn.wait();
+            turn.wait();
+            finished();
+            turn.wait();
+        });
+        s.spawn(|| {
+            turn.wait();
+            started("second");
+            turn.wait();
+            turn.wait();
+            finished();
+        });
+    });
+    let got = String::from_utf8(sink.into_inner().unwrap().into_inner()).unwrap();
+    let commands: Vec<&str> = got.lines().filter(|l| l.contains("command")).collect();
+    let want = ["  command: [\"first\"]", "  command: [\"second\"]"];
+    assert_eq!(commands, want, "{got}");
 }

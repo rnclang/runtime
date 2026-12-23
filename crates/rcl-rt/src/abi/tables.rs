@@ -61,6 +61,27 @@ pub const KIND_MATCH: usize = 3;
 /// The kind of a step that binds the settings of a managed session.
 pub const KIND_SESSION: usize = 4;
 
+/// The numbers of [`RclParam::origin`] by name. A scenario has parameters of
+/// the first one only; the others are for the wrapper of a run over an
+/// inventory (inventory.md, section 5.3).
+pub const ORIGINS: [(&str, usize); 7] = [
+    ("option", ORIGIN_OPTION),
+    ("default", ORIGIN_DEFAULT),
+    ("given", ORIGIN_GIVEN),
+    ("forks", ORIGIN_FORKS),
+    ("maxFailures", ORIGIN_MAX_FAILURES),
+    ("user", ORIGIN_USER),
+    ("prompt", ORIGIN_PROMPT),
+];
+
+const ORIGIN_OPTION: usize = 0;
+const ORIGIN_DEFAULT: usize = 1;
+const ORIGIN_GIVEN: usize = 2;
+const ORIGIN_FORKS: usize = 3;
+const ORIGIN_MAX_FAILURES: usize = 4;
+const ORIGIN_USER: usize = 5;
+const ORIGIN_PROMPT: usize = 6;
+
 /// The kinds of [`RclSession::kind`] by name (design/runtime.md, section
 /// 13.15).
 pub const SESSION_KINDS: [(&str, usize); 3] = [
@@ -322,6 +343,13 @@ crate::table! {
         /// scenario gets its value from the sources of the program, a
         /// module from an argument of the invocation.
         optional secret: usize,
+        /// Where the value comes from, a number of [`ORIGINS`].
+        optional origin: usize,
+        /// For the origin `given`: the parameters of the scenario that the
+        /// wrapper runs. Their slots, defaults and secrets are not read.
+        optional given: *const RclParam,
+        /// The number of these parameters.
+        optional given_count: usize,
     }
 }
 
@@ -593,35 +621,6 @@ pub unsafe fn load_with_machine(
     unsafe {
         let positions = positions(items(table.positions, table.position_count));
         let rows = items(table.params, table.param_count);
-        let mut cli = Vec::new();
-        for p in rows {
-            let name = text(p.name, p.name_len).expect("a parameter has a name");
-            let display_type = text(p.ty, p.ty_len).expect("a parameter has a display type");
-            assert!(!p.type_ref.is_null(), "a parameter has a type");
-            let secret = p.secret != 0;
-            assert!(
-                !secret || (p.default.is_none() && p.primary == 0),
-                "the secret {name} has no default and is not primary"
-            );
-            let option = if secret {
-                String::new()
-            } else {
-                text(p.option, p.option_len)
-                    .expect("a parameter has an option")
-                    .to_owned()
-            };
-            cli.push(Parameter {
-                name: name.to_owned(),
-                option,
-                ty: types::decode(p.type_ref),
-                display_type: display_type.to_owned(),
-                default: text(p.default_text, p.default_len).map(str::to_owned),
-                doc: text(p.doc, p.doc_len).map(str::to_owned),
-                primary: p.primary != 0,
-                secret,
-                origin: Origin::Option,
-            });
-        }
         let mut loader = Loader::default();
         let seq = loader.parts(
             Parts {
@@ -642,7 +641,70 @@ pub unsafe fn load_with_machine(
                 seq,
             },
         };
-        (program, cli, loader.machine)
+        (program, parameters(rows), loader.machine)
+    }
+}
+
+/// The parameters of an entry scenario, as the command line binds them.
+///
+/// # Safety
+///
+/// The rows are valid, as [`load`] requires.
+unsafe fn parameters(rows: &[RclParam]) -> Vec<Parameter> {
+    // SAFETY: by the contract of the function, for every read below.
+    let one = |p: &RclParam| unsafe {
+        let name = text(p.name, p.name_len).expect("a parameter has a name");
+        let display_type = text(p.ty, p.ty_len).expect("a parameter has a display type");
+        assert!(!p.type_ref.is_null(), "a parameter has a type");
+        let secret = p.secret != 0;
+        assert!(
+            !secret || (p.default.is_none() && p.primary == 0),
+            "the secret {name} has no default and is not primary"
+        );
+        let option = if secret {
+            String::new()
+        } else {
+            text(p.option, p.option_len)
+                .expect("a parameter has an option")
+                .to_owned()
+        };
+        Parameter {
+            name: name.to_owned(),
+            option,
+            ty: types::decode(p.type_ref),
+            display_type: display_type.to_owned(),
+            default: text(p.default_text, p.default_len).map(str::to_owned),
+            doc: text(p.doc, p.doc_len).map(str::to_owned),
+            primary: p.primary != 0,
+            secret,
+            origin: origin(p),
+        }
+    };
+    rows.iter().map(one).collect()
+}
+
+/// Where the value of a parameter of an entry scenario comes from.
+///
+/// # Safety
+///
+/// The row is valid, as [`load`] requires.
+unsafe fn origin(p: &RclParam) -> Origin {
+    match p.origin {
+        ORIGIN_OPTION => Origin::Option,
+        ORIGIN_DEFAULT => Origin::Default,
+        ORIGIN_GIVEN => {
+            // SAFETY: by the contract of the function.
+            let mut rows = unsafe { parameters(items(p.given, p.given_count)) };
+            for row in &mut rows {
+                row.origin = Origin::Host;
+            }
+            Origin::Given(rows)
+        }
+        ORIGIN_FORKS => Origin::Forks,
+        ORIGIN_MAX_FAILURES => Origin::MaxFailures,
+        ORIGIN_USER => Origin::User,
+        ORIGIN_PROMPT => Origin::Prompt,
+        other => panic!("{other} is no origin of a parameter"),
     }
 }
 

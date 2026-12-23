@@ -23,7 +23,7 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_part", 3),
         ("rcl_prop", 6),
         ("rcl_step", 13),
-        ("rcl_param", 17),
+        ("rcl_param", 20),
         ("rcl_program", 16),
         ("rcl_source", 3),
         ("rcl_seq", 9),
@@ -47,7 +47,7 @@ fn every_field_of_a_table_is_a_word() {
         assert_eq!(words, want_words, "{name}");
     }
     assert_eq!(size_of::<RclStep>(), 13 * size_of::<usize>());
-    assert_eq!(size_of::<RclParam>(), 17 * size_of::<usize>());
+    assert_eq!(size_of::<RclParam>(), 20 * size_of::<usize>());
     assert_eq!(size_of::<Value>(), 16);
 }
 
@@ -169,6 +169,9 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
         reads: null(),
         read_count: 0,
         secret: 0,
+        origin: 0,
+        given: null(),
+        given_count: 0,
     }]));
     let args: &'static [RclArg] = Box::leak(Box::new([RclArg {
         name: CMD.as_ptr(),
@@ -644,6 +647,9 @@ fn the_tables_name_their_fields() {
                 "reads",
                 "read_count",
                 "secret",
+                "origin",
+                "given",
+                "given_count",
             ],
             &[
                 "option",
@@ -659,6 +665,9 @@ fn the_tables_name_their_fields() {
                 "reads",
                 "read_count",
                 "secret",
+                "origin",
+                "given",
+                "given_count",
             ],
         ),
         (

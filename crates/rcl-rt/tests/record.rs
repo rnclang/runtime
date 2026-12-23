@@ -20,7 +20,7 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::json::Json;
 use rcl_rt::event::record::{Recorded, Sources, Start};
-use rcl_rt::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo};
+use rcl_rt::event::{DryEnd, Event, Outcome, Position, RunError, RunStatus, Sink, StepInfo};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::{RecordType, StrRef, Value, parse_datetime};
@@ -142,7 +142,7 @@ fn the_record_of_the_example_of_the_specification() {
             step,
             attempt: 1,
             result: &result,
-            error_at: None,
+            error: None,
             dry: DryEnd::default(),
         });
     };
@@ -192,6 +192,55 @@ fn the_record_of_the_example_of_the_specification() {
         });
     });
     assert_eq!(fs::read_to_string(dir.0.join(FILE)).unwrap(), want);
+}
+
+/// The lines of the second example of tool.md: a run over an inventory.
+#[test]
+fn the_outcome_of_a_host_has_a_line() {
+    let text = fs::read_to_string(rcl_spec::dir().join("spec/tool.md")).unwrap();
+    let start = text.find(r#"{"record":"host""#).unwrap();
+    let want = &text[start..start + text[start..].find("```").unwrap()];
+
+    let at = Position::new("<inventory>", 1, 1);
+    let error = RunError {
+        code: Code(5301),
+        message: "db01 does not answer".to_owned(),
+        at: Some(Position::new("hosts.yaml", 2, 3)),
+        frames: Vec::new(),
+    };
+    let dir = Dir::new("hosts");
+    recorded(&dir.0, 90, &|sink| {
+        // A step of the wrapper has no line and is not counted.
+        sink.event(&Event::Finished {
+            time: moment("2026-12-22T10:02:41Z"),
+            step: StepInfo {
+                wrapper: true,
+                ..StepInfo::new(&at, "group", 0)
+            },
+            attempt: 1,
+            result: &Value::record(
+                &RESULT,
+                vec![Value::str("failed"), Value::NULL, Value::MISSING],
+            ),
+            error: Some(&error),
+            dry: DryEnd::default(),
+        });
+        let mut host = |time, name, outcome, error| {
+            sink.event(&Event::Host {
+                time: moment(time),
+                name,
+                outcome,
+                error,
+            });
+        };
+        let time = "2026-12-22T10:02:41.530117Z";
+        host(time, "db01", Outcome::NotReached, Some(&error));
+        let time = "2026-12-22T10:02:57.004311Z";
+        host(time, "web01", Outcome::Changed, None);
+    });
+    let record = fs::read_to_string(dir.0.join(FILE)).unwrap();
+    let (_, hosts) = record.split_once('\n').expect("the line of the start");
+    assert_eq!(hosts, want);
 }
 
 fn golden(name: &str, got: &str) {

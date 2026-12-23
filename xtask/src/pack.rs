@@ -753,6 +753,7 @@ impl Module {
             "properties": describe::kinds(&rcl_rt::abi::tables::PROPERTIES),
             "type_kinds": describe::kinds(rcl_rt::abi::TYPE_KINDS),
             "operations": describe::operations(&rcl_rt::abi::operations()),
+            "param_origins": describe::kinds(&rcl_rt::abi::tables::ORIGINS),
             "session_kinds": describe::kinds(&rcl_rt::abi::tables::SESSION_KINDS),
             "sessions": describe::sessions(&rcl_rt::abi::sessions()),
             "results": describe::results(&[

@@ -302,6 +302,26 @@ impl<'a> Recorded<'a> {
     /// The time and the line of an event, if it has a line.
     fn line(&mut self, event: &Event<'_>) -> Option<(Timestamp, String)> {
         match event {
+            // A step of the wrapper of a run over an inventory has no line.
+            Event::Finished { step, .. } if step.wrapper => None,
+            Event::Host {
+                time: t,
+                name,
+                outcome,
+                error,
+            } => {
+                let mut o = Object::new();
+                o.str("record", "host");
+                o.str("time", &time(*t));
+                o.str("name", name);
+                o.str("outcome", outcome.as_str());
+                if let Some(e) = error {
+                    let mut code = Object::new();
+                    code.str("code", &e.code.to_string());
+                    o.raw("error", &code.end());
+                }
+                Some((*t, o.end()))
+            }
             Event::Finished {
                 time, step, result, ..
             } => Some((*time, self.finished(*time, step, result)?)),
