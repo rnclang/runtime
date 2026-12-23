@@ -134,6 +134,46 @@ pub static rcl_op_prompt_secret: OpRef = &crate::op::PROMPT_SECRET;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_random_string: OpRef = &crate::op::RANDOM_STRING;
 
+/// The operation `http.get`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_http_get: OpRef = &crate::op::HTTP_GET;
+
+/// The operation `http.post`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_http_post: OpRef = &crate::op::HTTP_POST;
+
+/// The operation `http.put`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_http_put: OpRef = &crate::op::HTTP_PUT;
+
+/// The operation `http.patch`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_http_patch: OpRef = &crate::op::HTTP_PATCH;
+
+/// The operation `http.delete`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_http_delete: OpRef = &crate::op::HTTP_DELETE;
+
+/// The operation `http.check`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_http_check: OpRef = &crate::op::HTTP_CHECK;
+
+/// The operation `net.download`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_net_download: OpRef = &crate::op::NET_DOWNLOAD;
+
+/// The operation `net.upload`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_net_upload: OpRef = &crate::op::NET_UPLOAD;
+
 /// A session type as a symbol of the runtime. A session row holds the
 /// address of such a symbol (design/runtime.md, section 13.15).
 pub type SessionRef = &'static dyn SessionType;
@@ -160,7 +200,7 @@ pub fn sessions() -> [(&'static str, &'static SessionInfo); 2] {
 /// The symbols of the operations with their facts, for `abi.json` of a
 /// pack. `cargo xtask pack` checks that the bitcode defines these symbols
 /// and those of [`sessions`], and no other.
-pub fn operations() -> [(&'static str, &'static OpInfo); 15] {
+pub fn operations() -> [(&'static str, &'static OpInfo); 23] {
     [
         ("rcl_op_message", rcl_op_message.info()),
         ("rcl_op_exec", rcl_op_exec.info()),
@@ -177,6 +217,14 @@ pub fn operations() -> [(&'static str, &'static OpInfo); 15] {
         ("rcl_op_prompt", rcl_op_prompt.info()),
         ("rcl_op_prompt_secret", rcl_op_prompt_secret.info()),
         ("rcl_op_random_string", rcl_op_random_string.info()),
+        ("rcl_op_http_get", rcl_op_http_get.info()),
+        ("rcl_op_http_post", rcl_op_http_post.info()),
+        ("rcl_op_http_put", rcl_op_http_put.info()),
+        ("rcl_op_http_patch", rcl_op_http_patch.info()),
+        ("rcl_op_http_delete", rcl_op_http_delete.info()),
+        ("rcl_op_http_check", rcl_op_http_check.info()),
+        ("rcl_op_net_download", rcl_op_net_download.info()),
+        ("rcl_op_net_upload", rcl_op_net_upload.info()),
     ]
 }
 

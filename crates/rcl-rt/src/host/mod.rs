@@ -9,8 +9,8 @@
 //! |---|---|
 //! | `exec` | Starts a program with arguments, environment, working directory and input. Gives the exit code or the signal, and the two outputs. Ends the process when its deadline passes |
 //! | `stat`, `list` | Describe a path or the entries of a directory |
-//! | `read` | Opens a file and gives a reader |
-//! | `write` | Makes a file have a content, owner, group and mode, replacing it in one step. Says whether it changed anything, and returns warnings. Can only compare |
+//! | `read`, `open` | Open a file and give a reader; `open` also says how many bytes the file has |
+//! | `write`, `write_from` | Make a file have a content, owner, group and mode, replacing it in one step. Say whether they changed anything, and return warnings. `write` can only compare. The content of `write_from` comes from a reader |
 //! | `directory` | Makes a directory exist with an owner, group and mode |
 //! | `remove`, `link` | Remove a path; make a symbolic link |
 //! | `create` | Creates a file that nothing had the path of, through a new file and a hard link, or gives the content of the file that has the path |
@@ -352,6 +352,24 @@ pub enum Route<'a> {
     Program,
     /// Through the session of the machine.
     Session(&'a dyn Network),
+    /// Nowhere: a script answers for the machine and the servers.
+    #[cfg(feature = "world")]
+    Answered(&'a dyn Answers),
+}
+
+/// A machine whose script answers a network operation as a whole
+/// (conformance/README.md): the scripted host.
+#[cfg(feature = "world")]
+pub trait Answers: Send + Sync {
+    /// Performs the operation of the scope with `args`, the arguments that
+    /// reach a machine, and gives the result fields `fields`, each of the
+    /// type that stands next to its name. A field that the script leaves
+    /// out is Missing.
+    fn answer(
+        &self,
+        args: &[(&str, Value)],
+        fields: &[(&str, crate::value::Type)],
+    ) -> Result<Vec<Value>, Failure>;
 }
 
 /// The network of a machine (design/runtime.md, sections 4.1 and 6).
@@ -494,12 +512,41 @@ pub trait Machine: Send + Sync {
         Err(unsupported(self.name(), "read"))
     }
 
+    /// Opens a regular file like `read`, and says how many bytes it has. The
+    /// file can change while it is read.
+    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        let _ = path;
+        Err(unsupported(self.name(), "open"))
+    }
+
     /// Makes a file have a content, owner, group and mode, replacing it in
     /// one step (operations.md, section 4.2). The command of `validate`
     /// runs within the deadline of `watch`.
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
         let _ = (request, watch);
         Err(unsupported(self.name(), "write"))
+    }
+
+    /// Makes a file have the content of a reader, like `write` in
+    /// everything else. The `content` of the request is not used. With
+    /// `compare` nothing is read or written, and the content counts as
+    /// another one.
+    ///
+    /// The reader is read once, to its end, after the checks of the target.
+    /// The content goes into the new file, which is then compared with the
+    /// target. When the reader fails, the target is as it was, and the
+    /// failure is the one of the reader ([`Failure::from_io`]), with the
+    /// progress `Completed` unless nothing started or the connection to the
+    /// machine was lost (network.md, sections 7 and 10.4). The deadline and
+    /// the cancellation of `watch` end the call between two pieces.
+    fn write_from(
+        &self,
+        request: &WriteRequest,
+        content: &mut dyn Read,
+        watch: &Watch<'_>,
+    ) -> Result<Written, Failure> {
+        let _ = (request, content, watch);
+        Err(unsupported(self.name(), "a write from a reader"))
     }
 
     /// Makes a directory exist with an owner, group and mode, creating the

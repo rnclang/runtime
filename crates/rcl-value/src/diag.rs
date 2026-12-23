@@ -96,8 +96,12 @@ impl Code {
     pub const SERVER_UNREACHABLE: Code = Code(5501);
     /// `RCL5502`: the certificate of the server is not trusted.
     pub const SERVER_NOT_TRUSTED: Code = Code(5502);
+    /// `RCL5503`: the server answered with a status that is not accepted.
+    pub const UNACCEPTED_STATUS: Code = Code(5503);
     /// `RCL5505`: the connection ended before the answer was complete.
     pub const TRANSFER_INTERRUPTED: Code = Code(5505);
+    /// `RCL5506`: the content that was fetched does not have the digest of `sha256`.
+    pub const DIGEST_MISMATCH: Code = Code(5506);
     /// `RCL6101`: a document is not valid JSON or YAML.
     pub const MALFORMED_DOCUMENT: Code = Code(6101);
     /// `RCL6102`: a mapping in a document has the same key twice.

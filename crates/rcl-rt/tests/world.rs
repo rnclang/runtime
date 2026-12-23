@@ -17,12 +17,15 @@ use common::{Recorder, SECOND, at, lit, program, seq, strs, var};
 use rcl_rt::Code;
 use rcl_rt::cli::{Parameter, secrets};
 use rcl_rt::clock::{Cancellation, Clock};
-use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{ELEMENT_SLOT, Env, Expr, Invocation, Policy, Program, RunInfo, RunResult};
-use rcl_rt::engine::{Sequence, Settings, Step};
+use rcl_rt::engine::{Operation, Sequence, Settings, Step};
 use rcl_rt::event::RunStatus;
 use rcl_rt::host::Progress;
-use rcl_rt::op::{EXEC, FS_BYTES, FS_READ, PROMPT_SECRET, RANDOM_STRING};
+use rcl_rt::op::{
+    EXEC, FS_BYTES, FS_READ, HTTP_CHECK, HTTP_GET, HTTP_POST, HTTP_PUT, NET_DOWNLOAD, NET_UPLOAD,
+    PROMPT_SECRET, RANDOM_STRING,
+};
 use rcl_rt::value::json::{self, Json};
 use rcl_rt::value::{Type, Value, notation};
 use rcl_rt::world::World;
@@ -205,13 +208,18 @@ fn serve(case: Case, mut requests: impl BufRead, mut answers: impl Write) -> Tra
 /// Runs `p` on the machine `local` of the world, with its clock and its
 /// terminal.
 fn run_on(p: &Program, world: &World) -> RunResult {
+    run_as(p, world, &Run)
+}
+
+/// Runs `p` as [`run_on`] in the mode `mode`.
+fn run_as(p: &Program, world: &World, mode: &dyn Mode) -> RunResult {
     let local = world.machine("local");
     let terminal = world.terminal();
     let mut sink = Recorder::default();
     let mut env = Env {
         clock: world.clock(),
         sink: &mut sink,
-        mode: &Run,
+        mode,
         target: &local,
         provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
@@ -385,6 +393,225 @@ fn calls_map_to_the_operations_of_the_protocol() {
         ]
     );
     assert_eq!(t.unused, 0);
+}
+
+/// A network operation is one call with its own name: the script stands for
+/// the machine and the server, and the operation judges what it answers
+/// (conformance/README.md). The rows follow conformance/run/network.yaml.
+#[test]
+fn network_operations_are_calls_with_their_own_names() {
+    /// What a row runs: the operation, its arguments, whether the run is a
+    /// dry run, the answers of the harness, the arguments that each call
+    /// has, the fields of the result, and their values.
+    struct Row {
+        op: &'static dyn Operation,
+        args: &'static [(&'static str, &'static str)],
+        dry_run: bool,
+        answers: &'static [&'static str],
+        sent: &'static str,
+        fields: &'static [&'static str],
+        want: &'static str,
+    }
+    let row = |op, args, answers, sent, fields, want| Row {
+        op,
+        args,
+        dry_run: false,
+        answers,
+        sent,
+        fields,
+        want,
+    };
+    const URL: (&str, &str) = ("url", "\"https://h/x\"");
+    const DIGEST: &str = "\"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855\"";
+    const ANSWER: &str =
+        r#"{"result":{"statusCode":200,"headers":{"$map":{"kind":"k"}},"body":"text"}}"#;
+    let rows = [
+        // The defaults of the arguments reach the machine.
+        row(
+            &HTTP_GET,
+            &[URL],
+            &[ANSWER],
+            r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"redirects":10,"maxBody":1048576}"#,
+            &["statusCode", "headers", "body", "changed"],
+            r#"[200,{"$map":{"kind":"k"}},"text",false]"#,
+        ),
+        // The harness gives a login as it is; only the events hide it.
+        row(
+            &HTTP_POST,
+            &[
+                URL,
+                ("headers", r#"{"$map":{"A":"b"}}"#),
+                ("body", r#"{"$bytes":"AP8Q"}"#),
+                ("user", "\"me\""),
+                ("password", "\"pass\""),
+                ("ca", "\"pem\""),
+                ("connectTimeout", r#"{"$duration":"5s"}"#),
+                ("maxBody", "4"),
+            ],
+            &[ANSWER],
+            r#"{"url":"https://h/x","headers":{"$map":{"A":"b"}},"user":"me","password":"pass","ca":"pem","connectTimeout":{"$duration":"5s"},"redirects":0,"body":{"$bytes":"AP8Q"},"maxBody":4}"#,
+            &["outcome", "changed", "body"],
+            r#"["completed",null,"text"]"#,
+        ),
+        // The operation judges the status and the size of the body.
+        row(
+            &HTTP_GET,
+            &[URL, ("maxBody", "3")],
+            &[ANSWER; 3],
+            r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"redirects":10,"maxBody":3}"#,
+            &["outcome", "error", "attempts", "statusCode", "body"],
+            r#"["completed","RCL5008",3,200,{"$missing":true}]"#,
+        ),
+        row(
+            &HTTP_CHECK,
+            &[URL, ("expect", "204")],
+            &[r#"{"result":{"statusCode":200}}"#; 3],
+            r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"redirects":0}"#,
+            &["outcome", "error", "attempts", "statusCode"],
+            r#"["completed","RCL5503",3,200]"#,
+        ),
+        // The code of a failure decides about another try.
+        row(
+            &HTTP_POST,
+            &[URL],
+            &[
+                r#"{"failure":{"code":"RCL5501"}}"#,
+                r#"{"failure":{"code":"RCL5505"}}"#,
+            ],
+            r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"redirects":0,"maxBody":1048576}"#,
+            &["outcome", "error", "attempts", "changed"],
+            r#"["unknown","RCL5505",2,null]"#,
+        ),
+        row(
+            &HTTP_PUT,
+            &[URL],
+            &[r#"{"failure":{"code":"RCL5502"}}"#],
+            r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"redirects":0,"maxBody":1048576}"#,
+            &["outcome", "error", "attempts", "changed"],
+            r#"["notStarted","RCL5502",1,false]"#,
+        ),
+        // A download that broke off left the old file.
+        row(
+            &NET_DOWNLOAD,
+            &[URL, ("to", "\"/f\"")],
+            &[r#"{"failure":{"code":"RCL5505"}}"#; 3],
+            r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"to":"/f","sha256":"","mode":null,"redirects":10}"#,
+            &["outcome", "error", "attempts", "changed"],
+            r#"["completed","RCL5505",3,false]"#,
+        ),
+        row(
+            &NET_DOWNLOAD,
+            &[
+                URL,
+                ("to", "\"/f\""),
+                ("sha256", DIGEST),
+                ("mode", "416"),
+                ("redirects", "1"),
+            ],
+            &[r#"{"result":{"changed":true}}"#],
+            r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"to":"/f","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","mode":416,"redirects":1}"#,
+            &["outcome", "changed"],
+            r#"["completed",true]"#,
+        ),
+        row(
+            &NET_DOWNLOAD,
+            &[URL, ("to", "\"/f\""), ("sha256", DIGEST)],
+            &[r#"{"failure":{"code":"RCL5506"}}"#],
+            r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"to":"/f","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","mode":null,"redirects":10}"#,
+            &["outcome", "error", "attempts", "changed"],
+            r#"["completed","RCL5506",1,false]"#,
+        ),
+        row(
+            &NET_UPLOAD,
+            &[
+                ("path", "\"/f\""),
+                ("to", "\"https://h/in/\""),
+                ("method", "\"POST\""),
+            ],
+            &[r#"{"result":{"statusCode":201}}"#],
+            r#"{"to":"https://h/in/","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"path":"/f","method":"POST"}"#,
+            &["outcome", "changed", "statusCode"],
+            r#"["completed",null,201]"#,
+        ),
+        // The file could not be sent, so no request started.
+        row(
+            &NET_UPLOAD,
+            &[("path", "\"/f\""), ("to", "\"https://h/in\"")],
+            &[r#"{"failure":{"code":"RCL5201"}}"#; 3],
+            r#"{"to":"https://h/in","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"path":"/f","method":"PUT"}"#,
+            &["outcome", "error", "attempts", "changed"],
+            r#"["notStarted","RCL5201",3,false]"#,
+        ),
+        // A dry run compares a download, and the script can leave the
+        // change open. It sends no request that can change something.
+        Row {
+            dry_run: true,
+            ..row(
+                &NET_DOWNLOAD,
+                &[URL, ("to", "\"/f\"")],
+                &[r#"{"result":{"changed":null}}"#],
+                r#"{"url":"https://h/x","headers":{"$map":{}},"user":"","password":null,"ca":"","connectTimeout":{"$duration":"30s"},"to":"/f","sha256":"","mode":null,"redirects":10,"dryRun":true}"#,
+                &["changed"],
+                r#"[{"$unknown":true}]"#,
+            )
+        },
+        Row {
+            dry_run: true,
+            ..row(&HTTP_PUT, &[URL], &[], "", &["changed"], "[null]")
+        },
+    ];
+    for row in rows {
+        let name = row.op.info().name;
+        let mut inv = Invocation::new(row.op, at(1))
+            .policy(Policy::AllowFail, lit(at(1), Value::TRUE))
+            .policy(Policy::Attempts, lit(at(1), Value::int(3)))
+            .slot(0);
+        for (arg, value) in row.args {
+            let value = notation::read(value, &Type::Any).unwrap();
+            inv = inv.arg(arg, lit(at(1), value)).unwrap();
+        }
+        let fields = row.fields;
+        let output = Expr::new(at(2), move |_, f| {
+            let field = |record: &Value, name: &str| {
+                record
+                    .as_record()
+                    .and_then(|r| r.field(name).cloned())
+                    .unwrap_or(Value::MISSING)
+            };
+            let result = f.get(0, 0);
+            Ok(Value::list(
+                fields
+                    .iter()
+                    .map(|name| match *name {
+                        "error" => field(&field(result, "error"), "code"),
+                        name => field(result, name),
+                    })
+                    .collect(),
+            ))
+        });
+        let p = program(seq(1, vec![inv]).output(output));
+        let answers = row.answers.iter().map(|answer| entry(name, "{}", answer));
+        let (world, harness) = start(Case {
+            world: answers.collect(),
+            ..Case::default()
+        });
+        let result = run_as(&p, &world, if row.dry_run { &DryRun } else { &Run });
+        drop(world);
+        let t = harness.join().unwrap();
+        assert_eq!(t.error, None, "{name}");
+        assert_eq!(result.error.as_ref().map(|e| e.code), None, "{name}");
+        assert_eq!(
+            notation::write(result.output.as_ref().unwrap()),
+            row.want,
+            "{name}"
+        );
+        assert_eq!(
+            t.requests,
+            vec![call(name, row.sent); row.answers.len()],
+            "{name}"
+        );
+        assert_eq!(t.unused, 0, "{name}");
+    }
 }
 
 /// Steps that run at the same time share the clock: the program sends

@@ -135,6 +135,7 @@ fn write_request(
         _ if framed => {}
         Content::None => {}
         Content::Bytes(bytes) => header("Content-Length", &bytes.len().to_string()),
+        Content::Sized(size, _) => header("Content-Length", &size.to_string()),
         Content::Stream(_) => header("Transfer-Encoding", "chunked"),
     }
     for (name, value) in request.headers {
@@ -147,6 +148,9 @@ fn write_request(
     };
     to.write_all(head.as_bytes())?;
     let mut bytes: &[u8] = &[];
+    let mut part;
+    // How many bytes a body with a known size still has.
+    let mut left = None;
     let body: &mut dyn Read = match request.body {
         Content::None => &mut bytes,
         Content::Bytes(b) => {
@@ -154,10 +158,22 @@ fn write_request(
             &mut bytes
         }
         Content::Stream(reader) => reader,
+        // A file that grew meanwhile gives the bytes that its length says.
+        Content::Sized(size, reader) => {
+            left = Some(size);
+            part = reader.take(size);
+            &mut part
+        }
     };
     let mut piece = vec![0; PIECE];
     loop {
-        let n = match body.read(&mut piece) {
+        let read = match body.read(&mut piece) {
+            Ok(0) if left.is_some_and(|left| left > 0) => {
+                Err(io::Error::other("it is shorter than it was at the start"))
+            }
+            read => read,
+        };
+        let n = match read {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -176,6 +192,9 @@ fn write_request(
                 return Ok(());
             }
         };
+        if let Some(left) = &mut left {
+            *left -= n as u64;
+        }
         if chunked {
             to.write_all(format!("{n:x}\r\n").as_bytes())?;
         }

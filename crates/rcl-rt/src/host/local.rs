@@ -88,8 +88,21 @@ impl Machine for Traced<'_> {
         Local.read(path)
     }
 
+    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        Local.open(path)
+    }
+
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
-        files::write(self.0, request, watch)
+        files::write(self.0, request, None, watch)
+    }
+
+    fn write_from(
+        &self,
+        request: &WriteRequest,
+        content: &mut dyn Read,
+        watch: &Watch<'_>,
+    ) -> Result<Written, Failure> {
+        files::write(self.0, request, Some(content), watch)
     }
 
     fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
@@ -378,11 +391,25 @@ impl Machine for Local {
     }
 
     fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
-        files::read(path)
+        self.open(path).map(|(_, file)| file)
+    }
+
+    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        let (size, file) = files::open(path)?;
+        Ok((size, Box::new(file)))
     }
 
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
-        files::write(&Os, request, watch)
+        files::write(&Os, request, None, watch)
+    }
+
+    fn write_from(
+        &self,
+        request: &WriteRequest,
+        content: &mut dyn Read,
+        watch: &Watch<'_>,
+    ) -> Result<Written, Failure> {
+        files::write(&Os, request, Some(content), watch)
     }
 
     fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {

@@ -5,10 +5,13 @@
 //! scripted host (the module `world`).
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
 use serde_json::{Value, json};
 
@@ -116,6 +119,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
     let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
     let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
     let cases = assemble(&bin, &pack, &manifest, &dir, "cases")?;
+    let net = assemble(&bin, &pack, &manifest, &dir, "net")?;
     let world = match variant {
         Variant::Normal => None,
         Variant::Test => Some(assemble(&bin, &pack, &manifest, &dir, "world")?),
@@ -129,6 +133,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         let record = link(&bin, &pack, &manifest, mode, &record, &dir)?;
         let functions = link(&bin, &pack, &manifest, mode, &functions, &dir)?;
         let cases = link(&bin, &pack, &manifest, mode, &cases, &dir)?;
+        let net = link(&bin, &pack, &manifest, mode, &net, &dir)?;
         let world = match &world {
             Some(world) => Some(link(&bin, &pack, &manifest, mode, world, &dir)?),
             None => None,
@@ -141,6 +146,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         unused.extend(exec_symbols(&bin, &record)?);
         unused.extend(exec_symbols(&bin, &functions)?);
         unused.extend(exec_symbols(&bin, &cases)?);
+        unused.extend(exec_symbols(&bin, &net)?);
         if used.is_empty() {
             return Err(format!(
                 "{mode}: {} has no symbol of exec, so the symbol test cannot see one",
@@ -149,7 +155,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         }
         if !unused.is_empty() {
             return Err(format!(
-                "{mode}: a message, test, record, function or case program holds symbols of exec {unused:?}"
+                "{mode}: a message, test, record, function, case or network program holds symbols of exec {unused:?}"
             ));
         }
         // A shared dispatcher would retain every implementation in a
@@ -175,21 +181,33 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 ));
             }
         }
-        // No program here opens an ssh session or sends a request, so none
-        // may hold a client: their crates and C code stay out of a program
-        // that does not use them.
+        // Only the program `net` sends a request, and none opens an ssh
+        // session, so no other one may hold a client: their crates and C
+        // code stay out of a program that does not use them.
         let all = [&program, &lean, &suite, &record, &functions, &cases];
         for path in all.into_iter().chain(&world) {
-            let client = symbols_matching(&bin, path, client_symbol)?;
+            let client = client_symbols(&bin, path)?;
             if !client.is_empty() {
                 return Err(format!(
-                    "{mode}: {} holds symbols of the ssh or https client {client:?}",
-                    path.display()
+                    "{mode}: {} holds {} symbols of the ssh or https client, such as {:?}",
+                    path.display(),
+                    client.len(),
+                    &client[..client.len().min(10)]
                 ));
             }
         }
-        println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
-        programs.push((mode, program, lean, suite, record, functions, cases, world));
+        if client_symbols(&bin, &net)?.is_empty() {
+            return Err(format!(
+                "{mode}: {} has no symbol of the https client, so the symbol test cannot see one",
+                net.display()
+            ));
+        }
+        println!(
+            "ok   {mode}: linked; only the programs that use exec and the https client hold their symbols"
+        );
+        programs.push((
+            mode, program, lean, suite, record, functions, cases, net, world,
+        ));
     }
 
     let host = host_target()?;
@@ -198,7 +216,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean, suite, record, functions, cases, world) in &programs {
+    for (mode, program, lean, suite, record, functions, cases, net, world) in &programs {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
@@ -220,6 +238,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         run_record(mode, record, &dir)?;
         run_functions(mode, functions)?;
         run_program_of_cases(mode, cases)?;
+        run_net(mode, net, &dir)?;
         if let Some(world) = world {
             world::run(mode, world)?;
             world::run_invalid(mode, world, r#"{"case":0,"args":{}}"#)?;
@@ -378,15 +397,79 @@ fn run_program_of_cases(mode: &str, program: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The answer of the server of [`run_net`], and its digest.
+const PAGE: &str = "one";
+const PAGE_DIGEST: &str = "7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed";
+
+/// The program `net` gets a page and downloads it from a server on
+/// 127.0.0.1. The digest of the download runs code of `ring` in the linked
+/// program. A second run finds the file with that digest and sends only
+/// the first request.
+fn run_net(mode: &str, program: &Path, dir: &Path) -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let to = dir.join(format!("page-{mode}"));
+    if to.exists() {
+        fs::remove_file(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    // The server says what it got before it answers, and lives as long as
+    // the task.
+    let (got, requests) = mpsc::channel();
+    thread::spawn(move || -> std::io::Result<()> {
+        loop {
+            let (stream, _) = listener.accept()?;
+            let mut request = BufReader::new(&stream).lines();
+            let _ = got.send(request.next().transpose()?.unwrap_or_default());
+            while request.next().transpose()?.is_some_and(|l| !l.is_empty()) {}
+            write!(
+                &stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{PAGE}",
+                PAGE.len()
+            )?;
+        }
+    });
+    for run in ["first", "second"] {
+        let out = start(program)
+            .arg(format!("--url=http://127.0.0.1:{port}/page"))
+            .arg(format!("--to={}", to.display()))
+            .arg(format!("--digest={PAGE_DIGEST}"))
+            .env_remove("http_proxy")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
+            .output()
+            .map_err(|e| format!("{}: {e}", program.display()))?;
+        let want = format!("[200,\"{PAGE}\",false]\n");
+        if !out.status.success() || out.stdout != want.as_bytes() {
+            return Err(format!(
+                "{mode}: the {run} run of the network program: {}, stdout {:?}, stderr {:?}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    let content = fs::read_to_string(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    // Two requests of the first run and one of the second.
+    let lines: Vec<String> = requests.try_iter().collect();
+    if content != PAGE || lines != ["GET /page HTTP/1.1"; 3] {
+        return Err(format!(
+            "{mode}: the network program wrote {content:?} and sent {lines:?}"
+        ));
+    }
+    println!("ok   {mode}: the network program gets a page and downloads it once");
+    Ok(())
+}
+
 /// The modules of the test, without the extension, in
 /// `crates/rcl-rt-pack/tests`.
-const MODULES: [&str; 7] = [
+const MODULES: [&str; 8] = [
     "abi",
     "message",
     "suite",
     "record",
     "functions",
     "cases",
+    "net",
     "world",
 ];
 
@@ -557,7 +640,32 @@ fn exec_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
     })
 }
 
-/// Whether a demangled symbol belongs to the ssh client or the https
+/// How many names of the crates of a client a program can have without the
+/// client. LLVM merges functions with the same body, such as two vectors
+/// that grow by items of one size, and keeps the name of one of them. A
+/// program without a client had 10 such names, and one with the https
+/// client has more than 900 names.
+const MERGED_NAMES: usize = 40;
+
+/// The symbols of the ssh client or the https client in a program, or
+/// nothing if the program holds neither.
+fn client_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
+    let names = symbols_matching(bin, program, client_symbol)?;
+    Ok(if holds_client(&names) {
+        names
+    } else {
+        Vec::new()
+    })
+}
+
+/// Whether a program whose symbols of a client are `names` holds one. The
+/// C code of `ring` is native, so no merged function has its name, and both
+/// clients need it.
+fn holds_client(names: &[String]) -> bool {
+    names.iter().any(|s| s.contains("ring_core_")) || names.len() > MERGED_NAMES
+}
+
+/// Whether a demangled symbol names the ssh client or the https
 /// client: to one of their crates, or to the C code of `ring`.
 fn client_symbol(symbol: &str) -> bool {
     symbol.contains("ring_core_")
@@ -732,7 +840,7 @@ fn expand(template: &str, vars: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{client_symbol, expand, names};
+    use super::{MERGED_NAMES, client_symbol, expand, holds_client, names};
 
     #[test]
     fn names_matches_whole_symbols() {
@@ -741,6 +849,20 @@ mod tests {
         assert!(!names(text, "rcl_fn_regex_find"));
         assert!(names(text, "rcl_fn_sort"));
         assert!(!names(text, "rcl_fn_sortBy"));
+    }
+
+    #[test]
+    fn a_few_merged_names_are_not_a_client() {
+        let merged = "t <alloc::raw_vec::RawVec<rustls::Name>>::grow_one".to_owned();
+        let native = "t _ring_core_0_17_14__LIMB_shr".to_owned();
+        for (names, want) in [
+            (vec![], false),
+            (vec![merged.clone(); MERGED_NAMES], false),
+            (vec![merged.clone(); MERGED_NAMES + 1], true),
+            (vec![merged, native], true),
+        ] {
+            assert_eq!(holds_client(&names), want, "{names:?}");
+        }
     }
 
     #[test]

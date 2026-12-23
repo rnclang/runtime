@@ -70,8 +70,21 @@ impl Machine for TestMachine {
         Local.read(path)
     }
 
+    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        Local.open(path)
+    }
+
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
         Local.write(request, watch)
+    }
+
+    fn write_from(
+        &self,
+        request: &WriteRequest,
+        content: &mut dyn Read,
+        watch: &Watch<'_>,
+    ) -> Result<Written, Failure> {
+        Local.write_from(request, content, watch)
     }
 
     fn network(&self) -> Result<Route<'_>, Failure> {
@@ -288,7 +301,11 @@ impl Proxy {
             };
             let allowed = login.is_none() || request.header("proxy-authorization") == login;
             let mut words = request.line.split(' ');
-            let (method, target) = (words.next().unwrap(), words.next().unwrap());
+            let method = words.next().unwrap().to_owned();
+            let target = words.next().unwrap().to_owned();
+            // The client can be done as soon as it has the answer, and the
+            // test then reads the requests.
+            seen.lock().unwrap().push(request);
             let mut client = from.into_inner();
             if !allowed {
                 let _ = client.write_all(
@@ -311,7 +328,6 @@ impl Proxy {
                 // The body of the answer shows that the proxy gave it.
                 let _ = client.write_all(&answer(200, &[], b"by the proxy"));
             }
-            seen.lock().unwrap().push(request);
             finish(&client);
         });
         Proxy { port, got }

@@ -128,3 +128,9 @@ make their certificates with `rcgen`; `crates/rcl-rt/tests/servers/mod.rs`
 holds what they share. They cover the headers and the bodies of requests,
 the ends of answers, trust by the store of the machine and by `ca`, proxies,
 the limits, and that a message names a server only if its URL is public.
+
+`crates/rcl-rt/tests/net_ops.rs` runs the network operations through the
+engine against servers of the same kind: the judgment of the status,
+redirections and credentials, tries after a failure, the file that a
+download leaves, uploads, and dry runs. `tests/world.rs` covers the calls
+that the operations send to the harness in a test pack.

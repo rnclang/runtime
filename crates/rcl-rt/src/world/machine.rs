@@ -13,6 +13,7 @@
 //! | `write` | `file` with the arguments of the scope |
 //! | `directory`, `link`, `remove` | The operation of the scope with its arguments: `file`, `directory` or `link` |
 //! | `create` | `random.string` with the arguments of the scope |
+//! | `network` | The network operation of the scope, with the arguments that reach a machine ([`Answers`](host::Answers)) |
 //!
 //! Outside a scope only `stat` and `read` can be asked; every other call
 //! fails with `RCL5006`.
@@ -393,9 +394,30 @@ impl Scoped<'_> {
     }
 }
 
+impl host::Answers for Scoped<'_> {
+    fn answer(
+        &self,
+        args: &[(&str, Value)],
+        wanted: &[(&str, Type)],
+    ) -> Result<Vec<Value>, Failure> {
+        let name = self.op.name;
+        let args = args.iter().map(|(name, value)| (*name, value));
+        let reply = self.machine.call(name, args)?;
+        let fields = self.machine.finish(name, reply, &self.op.watch)?;
+        wanted
+            .iter()
+            .map(|(name, ty)| fields.value(name, ty))
+            .collect()
+    }
+}
+
 impl host::Machine for Scoped<'_> {
     fn name(&self) -> &str {
         &self.machine.name
+    }
+
+    fn network(&self) -> Result<host::Route<'_>, Failure> {
+        Ok(host::Route::Answered(self))
     }
 
     fn exec(

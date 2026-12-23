@@ -14,7 +14,8 @@ use rcl_rt::Code;
 use rcl_rt::clock::{SystemClock, Watch};
 use rcl_rt::host::local::{Local, Os, Step, System, Traced};
 use rcl_rt::host::{
-    DirectoryRequest, Failure, FileInfo, FileKind, Machine, Removal, WriteRequest, Written,
+    DirectoryRequest, Failure, FileInfo, FileKind, Machine, Progress, Removal, WriteRequest,
+    Written,
 };
 
 /// A directory of its own for a test, removed at the end.
@@ -257,6 +258,22 @@ fn read_opens_a_regular_file_only() {
             code(Local.read(&locked).map(|_| ())),
             Code::PERMISSION_DENIED
         );
+    }
+}
+
+#[test]
+fn open_gives_the_size_with_the_content() {
+    let s = Scratch::new("open");
+    s.put("file", "héllo", 0o644);
+    symlink("file", s.path("link")).unwrap();
+    for name in ["file", "link"] {
+        let (size, mut content) = Local.open(&s.path(name)).unwrap();
+        let mut text = String::new();
+        content.read_to_string(&mut text).unwrap();
+        assert_eq!((size, text.as_str()), (6, "héllo"), "{name}");
+    }
+    for (name, want) in [("none", Code::FILE_NOT_FOUND), ("", Code::WRONG_FILE_KIND)] {
+        assert_eq!(code(Local.open(&s.path(name)).map(|_| ())), want, "{name}");
     }
 }
 
@@ -642,6 +659,169 @@ impl System for Recorder {
         }
         Ok(())
     }
+}
+
+/// A reader that gives `text` and then ends or fails.
+struct Broken {
+    text: &'static [u8],
+    failure: Option<io::Error>,
+}
+
+impl Read for Broken {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.text.is_empty() {
+            return self.failure.take().map_or(Ok(0), Err);
+        }
+        self.text.read(buf)
+    }
+}
+
+fn write_from(
+    request: &WriteRequest,
+    from: &mut dyn Read,
+    deadline: Option<i64>,
+) -> Result<Written, Failure> {
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline,
+    };
+    Local.write_from(request, from, &watch)
+}
+
+/// `write_from` keeps the rules of `write`, although it learns only from
+/// the reader whether the content differs.
+#[test]
+fn write_from_replaces_a_file_only_when_the_content_differs() {
+    let s = Scratch::new("write-from");
+    // Content of more than one piece, and one that differs at its end.
+    let long = "0123456789".repeat(20_000);
+    let other = format!("{}x", &long[1..]);
+    // The old content with its mode, the new content, the mode of the
+    // request, whether the write changes the file, its mode afterwards, and
+    // whether another file took its place.
+    type Row<'a> = (
+        Option<(&'a str, u32)>,
+        &'a str,
+        Option<u32>,
+        bool,
+        u32,
+        bool,
+    );
+    let rows: [Row<'_>; 9] = [
+        (None, "new", None, true, 0o644, true),
+        (None, "", Some(0o600), true, 0o600, true),
+        (Some(("old", 0o640)), "new", None, true, 0o640, true),
+        (Some(("same", 0o640)), "same", None, false, 0o640, false),
+        (
+            Some(("same", 0o640)),
+            "same",
+            Some(0o640),
+            false,
+            0o640,
+            false,
+        ),
+        (
+            Some(("same", 0o640)),
+            "same",
+            Some(0o600),
+            true,
+            0o600,
+            false,
+        ),
+        (Some((&long, 0o644)), &long, None, false, 0o644, false),
+        (Some((&long, 0o644)), &other, None, true, 0o644, true),
+        (Some((&long, 0o644)), &long[1..], None, true, 0o644, true),
+    ];
+    for (i, (old, new, bits, changed, after, replaced)) in rows.into_iter().enumerate() {
+        let name = format!("file{i}");
+        let path = s.path(&name);
+        let before = old.map(|(text, mode)| inode(&s.put(&name, text, mode)));
+        let request = WriteRequest {
+            path: path.clone(),
+            mode: bits,
+            // It must not run when the file stays.
+            validate: (!replaced).then(|| strs(&["false"])),
+            ..WriteRequest::default()
+        };
+        let written = write_from(&request, &mut new.as_bytes(), None).unwrap();
+        assert_eq!(written.changed, changed, "{name}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), new, "{name}");
+        assert_eq!(mode(&path), after, "{name}");
+        assert_eq!(before != Some(inode(&path)), replaced, "{name}");
+        assert_eq!(s.leftovers(), Vec::<String>::new(), "{name}");
+    }
+
+    // A dry run compares without reading the content.
+    let mut unread = Broken {
+        text: b"text",
+        failure: None,
+    };
+    let request = WriteRequest {
+        path: s.path("none"),
+        compare: true,
+        ..WriteRequest::default()
+    };
+    let written = write_from(&request, &mut unread, None).unwrap();
+    assert!(written.changed);
+    assert_eq!(unread.text, b"text");
+    assert!(!fs::exists(s.path("none")).unwrap());
+}
+
+#[test]
+fn a_reader_that_fails_leaves_the_target() {
+    let s = Scratch::new("broken-reader");
+    let file = s.put("file", "old", 0o644);
+    // The failure that the error of the reader holds, and the code and the
+    // progress of the write.
+    type Row = (Option<(Code, Progress)>, Code, Progress);
+    let rows: [Row; 4] = [
+        (
+            Some((Code::TRANSFER_INTERRUPTED, Progress::Unknown)),
+            Code::TRANSFER_INTERRUPTED,
+            Progress::Completed,
+        ),
+        (
+            Some((Code::SERVER_UNREACHABLE, Progress::NotStarted)),
+            Code::SERVER_UNREACHABLE,
+            Progress::NotStarted,
+        ),
+        (
+            Some((Code::CONNECTION_LOST, Progress::Unknown)),
+            Code::CONNECTION_LOST,
+            Progress::Unknown,
+        ),
+        (None, Code::FILE_ERROR, Progress::Completed),
+    ];
+    let request = |path: String| WriteRequest {
+        path,
+        ..WriteRequest::default()
+    };
+    for (failure, want, progress) in rows {
+        for path in [file.clone(), s.path("new")] {
+            let mut from = Broken {
+                text: b"half",
+                failure: Some(match failure {
+                    Some((code, progress)) => {
+                        io::Error::other(Failure::new(code, progress, "stopped"))
+                    }
+                    None => io::Error::other("a disk error"),
+                }),
+            };
+            let got = write_from(&request(path), &mut from, None).unwrap_err();
+            assert_eq!((got.code, got.progress), (want, progress), "{got}");
+            assert!(!got.changed, "{got}");
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        assert!(!fs::exists(s.path("new")).unwrap());
+        assert_eq!(s.leftovers(), Vec::<String>::new());
+    }
+
+    // The deadline of the step ends a write whose content does not end.
+    let got = write_from(&request(file.clone()), &mut io::repeat(b'x'), Some(0)).unwrap_err();
+    assert_eq!((got.code, got.changed), (Code::TIMEOUT, false));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+    assert_eq!(s.leftovers(), Vec::<String>::new());
 }
 
 #[test]

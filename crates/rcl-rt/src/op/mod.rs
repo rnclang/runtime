@@ -17,6 +17,7 @@ pub mod file;
 pub mod fs;
 pub mod link;
 pub mod message;
+pub mod net;
 pub mod probe;
 pub mod prompt;
 pub mod random;
@@ -29,6 +30,9 @@ pub use file::FILE;
 pub use fs::{FS_BYTES, FS_LIST, FS_READ, FS_STAT};
 pub use link::LINK;
 pub use message::MESSAGE;
+pub use net::{
+    HTTP_CHECK, HTTP_DELETE, HTTP_GET, HTTP_PATCH, HTTP_POST, HTTP_PUT, NET_DOWNLOAD, NET_UPLOAD,
+};
 pub use probe::PROBE;
 pub use prompt::{PROMPT, PROMPT_SECRET};
 pub use random::RANDOM_STRING;

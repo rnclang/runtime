@@ -213,7 +213,7 @@ can see such code.
 `cargo xtask abi-test --target <triple>` builds the pack, links modules
 written in IR against it in both link modes, checks that a program holds no
 symbol of an operation that it does not use and none of the ssh client or
-the https client,
+the https client unless it sends requests,
 and runs the programs where the machine can (docs/abi.md, section Tests).
 
 `cargo xtask abi-test --target <triple> --variant test` does the same with
