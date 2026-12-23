@@ -1,8 +1,7 @@
 //! The machine `posix` through a local transport, with each of the shells
 //! that design/runtime.md, section 4.3, names: dash, bash and the shell of
-//! BusyBox. Each test runs once for each shell that the machine has, and in
-//! two arrangements: the transport starts the shell as the leader of a
-//! process group, as a server of SSH does, or it does not, as `sudo` does.
+//! BusyBox. These tests need a transport of their own or a prepared `PATH`.
+//! The rules that hold for every machine are in `tests/matrix`.
 //!
 //! With `RCL_TEST_SHELLS=all`, as in CI on Linux, a missing shell or a
 //! missing `setsid` fails the tests instead of skipping them.
@@ -15,14 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rcl_rt::Code;
-use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
-use rcl_rt::host::local::Local;
+use rcl_rt::clock::{Clock, SystemClock, Watch};
 use rcl_rt::host::local::spawn::Spawn;
-use rcl_rt::host::posix::{COMMAND, Channel, Input, Posix, SCRIPTS, Stop, Transport};
+use rcl_rt::host::posix::{COMMAND, Channel, Event, Input, Posix, SCRIPTS, Stop, Transport};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{
-    CERTIFICATE_STORES, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit,
-    Failure, FileKind, Machine, Network, Progress, Removal, STORE_MAX, Source, WriteRequest,
+    CERTIFICATE_STORES, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, Machine, Network,
+    Progress, Removal, STORE_MAX, Source, WriteRequest,
 };
 
 const SECOND: i64 = 1_000_000_000;
@@ -60,6 +58,10 @@ fn scratch(name: &str) -> PathBuf {
 
 /// The shells of this machine.
 fn shells(test: &str) -> Vec<Shell> {
+    assert!(
+        !required() || which("setsid").is_some(),
+        "setsid is missing"
+    );
     let mut found = Vec::new();
     for (name, program) in [("dash", "dash"), ("bash", "bash"), ("busybox", "busybox")] {
         let Some(path) = which(program) else {
@@ -108,107 +110,6 @@ fn request(cmd: &[&str]) -> ExecRequest {
         cmd: cmd.iter().map(|s| (*s).to_owned()).collect(),
         ..ExecRequest::default()
     }
-}
-
-/// Runs `check` on every shell in both arrangements.
-fn each(test: &str, check: impl Fn(&str, &dyn Machine)) {
-    for shell in shells(test) {
-        for leader in [true, false] {
-            let machine = shell.machine(leader);
-            check(&format!("{} leader={leader}", shell.name), &machine);
-        }
-    }
-}
-
-#[test]
-fn exit_codes_signals_and_outputs() {
-    type Row = (&'static [&'static str], Exit, &'static [u8], &'static [u8]);
-    let rows: [Row; 7] = [
-        (&["true"], Exit::Code(0), b"", b""),
-        (&["false"], Exit::Code(1), b"", b""),
-        (&["sh", "-c", "exit 42"], Exit::Code(42), b"", b""),
-        (&["sh", "-c", "exit 143"], Exit::Code(143), b"", b""),
-        (
-            &["sh", "-c", "printf 'out\\n'; printf 'err' >&2; exit 3"],
-            Exit::Code(3),
-            b"out\n",
-            b"err",
-        ),
-        (&["sh", "-c", "kill -TERM $$"], Exit::Signal(15), b"", b""),
-        (&["printf", "a\\377b'c"], Exit::Code(0), b"a\xffb'c", b""),
-    ];
-    each("exit", |name, machine| {
-        for (cmd, exit, stdout, stderr) in rows {
-            let r = exec(machine, &request(cmd)).unwrap();
-            assert_eq!(r.exit, exit, "{name} {cmd:?}");
-            assert_eq!(r.stdout, stdout, "{name} {cmd:?}");
-            assert_eq!(r.stderr, stderr, "{name} {cmd:?}");
-            assert_eq!(r.stopped, None, "{name} {cmd:?}");
-        }
-    });
-}
-
-#[test]
-fn arguments_environment_directory_and_input_arrive_unchanged() {
-    each("values", |name, machine| {
-        let odd = "it's a \"test\" $HOME `id` \\ * \n end";
-        let r = exec(machine, &request(&["printf", "%s|%s", odd, ""])).unwrap();
-        assert_eq!(r.stdout, format!("{odd}|").as_bytes(), "{name}");
-
-        let mut req = request(&["sh", "-c", "printf '%s' \"$RCL_A\""]);
-        req.env = vec![("RCL_A".into(), odd.into())];
-        assert_eq!(
-            exec(machine, &req).unwrap().stdout,
-            odd.as_bytes(),
-            "{name}"
-        );
-
-        let mut req = request(&["pwd"]);
-        req.workdir = Some("/".into());
-        assert_eq!(exec(machine, &req).unwrap().stdout, b"/\n", "{name}");
-
-        let mut req = request(&["cat"]);
-        req.stdin = b"some input\nwith rclmark-0 lines\n\0bytes".to_vec();
-        let out = exec(machine, &req).unwrap().stdout;
-        assert_eq!(out, req.stdin, "{name}");
-        assert_eq!(exec(machine, &request(&["cat"])).unwrap().stdout, b"");
-
-        let script = "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2";
-        let r = exec(machine, &request(&["sh", "-c", script])).unwrap();
-        assert_eq!(
-            (r.stdout.len(), r.stderr.len()),
-            (300_000, 300_000),
-            "{name}"
-        );
-    });
-}
-
-#[test]
-fn programs_that_cannot_start() {
-    each("start", |name, machine| {
-        let mut no_workdir = request(&["true"]);
-        no_workdir.workdir = Some("/no/such/directory".into());
-        let mut file_workdir = request(&["true"]);
-        file_workdir.workdir = Some("/bin/sh".into());
-        let mut empty_path = request(&["true"]);
-        empty_path.env = vec![("PATH".into(), "/no/such/directory".into())];
-        let mut reserved = request(&["true"]);
-        reserved.env = vec![("UID".into(), "0".into())];
-        let rows = [
-            (request(&["rcl-no-such-program"]), Code::PROGRAM_NOT_FOUND),
-            (request(&["/no/such/program"]), Code::PROGRAM_NOT_FOUND),
-            (empty_path, Code::PROGRAM_NOT_FOUND),
-            (no_workdir, Code::START_FAILED),
-            (file_workdir, Code::START_FAILED),
-            (request(&["/"]), Code::START_FAILED),
-            (reserved, Code::OPERATION_FAILED),
-        ];
-        for (req, code) in rows {
-            let failure = exec(machine, &req).unwrap_err();
-            assert_eq!(failure.code, code, "{name} {req:?}: {failure}");
-            assert_eq!(failure.progress, Progress::NotStarted, "{name} {req:?}");
-        }
-    });
 }
 
 /// A transport that records the commands that it starts.
@@ -347,37 +248,15 @@ fn end_at_deadline(name: &str, machine: &dyn Machine, file: &Path) -> (ExecResul
     (r, pids(file))
 }
 
+/// The matrix starts the shells without a group where the machine has
+/// `setsid`. Here the shell already leads one, as on a server of SSH.
 #[test]
-fn a_process_and_its_child_end_at_the_deadline() {
+fn a_leader_of_a_group_ends_with_its_child_at_the_deadline() {
     let mut threads = Vec::new();
     for shell in shells("deadline") {
         let name = format!("{} as the leader of a group", shell.name);
         let file = shell.dir.join("pids");
         let machine = shell.machine(true);
-        threads.push(std::thread::spawn(move || {
-            let _shell = shell;
-            let (r, pids) = end_at_deadline(&name, &machine, &file);
-            assert!(!r.alone, "{name}: the signals go to the group");
-            gone(&pids, Duration::from_secs(8), &name);
-        }));
-    }
-    for t in threads {
-        t.join().unwrap();
-    }
-}
-
-#[test]
-fn a_process_and_its_child_end_at_the_deadline_without_a_group_through_setsid() {
-    if which("setsid").is_none() {
-        assert!(!required(), "setsid is missing");
-        eprintln!("skipped: no setsid");
-        return;
-    }
-    let mut threads = Vec::new();
-    for shell in shells("setsid") {
-        let name = format!("{} through setsid", shell.name);
-        let file = shell.dir.join("pids");
-        let machine = shell.machine(false);
         threads.push(std::thread::spawn(move || {
             let _shell = shell;
             let (r, pids) = end_at_deadline(&name, &machine, &file);
@@ -415,6 +294,76 @@ fn without_a_group_and_setsid_only_the_process_ends() {
     // this test.
     unsafe { libc::kill(pids[1], libc::SIGKILL) };
     let _ = fs::remove_dir_all(dir);
+}
+
+/// A transport over a slow connection: what a command prints comes `after`
+/// that time.
+struct Slowly {
+    inner: Spawn,
+    after: Duration,
+}
+
+struct SlowChannel {
+    inner: Box<dyn Channel>,
+    from: Instant,
+}
+
+impl Transport for Slowly {
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
+        Ok(Box::new(SlowChannel {
+            inner: self.inner.start(command, input, stop)?,
+            from: Instant::now() + self.after,
+        }))
+    }
+}
+
+impl Channel for SlowChannel {
+    fn next(&mut self, wait: Option<Duration>) -> Option<Event> {
+        let early = self.from.saturating_duration_since(Instant::now());
+        match wait {
+            Some(wait) if wait < early => {
+                std::thread::sleep(wait);
+                None
+            }
+            _ => {
+                std::thread::sleep(early);
+                self.inner.next(wait.map(|w| w.saturating_sub(early)))
+            }
+        }
+    }
+
+    fn detach(self: Box<Self>) {
+        self.inner.detach();
+    }
+}
+
+/// The deadline passes when the process runs, but before the runtime knows
+/// its id.
+#[test]
+fn a_process_of_a_slow_machine_ends_with_its_child_at_the_deadline() {
+    for shell in shells("slowly") {
+        let transport = Slowly {
+            inner: Spawn::new().env("PATH", &shell.path()),
+            after: Duration::from_millis(500),
+        };
+        let machine = Posix::new(shell.name, Arc::new(transport));
+        let file = shell.dir.join("pids");
+        let clock = SystemClock::new();
+        let result = machine
+            .exec(
+                &runaway(&file),
+                &watch(&clock, Some(SECOND / 10)),
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(result.stopped, Some(Code::TIMEOUT), "{}", shell.name);
+        gone(&pids(&file), Duration::from_secs(8), shell.name);
+    }
 }
 
 /// A transport that waits for its machine before it starts a command, and
@@ -530,35 +479,6 @@ fn the_signals_are_sent_through_a_transport_that_asks_for_the_stop() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// The deadline passes when the output has come, however long the machine
-/// needs for the start of the shell.
-#[test]
-fn a_deadline_before_the_process_ends_keeps_what_it_wrote() {
-    each("partial", |name, machine| {
-        let clock = ManualClock::new(SystemClock::new().now());
-        let watch = Watch {
-            clock: &clock,
-            deadline: Some(SECOND),
-        };
-        let mut seen = Vec::new();
-        let r = machine
-            .exec(
-                &request(&["sh", "-c", "printf early; sleep 30"]),
-                &watch,
-                &mut |_, bytes| {
-                    seen.extend_from_slice(bytes);
-                    if seen == b"early" {
-                        clock.advance(SECOND);
-                    }
-                },
-            )
-            .unwrap();
-        assert_eq!(r.stopped, Some(Code::TIMEOUT), "{name}");
-        assert_eq!(r.stdout, b"early", "{name}");
-        assert_eq!(seen, b"early", "{name}");
-    });
-}
-
 #[test]
 fn a_read_that_fails_in_the_middle_says_why() {
     for shell in shells("middle") {
@@ -591,291 +511,6 @@ fn a_read_that_fails_in_the_middle_says_why() {
     }
 }
 
-/// The calls on files, on any machine, in the directory `dir`. The same
-/// checks run against `local`, so the two cannot drift for them.
-fn files(name: &str, machine: &dyn Machine, dir: &Path) {
-    let clock = SystemClock::new();
-    let w = watch(&clock, Some(30 * SECOND));
-    let p = |n: &str| dir.join(n).to_str().unwrap().to_owned();
-    let write = |path: &str, content: Option<&[u8]>| {
-        machine.write(
-            &WriteRequest {
-                path: path.to_owned(),
-                content: content.map(<[u8]>::to_vec),
-                ..WriteRequest::default()
-            },
-            &w,
-        )
-    };
-
-    // stat and a new file.
-    assert_eq!(machine.stat(&p("a")).unwrap(), None, "{name}");
-    assert!(write(&p("a"), Some(b"one\n")).unwrap().changed, "{name}");
-    let info = machine.stat(&p("a")).unwrap().unwrap();
-    assert_eq!(
-        (info.kind, info.size, info.mode),
-        (FileKind::File, 4, 0o644),
-        "{name}"
-    );
-    assert_eq!(info.name, "a", "{name}");
-    assert_eq!(
-        machine
-            .stat(&format!("{}/", dir.display()))
-            .unwrap()
-            .unwrap()
-            .kind,
-        FileKind::Directory,
-        "{name}"
-    );
-    assert_eq!(
-        machine.stat(&format!("{}/x", p("a"))).unwrap(),
-        None,
-        "{name}"
-    );
-
-    // The same content again changes nothing; other content does.
-    assert!(!write(&p("a"), Some(b"one\n")).unwrap().changed, "{name}");
-    let inode = fs::metadata(p("a")).unwrap().ino();
-    assert!(write(&p("a"), Some(b"two\n")).unwrap().changed, "{name}");
-    assert_ne!(
-        fs::metadata(p("a")).unwrap().ino(),
-        inode,
-        "{name}: a new file"
-    );
-    assert_eq!(fs::read(p("a")).unwrap(), b"two\n", "{name}");
-    assert!(leftovers(dir).is_empty(), "{name}: {:?}", leftovers(dir));
-
-    // Only the mode, then only compare.
-    let mode = |m: u32, compare: bool| {
-        machine.write(
-            &WriteRequest {
-                path: p("a"),
-                mode: Some(m),
-                compare,
-                ..WriteRequest::default()
-            },
-            &w,
-        )
-    };
-    assert!(mode(0o600, true).unwrap().changed, "{name}");
-    assert_eq!(
-        fs::metadata(p("a")).unwrap().mode() & 0o7777,
-        0o644,
-        "{name}"
-    );
-    assert!(mode(0o600, false).unwrap().changed, "{name}");
-    assert!(!mode(0o600, false).unwrap().changed, "{name}");
-    assert_eq!(
-        fs::metadata(p("a")).unwrap().mode() & 0o7777,
-        0o600,
-        "{name}"
-    );
-
-    // A link is followed and kept; a sensitive new file is private.
-    symlink("a", dir.join("to-a")).unwrap();
-    assert!(
-        write(&p("to-a"), Some(b"three\n")).unwrap().changed,
-        "{name}"
-    );
-    assert!(
-        fs::symlink_metadata(p("to-a"))
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    assert_eq!(fs::read(p("a")).unwrap(), b"three\n", "{name}");
-    let secret = machine
-        .write(
-            &WriteRequest {
-                path: p("secret"),
-                content: Some(b"s".to_vec()),
-                sensitive: true,
-                ..WriteRequest::default()
-            },
-            &w,
-        )
-        .unwrap();
-    assert!(secret.changed);
-    assert_eq!(
-        fs::metadata(p("secret")).unwrap().mode() & 0o7777,
-        0o600,
-        "{name}"
-    );
-
-    // Failures before anything changes.
-    fn code<T>(r: Result<T, Failure>) -> Code {
-        match r {
-            Ok(_) => panic!("expected a failure"),
-            Err(f) => f.code,
-        }
-    }
-    assert_eq!(
-        code(write(&p("no/b"), Some(b"x"))),
-        Code::FILE_NOT_FOUND,
-        "{name}"
-    );
-    assert_eq!(
-        code(write(&p("none"), None)),
-        Code::FILE_NOT_FOUND,
-        "{name}"
-    );
-    fs::create_dir(p("d")).unwrap();
-    assert_eq!(
-        code(write(&p("d"), Some(b"x"))),
-        Code::WRONG_FILE_KIND,
-        "{name}"
-    );
-
-    // validate gets the new file; a refusal leaves the target.
-    let validate = |cmd: &[&str]| {
-        machine.write(
-            &WriteRequest {
-                path: p("a"),
-                content: Some(b"four\n".to_vec()),
-                validate: Some(cmd.iter().map(|s| (*s).to_owned()).collect()),
-                ..WriteRequest::default()
-            },
-            &w,
-        )
-    };
-    let refused = validate(&["sh", "-c", "echo no >&2; exit 3", "x"]).unwrap_err();
-    assert_eq!(refused.code, Code::VALIDATION_FAILED, "{name}");
-    assert!(
-        refused.message.contains("3") && refused.message.contains("no"),
-        "{name}: {refused}"
-    );
-    assert_eq!(fs::read(p("a")).unwrap(), b"three\n", "{name}");
-    assert!(leftovers(dir).is_empty(), "{name}: {:?}", leftovers(dir));
-    assert!(validate(&["test", "-s"]).unwrap().changed, "{name}");
-    assert_eq!(fs::read(p("a")).unwrap(), b"four\n", "{name}");
-
-    // backup copies the old content when it changes.
-    let backup = machine
-        .write(
-            &WriteRequest {
-                path: p("a"),
-                content: Some(b"five\n".to_vec()),
-                backup: Some(p("a.bak")),
-                ..WriteRequest::default()
-            },
-            &w,
-        )
-        .unwrap();
-    assert!(backup.changed, "{name}");
-    assert_eq!(fs::read(p("a.bak")).unwrap(), b"four\n", "{name}");
-    assert_eq!(fs::read(p("a")).unwrap(), b"five\n", "{name}");
-
-    // read and list.
-    let mut text = String::new();
-    machine
-        .read(&p("a"))
-        .unwrap()
-        .read_to_string(&mut text)
-        .unwrap();
-    assert_eq!(text, "five\n", "{name}");
-    assert_eq!(code(machine.read(&p("none"))), Code::FILE_NOT_FOUND);
-    assert_eq!(code(machine.read(&p("d"))), Code::WRONG_FILE_KIND);
-    fs::write(p(".hidden"), "h").unwrap();
-    let names: Vec<String> = machine
-        .list(dir.to_str().unwrap())
-        .unwrap()
-        .into_iter()
-        .map(|i| i.name)
-        .collect();
-    assert_eq!(
-        names,
-        [".hidden", "a", "a.bak", "d", "secret", "to-a"],
-        "{name}"
-    );
-    let entries = machine.list(dir.to_str().unwrap()).unwrap();
-    let link = entries.iter().find(|i| i.name == "to-a").unwrap();
-    assert_eq!(link.kind, FileKind::Link, "{name}");
-    assert_eq!(link.path, p("to-a"), "{name}");
-    assert_eq!(code(machine.list(&p("a"))), Code::WRONG_FILE_KIND, "{name}");
-    assert_eq!(
-        code(machine.list(&p("none"))),
-        Code::FILE_NOT_FOUND,
-        "{name}"
-    );
-
-    // directory, with the directories on the way.
-    let deep = p("x/y/z");
-    let made = machine
-        .directory(&DirectoryRequest {
-            path: deep.clone(),
-            mode: Some(0o750),
-            ..DirectoryRequest::default()
-        })
-        .unwrap();
-    assert!(made, "{name}");
-    assert_eq!(fs::metadata(&deep).unwrap().mode() & 0o777, 0o750, "{name}");
-    let again = DirectoryRequest {
-        path: deep.clone(),
-        mode: Some(0o750),
-        ..DirectoryRequest::default()
-    };
-    assert!(!machine.directory(&again).unwrap(), "{name}");
-    let on_file = DirectoryRequest {
-        path: format!("{}/sub", p("a")),
-        ..DirectoryRequest::default()
-    };
-    assert_eq!(
-        code(machine.directory(&on_file)),
-        Code::WRONG_FILE_KIND,
-        "{name}"
-    );
-
-    // link.
-    assert!(machine.link(&p("l"), "a").unwrap(), "{name}");
-    assert!(!machine.link(&p("l"), "a").unwrap(), "{name}");
-    assert!(machine.link(&p("l"), "d").unwrap(), "{name}");
-    assert_eq!(fs::read_link(p("l")).unwrap(), Path::new("d"), "{name}");
-    assert!(
-        machine.link(&p("l"), "a").unwrap(),
-        "{name}: the link to a directory"
-    );
-    assert_eq!(fs::read_link(p("l")).unwrap(), Path::new("a"), "{name}");
-    assert_eq!(
-        code(machine.link(&p("a"), "x")),
-        Code::WRONG_FILE_KIND,
-        "{name}"
-    );
-    assert_eq!(
-        code(machine.link(&p("no/l"), "x")),
-        Code::FILE_NOT_FOUND,
-        "{name}"
-    );
-
-    // remove by kind.
-    assert_eq!(
-        code(machine.remove(&p("d"), Removal::File)),
-        Code::WRONG_FILE_KIND
-    );
-    assert_eq!(
-        code(machine.remove(&p("a"), Removal::Directory)),
-        Code::WRONG_FILE_KIND
-    );
-    assert_eq!(
-        code(machine.remove(&p("x"), Removal::Directory)),
-        Code::FILE_ERROR
-    );
-    assert!(machine.remove(&p("l"), Removal::File).unwrap(), "{name}");
-    assert!(fs::symlink_metadata(p("l")).is_err(), "{name}");
-    assert!(
-        machine.remove(&p("d"), Removal::Directory).unwrap(),
-        "{name}"
-    );
-    assert!(
-        !machine.remove(&p("d"), Removal::Directory).unwrap(),
-        "{name}"
-    );
-    assert!(
-        !machine.remove(&p("none"), Removal::File).unwrap(),
-        "{name}"
-    );
-    assert!(leftovers(dir).is_empty(), "{name}: {:?}", leftovers(dir));
-}
-
 /// Entries that a write left behind.
 fn leftovers(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -885,20 +520,6 @@ fn leftovers(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
-}
-
-#[test]
-fn the_calls_on_files_give_what_local_gives() {
-    let dir = scratch("files-local");
-    files("local", &Local, &dir);
-    let _ = fs::remove_dir_all(&dir);
-    for shell in shells("files") {
-        let dir = scratch(&format!("files-{}", shell.name));
-        // A shell with a mask that would make a new file readable to all.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        files(shell.name, &shell.machine(true), &dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
 }
 
 /// A group of the user of the test that a new file in `dir` does not get.
@@ -1019,58 +640,6 @@ fn a_backup_is_as_private_as_the_old_file() {
     }
 }
 
-/// `create` makes a file once and then gives its content, on `local` and
-/// on every shell (operations.md, section 5.2).
-#[test]
-fn create_makes_a_file_once() {
-    let check = |name: &str, machine: &dyn Machine, dir: &Path| {
-        let p = |s: &str| dir.join(s).to_str().unwrap().to_owned();
-        let request = |path: &str| CreateRequest {
-            path: path.to_owned(),
-            content: b"value\n".to_vec(),
-            owner: None,
-            group: None,
-            mode: 0o640,
-        };
-        let made = machine.create(&request(&p("new"))).unwrap();
-        assert!(
-            matches!(&made, Created::New { content, .. } if content == b"value\n"),
-            "{name}: {made:?}"
-        );
-        assert_eq!(fs::read(p("new")).unwrap(), b"value\n", "{name}");
-        let mode = fs::metadata(p("new")).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode, 0o640, "{name}");
-        let mut again = request(&p("new"));
-        again.content = b"other\n".to_vec();
-        assert_eq!(
-            machine.create(&again).unwrap(),
-            Created::Exists(b"value\n".to_vec()),
-            "{name}"
-        );
-        fs::create_dir(p("dir")).unwrap();
-        let code = |r: Result<Created, Failure>| r.unwrap_err().code;
-        assert_eq!(
-            code(machine.create(&request(&p("dir")))),
-            Code::WRONG_FILE_KIND,
-            "{name}"
-        );
-        assert_eq!(
-            code(machine.create(&request(&p("none/new")))),
-            Code::FILE_NOT_FOUND,
-            "{name}"
-        );
-        assert!(leftovers(dir).is_empty(), "{name}: {:?}", leftovers(dir));
-    };
-    let dir = scratch("create-local");
-    check("local", &Local, &dir);
-    let _ = fs::remove_dir_all(&dir);
-    for shell in shells("create") {
-        let dir = scratch(&format!("create-{}", shell.name));
-        check(shell.name, &shell.machine(false), &dir);
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
-
 /// Bytes without a short period, so that a piece that is lost, doubled or
 /// moved shows.
 fn content(len: usize) -> Vec<u8> {
@@ -1083,12 +652,9 @@ fn content(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A reader that gives odd pieces and has to wait between them. After its
-/// bytes it fails with `failure`, or waits for ever with `stalls`.
+/// A reader that gives odd pieces and has to wait between them.
 struct Slow {
     bytes: io::Cursor<Vec<u8>>,
-    failure: Option<Failure>,
-    stalls: bool,
     waits: bool,
 }
 
@@ -1096,23 +662,7 @@ impl Slow {
     fn new(bytes: Vec<u8>) -> Slow {
         Slow {
             bytes: io::Cursor::new(bytes),
-            failure: None,
-            stalls: false,
             waits: false,
-        }
-    }
-
-    fn failing(bytes: &[u8], code: Code) -> Slow {
-        Slow {
-            failure: Some(Failure::new(code, Progress::Completed, "the source broke")),
-            ..Slow::new(bytes.to_vec())
-        }
-    }
-
-    fn stalling(bytes: &[u8]) -> Slow {
-        Slow {
-            stalls: true,
-            ..Slow::new(bytes.to_vec())
         }
     }
 }
@@ -1124,17 +674,7 @@ impl Read for Slow {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let max = buf.len().min(9_973);
-        let n = self.bytes.read(&mut buf[..max])?;
-        if n == 0 {
-            if let Some(failure) = &self.failure {
-                return Err(failure.clone().into());
-            }
-            if self.stalls {
-                std::thread::sleep(Duration::from_millis(1));
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-        }
-        Ok(n)
+        self.bytes.read(&mut buf[..max])
     }
 }
 
@@ -1142,125 +682,15 @@ fn reader(slow: Slow) -> Source<'static> {
     Source::Reader(Box::new(slow))
 }
 
-fn write_from(
-    machine: &dyn Machine,
-    path: &Path,
-    source: Source<'_>,
-    seconds: Option<i64>,
-) -> Result<bool, Failure> {
+fn write_from(machine: &dyn Machine, path: &Path, source: Source<'_>) -> Result<bool, Failure> {
     let clock = SystemClock::new();
     let request = WriteRequest {
         path: path.to_str().unwrap().to_owned(),
         ..WriteRequest::default()
     };
     machine
-        .write_from(
-            &request,
-            source,
-            &watch(&clock, seconds.map(|s| s * SECOND)),
-        )
+        .write_from(&request, source, &watch(&clock, None))
         .map(|written| written.changed)
-}
-
-/// Reads a reader of `open` to its end, asking again while it has to wait.
-fn drain(mut from: Box<dyn Read + Send>) -> io::Result<Vec<u8>> {
-    let mut all = Vec::new();
-    let mut buf = [0; 40_000];
-    loop {
-        match from.read(&mut buf) {
-            Ok(0) => return Ok(all),
-            Ok(n) => all.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// The content of a file from a source: it arrives whole, the same content
-/// keeps the file, a content of the same size does not, and nothing else
-/// stays in the directory.
-fn copies(name: &str, machine: &dyn Machine, dir: &Path) {
-    let (to, from) = (dir.join("to"), dir.join("a source"));
-    let bytes = content(300_000);
-    let mut other = bytes.clone();
-    other[299_999] ^= 1;
-    fs::write(&from, &bytes).unwrap();
-    let file = || Source::File(from.to_str().unwrap().to_owned());
-
-    assert!(write_from(machine, &to, reader(Slow::new(bytes.clone())), None).unwrap());
-    assert!(fs::read(&to).unwrap() == bytes, "{name}: the copy differs");
-    fs::set_permissions(&to, fs::Permissions::from_mode(0o640)).unwrap();
-    let inode = fs::metadata(&to).unwrap().ino();
-    for source in [reader(Slow::new(bytes.clone())), file()] {
-        assert!(
-            !write_from(machine, &to, source, None).unwrap(),
-            "{name}: the same content"
-        );
-        assert_eq!(fs::metadata(&to).unwrap().ino(), inode, "{name}");
-    }
-    assert!(write_from(machine, &to, reader(Slow::new(other.clone())), None).unwrap());
-    assert!(fs::read(&to).unwrap() == other, "{name}: one other byte");
-    assert_eq!(fs::metadata(&to).unwrap().mode() & 0o7777, 0o640, "{name}");
-    assert!(write_from(machine, &to, file(), None).unwrap());
-    assert!(fs::read(&to).unwrap() == bytes, "{name}: from a file");
-    assert!(write_from(machine, &to, reader(Slow::new(Vec::new())), None).unwrap());
-    assert_eq!(fs::read(&to).unwrap(), b"", "{name}: an empty source");
-
-    let (size, opened) = machine.open(from.to_str().unwrap()).unwrap();
-    assert_eq!(size, 300_000, "{name}");
-    assert!(drain(opened).unwrap() == bytes, "{name}: open");
-    let failure = machine.open(dir.join("none").to_str().unwrap()).err();
-    assert_eq!(failure.unwrap().code, Code::FILE_NOT_FOUND, "{name}");
-    assert_eq!(leftovers(dir), Vec::<String>::new(), "{name}");
-}
-
-/// A source that fails or stops, and one that cannot be read, leave the
-/// target and no new file.
-fn broken_copies(name: &str, machine: &dyn Machine, dir: &Path) {
-    let to = dir.join("to");
-    fs::write(&to, "old").unwrap();
-    let half = content(100_000);
-    let missing = dir.join("none").to_str().unwrap().to_owned();
-    let rows = [
-        (
-            reader(Slow::failing(&half, Code::FILE_ERROR)),
-            None,
-            Code::FILE_ERROR,
-        ),
-        (
-            reader(Slow::failing(b"", Code::CONNECTION_LOST)),
-            None,
-            Code::CONNECTION_LOST,
-        ),
-        (reader(Slow::stalling(&half)), Some(1), Code::TIMEOUT),
-        (Source::File(missing), None, Code::FILE_NOT_FOUND),
-        (
-            Source::File(dir.to_str().unwrap().to_owned()),
-            None,
-            Code::WRONG_FILE_KIND,
-        ),
-    ];
-    for (source, seconds, code) in rows {
-        let failure = write_from(machine, &to, source, seconds).unwrap_err();
-        assert_eq!(
-            (failure.code, failure.progress, failure.changed),
-            (code, Progress::Completed, false),
-            "{name}: {failure}"
-        );
-        assert_eq!(fs::read_to_string(&to).unwrap(), "old", "{name}: {code}");
-        assert_eq!(leftovers(dir), Vec::<String>::new(), "{name}: {code}");
-    }
-}
-
-#[test]
-fn a_file_gets_its_content_from_a_source() {
-    each("sources", |name, machine| {
-        for check in [copies, broken_copies] {
-            let dir = scratch("sources-dir");
-            check(name, machine, &dir);
-            let _ = fs::remove_dir_all(&dir);
-        }
-    });
 }
 
 /// A machine need not have `cmp`: the runtime compares the files then.
@@ -1278,8 +708,90 @@ fn a_machine_without_cmp_compares_all_the_same() {
         let found = exec(&machine, &request(&["sh", "-c", "command -v cmp"])).unwrap();
         assert_ne!(found.exit, Exit::Code(0), "{}: cmp is there", shell.name);
         let dir = scratch("no-cmp-dir");
-        copies(shell.name, &machine, &dir);
+        let to = dir.join("to");
+        let bytes = content(300_000);
+        let mut other = bytes.clone();
+        other[299_999] ^= 1;
+        for (row, bytes, changed) in [
+            ("a new file", &bytes, true),
+            ("the same content", &bytes, false),
+            ("one other byte", &other, true),
+        ] {
+            let source = reader(Slow::new(bytes.clone()));
+            let written = write_from(&machine, &to, source).unwrap();
+            assert_eq!(written, changed, "{}: {row}", shell.name);
+            assert!(fs::read(&to).unwrap() == *bytes, "{}: {row}", shell.name);
+        }
+        assert_eq!(leftovers(&dir), Vec::<String>::new(), "{}", shell.name);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// A link that leads to itself is removed before the new one takes its
+/// place, if `mv` refuses it. It comes back if `mv` fails again.
+#[test]
+fn a_link_that_cannot_be_replaced_stays() {
+    for shell in shells("no-mv") {
+        let mv = shell.dir.join("mv");
+        fs::write(&mv, "#!/bin/sh\necho no room >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&mv, fs::Permissions::from_mode(0o755)).unwrap();
+        let machine = shell.machine(true);
+        let dir = scratch("no-mv-dir");
+        for to in ["loop", "nothing", "."] {
+            let link = dir.join("loop");
+            symlink(to, &link).unwrap();
+            let failure = machine.link(link.to_str().unwrap(), "new").unwrap_err();
+            assert_eq!(failure.code, Code::FILE_ERROR, "{}: {to}", shell.name);
+            assert!(failure.message.contains("no room"), "{failure}");
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(to));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{to}");
+            fs::remove_file(&link).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// The report of a program that cannot start becomes the failure. It is not
+/// shown as output. A file without `#!` starts: the shell runs it, some
+/// shells in their own process, and its exit code is its own.
+#[test]
+fn a_program_that_cannot_start_is_told_from_one_that_ends_with_127() {
+    for shell in shells("lost") {
+        let program = shell.dir.join("lost");
+        fs::write(&program, "#!/no/such\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let clock = SystemClock::new();
+        let mut shown = Vec::new();
+        let failure = shell
+            .machine(true)
+            .exec(
+                &request(&[program.to_str().unwrap()]),
+                &watch(&clock, None),
+                &mut |_, bytes| shown.extend_from_slice(bytes),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (failure.code, failure.progress),
+            (Code::START_FAILED, Progress::NotStarted),
+            "{failure}"
+        );
+        assert!(
+            failure.message.contains("interpreter /no/such"),
+            "{failure}"
+        );
+        let shown = String::from_utf8(shown).unwrap();
+        for text in [&shown, &failure.message.to_string()] {
+            assert!(!text.contains("rclmark"), "{}: {text}", shell.name);
+        }
+
+        fs::write(&program, "echo out\necho err >&2\nexit 127\n").unwrap();
+        let result = exec(&shell.machine(true), &request(&[program.to_str().unwrap()])).unwrap();
+        assert_eq!(
+            (result.exit, &result.stdout[..], &result.stderr[..]),
+            (Exit::Code(127), &b"out\n"[..], &b"err\n"[..]),
+            "{}",
+            shell.name
+        );
     }
 }
 
@@ -1318,7 +830,7 @@ fn a_part_of_the_content_never_replaces_the_target() {
             }),
         );
         let source = reader(Slow::new(content(5_000_000)));
-        let failure = write_from(&machine, &to, source, None).unwrap_err();
+        let failure = write_from(&machine, &to, source).unwrap_err();
         assert_eq!(
             (failure.code, failure.changed),
             (Code::FILE_ERROR, false),
@@ -1329,86 +841,6 @@ fn a_part_of_the_content_never_replaces_the_target() {
         assert_eq!(leftovers(&dir), Vec::<String>::new(), "{}", shell.name);
         let _ = fs::remove_dir_all(&dir);
     }
-}
-
-fn exec_from(
-    machine: &dyn Machine,
-    script: &str,
-    source: Source<'static>,
-    seconds: Option<i64>,
-) -> Result<ExecResult, Failure> {
-    let clock = SystemClock::new();
-    machine.exec_from(
-        &request(&["sh", "-c", script]),
-        source,
-        &watch(&clock, seconds.map(|s| s * SECOND)),
-        &mut |_, _| {},
-    )
-}
-
-#[test]
-fn a_program_gets_its_input_from_a_source() {
-    let dir = scratch("inputs-dir");
-    let from = dir.join("a source");
-    let bytes = content(300_000);
-    fs::write(&from, &bytes).unwrap();
-    let path = |p: &Path| Source::File(p.to_str().unwrap().to_owned());
-    each("inputs", |name, machine| {
-        for source in [reader(Slow::new(bytes.clone())), path(&from)] {
-            let r = exec_from(machine, "cat", source, None).unwrap();
-            assert_eq!(r.exit, Exit::Code(0), "{name}");
-            assert!(r.stdout == bytes, "{name}: the input differs");
-        }
-        // A program that ends early does not wait for the rest.
-        let r = exec_from(machine, "exit 3", reader(Slow::stalling(b"a")), None).unwrap();
-        assert_eq!(r.exit, Exit::Code(3), "{name}");
-        // Without a source that can be read, no program starts.
-        let ran = dir.join("ran");
-        let script = format!(": > '{}'", ran.display());
-        for (source, code) in [
-            (path(&dir.join("none")), Code::FILE_NOT_FOUND),
-            (path(&dir), Code::WRONG_FILE_KIND),
-        ] {
-            let failure = exec_from(machine, &script, source, None).unwrap_err();
-            assert_eq!(
-                (failure.code, failure.progress),
-                (code, Progress::NotStarted),
-                "{name}: {failure}"
-            );
-            assert!(!ran.exists(), "{name}: the program ran");
-        }
-    });
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// A program whose source fails or stops is ended before its input is
-/// closed, also if it ignores `TERM`: it never takes a part for the whole.
-#[test]
-fn a_program_never_sees_the_end_of_a_part() {
-    let dir = scratch("part-dir");
-    let check = |name: &str, machine: &dyn Machine, trap: &str| {
-        let whole = dir.join("whole");
-        let script = format!("{trap}cat > /dev/null; : > '{}'", whole.display());
-        let source = reader(Slow::failing(&content(100_000), Code::FILE_ERROR));
-        let failure = exec_from(machine, &script, source, None).unwrap_err();
-        assert_eq!(
-            (failure.code, failure.progress),
-            (Code::FILE_ERROR, Progress::Unknown),
-            "{name}: {failure}"
-        );
-        let r = exec_from(machine, &script, reader(Slow::stalling(b"half")), Some(1)).unwrap();
-        assert_eq!(r.stopped, Some(Code::TIMEOUT), "{name}");
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(!whole.exists(), "{name}: the program saw an end");
-    };
-    for shell in shells("part") {
-        check(shell.name, &shell.machine(true), "");
-    }
-    // The signal KILL comes after five seconds, so one shell is enough.
-    if let Some(shell) = shells("part-stubborn").first() {
-        check("stubborn", &shell.machine(true), "trap '' TERM; ");
-    }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The words of a script that stand where a command stands.
@@ -1752,6 +1184,11 @@ fn the_scripts_use_only_the_programs_of_sessions_md() {
     // Used only where it is there: same.sh looks for it first, and the
     // runtime compares the files itself on a machine without it.
     allowed.push("cmp".into());
+    // The same: rcl_known tells an unknown owner from a missing right with
+    // it, and without it the failure of chown counts.
+    allowed.push("find".into());
+    // Not a program: it is built into bash, and exec.sh uses it only there.
+    allowed.push("shopt".into());
     // The programs of `reboot`, in a paragraph of their own.
     let reboot = sessions
         .lines()

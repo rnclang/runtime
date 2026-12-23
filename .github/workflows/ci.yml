@@ -49,7 +49,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       # The scripts of host::posix run against dash, bash and the shell of
-      # BusyBox. With RCL_TEST_SHELLS=all a missing shell fails the tests.
+      # BusyBox. With RCL_TEST_SHELLS=all a missing shell fails the tests,
+      # and so does a machine that RCL_TEST_MACHINES names.
       - name: Install the shell of BusyBox
         if: runner.os == 'Linux'
         run: |
@@ -59,6 +60,7 @@ jobs:
       - name: Test
         env:
           RCL_TEST_SHELLS: ${{ runner.os == 'Linux' && 'all' || '' }}
+          RCL_TEST_MACHINES: ${{ runner.os == 'Linux' && 'local dash bash busybox' || 'local' }}
         run: cargo test --workspace --all-features
 
       - name: A JSON consumer links no YAML parser
@@ -79,9 +81,10 @@ jobs:
 
   sudo:
     name: sudo and sudo-rs
-    # tests/sudo.rs needs a real sudo, users and rules for them. It runs in
-    # containers, as a user that is not root, once with sudo and once with
-    # sudo-rs.
+    # tests/sudo.rs and the machine sudo of tests/matrix need a real sudo,
+    # users and rules for them. They run in containers, as a user that is not
+    # root, once with sudo and once with sudo-rs. The machine local runs with
+    # them, because some rules need files that only root can make.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -100,9 +103,9 @@ jobs:
       - name: Build the tests
         run: |
           mkdir -p sudo-test
-          cargo test -p rcl-rt --test sudo --no-run --message-format=json \
-            | jq -r 'select(.profile.test == true and .target.name == "sudo") | .executable' \
-            | xargs -I{} cp {} sudo-test/rcl-sudo-test
+          cargo test -p rcl-rt --test sudo --test matrix --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true) | "\(.executable) sudo-test/rcl-\(.target.name)-test"' \
+            | xargs -L 1 cp
           cp crates/rcl-rt/tests/sudo/setup.sh sudo-test/
 
       - name: Run them with sudo and with sudo-rs
@@ -119,6 +122,8 @@ jobs:
               sh /opt/rcl/setup.sh '$password'
               cd /tmp
               runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD='$password' /opt/rcl/rcl-sudo-test
+              runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD='$password' \\
+                RCL_TEST_MACHINES='local sudo' /opt/rcl/rcl-matrix-test local:: sudo::
             "
             echo "::endgroup::"
           done
@@ -126,8 +131,9 @@ jobs:
   ssh:
     name: ssh
     # tests/ssh.rs needs OpenSSH servers: two containers, the second
-    # reachable only through the first. The tests run on the runner, which
-    # has ssh-agent and ssh-keygen.
+    # reachable only through the first. tests/matrix uses the first one and a
+    # third one with Alpine, whose sh and tools are those of BusyBox. The
+    # tests run on the runner, which has ssh-agent and ssh-keygen.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -144,7 +150,7 @@ jobs:
         run: cargo xtask spec
 
       - name: Build the tests
-        run: cargo test -p rcl-rt --test ssh --test stream_memory --test net --test net_ops --no-run
+        run: cargo test -p rcl-rt --test ssh --test stream_memory --test matrix --test net --test net_ops --no-run
 
       - name: Start the servers with throwaway keys
         run: |
@@ -161,6 +167,15 @@ jobs:
       - name: Test the network operations through ssh
         if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast -p rcl-rt --test net --test net_ops
+
+      - name: Test the machines of the matrix
+        if: ${{ !cancelled() }}
+        env:
+          RCL_TEST_MACHINES: ssh ssh_sudo alpine alpine_sudo
+        # The tests wait for the servers most of the time, so more of them
+        # than the runner has cores run at once.
+        run: |
+          cargo test -p rcl-rt --test matrix -- --test-threads 16 ssh:: ssh_sudo:: alpine
 
   tsan:
     name: Thread sanitizer

@@ -25,21 +25,22 @@ rcl_variant() {
 		if stat -c %s / >/dev/null 2>&1; then rcl_v=g; else rcl_v=b; fi
 	fi
 }
-# rcl_stat PATH: one line about the entry at PATH, without following a link
-# at its end: the variant of stat, the mode with the kind (hexadecimal for g,
-# octal for b), the size, the time of the last change in seconds, and
-# uid:gid:user:group.
+# rcl_stat PATH [-L]: one line about the entry at PATH: the variant of stat,
+# the mode with the kind (hexadecimal for g, octal for b), the size, the time
+# of the last change in seconds, and uid:gid:user:group. A link at its end is
+# followed only with -L.
 rcl_stat() {
 	rcl_variant
 	if [ "$rcl_v" = g ]; then
-		stat -c 'g %f %s %Y %u:%g:%U:%G' "$1"
+		stat $2 -c 'g %f %s %Y %u:%g:%U:%G' "$1"
 	else
-		stat -f 'b %p %z %m %u:%g:%Su:%Sg' "$1"
+		stat $2 -f 'b %p %z %m %u:%g:%Su:%Sg' "$1"
 	fi
 }
-# rcl_info PATH: sets rcl_z to the size and rcl_ug to uid:gid.
+# rcl_info PATH: sets rcl_z to the size of the file at PATH, through links,
+# and rcl_ug to its uid:gid.
 rcl_info() {
-	set -- $(rcl_stat "$1")
+	set -- $(rcl_stat "$1" -L)
 	[ $# -ge 5 ] || return 1
 	rcl_z=$3
 	rcl_ug=${5%:*:*}
@@ -50,6 +51,46 @@ rcl_parent() {
 	*/*/* | [!/]*/*) rcl_d=${1%/*} ;;
 	/*) rcl_d=/ ;;
 	*) rcl_d=. ;;
+	esac
+}
+# rcl_gone PATH: why the shell finds nothing at PATH, through links at its
+# end. Sets rcl_y to 5202 if a directory on the way may not be searched, to
+# 5204 if the links do not end, and to nothing if nothing is there.
+rcl_gone() {
+	rcl_y= rcl_h=$1 rcl_n=0
+	while :; do
+		if [ -L "$rcl_h" ]; then
+			rcl_n=$((rcl_n + 1))
+			rcl_l=$(readlink -n "$rcl_h" && printf .)
+			if [ $rcl_n -gt 40 ] || [ -z "$rcl_l" ]; then
+				rcl_y=5204
+				return
+			fi
+			rcl_l=${rcl_l%?}
+			case $rcl_l in
+			/*) rcl_h=$rcl_l ;;
+			*)
+				rcl_parent "$rcl_h"
+				rcl_h=$rcl_d/$rcl_l
+				;;
+			esac
+		elif [ -e "$rcl_h" ]; then
+			if [ -d "$rcl_h" ] && ! rcl_enter "$rcl_h"; then rcl_y=5202; fi
+			return
+		else
+			rcl_parent "$rcl_h"
+			rcl_h=$rcl_d
+		fi
+	done
+}
+# rcl_absent PATH [TEXT]: fails because the shell finds nothing at PATH. TEXT
+# goes before the reason.
+rcl_absent() {
+	rcl_gone "$1"
+	case $rcl_y in
+	5202) rcl_fail 5202 "$2cannot be reached: a directory on the way may not be searched" ;;
+	5204) rcl_fail 5204 "$2passes through symbolic links that do not end" ;;
+	*) rcl_fail 5201 "$2does not exist" ;;
 	esac
 }
 # rcl_kind PATH: the kind of the entry at PATH, in words.
@@ -64,17 +105,115 @@ rcl_kind() {
 		printf 'neither a file nor a directory'
 	fi
 }
+# rcl_enter DIRECTORY: whether DIRECTORY may be searched. The test -x of
+# BusyBox says no to root for a directory without any of these permissions.
+rcl_enter() {
+	[ -x "$1" ] || (CDPATH= cd "$1") >/dev/null 2>&1
+}
 # rcl_why DIRECTORY: the code of a failure to change an entry of DIRECTORY.
 rcl_why() {
-	if [ -w "$1" ] && [ -x "$1" ]; then printf 5204; else printf 5202; fi
+	if [ -w "$1" ] && rcl_enter "$1"; then printf 5204; else printf 5202; fi
+}
+# rcl_beside TARGET DIRECTORY: sets rcl_h to the path of a new entry in
+# DIRECTORY, hidden and named after TARGET. A name that is too long for that
+# is left out. Cut in the middle of a character it would not be text, and
+# the tools of uutils and the file systems of macOS refuse such a name. The
+# number keeps two entries of one call apart.
+rcl_count=0
+rcl_beside() {
+	rcl_count=$((rcl_count + 1))
+	rcl_h=${1##*/}
+	[ "$(printf '%.200s' "$rcl_h")" = "$rcl_h" ] || rcl_h=
+	rcl_h=$2/.$rcl_h.rcl.${rcl_m#rclmark-}.$rcl_count
 }
 # rcl_temp TARGET DIRECTORY: creates an empty file next to TARGET that only
-# the user of the session can read, and sets rcl_t to its path.
+# the user of the session can read, and sets rcl_t to its path. A script that
+# ends removes rcl_t with rcl_drop, also if the signal comes while the file is
+# created. The caller takes the path with "x=$rcl_t rcl_t=".
+rcl_t=
+rcl_drop() {
+	[ -z "$rcl_t$rcl_nt$rcl_bt" ] || rm -f "$rcl_t" "$rcl_nt" "$rcl_bt"
+}
 rcl_temp() {
-	rcl_t=$2/.$(printf '%.200s' "${1##*/}").rcl.${rcl_m#rclmark-}
+	rcl_beside "$1" "$2"
+	rcl_t=$rcl_h
 	(
 		umask 077
 		set -C
 		: >"$rcl_t"
 	) 2>/dev/null || rcl_fail "$(rcl_why "$2")" 'cannot create a new file in its directory'
+}
+# rcl_known: fails if the machine does not know the user rcl_user or the group
+# rcl_group, of which each can be empty. An id is always known. The failure of
+# chown does not say whether the name or the right was missing. find is not a
+# tool that a machine must have: without it, or with a find that does not know
+# the test, the failure of chown counts.
+rcl_known() {
+	rcl_lookup user "$rcl_user"
+	rcl_lookup group "$rcl_group"
+}
+rcl_lookup() {
+	case $2 in *[!0-9]*) ;; *) return 0 ;; esac
+	command -v find >/dev/null 2>&1 || return 0
+	if find / -prune "-$1" "$2" >/dev/null 2>&1; then return 0; fi
+	if find / -prune "-$1" 0 >/dev/null 2>&1; then rcl_unknown "$1" "$2"; fi
+}
+rcl_unknown() {
+	rcl_fail 5204 "cannot get its $1: the machine does not know the $1 $2"
+}
+# rcl_chown PATH: gives PATH the user rcl_user and the group rcl_group. An id
+# gets a "+", because chown takes digits for a name first. The chown of
+# BusyBox does not know the "+", and takes digits for an id.
+rcl_chown() {
+	rcl_i=
+	case $rcl_user in '' | *[!0-9]*) ;; *) rcl_i=+ ;; esac
+	case $rcl_group in '') rcl_j= ;; *[!0-9]*) rcl_j=: ;; *) rcl_j=:+ ;; esac
+	case $rcl_i$rcl_j in
+	*+*) chown "$rcl_i$rcl_user$rcl_j$rcl_group" "$1" 2>/dev/null && return ;;
+	esac
+	chown "$rcl_user${rcl_group:+:}$rcl_group" "$1"
+}
+# rcl_blind MODE: whether the owner of a file with MODE, four digits, may not
+# read it. sync has to open a file, so for such a mode it comes before chmod.
+rcl_blind() {
+	case $1 in *[4-7]??) return 1 ;; esac
+}
+# rcl_search PROGRAM: finds PROGRAM by the rules of operations.md, section
+# 3.1. Sets rcl_f to its path, and rcl_x to what exec gets: PROGRAM itself
+# where exec finds the same file by that name, so that the process gets it as
+# its first argument, and the path otherwise. Without a program it fails and
+# sets rcl_y to a code and rcl_w to a text.
+rcl_search() {
+	rcl_f=$1
+	case $1 in
+	*/*)
+		rcl_x=$1
+		rcl_y=5102 rcl_w='does not exist'
+		[ -e "$1" ] || [ -L "$1" ] || return 1
+		rcl_y=5103 rcl_w='cannot be started: it is not a file that may be executed'
+		[ -f "$1" ] && [ -x "$1" ]
+		return
+		;;
+	esac
+	rcl_f= rcl_s= rcl_y=5102 rcl_w='is not in PATH'
+	set -f
+	rcl_o=$IFS
+	IFS=:
+	for rcl_d in $PATH; do
+		case $rcl_d in
+		/*) if [ -f "$rcl_d/$1" ] && [ -x "$rcl_d/$1" ]; then
+			rcl_f=$rcl_d/$1
+			break
+		fi ;;
+		*) rcl_s=1 ;;
+		esac
+	done
+	IFS=$rcl_o
+	set +f
+	[ -n "$rcl_f" ] || return 1
+	rcl_x=$rcl_f
+	# exec does not skip an entry that is empty or relative. A shell of
+	# BusyBox that prefers its own tools to those of PATH knows cat without
+	# any PATH.
+	if [ -z "$rcl_s" ] && ! (PATH=/dev/null && command -v cat) >/dev/null 2>&1; then rcl_x=$1; fi
 }

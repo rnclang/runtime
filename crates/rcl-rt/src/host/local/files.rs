@@ -15,7 +15,7 @@
 //! asked before each step. Tests give their own to watch the steps, to make
 //! one of them fail, and to stand in for SELinux.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -282,23 +282,22 @@ fn describe(name: &str, path: String, metadata: &Metadata) -> FileInfo {
     }
 }
 
-/// The directory of a path: `.` for a bare name.
+/// The directory of a path: `.` for a bare name. The path counts as it is
+/// written: `none/` is a place in the directory `none`, which
+/// [`Path::parent`] would not say.
 fn parent(path: &Path) -> &Path {
-    match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.iter().rposition(|b| *b == b'/') {
+        None => Path::new("."),
+        Some(0) => Path::new("/"),
+        Some(end) => Path::new(OsStr::from_bytes(&bytes[..end])),
     }
 }
 
 pub(super) fn stat(path: &str) -> Result<Option<FileInfo>, Failure> {
     // A trailing slash would make the system follow the final link.
     // Leave the original spelling in the result and in diagnostics.
-    let entry = path.trim_end_matches('/');
-    let entry = if entry.is_empty() && !path.is_empty() {
-        "/"
-    } else {
-        entry
-    };
+    let entry = bare(path);
     match fs::symlink_metadata(entry) {
         Ok(metadata) => {
             let name = entry.rsplit('/').next().unwrap_or_default();
@@ -987,8 +986,14 @@ fn temp_names(dir: &Path, target: &Path) -> impl Iterator<Item = PathBuf> {
 
 fn temp_name(dir: &Path, target: &Path, n: u32) -> PathBuf {
     let base = target.file_name().map_or(&[][..], OsStrExt::as_bytes);
-    // Keep the name under the limit of 255 bytes.
-    let base = &base[..base.len().min(200)];
+    // Keep the name under the limit of 255 bytes. A name that is cut in the
+    // middle of a character is no text, and the file systems of macOS refuse
+    // it.
+    let mut end = base.len().min(200);
+    while end < base.len() && end > 0 && base[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    let base = &base[..end];
     let mut name = b".".to_vec();
     name.extend_from_slice(base);
     name.extend_from_slice(format!(".rcl{}.{n}", std::process::id()).as_bytes());
@@ -1145,8 +1150,15 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
         .map_err(|e| system(&e, "read", path))
 }
 
+/// The path without the slashes at its end, which would make the system
+/// follow a link there; `/` stays.
+fn bare(path: &str) -> &str {
+    let entry = path.trim_end_matches('/');
+    if entry.is_empty() { path } else { entry }
+}
+
 pub(super) fn directory(request: &DirectoryRequest) -> Result<bool, Failure> {
-    let path = Path::new(&request.path);
+    let path = Path::new(bare(&request.path));
     let wanted = Wanted::resolve(
         request.owner.as_deref(),
         request.group.as_deref(),
@@ -1202,7 +1214,10 @@ fn create_directory(path: &Path, wanted: &Wanted) -> Result<bool, Failure> {
 }
 
 pub(super) fn remove(path: &str, removal: Removal) -> Result<bool, Failure> {
-    let p = Path::new(path);
+    let p = match removal {
+        Removal::File => Path::new(path),
+        Removal::Directory => Path::new(bare(path)),
+    };
     let metadata = match fs::symlink_metadata(p) {
         Ok(metadata) => metadata,
         Err(e) if missing(&e) => return Ok(false),
@@ -1240,7 +1255,7 @@ pub(super) fn link(path: &str, to: &str) -> Result<bool, Failure> {
         Ok(metadata) => Err(wrong_kind(p, &metadata, "a symbolic link")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             std::os::unix::fs::symlink(to, p).map_err(|e| {
-                if missing(&e) {
+                if missing(&e) || !parent(p).is_dir() {
                     no_directory(p)
                 } else {
                     system(&e, "create the link", p)

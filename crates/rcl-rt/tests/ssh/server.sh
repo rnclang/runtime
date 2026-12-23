@@ -1,15 +1,26 @@
 #!/bin/sh
-# The command of a container of Debian 12 for crates/rcl-rt/tests/ssh.rs: an
-# OpenSSH server for the user rcl, who logs in with the keys in /keys or the
-# password in RCL_TEST_SSH_PASSWORD, and may use sudo with that password. The
-# server has two host keys, of the types ssh-ed25519 and ssh-rsa. On the port
-# 23 it forbids forwarded connections. It sets a proxy for every command, and
-# only root can read the certificate store.
+# The command of a container of Debian 12 or Alpine for the tests
+# crates/rcl-rt/tests/ssh.rs and matrix: an OpenSSH server for the user rcl,
+# who logs in with the keys in /keys or the password in
+# RCL_TEST_SSH_PASSWORD, and may use sudo with that password. On Debian the
+# shell of the scripts is dash and the server has two host keys, of the types
+# ssh-ed25519 and ssh-rsa. On Alpine the shell and the tools are BusyBox. On
+# the port 23 the server forbids forwarded connections. It sets a proxy for
+# every command, and only root can read the certificate store.
 set -eu
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends openssh-server sudo >/dev/null
-useradd -m -s /bin/bash rcl
+if command -v apk >/dev/null; then
+    apk add -q openssh-server sudo
+    adduser -D rcl
+    ssh-keygen -A >/dev/null
+else
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends openssh-server sudo >/dev/null
+    useradd -m -s /bin/bash rcl
+fi
+# A user whose name is a number that is not its id.
+echo '54321:x:4321:4321::/:/bin/false' >>/etc/passwd
+echo '54321:x:4321:' >>/etc/group
 printf 'rcl:%s\n' "$RCL_TEST_SSH_PASSWORD" | chpasswd
 install -d -m 700 -o rcl -g rcl /home/rcl/.ssh
 cat /keys/*.pub >/home/rcl/.ssh/authorized_keys
