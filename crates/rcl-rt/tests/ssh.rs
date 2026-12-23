@@ -1169,8 +1169,8 @@ fn real_twenty_first_contacts_leave_twenty_whole_lines() {
     assert_eq!(names, want);
 }
 
-/// A command whose output nobody reads does not hold up the other
-/// channels of its connection: russh waits for the queue of each channel.
+/// A command whose output nobody reads does not hold up the other channels
+/// of its connection.
 #[test]
 fn real_an_unread_channel_does_not_hold_up_the_connection() {
     let server = server_or_skip!();
@@ -1184,6 +1184,32 @@ fn real_an_unread_channel_does_not_hold_up_the_connection() {
         .start(&command, Box::new(std::io::empty()), &|| None)
         .unwrap();
     thread::sleep(Duration::from_secs(2));
+    let start = Instant::now();
+    assert_eq!(output(&machine(&connection), &["echo", "ok"]), "ok\n");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    drop(unread);
+}
+
+/// The same for a command that takes much input before its output. russh
+/// waits when the queue of a channel is full, and each new window for the
+/// input takes a place in it. Without the queue in `host::ssh`, this test
+/// stops the connection (rnclang/runtime#158).
+#[test]
+fn real_an_unread_channel_with_much_input_does_not_hold_up_the_connection() {
+    let server = server_or_skip!();
+    let dir = Dir::new("input");
+    let connection = open(&server.settings(server.port, &dir.join("known_hosts"))).unwrap();
+    let script = format!("head -c {LARGE} > /dev/null; echo done; sleep 60");
+    let command = ["sh", "-c", &script].map(str::to_owned);
+    let input = std::io::repeat(b'x').take(LARGE as u64);
+    let unread = connection
+        .start(&command, Box::new(input), &|| None)
+        .unwrap();
+    thread::sleep(Duration::from_secs(5));
     let start = Instant::now();
     assert_eq!(output(&machine(&connection), &["echo", "ok"]), "ok\n");
     assert!(
