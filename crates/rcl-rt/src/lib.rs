@@ -10,6 +10,7 @@ pub mod clock;
 pub mod engine;
 pub mod event;
 pub mod host;
+pub mod net;
 pub mod op;
 pub mod secure;
 pub mod terminal;

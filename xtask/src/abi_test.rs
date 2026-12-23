@@ -175,15 +175,15 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 ));
             }
         }
-        // No program here opens an ssh session, so none may hold the
-        // client: its crates and their C code stay out of a program that
-        // does not use them.
+        // No program here opens an ssh session or sends a request, so none
+        // may hold a client: their crates and C code stay out of a program
+        // that does not use them.
         let all = [&program, &lean, &suite, &record, &functions, &cases];
         for path in all.into_iter().chain(&world) {
-            let client = symbols_matching(&bin, path, ssh_symbol)?;
+            let client = symbols_matching(&bin, path, client_symbol)?;
             if !client.is_empty() {
                 return Err(format!(
-                    "{mode}: {} holds symbols of the ssh client {client:?}",
+                    "{mode}: {} holds symbols of the ssh or https client {client:?}",
                     path.display()
                 ));
             }
@@ -556,11 +556,11 @@ fn exec_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
     })
 }
 
-/// Whether a demangled symbol belongs to the ssh client: to the crates
-/// `russh`, `tokio` or `ring`, or to the C code of `ring`.
-fn ssh_symbol(symbol: &str) -> bool {
+/// Whether a demangled symbol belongs to the ssh client or the https
+/// client: to one of their crates, or to the C code of `ring`.
+fn client_symbol(symbol: &str) -> bool {
     symbol.contains("ring_core_")
-        || ["russh", "tokio", "ring"]
+        || ["russh", "tokio", "ring", "rustls", "webpki", "httparse"]
             .iter()
             .any(|name| names_crate(symbol, name))
 }
@@ -685,7 +685,7 @@ fn expand(template: &str, vars: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand, names, ssh_symbol};
+    use super::{client_symbol, expand, names};
 
     #[test]
     fn names_matches_whole_symbols() {
@@ -697,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn ssh_symbols_are_told_from_others() {
+    fn client_symbols_are_told_from_others() {
         for (symbol, want) in [
             ("t ring::digest::digest", true),
             ("t <ring::aead::Key>::new", true),
@@ -705,11 +705,15 @@ mod tests {
             ("t tokio::runtime::park::Inner::park", true),
             ("t russh::client::connect", true),
             ("t russh_cryptovec::CryptoVec::new", true),
+            ("t rustls::client::client_conn::ClientConfig::builder", true),
+            ("t rustls_pki_types::pem::from_slice", true),
+            ("r webpki_roots::TLS_SERVER_ROOTS", true),
+            ("t <httparse::Response>::parse", true),
             ("t alloc::string::String::push", false),
             ("t core::str::<impl str>::to_string", false),
             ("t rcl_rt::host::Spring::new", false),
         ] {
-            assert_eq!(ssh_symbol(symbol), want, "{symbol}");
+            assert_eq!(client_symbol(symbol), want, "{symbol}");
         }
     }
 

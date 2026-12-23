@@ -104,9 +104,9 @@ programs built on Apple silicon.
 ## C and assembly
 
 Some crates of the runtime compile C and assembly in their build scripts
-with the crate `cc`: `ring`, which `russh` uses for its cryptography, is one.
-Such a script links a static library (`cargo:rustc-link-lib=static=…`).
-`rt.bc` refers to its functions but does not hold them, and `rt.a` holds a
+with the crate `cc`: `ring`, which `russh` and `rustls` use for their
+cryptography, is one. Such a script links a static library
+(`cargo:rustc-link-lib=static=…`). `rt.bc` refers to its functions but does not hold them, and `rt.a` holds a
 copy of its objects. The task reads the libraries from the messages of
 cargo, puts their objects into `rt-native.a` with `llvm-ar` and takes them
 out of `rt.a`, so the pack holds each object once. A library of another
@@ -212,7 +212,8 @@ can see such code.
 
 `cargo xtask abi-test --target <triple>` builds the pack, links modules
 written in IR against it in both link modes, checks that a program holds no
-symbol of an operation that it does not use and none of the ssh client,
+symbol of an operation that it does not use and none of the ssh client or
+the https client,
 and runs the programs where the machine can (docs/abi.md, section Tests).
 
 `cargo xtask abi-test --target <triple> --variant test` does the same with

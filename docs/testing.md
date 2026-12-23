@@ -119,3 +119,12 @@ what it created; after the tests, remove the servers yourself:
 docker rm -f rcl-ssh-jump rcl-ssh-target
 docker network rm rcl-ssh
 ```
+
+## The https client
+
+`crates/rcl-rt/tests/net.rs` tests the module `net` on every host and needs
+no other network. The tests start their servers and a proxy on 127.0.0.1 and
+make their certificates with `rcgen`; `crates/rcl-rt/tests/servers/mod.rs`
+holds what they share. They cover the headers and the bodies of requests,
+the ends of answers, trust by the store of the machine and by `ca`, proxies,
+the limits, and that a message names a server only if its URL is public.

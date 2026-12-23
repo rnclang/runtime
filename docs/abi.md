@@ -831,10 +831,12 @@ task links in both link modes, `merged` and `objects` (docs/pack.md). It
 also links `crates/rcl-rt-pack/tests/message.ll`, which uses `message` and
 not `exec`, and fails if that program holds a symbol of `exec`
 (`rcl_op_exec` or an item of `rcl_rt::op::exec`), or if the program of
-`abi.ll` holds none. No program of these modules opens an ssh session, so
-the task also fails if one holds a symbol of the ssh client: an item of the
-crates `russh`, `tokio` or `ring`, or a function of the C code of `ring`
-(`ring_core_…`). If the machine can run the programs, it runs each
+`abi.ll` holds none. No program of these modules opens an ssh session or
+sends a request, so the task also fails if one holds a symbol of the ssh
+client or of the https client: an item of the crates `russh`, `tokio`,
+`rustls`, `webpki`, `webpki-roots`, `httparse` or `ring`, or a function of
+the C code of `ring` (`ring_core_…`). If the machine can run the
+programs, it runs each
 program of `abi.ll` with eight command lines, compares the exit status and
 the output, and checks that the two modes print the same. Without
 `--target` the target is the one of the machine (musl on Linux). CI runs it
