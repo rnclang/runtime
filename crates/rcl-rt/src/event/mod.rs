@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::clock::Timestamp;
 use crate::diag::Code;
+use crate::engine::Diff;
 pub use crate::host::Stream;
 use crate::value::Value;
 
@@ -86,6 +87,39 @@ impl<'a> StepInfo<'a> {
             machine: None,
         }
     }
+}
+
+/// The state of a step of a dry run that no step of a run has
+/// (dry-run.md, section 4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepState {
+    /// A run performs the step. The dry run left out all of it, or a part.
+    Planned,
+    /// The dry run cannot say whether a run performs the step.
+    Unknown,
+}
+
+impl StepState {
+    /// The field `state` of the event.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepState::Planned => "planned",
+            StepState::Unknown => "unknown",
+        }
+    }
+}
+
+/// What the end of a step of a dry run adds to the event `finished`
+/// (dry-run.md, section 9.1). Every field is empty in a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DryEnd<'a> {
+    /// `planned` or `unknown`; `None` for a step in another state.
+    pub state: Option<StepState>,
+    /// For `file`: the old and the new content.
+    pub diff: Option<&'a Diff>,
+    /// For an operation that failed after left-out work: the failure, as
+    /// a value of the type `Error`.
+    pub failure: Option<&'a Value>,
 }
 
 /// The status of a finished run.
@@ -193,6 +227,8 @@ pub enum Event<'a> {
         /// Where the failure occurred. An argument or output can fail at
         /// a different position from the head of the step.
         error_at: Option<&'a Position>,
+        /// What a dry run adds to the end of a step. Empty in a run.
+        dry: DryEnd<'a>,
     },
     /// A handler that was notified did not run, because a step of its
     /// scope failed or the run was canceled (language.md, section 27.7).

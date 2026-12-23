@@ -14,8 +14,9 @@ use std::sync::{Mutex, PoisonError};
 use crate::clock::Clock;
 use crate::diag::{Code, EvalError, Pos};
 use crate::engine::control::Control;
+use crate::engine::exec::shape;
 use crate::engine::op::{self, Progress};
-use crate::engine::run::{Engine, Fault, Scope, Tally};
+use crate::engine::run::{Change, Engine, Fault, Scope, Tally};
 use crate::engine::{
     ELEMENT_SLOT, Expr, FIRST_SLOT, Frame, Invocation, STEP_SLOTS, Step, repeated_result,
 };
@@ -71,26 +72,41 @@ struct Queue {
 
 impl Engine<'_, '_> {
     /// Evaluates `concurrency` and `maxFailures` of a step with the frame
-    /// of the step. A value below 1 is `RCL4005` at the value.
-    pub(super) fn limits(&mut self, inv: &Invocation, step: &Frame<'_>) -> Result<Limits, Fault> {
+    /// of the step. A value below 1 is `RCL4005` at the value. `None` if a
+    /// limit is unknown in a dry run.
+    pub(super) fn limits(
+        &mut self,
+        inv: &Invocation,
+        step: &Frame<'_>,
+    ) -> Result<Option<Limits>, Fault> {
         let mut limits = Limits::ONE;
         for (expr, name, place) in [
             (&inv.concurrency, "concurrency", &mut limits.concurrency),
             (&inv.max_failures, "maxFailures", &mut limits.max_failures),
         ] {
             let Some(expr) = expr else { continue };
-            let n = self.positive(expr, name, step)?;
+            let Some(n) = self.positive(expr, name, step)? else {
+                return Ok(None);
+            };
             *place = n;
         }
-        Ok(limits)
+        Ok(Some(limits))
     }
 
-    fn positive(&mut self, expr: &Expr, name: &str, step: &Frame<'_>) -> Result<usize, Fault> {
+    fn positive(
+        &mut self,
+        expr: &Expr,
+        name: &str,
+        step: &Frame<'_>,
+    ) -> Result<Option<usize>, Fault> {
         let value = self
             .eval(expr, step)
             .map_err(|e| self.fault(e, Progress::NotStarted))?;
+        if value.kind() == Kind::Unknown {
+            return Ok(None);
+        }
         let n = value.as_int().expect("a limit is an int");
-        usize::try_from(n).ok().filter(|&n| n >= 1).ok_or_else(|| {
+        let n = usize::try_from(n).ok().filter(|&n| n >= 1).ok_or_else(|| {
             self.fault(
                 EvalError::new(
                     Code::INVALID_ARGUMENT,
@@ -99,18 +115,21 @@ impl Engine<'_, '_> {
                 ),
                 Progress::NotStarted,
             )
-        })
+        })?;
+        Ok(Some(n))
     }
 
     /// The elements of the collection of `each`: a list in its order, a map
     /// in ascending order of its keys. The checker gives the collection one
-    /// of these types (`RCL2301`).
-    fn elements(&mut self, each: &Expr, step: &Frame<'_>) -> Result<Vec<Element>, Fault> {
+    /// of these types (`RCL2301`). `None` for a collection that is unknown
+    /// in a dry run.
+    fn elements(&mut self, each: &Expr, step: &Frame<'_>) -> Result<Option<Vec<Element>>, Fault> {
         let value = self
             .eval(each, step)
             .map_err(|e| self.fault(e, Progress::NotStarted))?;
-        match value.kind() {
-            Kind::List => Ok(value
+        Ok(Some(match value.kind() {
+            Kind::Unknown => return Ok(None),
+            Kind::List => value
                 .as_list()
                 .unwrap_or_default()
                 .iter()
@@ -120,8 +139,8 @@ impl Engine<'_, '_> {
                     value: v.clone(),
                     key: None,
                 })
-                .collect()),
-            Kind::Map => Ok(value
+                .collect(),
+            Kind::Map => value
                 .as_map()
                 .map(|m| m.entries())
                 .unwrap_or_default()
@@ -131,9 +150,9 @@ impl Engine<'_, '_> {
                     value: v.clone(),
                     key: k.as_str().map(str::to_owned),
                 })
-                .collect()),
+                .collect(),
             kind => panic!("the collection of each is a list or a map, not {kind:?}"),
-        }
+        }))
     }
 
     /// A repeated step (execution.md, section 5): the collection and the
@@ -151,13 +170,19 @@ impl Engine<'_, '_> {
         let step = Frame::child(frame, STEP_SLOTS);
         let prepared = self
             .elements(each, &step)
-            .and_then(|elements| Ok((elements, self.limits(inv, &step)?)));
+            .and_then(|elements| match elements {
+                None => Ok(None),
+                Some(elements) => Ok(self.limits(inv, &step)?.map(|l| (elements, l))),
+            });
         let has_output = has_output(inv);
         let (elements, limits) = match prepared {
-            Ok(prepared) => prepared,
+            Ok(Some(prepared)) => prepared,
+            // A collection or a limit that is unknown makes the step unknown
+            // (dry-run.md, section 3.3).
+            Ok(None) => return self.unknown_step(inv, &shape(&inv.body), control, scope, tally),
             Err(fault) => {
                 let r = self.repeated(&[], Some(&fault), started, has_output, false);
-                tally.add(&r);
+                tally.add(&r, None);
                 return (r, Err(fault));
             }
         };
@@ -317,11 +342,7 @@ impl Engine<'_, '_> {
             let mut tally = Tally::new();
             let (result, end) = match &steps[i] {
                 Step::Invoke(inv) => engine.execute(inv, shared, scope, control, &mut tally),
-                Step::Match(m) => {
-                    let (result, end) = engine.select(m, shared, scope, control);
-                    tally.add(&result);
-                    (result, end)
-                }
+                Step::Match(m) => engine.select(m, shared, scope, control, &mut tally),
                 Step::Value { .. } => unreachable!("a batch holds no value rows"),
             };
             Done { result, end, tally }
@@ -398,32 +419,51 @@ impl Engine<'_, '_> {
         let mut changes = Tally::new();
         let mut attempts = 0;
         for d in done {
-            changes.add(&d.result);
+            changes.add(&d.result, None);
             attempts += field(d, "attempts").as_int().unwrap_or(0);
         }
         let items = if has_output {
-            Value::list(
-                done.iter()
-                    .filter(|d| status_of(d).as_deref() == Some("success"))
-                    .map(|d| field(d, "output"))
-                    .collect(),
-            )
+            let items: Vec<Value> = done
+                .iter()
+                .filter(|d| status_of(d).as_deref() == Some("success"))
+                .map(|d| field(d, "output"))
+                .collect();
+            // An output that is unknown makes `items` unknown.
+            if items.iter().any(|v| v.kind() == Kind::Unknown) {
+                Value::UNKNOWN
+            } else {
+                Value::list(items)
+            }
         } else {
             Value::MISSING
+        };
+        // An iteration in the state unknown may be skipped or not: what
+        // depends on that is unknown (dry-run.md, section 5.3).
+        let unknown = |v: Value| {
+            if done.iter().any(|d| d.result.kind() == Kind::Unknown) {
+                Value::UNKNOWN
+            } else {
+                v
+            }
+        };
+        let changed = if changes.changed == Change::Unknown {
+            Value::UNKNOWN
+        } else {
+            changes.changed.value()
         };
         Value::record(
             repeated_result(),
             vec![
-                Value::from_static(status),
-                Value::from_static(progress.as_str()),
-                Value::bool(status == "success"),
+                unknown(Value::from_static(status)),
+                unknown(Value::from_static(progress.as_str())),
+                unknown(Value::bool(status == "success")),
                 Value::bool(status == "failed"),
-                Value::bool(status == "skipped"),
-                changes.changed.map_or(Value::NULL, Value::bool),
-                Value::int(attempts),
+                unknown(Value::bool(status == "skipped")),
+                changed,
+                unknown(Value::int(attempts)),
                 Value::duration(self.now() - started),
                 fault.map_or(Value::NULL, |f| op::error_value(f.code, &f.message)),
-                items,
+                if has_output { unknown(items) } else { items },
                 Value::list(done.iter().map(|d| d.result.clone()).collect()),
             ],
         )

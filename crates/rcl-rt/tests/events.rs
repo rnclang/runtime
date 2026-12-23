@@ -12,7 +12,7 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::json::{Json, line};
 use rcl_rt::event::text::{Style, Text};
-use rcl_rt::event::{Event, Position, RunError, RunStatus, Sink, StepInfo};
+use rcl_rt::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::Value;
@@ -207,6 +207,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
             attempt: 0,
             result: &skipped,
             error_at: None,
+            dry: DryEnd::default(),
         },
         Event::Handler {
             time: EPOCH,

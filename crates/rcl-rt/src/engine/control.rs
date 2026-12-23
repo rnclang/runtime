@@ -33,6 +33,10 @@ pub(super) struct Control {
     /// The control is a cleanup control that started after the
     /// cancellation of the run.
     after_cancel: bool,
+    /// A step in the state planned or unknown stands before the steps of
+    /// this control, in their sequence or in one around it (dry-run.md,
+    /// section 6).
+    pub after_left_out: bool,
 }
 
 impl Control {
@@ -50,6 +54,14 @@ impl Control {
         let mut control = self.clone();
         control.deadlines.extend(deadline);
         control
+    }
+
+    /// The same control for steps that follow left-out work.
+    pub fn after_left_out(&self) -> Control {
+        Control {
+            after_left_out: true,
+            ..self.clone()
+        }
     }
 
     /// The same control, quiet.
@@ -131,6 +143,7 @@ impl Control {
                 .collect(),
             cleanup: Some(self.cleanup.map_or(end, |c| c.min(end))),
             after_cancel: self.after_cancel || run != Cancellation::Running,
+            after_left_out: self.after_left_out,
         }
     }
 }

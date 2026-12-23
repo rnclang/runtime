@@ -12,7 +12,7 @@ use rcl_rt::engine::{
 };
 use rcl_rt::engine::{Changed, Planning};
 use rcl_rt::event::text::{Style, Text};
-use rcl_rt::event::{Event, Position, RunStatus, Sink, StepInfo};
+use rcl_rt::event::{DryEnd, Event, Position, RunStatus, Sink, StepInfo};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::Value;
@@ -293,6 +293,7 @@ fn a_skipped_step_with_a_title() {
         attempt: 0,
         result: &result,
         error_at: None,
+        dry: DryEnd::default(),
     });
     sink.event(&Event::End {
         time,

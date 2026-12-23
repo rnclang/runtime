@@ -316,7 +316,10 @@ pub trait Operation: Send + Sync {
 
     /// Checks the bound arguments against the limits of the contract before
     /// the operation starts. An error becomes `RCL4005` at the value of the
-    /// argument, and the operation does not start.
+    /// argument, and the operation does not start. In a dry run an
+    /// argument can be unknown: the engine takes an error at such an
+    /// argument for none, and checks again without it (dry-run.md, section
+    /// 3.3).
     fn check(&self, args: &Args) -> Result<(), ArgError> {
         let _ = args;
         Ok(())
@@ -328,6 +331,13 @@ pub trait Operation: Send + Sync {
     /// A failure of the check starts no try and ends the execution.
     fn should_skip(&self, _machine: &dyn Machine, _args: &Args) -> Result<bool, Failure> {
         Ok(false)
+    }
+
+    /// Whether [`Operation::should_skip`] calls the machine for these
+    /// arguments. The events of an operation that a dry run leaves out
+    /// name the machine only then (dry-run.md, section 9.1).
+    fn checks_machine(&self, _args: &Args) -> bool {
+        false
     }
 
     /// Whether the invocation only reads, so that its `changed` is always

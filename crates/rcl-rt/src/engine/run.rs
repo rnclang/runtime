@@ -13,11 +13,11 @@ use crate::engine::{
     Cx, Expr, Frame, Handler, Match, Notify, Param, Program, STEP_SLOTS, Sequence, Step, Stop,
     sequence_result,
 };
-use crate::event::{Event, Position, RunError, RunStatus, Sink};
+use crate::event::{Event, Position, RunError, RunStatus, Sink, StepState};
 use crate::host::Machine;
 use crate::ops;
 use crate::terminal::Terminal;
-use crate::value::{RecordType, StrRef, Value, notation};
+use crate::value::{Kind, RecordType, StrRef, Value, notation};
 
 /// The time limit of a cleanup without a setting: 30 seconds (execution.md,
 /// section 8).
@@ -284,39 +284,90 @@ impl Fault {
     }
 }
 
+/// The field `changed` of a result: a value of a run, or unknown in a dry
+/// run (dry-run.md, section 5.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Change {
+    False,
+    True,
+    /// Null: the operation cannot tell.
+    Null,
+    /// Unknown before the run.
+    Unknown,
+}
+
+impl Change {
+    /// `changed` as an operation gives it: `None` is null.
+    pub fn of(changed: Option<bool>) -> Change {
+        match changed {
+            Some(true) => Change::True,
+            Some(false) => Change::False,
+            None => Change::Null,
+        }
+    }
+
+    /// The field `changed` of a result.
+    pub fn of_value(value: &Value) -> Change {
+        match value.kind() {
+            Kind::Unknown => Change::Unknown,
+            _ => Change::of(value.as_bool()),
+        }
+    }
+
+    /// The value of the field.
+    pub fn value(self) -> Value {
+        match self {
+            Change::False => Value::FALSE,
+            Change::True => Value::TRUE,
+            Change::Null => Value::NULL,
+            Change::Unknown => Value::UNKNOWN,
+        }
+    }
+}
+
 /// What the steps of a run of a sequence did, for the result of its owner
-/// (language.md, section 13.14): the aggregate of `changed`, and whether a
-/// step has another outcome than `notStarted`.
+/// (language.md, section 13.14): the aggregate of `changed`, whether a
+/// step has another outcome than `notStarted`, and whether a step is in
+/// the state planned or unknown.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Tally {
-    pub changed: Option<bool>,
+    pub changed: Change,
     pub started: bool,
+    pub left_out: bool,
 }
 
 impl Tally {
     pub fn new() -> Tally {
         Tally {
-            changed: Some(false),
+            changed: Change::False,
             started: false,
+            left_out: false,
         }
     }
 
-    /// Adds the result of a step.
-    pub fn add(&mut self, result: &Value) {
+    /// Adds the result of a step in the state `state`. A result that is
+    /// unknown as a whole is that of a step in the state unknown.
+    pub fn add(&mut self, result: &Value, state: Option<StepState>) {
+        if result.kind() == Kind::Unknown {
+            self.changed = aggregate(self.changed, Change::Unknown);
+            self.left_out = true;
+            return;
+        }
         let record = result.as_record();
         let field = |name| record.and_then(|r| r.field(name));
-        // Null is unknown (language.md, section 16.3).
-        let changed = field("changed").and_then(Value::as_bool);
+        let changed = field("changed").map_or(Change::Null, Change::of_value);
         self.changed = aggregate(self.changed, changed);
         if field("outcome").and_then(Value::as_str) != Some(Progress::NotStarted.as_str()) {
             self.started = true;
         }
+        self.left_out |= state.is_some();
     }
 
     /// Adds what the steps of a nested sequence did.
     pub fn merge(&mut self, other: Tally) {
         self.changed = aggregate(self.changed, other.changed);
         self.started |= other.started;
+        self.left_out |= other.left_out;
     }
 
     /// The outcome of an owner whose sequence failed with `fault`.
@@ -343,6 +394,9 @@ pub(super) struct SeqEnd {
 pub(super) struct Scope<'p> {
     handlers: &'p [Handler],
     notified: Mutex<Vec<usize>>,
+    /// The handlers that may run in a dry run, in the order in which they
+    /// became possible (dry-run.md, section 7).
+    possible: Mutex<Vec<usize>>,
     parent: Option<&'p Scope<'p>>,
 }
 
@@ -356,12 +410,23 @@ impl<'p> Scope<'p> {
         Scope {
             handlers: &seq.handlers,
             notified: Mutex::new(notified),
+            possible: Mutex::new(Vec::new()),
             parent,
         }
     }
 
     /// Adds a handler to the list of its sequence, unless it is there.
     pub fn notify(&self, n: Notify) {
+        self.target(n).add(n.index, false);
+    }
+
+    /// Adds a handler to the handlers that may run, unless it is there: a
+    /// step whose `changed` is unknown notified it.
+    pub fn maybe(&self, n: Notify) {
+        self.target(n).add(n.index, true);
+    }
+
+    fn target(&self, n: Notify) -> &Scope<'p> {
         let mut scope = self;
         for _ in 0..n.outward {
             scope = scope
@@ -372,13 +437,30 @@ impl<'p> Scope<'p> {
             n.index < scope.handlers.len(),
             "a notification names a handler of its sequence"
         );
-        let mut list = scope
-            .notified
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !list.contains(&n.index) {
-            list.push(n.index);
+        scope
+    }
+
+    fn add(&self, index: usize, possible: bool) {
+        let list = if possible {
+            &self.possible
+        } else {
+            &self.notified
+        };
+        let mut list = list.lock().unwrap_or_else(PoisonError::into_inner);
+        if !list.contains(&index) {
+            list.push(index);
         }
+    }
+
+    /// The handlers that may run and were not notified, in their order.
+    fn only_possible(&self) -> Vec<usize> {
+        let notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
+        let possible = self.possible.lock().unwrap_or_else(PoisonError::into_inner);
+        possible
+            .iter()
+            .copied()
+            .filter(|i| !notified.contains(i))
+            .collect()
     }
 
     fn get(&self, at: usize) -> Option<usize> {
@@ -392,13 +474,15 @@ impl<'p> Scope<'p> {
     }
 }
 
-/// `changed` of several results (language.md, section 16.3): true if one
-/// is true, otherwise null if one is null, otherwise false.
-pub(super) fn aggregate(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+/// `changed` of several results (language.md, section 16.3; dry-run.md,
+/// section 5.3): true if one is true, otherwise unknown if one is unknown,
+/// otherwise null if one is null, otherwise false.
+pub(super) fn aggregate(a: Change, b: Change) -> Change {
     match (a, b) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (None, _) | (_, None) => None,
-        _ => Some(false),
+        (Change::True, _) | (_, Change::True) => Change::True,
+        (Change::Unknown, _) | (_, Change::Unknown) => Change::Unknown,
+        (Change::Null, _) | (_, Change::Null) => Change::Null,
+        _ => Change::False,
     }
 }
 
@@ -459,7 +543,15 @@ impl Engine<'_, '_> {
                 Err(e)
             }
             Err(Stop::Error(e)) => Err(e),
-            Err(Stop::Unknown) => panic!("an expression read an unknown value outside a dry run"),
+            // The place of the expression decides what an unknown value
+            // does (dry-run.md, section 3.3).
+            Err(Stop::Unknown) => {
+                assert!(
+                    self.env.mode.unknown_values(),
+                    "an expression read an unknown value outside a dry run"
+                );
+                Ok(Value::UNKNOWN)
+            }
         }
     }
 
@@ -541,6 +633,8 @@ impl Engine<'_, '_> {
         // The number of handlers of the list that ran or run.
         let mut next = 0;
         if result.is_ok() {
+            // The handlers stand after the steps of their scope.
+            let mut control = control.clone();
             while let Some(index) = scope.get(next) {
                 let handler = &seq.handlers[index];
                 // A handler that cannot start stays pending. It fails at its
@@ -555,13 +649,16 @@ impl Engine<'_, '_> {
                         Step::Value { .. } => None,
                     })
                     .unwrap_or(handler.pos);
-                if let Err(stop) = self.start(first, control) {
+                if let Err(stop) = self.start(first, &control) {
                     result = Err(stop);
                     break;
                 }
                 next += 1;
+                if tally.left_out {
+                    control.after_left_out = true;
+                }
                 let mut inner = Frame::child(frame, handler.seq.slots);
-                let end = self.sequence(&handler.seq, &mut inner, Some(&scope), control);
+                let end = self.sequence(&handler.seq, &mut inner, Some(&scope), &control);
                 tally.merge(end.tally);
                 if let Err(fault) = end.result {
                     result = Err(fault);
@@ -569,9 +666,17 @@ impl Engine<'_, '_> {
                 }
             }
         }
+        // A handler that may run in a dry run, and that no notification
+        // made run, is a step in the state unknown (dry-run.md, section 7).
+        if result.is_ok() {
+            for index in scope.only_possible() {
+                self.handler_event(&seq.handlers[index], "unknown");
+                tally.add(&Value::UNKNOWN, Some(StepState::Unknown));
+            }
+        }
         if result.is_err() {
             for index in scope.rest(next) {
-                self.pending(&seq.handlers[index]);
+                self.handler_event(&seq.handlers[index], "pending");
             }
         }
         let result = result.and_then(|()| match &seq.output {
@@ -583,8 +688,9 @@ impl Engine<'_, '_> {
         SeqEnd { tally, result }
     }
 
-    /// Reports a handler that was notified and did not run.
-    fn pending(&mut self, handler: &Handler) {
+    /// Reports a handler that did not run: `pending` after a failure, or
+    /// `unknown` for a handler that may run in a dry run.
+    fn handler_event(&mut self, handler: &Handler, state: &str) {
         let time = self.env.clock.now();
         let at = self.position(handler.pos).clone();
         let machine = self.env.target.name().to_owned();
@@ -592,7 +698,7 @@ impl Engine<'_, '_> {
             time,
             at: &at,
             name: &handler.name,
-            state: "pending",
+            state,
             machine: &machine,
         });
     }
@@ -609,9 +715,15 @@ impl Engine<'_, '_> {
         tally: &mut Tally,
         limits: Limits,
     ) -> Result<(), Fault> {
+        // A step after a step in the state planned or unknown follows
+        // left-out work. The steps of a batch do not follow each other.
+        let mut control = control.clone();
         if limits.concurrency > 1 {
             let mut rest = steps;
             while let Some(step) = rest.first() {
+                if tally.left_out {
+                    control.after_left_out = true;
+                }
                 if let Step::Value { slot, expr } = step {
                     let value = self
                         .eval(expr, frame)
@@ -624,12 +736,15 @@ impl Engine<'_, '_> {
                     .iter()
                     .position(|s| matches!(s, Step::Value { .. }))
                     .unwrap_or(rest.len());
-                self.batch(&rest[..end], frame, scope, control, tally, limits)?;
+                self.batch(&rest[..end], frame, scope, &control, tally, limits)?;
                 rest = &rest[end..];
             }
             return Ok(());
         }
         for step in steps {
+            if tally.left_out {
+                control.after_left_out = true;
+            }
             match step {
                 Step::Value { slot, expr } => {
                     let value = self
@@ -638,17 +753,16 @@ impl Engine<'_, '_> {
                     frame.set(*slot, value);
                 }
                 Step::Invoke(inv) => {
-                    self.start(inv.pos, control)?;
-                    let (result, end) = self.execute(inv, frame, scope, control, tally);
+                    self.start(inv.pos, &control)?;
+                    let (result, end) = self.execute(inv, frame, scope, &control, tally);
                     if let Some(slot) = inv.slot {
                         frame.set(slot, result);
                     }
                     end?;
                 }
                 Step::Match(m) => {
-                    self.start(m.pos, control)?;
-                    let (result, end) = self.select(m, frame, scope, control);
-                    tally.add(&result);
+                    self.start(m.pos, &control)?;
+                    let (result, end) = self.select(m, frame, scope, &control, tally);
                     if let Some(slot) = m.slot {
                         frame.set(slot, result);
                     }
@@ -678,32 +792,42 @@ impl Engine<'_, '_> {
 
     /// A `match` step (execution.md, section 7): the subject, the first
     /// case that fits, and its sequence in a frame inside the frame of the
-    /// step. Gives the result of the layout `sequence`.
+    /// step. Gives the result of the layout `sequence`, and adds it to
+    /// `tally`. A subject or a pattern that is unknown makes the step
+    /// unknown (dry-run.md, section 3.3).
     pub(super) fn select(
         &mut self,
         m: &Match,
         frame: &Frame<'_>,
         scope: &Scope<'_>,
         control: &Control,
+        tally: &mut Tally,
     ) -> (Value, Result<(), Fault>) {
         let started = self.now();
         let step = Frame::child(frame, STEP_SLOTS);
         let seq = match self.choose(m, &step) {
-            Ok(seq) => seq,
+            Ok(Some(seq)) => seq,
+            Ok(None) => {
+                self.unknown_event(m.pos, "match", control);
+                tally.add(&Value::UNKNOWN, Some(StepState::Unknown));
+                return (Value::UNKNOWN, Ok(()));
+            }
             Err(fault) => {
                 let r = self.sequence_record(
                     Some(&fault),
                     Progress::NotStarted,
-                    Some(false),
+                    Change::False,
                     0,
                     started,
                     Value::MISSING,
                 );
+                tally.add(&r, None);
                 return (r, Err(fault));
             }
         };
         let mut inner = Frame::child(&step, seq.slots);
         let end = self.sequence(seq, &mut inner, Some(scope), control);
+        let state = end.tally.left_out.then_some(StepState::Planned);
         let (output, fault) = match end.result {
             Ok(output) => (output, None),
             Err(fault) => (Value::MISSING, Some(fault)),
@@ -719,23 +843,36 @@ impl Engine<'_, '_> {
             started,
             output,
         );
+        tally.add(&r, state);
         (r, fault.map_or(Ok(()), Err))
     }
 
-    fn choose<'m>(&mut self, m: &'m Match, step: &Frame<'_>) -> Result<&'m Sequence, Fault> {
+    /// The sequence of the case that fits, or `None` if the subject or a
+    /// pattern is unknown.
+    fn choose<'m>(
+        &mut self,
+        m: &'m Match,
+        step: &Frame<'_>,
+    ) -> Result<Option<&'m Sequence>, Fault> {
         let subject = self
             .eval(&m.subject, step)
             .map_err(|e| self.fault(e, Progress::NotStarted))?;
+        if subject.kind() == Kind::Unknown {
+            return Ok(None);
+        }
         for (pattern, seq) in &m.cases {
             let value = self
                 .eval(pattern, step)
                 .map_err(|e| self.fault(e, Progress::NotStarted))?;
+            if value.kind() == Kind::Unknown {
+                return Ok(None);
+            }
             if ops::truth(&ops::eq(&subject, &value)) {
-                return Ok(seq);
+                return Ok(Some(seq));
             }
         }
         match &m.otherwise {
-            Some(seq) => Ok(seq),
+            Some(seq) => Ok(Some(seq)),
             None => Err(self.fault_at(
                 Code::NO_MATCHING_CASE,
                 m.subject.pos,
@@ -751,7 +888,7 @@ impl Engine<'_, '_> {
         &self,
         fault: Option<&Fault>,
         progress: Progress,
-        changed: Option<bool>,
+        changed: Change,
         attempts: i64,
         started: i64,
         output: Value,
@@ -767,7 +904,7 @@ impl Engine<'_, '_> {
                 Value::bool(fault.is_none()),
                 Value::bool(fault.is_some()),
                 Value::FALSE,
-                changed.map_or(Value::NULL, Value::bool),
+                changed.value(),
                 Value::int(attempts),
                 Value::duration(duration),
                 error,
