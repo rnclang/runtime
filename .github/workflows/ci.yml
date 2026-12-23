@@ -144,7 +144,7 @@ jobs:
         run: cargo xtask spec
 
       - name: Build the tests
-        run: cargo test -p rcl-rt --test ssh --no-run
+        run: cargo test -p rcl-rt --test ssh --test stream_memory --test net --test net_ops --no-run
 
       - name: Start the servers with throwaway keys
         run: |
@@ -156,6 +156,11 @@ jobs:
 
       - name: Test
         run: cargo test --no-fail-fast -p rcl-rt --test ssh --test stream_memory -- --show-output
+
+      # The gateway in the environment sends their connections through ssh.
+      - name: Test the network operations through ssh
+        if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p rcl-rt --test net --test net_ops
 
   tsan:
     name: Thread sanitizer

@@ -321,11 +321,13 @@ impl Call {
         while self.end.is_none() {
             if let Some(code) = watch.and_then(Watch::stop) {
                 let alone = self.kill(transport);
-                let mut message = format!("the call was ended: {}", why(code));
+                let mut failure = ended(code);
                 if alone {
-                    message.push_str("; what its process started can go on");
+                    failure
+                        .message
+                        .push_str("; what its process started can go on");
                 }
-                return Err(Failure::new(code, Progress::Unknown, message));
+                return Err(failure);
             }
             self.step(poll(watch), &mut |_, _| {});
         }
@@ -416,18 +418,23 @@ impl Call {
         }
     }
 
-    /// Waits until the program of a `read` starts, and gives the size of the
-    /// file, if the script said it, and a reader of its content. With
-    /// `polled`, a read that has to wait fails with `WouldBlock` after a
-    /// moment.
+    /// Waits until the script gives content, and gives what it printed
+    /// before that and a reader of the content. The deadline of `watch` and
+    /// the cancellation end the wait. With `polled`, a read that has to wait
+    /// fails with `WouldBlock` after a moment.
     pub(super) fn reader(
         mut self,
         transport: Arc<dyn Transport>,
         polled: bool,
-    ) -> Result<(Option<u64>, Box<dyn Read + Send>), Failure> {
+        watch: Option<&Watch<'_>>,
+    ) -> Result<(Vec<u8>, Box<dyn Read + Send>), Failure> {
         let mut first = Vec::new();
         while !self.out.go && self.end.is_none() {
-            self.step(None, &mut |stream, bytes| {
+            if let Some(code) = watch.and_then(Watch::stop) {
+                self.kill(&*transport);
+                return Err(ended(code));
+            }
+            self.step(poll(watch), &mut |stream, bytes| {
                 if stream == Stream::Stdout {
                     first.extend_from_slice(bytes);
                 }
@@ -436,11 +443,8 @@ impl Call {
         if !self.out.go {
             return Err(self.failure(&*transport));
         }
-        let size = std::str::from_utf8(&self.out.body)
-            .ok()
-            .and_then(|line| line.trim_end().parse().ok());
         Ok((
-            size,
+            std::mem::take(&mut self.out.body),
             Box::new(Reader {
                 call: self,
                 transport,
@@ -540,6 +544,15 @@ fn lost(message: &str) -> Failure {
     )
 }
 
+/// The failure of a call that was ended with the code `code`.
+fn ended(code: Code) -> Failure {
+    Failure::new(
+        code,
+        Progress::Unknown,
+        format!("the call was ended: {}", why(code)),
+    )
+}
+
 /// The failure of a start that ended because its [`Stop`] gave `code`.
 pub(in crate::host) fn not_started(code: Code) -> Failure {
     Failure::new(
@@ -570,7 +583,7 @@ fn poll(watch: Option<&Watch<'_>>) -> Option<Duration> {
     Some(left.min(POLL))
 }
 
-/// The output of `cat` in a `read`.
+/// The content that a script gives, such as that of `cat` in a `read`.
 struct Reader {
     call: Call,
     transport: Arc<dyn Transport>,

@@ -5,8 +5,9 @@
 //! each call of the machine opens one channel on the connection and runs
 //! the fixed command of `posix` there. The machine itself is
 //! [`Posix`](super::posix::Posix) over the connection, and `sudo` over `ssh`
-//! is [`Sudo`](super::sudo::Sudo) over it. Nothing else in the runtime
-//! knows SSH.
+//! is [`Sudo`](super::sudo::Sudo) over it. The network operations open
+//! their connections from the machine through a channel of the same
+//! connection. Nothing else in the runtime knows SSH.
 //!
 //! The protocol is the crate `russh` with `ring`. It is the only part of
 //! the runtime that uses `tokio`: a [`Driver`] runs one single-thread
@@ -32,6 +33,7 @@
 mod channel;
 pub mod known;
 mod login;
+mod stream;
 
 use std::path::PathBuf;
 use std::sync::mpsc;

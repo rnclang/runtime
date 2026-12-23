@@ -21,8 +21,8 @@ use rcl_rt::host::local::spawn::Spawn;
 use rcl_rt::host::posix::{COMMAND, Channel, Input, Posix, SCRIPTS, Stop, Transport};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{
-    CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileKind,
-    Machine, Progress, Removal, Source, WriteRequest,
+    CERTIFICATE_STORES, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit,
+    Failure, FileKind, Machine, Network, Progress, Removal, STORE_MAX, Source, WriteRequest,
 };
 
 const SECOND: i64 = 1_000_000_000;
@@ -1481,6 +1481,94 @@ fn a_reboot_starts_the_program_of_the_system() {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[test]
+fn the_network_settings_of_a_machine() {
+    let system = CERTIFICATE_STORES
+        .iter()
+        .find(|path| Path::new(path).is_file())
+        .map(|path| fs::read(path).unwrap())
+        .unwrap_or_default();
+    let clock = SystemClock::new();
+    for shell in shells("network") {
+        let name = shell.name;
+        let file = shell.dir.join("it's a store");
+        let large = shell.dir.join("large");
+        fs::write(&file, b"a certificate\0\xff").unwrap();
+        let most = usize::try_from(STORE_MAX).unwrap();
+        fs::write(&large, vec![b'x'; most + 5]).unwrap();
+        let missing = shell.dir.join("missing");
+        let rows = [
+            (&file, b"a certificate\0\xff".to_vec()),
+            (&large, vec![b'x'; most]),
+            // A file that is not there, and a directory, are passed over.
+            (&missing, system.clone()),
+            (&shell.dir, system.clone()),
+        ];
+        for (named, want) in rows {
+            let set = [
+                ("https_proxy", "http://me:it's $HOME `id`@proxy:1"),
+                ("HTTPS_PROXY", ""),
+                ("http_proxy", "http://b\nhttps_proxy=c"),
+                ("all_proxy", ""),
+                ("ALL_PROXY", " spaces "),
+                ("no_proxy", "\n*"),
+                ("NO_PROXY", "*"),
+                ("SSL_CERT_FILE", named.to_str().unwrap()),
+            ];
+            let transport = set
+                .iter()
+                .fold(Spawn::new().env("PATH", &shell.path()), |t, (n, v)| {
+                    t.env(n, v)
+                });
+            let machine = Posix::new(name, Arc::new(transport));
+            let got = machine.settings(&watch(&clock, None)).unwrap();
+            let pair = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+            assert_eq!(
+                got.variables,
+                [
+                    pair("https_proxy", "http://me:it's $HOME `id`@proxy:1"),
+                    pair("http_proxy", "http://b"),
+                    pair("ALL_PROXY", " spaces "),
+                    pair("NO_PROXY", "*"),
+                ],
+                "{name}"
+            );
+            assert!(got.store == want, "{name} {named:?}: {}", got.store.len());
+        }
+
+        // The machine is asked once.
+        let transport = Spawn::new()
+            .env("PATH", &shell.path())
+            .env("SSL_CERT_FILE", file.to_str().unwrap());
+        let machine = Posix::new(name, Arc::new(transport));
+        let first = machine.settings(&watch(&clock, None)).unwrap();
+        fs::write(&file, b"another one").unwrap();
+        assert_eq!(machine.settings(&watch(&clock, None)).unwrap(), first);
+
+        let failure = shell
+            .machine(true)
+            .settings(&watch(&clock, Some(0)))
+            .unwrap_err();
+        assert_eq!(
+            (failure.code, failure.progress),
+            (Code::TIMEOUT, Progress::NotStarted),
+            "{name}"
+        );
+
+        // The deadline also ends a store that comes without a pause.
+        let cat = shell.dir.join("cat");
+        fs::write(&cat, "#!/bin/sh\nwhile :; do echo x; done\n").unwrap();
+        fs::set_permissions(&cat, fs::Permissions::from_mode(0o755)).unwrap();
+        let transport = Spawn::new()
+            .env("PATH", &shell.path())
+            .env("SSL_CERT_FILE", file.to_str().unwrap());
+        let failure = Posix::new(name, Arc::new(transport))
+            .settings(&watch(&clock, Some(SECOND / 5)))
+            .unwrap_err();
+        assert_eq!(failure.code, Code::TIMEOUT, "{name}: {failure}");
     }
 }
 

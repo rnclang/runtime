@@ -62,11 +62,15 @@ pub(super) fn connect(
     }
 }
 
-/// Resolves the name and tries its addresses one after the other. Each one
-/// gets an equal part of the limit, so that an address without a route
-/// does not use up the whole time.
+/// Resolves the name and connects to it.
 fn open(host: &str, port: u16, start: Instant, limit: Duration) -> io::Result<TcpStream> {
-    let addresses = by_turns((host, port).to_socket_addrs()?);
+    first(by_turns((host, port).to_socket_addrs()?), start, limit)
+}
+
+/// Tries the addresses one after the other. Each one gets an equal part of
+/// the limit, so that an address without a route does not use up the whole
+/// time.
+fn first(addresses: Vec<SocketAddr>, start: Instant, limit: Duration) -> io::Result<TcpStream> {
     let count = u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
     let each = (limit / count).max(LEAST);
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the name has no address");
@@ -132,6 +136,18 @@ pub(super) fn settings(variable: &dyn Fn(&str) -> Option<OsString>) -> NetSettin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_without_a_route_leaves_time_for_the_next_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = listener.local_addr().unwrap();
+        // A block of addresses for documentation, which nobody has.
+        let nowhere = SocketAddr::from(([192, 0, 2, 1], here.port()));
+        let (start, limit) = (Instant::now(), Duration::from_secs(4));
+        let stream = first(vec![nowhere, here], start, limit).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), here);
+        assert!(start.elapsed() < limit, "{:?}", start.elapsed());
+    }
 
     #[test]
     fn the_families_of_the_addresses_alternate() {

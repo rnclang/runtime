@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::posix::{COMMAND, Channel, Event, Input, POLL, Stop, Transport};
-use super::{Exit, Failure, Progress, Stream};
+use super::{Connection, Exit, Failure, Progress, Stream};
 use crate::Code;
 use crate::clock::Watch;
 
@@ -234,6 +234,18 @@ impl Transport for Sudo {
             inner: Some(channel),
             gate,
         }))
+    }
+
+    /// A connection belongs to the machine and not to its user, so it is
+    /// that of the transport below.
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        limit: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Box<dyn Connection>, Failure> {
+        self.via.connect(host, port, limit, watch)
     }
 
     fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {

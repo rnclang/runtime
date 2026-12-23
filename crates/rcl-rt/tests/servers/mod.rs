@@ -1,19 +1,26 @@
 //! What the tests of network operations share: servers and a proxy on
 //! 127.0.0.1 that a test starts itself, certificates that it makes, and a
 //! machine whose proxy variables and certificate store the test sets.
+//!
+//! With `RCL_TEST_SSH_GATEWAY`, the machine opens its connections through the
+//! server of `tests/ssh/start.sh`. The variable is the address by which that
+//! server reaches the machine of the tests, whose servers then listen on
+//! every address.
 
 // Each test file uses a part of this module.
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, date_time_ymd};
-use rcl_rt::clock::Watch;
+use rcl_rt::clock::{SystemClock, Watch};
 use rcl_rt::host::local::Local;
+use rcl_rt::host::posix::Posix;
+use rcl_rt::host::ssh::{Driver, Settings, Verify};
 use rcl_rt::host::{
     Connection, ExecRequest, ExecResult, Failure, FileInfo, Machine, NetSettings, Network, Route,
     Source, Stream, WriteRequest, Written,
@@ -110,11 +117,62 @@ impl Network for TestMachine {
         limit: Duration,
         watch: &Watch<'_>,
     ) -> Result<Box<dyn Connection>, Failure> {
-        Local.connect(found(host), port, limit, watch)
+        let host = found(host);
+        match remote() {
+            Some((machine, gateway)) => {
+                let here = ["127.0.0.1", "localhost"].contains(&host);
+                let host = if here { gateway } else { host };
+                machine.connect(host, port, limit, watch)
+            }
+            None => Local.connect(host, port, limit, watch),
+        }
     }
 
-    fn settings(&self) -> Result<NetSettings, Failure> {
+    fn settings(&self, _: &Watch<'_>) -> Result<NetSettings, Failure> {
         Ok(self.settings.clone())
+    }
+}
+
+/// The machine of the ssh server of the tests and the address by which it
+/// reaches this one, if the tests run through it. All tests of a program
+/// share one connection.
+fn remote() -> Option<&'static (Posix, String)> {
+    static REMOTE: OnceLock<Option<(Posix, String)>> = OnceLock::new();
+    REMOTE
+        .get_or_init(|| {
+            let gateway = std::env::var("RCL_TEST_SSH_GATEWAY").ok()?;
+            let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+            let known = std::env::temp_dir().join(format!("rcl-net-{}", std::process::id()));
+            let host = std::env::var("RCL_TEST_SSH_HOST");
+            let host = host.as_deref().unwrap_or("127.0.0.1");
+            let mut settings = Settings::new(host, "rcl", known.clone());
+            settings.port = var("RCL_TEST_SSH_PORT").parse().unwrap();
+            let key = std::path::Path::new(&var("RCL_TEST_SSH_KEYS")).join("id_ed25519");
+            settings.identity = Some(std::fs::read(key).unwrap().into());
+            settings.verify = Verify::New;
+            let clock = SystemClock::new();
+            let watch = Watch {
+                clock: &clock,
+                deadline: None,
+            };
+            let connection = Driver::new().open_once(&settings, None, &watch).unwrap();
+            let _ = std::fs::remove_file(known);
+            Some((Posix::new("ssh", Arc::new(connection)), gateway))
+        })
+        .as_ref()
+}
+
+/// Whether the machine of the test opens its connections through ssh.
+pub fn through_ssh() -> bool {
+    std::env::var_os("RCL_TEST_SSH_GATEWAY").is_some()
+}
+
+/// The address on which the servers of the tests listen.
+fn listening() -> &'static str {
+    if through_ssh() {
+        "0.0.0.0:0"
+    } else {
+        "127.0.0.1:0"
     }
 }
 
@@ -280,7 +338,7 @@ fn finish(stream: &TcpStream) {
 /// Listens on a port of 127.0.0.1 and gives each connection to `serve` on
 /// a thread of its own.
 pub fn listen(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind(listening()).unwrap();
     let port = listener.local_addr().unwrap().port();
     let serve = Arc::new(serve);
     thread::spawn(move || {

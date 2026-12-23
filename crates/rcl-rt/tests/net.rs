@@ -14,7 +14,9 @@ use rcl_rt::clock::{Clock, ManualClock, SystemClock, Timestamp, Watch};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::{Failure, Machine, Network, Progress};
 use rcl_rt::net::{Client, Content, Request, Url};
-use servers::{Authority, NAMED, Proxy, Server, TestMachine, answer, closed_port, listen};
+use servers::{
+    Authority, NAMED, Proxy, Server, TestMachine, answer, closed_port, listen, through_ssh,
+};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -555,7 +557,12 @@ fn a_server_that_is_not_reached_did_not_get_the_request() {
         (
             format!("http://127.0.0.1:{}/", closed_port()),
             LIMIT,
-            "refused",
+            // An ssh server does not say why a connection failed.
+            if through_ssh() {
+                "cannot connect to it"
+            } else {
+                "refused"
+            },
         ),
         ("http://name.invalid/".to_owned(), LIMIT, "was not reached"),
         // It accepts the connection and does not speak TLS.
