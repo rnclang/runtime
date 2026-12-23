@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rcl_rt::abi::tables::{
     self, KIND_GROUP, KIND_INVOCATION, KIND_SESSION, PROPERTIES, RclArg, RclHandler, RclModule,
-    RclPosition, RclProgram, RclProp, RclSeq, RclSession, RclStep, SESSION_MANAGED,
+    RclPosition, RclProgram, RclProp, RclSeq, RclSession, RclSource, RclStep, SESSION_MANAGED,
     SESSION_REQUIRED, SESSION_UNDECLARED, Thunk,
 };
 use rcl_rt::abi::*;
@@ -18,6 +18,7 @@ use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     Body, Cx, ELEMENT_SLOT, Env, Frame, Program, SessionAddr, SessionKind, Settings, Step, run,
 };
+use rcl_rt::event::record::Sources;
 use rcl_rt::event::{Discard, RunStatus};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::value::Value;
@@ -215,6 +216,10 @@ fn program(steps: Vec<RclStep>, handlers: Vec<RclHandler>) -> &'static RclProgra
         handler_count: handlers.len(),
         sessions: null(),
         session_count: 0,
+        entry: null(),
+        entry_len: 0,
+        sources: null(),
+        source_count: 0,
     }))
 }
 
@@ -990,4 +995,39 @@ fn the_loader_refuses_a_table_of_sessions_that_the_generator_does_not_write() {
     // An operation that is a module may have once.
     let lib = module_of(sequence(vec![], vec![]), 1, 1);
     assert!(!refused(program(vec![invoke(lib, 1, vec![])], vec![])));
+}
+
+#[test]
+fn the_sources_of_a_program_are_its_files_with_their_digests() {
+    let digests: &'static [[u8; 32]; 2] = &[[1; 32], [2; 32]];
+    let name = "lib/a.rcl";
+    let sources = leak(vec![
+        RclSource {
+            file: FILE.as_ptr(),
+            file_len: FILE.len(),
+            sha256: &digests[0],
+        },
+        RclSource {
+            file: name.as_ptr(),
+            file_len: name.len(),
+            sha256: &digests[1],
+        },
+    ]);
+    let without = program(vec![], vec![]);
+    let with = Box::leak(Box::new(RclProgram {
+        entry: FILE.as_ptr(),
+        entry_len: FILE.len(),
+        sources: sources.as_ptr(),
+        source_count: sources.len(),
+        ..*program(vec![], vec![])
+    }));
+    let want = Sources {
+        entry: FILE.to_owned(),
+        files: vec![(FILE.to_owned(), [1; 32]), (name.to_owned(), [2; 32])],
+    };
+    // SAFETY: the tables are built in this file and leaked.
+    unsafe {
+        assert_eq!(tables::sources(without), Sources::default());
+        assert_eq!(tables::sources(with), want);
+    }
 }

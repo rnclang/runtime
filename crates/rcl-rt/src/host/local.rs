@@ -35,6 +35,7 @@ use super::{
 mod connect;
 mod files;
 mod ids;
+pub(crate) use ids::user_name;
 pub mod spawn;
 
 pub use files::{Os, Step, System};

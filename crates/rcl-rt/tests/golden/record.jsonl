@@ -1,0 +1,10 @@
+{"record":"start","version":1,"id":"63602871-b334-45a5-8984-62b452e2f92a","started":"2026-12-22T09:14:03.218044Z","program":{"entry":"app.rcl","files":{"app.rcl":"1ff419a7c424917975fa7661c652fe31f4310492aca877684a1719adeca5309b"}},"args":{"release":"2.4.1"},"user":"deploy","machine":"build01"}
+{"record":"step","time":"2026-12-22T09:14:03.468044Z","at":"app.rcl:4:1","depth":0,"operation":"exec","title":"Install the app","machine":"local","status":"success","changed":true}
+{"record":"step","time":"2026-12-22T09:14:03.968044Z","at":"app.rcl:7:1","depth":0,"operation":"exec","index":0,"machine":"local","status":"success","changed":null}
+{"record":"step","time":"2026-12-22T09:14:04.218044Z","at":"app.rcl:7:1","depth":0,"operation":"exec","index":1,"machine":"local","status":"success","changed":null}
+{"record":"step","time":"2026-12-22T09:14:04.218044Z","at":"app.rcl:8:1","depth":0,"operation":"exec","machine":"local","status":"failed","changed":null,"error":{"code":"RCL5101","message":"broken ended with the exit code 3"}}
+{"record":"step","time":"2026-12-22T09:14:04.468044Z","at":"app.rcl:9:1","depth":0,"operation":"exec","machine":"local","status":"success","changed":null}
+{"record":"step","time":"2026-12-22T09:14:04.468044Z","at":"lib/migrate.rcl:20:1","depth":1,"operation":"exec","machine":"local","status":"failed","changed":null,"error":{"code":"RCL5101","message":"migrate ended with the exit code 1"}}
+{"record":"step","time":"2026-12-22T09:14:04.468044Z","at":"app.rcl:10:1","depth":0,"operation":"migrate","module":"lib/migrate.rcl","status":"failed","changed":null,"error":{"code":"RCL5101","message":"migrate ended with the exit code 1"}}
+{"record":"handler","time":"2026-12-22T09:14:04.468044Z","at":"app.rcl:1:1","name":"restart","machine":"local"}
+{"record":"end","ended":"2026-12-22T09:14:04.468044Z","status":"failed","exitStatus":1,"error":{"code":"RCL5101","message":"migrate ended with the exit code 1","at":"lib/migrate.rcl:20:1","frames":["app.rcl:10:1"]},"steps":{"ok":2,"changed":4,"failed":3,"skipped":1}}

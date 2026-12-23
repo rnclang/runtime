@@ -66,25 +66,25 @@ impl<W: Write + Send> Sink for Json<W> {
 }
 
 /// The time of an event: RFC 3339 in UTC, with microseconds.
-fn time(t: Timestamp) -> String {
+pub(super) fn time(t: Timestamp) -> String {
     let base = format_datetime(t.secs, 0);
     let base = base.strip_suffix('Z').unwrap_or(&base);
     format!("{base}.{:06}Z", t.nanos / 1000)
 }
 
 /// An object written key by key.
-struct Object {
+pub(super) struct Object {
     text: String,
 }
 
 impl Object {
-    fn new() -> Object {
+    pub(super) fn new() -> Object {
         Object {
             text: String::from("{"),
         }
     }
 
-    fn key(&mut self, key: &str) -> &mut String {
+    pub(super) fn key(&mut self, key: &str) -> &mut String {
         if self.text.len() > 1 {
             self.text.push(',');
         }
@@ -93,16 +93,16 @@ impl Object {
         &mut self.text
     }
 
-    fn str(&mut self, key: &str, value: &str) {
+    pub(super) fn str(&mut self, key: &str, value: &str) {
         let out = self.key(key);
         json::write_str(out, value);
     }
 
-    fn raw(&mut self, key: &str, value: &str) {
+    pub(super) fn raw(&mut self, key: &str, value: &str) {
         self.key(key).push_str(value);
     }
 
-    fn end(mut self) -> String {
+    pub(super) fn end(mut self) -> String {
         self.text.push('}');
         self.text
     }
@@ -120,9 +120,16 @@ fn head(kind: &str, t: Timestamp, at: Option<&Position>) -> Object {
     o
 }
 
-/// The fields of the events of a step, events.md, section 3.
-fn step(kind: &str, t: Timestamp, step: &StepInfo<'_>, attempt: u32) -> Object {
-    let mut o = head(kind, t, Some(step.at));
+/// The start of an event of a step.
+fn of_step(kind: &str, t: Timestamp, s: &StepInfo<'_>, attempt: u32) -> Object {
+    let mut o = head(kind, t, None);
+    step(&mut o, s, attempt);
+    o
+}
+
+/// The fields of a step, events.md, section 3, from `at`.
+pub(super) fn step(o: &mut Object, step: &StepInfo<'_>, attempt: u32) {
+    o.str("at", &step.at.to_string());
     o.raw("depth", &step.depth.to_string());
     if !step.operation.is_empty() {
         o.str("operation", step.operation);
@@ -150,7 +157,6 @@ fn step(kind: &str, t: Timestamp, step: &StepInfo<'_>, attempt: u32) -> Object {
     if let Some(machine) = step.machine {
         o.str("machine", machine);
     }
-    o
 }
 
 /// The field `diff` of a dry run, or an element of `diffs` with its `path`.
@@ -183,21 +189,36 @@ fn dry_end(o: &mut Object, dry: &DryEnd<'_>) {
         o.raw("diffs", &format!("[{}]", diffs.join(",")));
     }
     if let Some(failure) = dry.failure {
-        o.raw("failure", &error(failure));
+        o.raw("failure", &failed(failure).end());
     }
     if let Some(handler) = dry.handler {
         o.str("handler", handler);
     }
 }
 
-/// The error of the event `end`, and the field `failure` of a dry run:
+/// The field `failure` of a dry run and the start of the error of a run:
 /// `code`, `message` and `at`.
-fn error(e: &RunError) -> String {
+fn failed(e: &RunError) -> Object {
     let mut o = Object::new();
     o.str("code", &e.code.to_string());
     o.str("message", &e.message);
     if let Some(at) = &e.at {
         o.str("at", &at.to_string());
+    }
+    o
+}
+
+/// The error of the event `end` and of the last line of a record: the
+/// fields of [`failed`], and `frames` for a failure inside a module.
+pub(super) fn error(e: &RunError) -> String {
+    let mut o = failed(e);
+    if !e.frames.is_empty() {
+        let out = o.key("frames");
+        for (i, frame) in e.frames.iter().enumerate() {
+            out.push(if i == 0 { '[' } else { ',' });
+            json::write_str(out, &frame.to_string());
+        }
+        out.push(']');
     }
     o.end()
 }
@@ -211,7 +232,7 @@ pub fn line(event: &Event<'_>) -> String {
             attempt,
             args,
         } => {
-            let mut o = step("started", *time, s, *attempt);
+            let mut o = of_step("started", *time, s, *attempt);
             // A group has no arguments.
             if !s.group {
                 let mut map = Object::new();
@@ -229,7 +250,7 @@ pub fn line(event: &Event<'_>) -> String {
             wait,
             session,
         } => {
-            let mut o = step("waiting", *time, s, *attempt);
+            let mut o = of_step("waiting", *time, s, *attempt);
             o.str("wait", &format_duration(*wait));
             if let Some(session) = session {
                 o.str("session", session);
@@ -243,7 +264,7 @@ pub fn line(event: &Event<'_>) -> String {
             stream,
             text,
         } => {
-            let mut o = step("output", *time, s, *attempt);
+            let mut o = of_step("output", *time, s, *attempt);
             o.str("stream", stream.as_str());
             o.str("text", text);
             o.end()
@@ -256,7 +277,7 @@ pub fn line(event: &Event<'_>) -> String {
             dry,
             ..
         } => {
-            let mut o = step("finished", *time, s, *attempt);
+            let mut o = of_step("finished", *time, s, *attempt);
             notation::write_to(o.key("result"), result);
             dry_end(&mut o, dry);
             o.end()

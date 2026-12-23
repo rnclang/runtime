@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use rcl_rt::Pos;
 use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
+use rcl_rt::event::record::Sources;
 use rcl_rt::op::EXEC;
 use rcl_rt::value::Value;
 
@@ -50,7 +51,7 @@ fn program(pidfile: &Path, argv: &[OsString]) -> i32 {
             seq: Sequence::new(0, vec![Step::Invoke(exec)]),
         },
     };
-    rcl_rt::cli::main("signals", &program, &[], argv)
+    rcl_rt::cli::main("signals", &program, &Sources::default(), &[], argv)
 }
 
 fn alive(pid: libc::pid_t) -> bool {
@@ -62,6 +63,7 @@ fn a_signal_cancels_the_run_and_ends_its_processes() {
     let pidfile = std::env::temp_dir().join(format!("rcl-signals-{}", std::process::id()));
     let _ = std::fs::remove_file(&pidfile);
     let mut child = Command::new(std::env::current_exe().unwrap())
+        .env("RUNCIL_HISTORY", "off")
         .arg("--program")
         .arg(&pidfile)
         .stdout(Stdio::null())
@@ -109,6 +111,7 @@ fn a_signal_ends_a_program_that_waits_for_its_arguments() {
     // SAFETY: the path is a valid C string.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let mut child = Command::new(std::env::current_exe().unwrap())
+        .env("RUNCIL_HISTORY", "off")
         .arg("--arguments")
         .arg(&fifo)
         .stdout(Stdio::null())

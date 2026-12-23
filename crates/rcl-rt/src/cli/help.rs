@@ -83,6 +83,8 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     out.push_str("  --events <format>   Report the run as text, or as JSON lines with json\n");
     out.push_str("  --exit-code         With --dry-run: end with 4 if work is left\n");
     out.push_str("  -h, --help          Print this help\n");
+    out.push_str("  --history <path>    Write the record of the run into this directory\n");
+    out.push_str("  --no-history        Write no record of the run\n");
     out.push_str("  --run-handlers      Make every handler of the run count as notified\n");
     if !secrets.is_empty() {
         out.push_str("  --secret-env <name>=<variable>\n");

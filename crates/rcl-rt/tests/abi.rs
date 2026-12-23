@@ -24,7 +24,8 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_prop", 6),
         ("rcl_step", 13),
         ("rcl_param", 17),
-        ("rcl_program", 12),
+        ("rcl_program", 16),
+        ("rcl_source", 3),
         ("rcl_seq", 9),
         ("rcl_session", 9),
         ("rcl_handler", 4),
@@ -223,6 +224,10 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
         handler_count: 0,
         sessions: null(),
         session_count: 0,
+        entry: null(),
+        entry_len: 0,
+        sources: null(),
+        source_count: 0,
     }))
 }
 
@@ -418,6 +423,10 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         handler_count: 0,
         sessions: null(),
         session_count: 0,
+        entry: null(),
+        entry_len: 0,
+        sources: null(),
+        source_count: 0,
     }));
     // SAFETY: the table is built above and lives for the whole program.
     let (program, _) = unsafe { tables::load(table) };
@@ -667,6 +676,10 @@ fn the_tables_name_their_fields() {
                 "handler_count",
                 "sessions",
                 "session_count",
+                "entry",
+                "entry_len",
+                "sources",
+                "source_count",
             ],
             &[
                 "params",
@@ -678,8 +691,13 @@ fn the_tables_name_their_fields() {
                 "handler_count",
                 "sessions",
                 "session_count",
+                "entry",
+                "entry_len",
+                "sources",
+                "source_count",
             ],
         ),
+        ("rcl_source", &["file", "file_len", "sha256"], &[]),
         (
             "rcl_seq",
             &[

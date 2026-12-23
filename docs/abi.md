@@ -76,7 +76,8 @@ notation on one line, and nothing for a scenario without an output. With
 `--events json`, the error of a failed run is the `error` of the event
 `end`. A request that cannot be read, a case outside the table, an unknown
 parameter, a missing required argument and a value that does not fit its
-type give status 2 and a message on standard error, and nothing runs.
+type give status 2 and a message on standard error, and nothing runs. The
+run of a case writes no record.
 
 For a standard function the module supplies an array of `rcl_type` rows
 in type parameter order and an array of `count` values in argument order.
@@ -657,6 +658,27 @@ The entry scenario stays in the program table. The loader reads it like an
 | 9 | `handler_count` | yes | Their number |
 | 10 | `sessions` | yes | The `rcl_session` rows of the entry scenario. None is required |
 | 11 | `session_count` | yes | Their number |
+| 12 | `entry` | yes | The path of the entry file from the root of the project |
+| 13 | `entry_len` | yes | The path length in bytes |
+| 14 | `sources` | yes | The files that the program was built from, `rcl_source` rows in the order of their paths |
+| 15 | `source_count` | yes | Their number |
+
+`entry` and `sources` are the field `program` of the record of a run
+(tool.md, section "The record of a run"), which says which files belong to
+it. The record of a program without them has no `entry` and an empty
+`files`, which the schema of the record does not allow, so the generator of
+a scenario writes both. `rcl_run_case` writes no record and does not read
+them.
+
+### `rcl_source`
+
+Name a file of the project that the program was built from, with its digest.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `file` | | The path from the root of the project |
+| 1 | `file_len` | | The path length in bytes |
+| 2 | `sha256` | | Pointer to the 32 bytes of the SHA-256 of the file |
 
 ### `rcl_seq`
 
