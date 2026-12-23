@@ -5,8 +5,9 @@
 # session can read; its content; the owner and group rcl_own, if any; the
 # mode rcl_mode; the SELinux label of the old file; the command of validate
 # in "$@", if rcl_val is 1; a flush; the copy of the old file to rcl_bk, if
-# set, with the mode rcl_bkmode; mv. Nothing after mv fails: the label of a
-# new path and the flush of the directory give warnings.
+# set, with the owner and group rcl_bkown, if any, and the mode rcl_bkmode;
+# mv. Nothing after mv fails: the label of a new path and the flush of the
+# directory give warnings.
 rcl_nt= rcl_bt=
 rcl_clean() {
 	[ -z "$rcl_nt" ] || rm -f "$rcl_nt"
@@ -45,8 +46,7 @@ if [ -n "$rcl_bk" ]; then
 	if [ -e "$rcl_bk" ] || [ -L "$rcl_bk" ]; then
 		[ -f "$rcl_bk" ] && [ ! -L "$rcl_bk" ] ||
 			rcl_fail 5203 "cannot be copied: the path of backup is $(rcl_kind "$rcl_bk"), not a regular file"
-		rcl_info "$rcl_bk" || rcl_fail 5204 'cannot be copied: the path of backup cannot be examined'
-		rcl_bo=$rcl_ug
+		rcl_bo=1
 	fi
 	rcl_parent "$rcl_bk"
 	rcl_bd=$rcl_d
@@ -56,8 +56,10 @@ if [ -n "$rcl_bk" ]; then
 	cat "$rcl_p" >"$rcl_bt" || rcl_fail 5204 'cannot be copied to backup'
 	rcl_info "$rcl_bt" || rcl_fail 5204 'cannot be copied to backup'
 	[ "$rcl_z" = "$rcl_osize" ] || rcl_fail 5204 'changed while it was copied to backup'
-	if [ -n "$rcl_bo" ]; then
-		chown "$rcl_bo" "$rcl_bt" || rcl_fail 5202 'cannot be copied: the copy cannot get the owner of backup'
+	# The mode is for this owner and this group. A copy that cannot get them
+	# stays for the user of the session alone.
+	if [ -n "$rcl_bkown" ] && [ "$rcl_ug" != "$rcl_bkown" ]; then
+		chown "$rcl_bkown" "$rcl_bt" 2>/dev/null || rcl_bkmode=0600
 	fi
 	chmod "$rcl_bkmode" "$rcl_bt" || rcl_fail 5202 'cannot be copied: the copy cannot get its mode'
 	if [ -n "$rcl_bo" ] && [ -n "$rcl_se" ]; then

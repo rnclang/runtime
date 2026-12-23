@@ -901,6 +901,124 @@ fn the_calls_on_files_give_what_local_gives() {
     }
 }
 
+/// A group of the user of the test that a new file in `dir` does not get.
+fn second_group(dir: &Path) -> u32 {
+    let new = dir.join("group");
+    fs::write(&new, "").unwrap();
+    let given = fs::metadata(&new).unwrap().gid();
+    fs::remove_file(&new).unwrap();
+    let mut groups = vec![0 as libc::gid_t; 256];
+    // SAFETY: `groups` has room for 256 entries.
+    let n = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
+    groups.truncate(usize::try_from(n).unwrap());
+    groups
+        .into_iter()
+        .find(|g| *g != given)
+        .expect("the user of the test belongs to a second group")
+}
+
+/// The copy for `backup` has the owner, the group and the lowest nine bits
+/// of the mode of the old file, or it is for the user of the session alone.
+#[test]
+fn a_backup_is_as_private_as_the_old_file() {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    for shell in shells("backup") {
+        let dir = scratch(&format!("backup-{}", shell.name));
+        let group = second_group(&dir);
+        let p = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        // Shows the entry that gets a mode, as it is before.
+        let log = p("chmod.log");
+        let real = which("chmod").unwrap();
+        stub(
+            &shell.dir,
+            "chmod",
+            &format!("ls -ln \"$2\" >>'{log}'\nexec '{}' \"$@\"", real.display()),
+        );
+        let machine = shell.machine(false);
+        let clock = SystemClock::new();
+        // Only root can give a file to another user, as the owner of a
+        // program with the set-user-ID bit is.
+        let (user, bits) = if me == 0 {
+            (1000, 0o6750)
+        } else {
+            (me, 0o2640)
+        };
+        for (there, refused) in [(false, false), (true, false), (false, true), (true, true)] {
+            let row = format!("{}: there={there} refused={refused}", shell.name);
+            let (file, copy) = (p("tool"), p("tool.bak"));
+            for path in [&file, &copy, &log] {
+                let _ = fs::remove_file(path);
+            }
+            fs::write(&file, "old").unwrap();
+            std::os::unix::fs::chown(&file, Some(user), Some(group)).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(bits)).unwrap();
+            if there {
+                fs::write(&copy, "older").unwrap();
+                fs::set_permissions(&copy, fs::Permissions::from_mode(0o666)).unwrap();
+            }
+            if refused {
+                // The first call is for the file, and the second for the copy.
+                let real = which("chown").unwrap();
+                stub(
+                    &shell.dir,
+                    "chown",
+                    &format!(
+                        "[ ! -e '{0}' ] || exit 1\n: >'{0}'\nexec '{1}' \"$@\"",
+                        p("called"),
+                        real.display()
+                    ),
+                );
+            }
+            let written = machine.write(
+                &WriteRequest {
+                    path: file.clone(),
+                    content: Some(b"new".to_vec()),
+                    backup: Some(copy.clone()),
+                    ..WriteRequest::default()
+                },
+                &watch(&clock, None),
+            );
+            let _ = fs::remove_file(shell.dir.join("chown"));
+            let _ = fs::remove_file(p("called"));
+            assert!(written.unwrap().changed, "{row}");
+            assert_eq!(fs::read_to_string(&copy).unwrap(), "old", "{row}");
+            let made = fs::metadata(&copy).unwrap();
+            let got = (made.uid(), made.gid(), made.mode() & 0o7777);
+            let want = if refused {
+                (me, made.gid(), 0o600)
+            } else {
+                (user, group, bits & 0o777)
+            };
+            assert_eq!(got, want, "{row}");
+            // The file itself keeps what it had.
+            let now = fs::metadata(&file).unwrap();
+            assert_eq!(
+                (now.uid(), now.gid(), now.mode() & 0o7777),
+                (user, group, bits),
+                "{row}"
+            );
+            // Both new files are private until they have their owner and
+            // their group.
+            let log = fs::read_to_string(&log).unwrap();
+            let lines: Vec<Vec<&str>> = log
+                .lines()
+                .map(|l| l.split_whitespace().collect())
+                .collect();
+            assert_eq!(lines.len(), 2, "{row}: {log}");
+            assert!(lines[1][0].starts_with("-rw-------"), "{row}: {log}");
+            if !refused {
+                assert_eq!(
+                    lines[1][2..4],
+                    [user.to_string(), group.to_string()],
+                    "{row}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// `create` makes a file once and then gives its content, on `local` and
 /// on every shell (operations.md, section 5.2).
 #[test]

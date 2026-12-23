@@ -530,6 +530,7 @@ pub(super) fn write<'a>(
                 .mode
                 .unwrap_or(if request.sensitive { 0o600 } else { 0o644 }),
             unseen,
+            copy: false,
         };
         return new.write(sys, content, request, None, watch);
     };
@@ -563,10 +564,11 @@ pub(super) fn write<'a>(
         gid: wanted.gid.or(Some(old.gid())),
         mode: wanted.mode.unwrap_or(old.mode() & 0o7777),
         unseen,
+        copy: false,
     };
     let backup = request.backup.as_deref().map(|path| Backup {
         path,
-        mode: if linked { 0o600 } else { old.mode() & 0o7777 },
+        private: linked,
     });
     let written = new.write(sys, content, request, backup, watch)?;
     if !written.changed {
@@ -670,7 +672,9 @@ fn same_content(path: &Path, metadata: &Metadata, content: &[u8]) -> Result<bool
 /// A copy of the old content for `backup`.
 struct Backup<'a> {
     path: &'a str,
-    mode: u32,
+    /// Whether the copy is for the user of the session alone, because the
+    /// path of the operation is a link.
+    private: bool,
 }
 
 /// A file that takes the place of `target`.
@@ -683,6 +687,10 @@ struct New<'a> {
     /// The content comes from a reader of the caller, so nobody compared it
     /// with that of the target yet.
     unseen: bool,
+    /// Whether this is the copy for `backup`. Its mode was chosen for its
+    /// owner and its group, so a copy that cannot get them stays for the
+    /// user of the session alone.
+    copy: bool,
 }
 
 impl New<'_> {
@@ -712,29 +720,29 @@ impl New<'_> {
             io::copy(content, &mut temp.file).map_err(|e| system(&e, "write", &temp.path))?;
         }
 
-        step(Step::Owner, &temp)
-            .and_then(|()| {
-                let now = temp.file.metadata()?;
-                let uid = self.uid.filter(|u| *u != now.uid());
-                let gid = self.gid.filter(|g| *g != now.gid());
-                if uid.is_some() || gid.is_some() {
-                    std::os::unix::fs::fchown(&temp.file, uid, gid)?;
-                }
-                Ok(())
-            })
-            .map_err(|e| {
-                system(
+        let owned = step(Step::Owner, &temp).and_then(|()| {
+            let now = temp.file.metadata()?;
+            let uid = self.uid.filter(|u| *u != now.uid());
+            let gid = self.gid.filter(|g| *g != now.gid());
+            if uid.is_some() || gid.is_some() {
+                std::os::unix::fs::fchown(&temp.file, uid, gid)?;
+            }
+            Ok(())
+        });
+        let mode = match owned {
+            Ok(()) => self.mode,
+            Err(_) if self.copy => 0o600,
+            Err(e) => {
+                return Err(system(
                     &e,
                     "give the owner and the group of the target to",
                     &temp.path,
-                )
-            })?;
+                ));
+            }
+        };
 
         step(Step::Mode, &temp)
-            .and_then(|()| {
-                temp.file
-                    .set_permissions(fs::Permissions::from_mode(self.mode))
-            })
+            .and_then(|()| temp.file.set_permissions(fs::Permissions::from_mode(mode)))
             .map_err(|e| system(&e, "change the mode of", &temp.path))?;
 
         if sys.selinux()
@@ -806,7 +814,11 @@ impl New<'_> {
 
 /// Copies the old content of `target` to `backup.path`, as a write of its
 /// own: a new file next to it, flushed, then renamed. A path that is a
-/// link or another kind of entry is not written through.
+/// link or another kind of entry is not written through. The copy gets the
+/// owner, the group and the mode of the old file, and none of a copy that is
+/// there already, so nobody can read it who could not read the old file. It
+/// never gets a bit above `0o777`: a set-user-ID program that its user wrote
+/// would run with the rights of whoever the copy belongs to.
 fn copy(
     sys: &dyn System,
     target: &Path,
@@ -847,7 +859,12 @@ fn copy(
         }
     }
     let mut source = File::open(target).map_err(|e| system(&e, "read", target))?;
-    if source.metadata().map(|m| m.len()).ok() != Some(metadata.len()) {
+    // The file that is copied says who may read the copy, also if another
+    // one took its place since it was examined.
+    let copied = source
+        .metadata()
+        .map_err(|e| system(&e, "examine", target))?;
+    if copied.len() != metadata.len() {
         return Err(fail(
             Code::FILE_ERROR,
             format!("{} changed while it was copied", target.display()),
@@ -856,10 +873,15 @@ fn copy(
     let new = New {
         target: path,
         old: old.as_ref(),
-        uid: old.as_ref().map(MetadataExt::uid),
-        gid: old.as_ref().map(MetadataExt::gid),
-        mode: backup.mode,
+        uid: (!backup.private).then(|| copied.uid()),
+        gid: (!backup.private).then(|| copied.gid()),
+        mode: if backup.private {
+            0o600
+        } else {
+            copied.mode() & 0o777
+        },
         unseen: false,
+        copy: true,
     };
     let plain = WriteRequest::default();
     new.write(sys, &mut source, &plain, None, watch)

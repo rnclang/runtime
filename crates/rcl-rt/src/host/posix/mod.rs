@@ -877,7 +877,12 @@ fn replace(
     };
     let backup = request.backup.as_deref().map(|path| Backup {
         path,
-        mode: if linked { 0o600 } else { old.mode & 0o7777 },
+        owner: if linked {
+            String::new()
+        } else {
+            format!("{}:{}", old.uid, old.gid)
+        },
+        mode: if linked { 0o600 } else { old.mode & 0o777 },
     });
     let content = content.unwrap_or(Content::Bytes(&[]));
     new.write(machine, content, request, backup, watch)
@@ -886,6 +891,10 @@ fn replace(
 /// A copy of the old content for `backup`.
 struct Backup<'a> {
     path: &'a str,
+    /// The user and the group of the old file as IDs, or empty if the copy
+    /// stays with the user of the session.
+    owner: String,
+    /// The mode for this owner and this group, without a bit above `0o777`.
     mode: u32,
 }
 
@@ -934,6 +943,7 @@ impl New<'_> {
         if let (Some(backup), Some(old)) = (&backup, self.old) {
             no_nul(backup.path)?;
             script.var("rcl_bk", &operand(backup.path));
+            script.var("rcl_bkown", &backup.owner);
             script.var("rcl_bkmode", &format!("{:04o}", backup.mode));
             script.var("rcl_osize", &old.size.to_string());
         }
