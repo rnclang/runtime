@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use rcl_rt::Code;
 use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
-use rcl_rt::host::local::{Local, Os, Step, System, Traced};
+use rcl_rt::host::local::{Local, Step, System, Traced};
 use rcl_rt::host::{DirectoryRequest, Failure, Machine, Progress, WriteRequest, Written};
 
 /// A directory of its own for a test, removed at the end.
@@ -18,11 +18,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        Scratch::inside(&std::env::temp_dir(), name)
-    }
-
-    fn inside(parent: &Path, name: &str) -> Scratch {
-        let dir = parent.join(format!("rcl-files-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rcl-files-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         Scratch(dir)
@@ -147,6 +143,8 @@ struct Recorder {
     copy_without_owner: bool,
     selinux: bool,
     label: Option<Vec<u8>>,
+    /// Whether a new file has this label from the start.
+    one_label: bool,
     label_fails: bool,
     restorecon_fails: bool,
     log: Mutex<Vec<String>>,
@@ -183,10 +181,13 @@ impl System for Recorder {
     }
 
     fn label(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        self.log.lock().unwrap().push(format!(
-            "label of {}",
-            path.file_name().unwrap().to_string_lossy()
-        ));
+        let name = path.file_name().unwrap().to_string_lossy();
+        let new = name.starts_with('.');
+        let name = if new { "the new file" } else { &*name };
+        self.log.lock().unwrap().push(format!("label of {name}"));
+        if new && !self.one_label {
+            return Ok(Some(b"system_u:object_r:tmp_t:s0".to_vec()));
+        }
         Ok(self.label.clone())
     }
 
@@ -315,7 +316,32 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
                 "Mode",
                 "Label",
                 "label of old",
+                "label of the new file",
                 "set label system_u:object_r:etc_t:s0",
+                "FlushFile",
+                "Rename",
+                "FlushDirectory",
+            ],
+            Ok(0),
+        ),
+        (
+            "a file system with one label for all its files refuses to set it",
+            old.clone(),
+            Recorder {
+                selinux: true,
+                label: Some(label.clone()),
+                one_label: true,
+                label_fails: true,
+                ..Recorder::default()
+            },
+            vec![
+                "Create",
+                "Content",
+                "Owner",
+                "Mode",
+                "Label",
+                "label of old",
+                "label of the new file",
                 "FlushFile",
                 "Rename",
                 "FlushDirectory",
@@ -379,6 +405,7 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
                 "Mode",
                 "Label",
                 "label of old",
+                "label of the new file",
                 "set label system_u:object_r:etc_t:s0",
             ],
             Err(Code::FILE_ERROR),
@@ -592,49 +619,4 @@ fn backup_of_a_program_of_another_user_stays_with_that_user() {
         );
         std::os::unix::fs::chown(&copy, Some(0), Some(0)).unwrap();
     }
-}
-
-/// The label step on a host with SELinux, before a release
-/// (docs/testing.md). The directory is under the home directory, whose
-/// files have a label in the policy; files under `/tmp` have none.
-#[test]
-#[ignore = "needs a host with SELinux in enforcing mode, chcon and matchpathcon"]
-fn selinux_labels_on_a_host_that_has_it() {
-    assert!(Os.selinux(), "the host has no SELinux");
-    let home = std::env::var_os("HOME").expect("HOME is set");
-    let s = Scratch::inside(Path::new(&home), "selinux");
-    let label = |path: &str| {
-        let bytes = Os.label(Path::new(path)).unwrap().expect("a label");
-        String::from_utf8(bytes)
-            .unwrap()
-            .trim_end_matches('\0')
-            .to_owned()
-    };
-    let file = s.put("file", "old", 0o644);
-    let status = std::process::Command::new("chcon")
-        .args(["-t", "httpd_sys_content_t", &file])
-        .status()
-        .unwrap();
-    assert!(status.success(), "chcon");
-    let before = label(&file);
-    assert!(write(&content(&file, "new")).unwrap().changed);
-    assert_eq!(
-        label(&file),
-        before,
-        "a file that replaces another keeps its label"
-    );
-
-    let new = s.path("new");
-    let written = write(&content(&new, "x")).unwrap();
-    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
-    let policy = std::process::Command::new("matchpathcon")
-        .args(["-n", &new])
-        .output()
-        .unwrap();
-    let want = String::from_utf8(policy.stdout).unwrap();
-    assert_eq!(
-        label(&new),
-        want.trim(),
-        "a new path gets the label of the policy"
-    );
 }

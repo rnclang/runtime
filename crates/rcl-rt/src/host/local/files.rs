@@ -754,8 +754,13 @@ impl New<'_> {
         {
             step(Step::Label, &temp)
                 .and_then(|()| match sys.label(target)? {
-                    Some(label) => sys.set_label(&temp.file, &label),
-                    None => Ok(()),
+                    // A file system such as vfat, or a mount with the option
+                    // context, gives every file one label and refuses to set
+                    // any, also the one that the file has.
+                    Some(label) if sys.label(&temp.path)?.as_ref() != Some(&label) => {
+                        sys.set_label(&temp.file, &label)
+                    }
+                    _ => Ok(()),
                 })
                 .map_err(|e| {
                     system(
