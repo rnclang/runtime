@@ -140,13 +140,12 @@ impl Target {
                 .to_mut()
                 .retain(|a| kinds.contains(&key_kind(a)));
         }
-        client::Config {
-            preferred,
-            keepalive_interval: (!self.keep_alive.is_zero()).then_some(self.keep_alive),
-            keepalive_max: 3,
-            nodelay: true,
-            ..client::Config::default()
-        }
+        let mut config = client::Config::default();
+        config.preferred = preferred;
+        config.keepalive_interval = (!self.keep_alive.is_zero()).then_some(self.keep_alive);
+        config.keepalive_max = 3;
+        config.nodelay = true;
+        config
     }
 }
 
