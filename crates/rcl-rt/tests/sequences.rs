@@ -13,6 +13,7 @@ use rcl_rt::engine::{
     Settings, Step, Stop, run,
 };
 use rcl_rt::engine::{Changed, Planning};
+use rcl_rt::event::json::Json;
 use rcl_rt::event::text::{Style, Text};
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::scripted::Scripted;
@@ -879,6 +880,63 @@ fn an_operation_that_is_a_module_is_one_step() {
         ],
         "the steps inside report no event, and the policies try it twice"
     );
+}
+
+/// The place inside an operation that is a module is in its own event and in
+/// the end of the run, and not in the event of the group around it
+/// (events.md, sections 3 and 6). The result that a scenario reads does not
+/// have it.
+#[test]
+fn the_events_name_the_place_inside_an_operation() {
+    let step = invoke(module(1, true), at(3)).slot(0);
+    let hook = Invocation::new(&NOTE, at(5))
+        .arg(
+            "text",
+            Expr::new(at(5), |_, f| {
+                let result = f.get(2, RESULT_SLOT).as_record().unwrap();
+                Ok(Value::string(notation::write(
+                    result.field("error").unwrap(),
+                )))
+            }),
+        )
+        .unwrap();
+    let step = step.on_failure(Arc::new(seq(0, vec![hook])));
+    let group = Invocation::group(Arc::new(seq(1, vec![step])), at(2));
+    let p = program(vec![], seq(0, vec![group]));
+    let target = Scripted::new("web", vec![]);
+    let clock = ManualClock::new(Timestamp::default());
+    let mut sink = Json::new(Vec::new());
+    run(
+        &p,
+        &mut Env {
+            clock: &clock,
+            sink: &mut sink,
+            mode: &Run,
+            target: &target,
+            provider: &rcl_rt::session::Direct::default(),
+            settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: rcl_rt::engine::RunInfo::default(),
+        },
+        vec![],
+    );
+    let text = String::from_utf8(sink.into_inner()).unwrap();
+    let with = |part: &str| -> Vec<&str> { text.lines().filter(|l| l.contains(part)).collect() };
+    let [operation, end] = with(r#""inside":"lib.rcl:5:1""#)[..] else {
+        panic!("{text}");
+    };
+    let error = r#""error":{"code":"RCL5101","name":"UnacceptedExitCode","message":"exit code 3","inside":"lib.rcl:5:1"}"#;
+    assert!(operation.contains(error), "{operation}");
+    assert!(operation.contains(r#""event":"finished""#), "{operation}");
+    assert!(operation.contains(r#""at":"main.rcl:3:1""#), "{operation}");
+    let error = r#""at":"main.rcl:3:1","inside":"lib.rcl:5:1"}"#;
+    assert!(
+        end.contains(r#""event":"end""#) && end.contains(error),
+        "{end}"
+    );
+    let hook = with(r#""operation":"note""#);
+    let read = r#""text":"{\"code\":\"RCL5101\",\"name\":\"UnacceptedExitCode\",\"message\":\"exit code 3\"}""#;
+    assert!(hook[0].contains(read), "{}", hook[0]);
 }
 
 /// `failedWhen` judges an operation that is a module only after a success.

@@ -235,8 +235,13 @@ impl<'a> Hosts<'a> {
         }
         let error = error.expect("a failed step has an error");
         let outcome = match error.code {
-            // The host was not reached and not refused: the run ended first.
-            Code::CANCELED if checking => return,
+            // The run was canceled before an operation of the scenario
+            // started on the host.
+            Code::CANCELED
+                if checking || field("outcome").and_then(Value::as_str) == Some("notStarted") =>
+            {
+                return;
+            }
             Code::HOST_UNREACHABLE
             | Code::HOST_KEY_REJECTED
             | Code::AUTHENTICATION_FAILED
@@ -378,6 +383,8 @@ impl<'a> Hosts<'a> {
     }
 
     /// The end of the run. Its error is that of the first host that failed.
+    /// If the run was canceled and no host failed, its place is the step of
+    /// the entry scenario, or a host (inventory.md, section 7.2).
     fn end(&mut self, event: &Event<'_>) {
         let Event::End {
             time,
@@ -396,10 +403,13 @@ impl<'a> Hosts<'a> {
         self.list();
         let first = self.hosts.iter().find_map(|h| h.error.clone());
         let error = first.or_else(|| {
-            // The run was canceled before a host failed.
             let mut error = error?.clone();
-            error.at = error.at.filter(|at| !self.inside(at));
             error.frames.retain(|at| !self.inside(at));
+            if error.at.as_ref().is_none_or(|at| self.inside(at)) {
+                let waiting = |h: &&Host| h.outcome == Some(Outcome::NotStarted);
+                let host = self.hosts.iter().find(waiting).or(self.hosts.first());
+                error.at = host.map(|h| self.at(h.row.at));
+            }
             Some(error)
         });
         self.sink.event(&Event::End {
@@ -451,5 +461,224 @@ impl Sink for Hosts<'_> {
 
     fn beat(&mut self, now: Timestamp) {
         self.sink.beat(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Pos;
+    use crate::engine::{Invocation, Scenario, Sequence};
+    use crate::event::json::Json;
+    use crate::event::{DryEnd, RunStatus};
+    use crate::value::{RecordType, StrRef};
+
+    static RESULT_FIELDS: [StrRef; 3] = [
+        StrRef::new("status"),
+        StrRef::new("outcome"),
+        StrRef::new("changed"),
+    ];
+    static RESULT: RecordType = RecordType::new("result", &RESULT_FIELDS);
+
+    const TIME: Timestamp = Timestamp { secs: 0, nanos: 0 };
+
+    /// The wrapper: the group of the check and the group of the run.
+    fn wrapper() -> Program {
+        let group = |pos| {
+            let inner = Arc::new(Sequence::new(0, Vec::new()));
+            Step::Invoke(Invocation::group(inner, Pos(pos)))
+        };
+        Program {
+            positions: [1, 9]
+                .map(|line| Position::new("<inventory>", line, 1))
+                .to_vec(),
+            scenario: Scenario {
+                params: Vec::new(),
+                seq: Sequence::new(0, vec![group(0), group(1)]),
+            },
+        }
+    }
+
+    /// The end of the iteration `index` of the group at `at`.
+    struct End<'a> {
+        at: &'a Position,
+        index: usize,
+        outcome: &'static str,
+        error: Option<&'a RunError>,
+    }
+
+    /// The lines of the hosts and of the end of the run over web1 and web2.
+    fn lines(ends: &[End<'_>], error: &RunError) -> String {
+        let hosts = [("web1", 4), ("web2", 5)].map(|(name, line)| Selected {
+            name: name.to_owned(),
+            at: Place { line, column: 3 },
+            vars: Vec::new(),
+        });
+        let selection = Selection {
+            path: "hosts.yaml".to_owned(),
+            hosts: hosts.to_vec(),
+        };
+        let mut json = Json::new(Vec::new());
+        let given = Value::map(Vec::new()).unwrap();
+        let mut sink = Hosts::new(&wrapper(), &[], given, selection, &mut json);
+        for end in ends {
+            let (status, changed) = match end.error {
+                Some(_) => ("failed", Value::NULL),
+                None => ("success", Value::TRUE),
+            };
+            let result = vec![Value::str(status), Value::str(end.outcome), changed];
+            sink.event(&Event::Finished {
+                time: TIME,
+                step: StepInfo {
+                    index: Some(end.index),
+                    ..StepInfo::new(end.at, "group", 0)
+                },
+                attempt: 1,
+                result: &Value::record(&RESULT, result),
+                error: end.error,
+                dry: DryEnd::default(),
+            });
+        }
+        sink.event(&Event::End {
+            time: TIME,
+            status: RunStatus::Failed,
+            duration: 0,
+            error: Some(error),
+        });
+        let text = String::from_utf8(json.into_inner()).unwrap();
+        let start = r#"{"version":1,"event":""#;
+        let time = r#"","time":"1970-01-01T00:00:00.000000Z","#;
+        text.lines()
+            .filter(|l| !l.contains(r#""event":"finished""#))
+            .map(|l| l.strip_prefix(start).unwrap().replacen(time, " ", 1) + "\n")
+            .collect()
+    }
+
+    /// The outcomes and the error of a run that was canceled (inventory.md,
+    /// sections 7.1 and 7.2).
+    #[test]
+    fn a_canceled_run() {
+        let (check, run) = (
+            Position::new("<inventory>", 1, 1),
+            Position::new("<inventory>", 9, 1),
+        );
+        let site = Position::new("site.rcl", 2, 1);
+        let canceled = |at: &Position, frames: &[&Position]| RunError {
+            code: Code::CANCELED,
+            message: "the run was canceled".into(),
+            at: Some(at.clone()),
+            frames: frames.iter().map(|at| (*at).clone()).collect(),
+            inside: None,
+        };
+        let passed = |index| End {
+            at: &check,
+            index,
+            outcome: "completed",
+            error: None,
+        };
+        let in_check = canceled(&check, &[]);
+        let in_site = canceled(&site, &[&run]);
+        let in_run = canceled(&run, &[]);
+        let end = |at: &str| {
+            format!(
+                r#"end "status":"failed","duration":"0s","error":{{"code":"RCL5004","message":"the run was canceled","at":"{at}"}}}}"#
+            )
+        };
+        let rows = [
+            (
+                "during the check of the first host",
+                vec![End {
+                    outcome: "unknown",
+                    error: Some(&in_check),
+                    ..passed(0)
+                }],
+                &in_check,
+                [
+                    r#"host "name":"web1","outcome":"notStarted"}"#.to_owned(),
+                    r#"host "name":"web2","outcome":"notStarted"}"#.to_owned(),
+                    end("hosts.yaml:4:3"),
+                ],
+            ),
+            (
+                "before the first operation on a host",
+                vec![
+                    passed(0),
+                    passed(1),
+                    End {
+                        at: &run,
+                        index: 0,
+                        outcome: "notStarted",
+                        error: Some(&in_site),
+                    },
+                ],
+                &in_site,
+                [
+                    r#"host "name":"web1","outcome":"notStarted"}"#.to_owned(),
+                    r#"host "name":"web2","outcome":"notStarted"}"#.to_owned(),
+                    end("site.rcl:2:1"),
+                ],
+            ),
+            (
+                "during an operation",
+                vec![
+                    passed(0),
+                    passed(1),
+                    End {
+                        at: &run,
+                        index: 0,
+                        outcome: "unknown",
+                        error: Some(&in_site),
+                    },
+                ],
+                &in_site,
+                [
+                    r#"host "name":"web1","outcome":"failed","error":{"code":"RCL5004"}}"#
+                        .to_owned(),
+                    r#"host "name":"web2","outcome":"notStarted"}"#.to_owned(),
+                    end("site.rcl:2:1"),
+                ],
+            ),
+            (
+                "between two hosts",
+                vec![
+                    passed(0),
+                    passed(1),
+                    End {
+                        at: &run,
+                        ..passed(0)
+                    },
+                ],
+                &in_run,
+                [
+                    r#"host "name":"web1","outcome":"changed"}"#.to_owned(),
+                    r#"host "name":"web2","outcome":"notStarted"}"#.to_owned(),
+                    end("hosts.yaml:5:3"),
+                ],
+            ),
+            (
+                "after the last host",
+                vec![
+                    passed(0),
+                    passed(1),
+                    End {
+                        at: &run,
+                        ..passed(0)
+                    },
+                    End {
+                        at: &run,
+                        ..passed(1)
+                    },
+                ],
+                &in_run,
+                [
+                    r#"host "name":"web1","outcome":"changed"}"#.to_owned(),
+                    r#"host "name":"web2","outcome":"changed"}"#.to_owned(),
+                    end("hosts.yaml:4:3"),
+                ],
+            ),
+        ];
+        for (name, ends, error, want) in rows {
+            assert_eq!(lines(&ends, error), want.join("\n") + "\n", "{name}");
+        }
     }
 }
