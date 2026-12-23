@@ -41,6 +41,7 @@ use std::time::Duration;
 use russh::client;
 use zeroize::Zeroizing;
 
+use super::posix::POLL;
 use super::{Failure, Progress};
 use crate::clock::{Waited, Watch};
 use crate::diag::Code;
@@ -136,9 +137,6 @@ pub fn agent_socket() -> Option<PathBuf> {
 /// The waits before the second and the third try to open a connection
 /// (sessions.md, section 6.3).
 pub const WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
-
-/// How often a wait for a try looks at the deadline and the cancellation.
-const POLL: Duration = Duration::from_millis(20);
 
 /// The background thread of `tokio`, for every connection of a run.
 ///

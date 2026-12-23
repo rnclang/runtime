@@ -37,6 +37,7 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(super) use call::not_started;
 use call::{Call, Done, Kind};
 
 use super::{
@@ -129,13 +130,30 @@ pub trait Channel: Send {
     fn detach(self: Box<Self>) {}
 }
 
+/// Whether a start must end now: the code of the reason, or `None` to go on.
+/// For a call with a [`Watch`] it is [`Watch::stop`].
+pub type Stop<'a> = dyn Fn() -> Option<Code> + 'a;
+
+/// How often a wait for a machine looks at the deadline and the
+/// cancellation.
+pub(crate) const POLL: Duration = Duration::from_millis(20);
+
 /// A way to start commands on a machine: the part of `ssh` and `sudo` that
 /// differs (design/runtime.md, section 4.3).
 pub trait Transport: Send + Sync {
     /// Starts `command`, whose first element names the program, and copies
     /// `input` to its standard input. The elements are fixed texts that hold
     /// no value of a scenario.
-    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure>;
+    ///
+    /// A transport that waits for the machine has a limit of its own for the
+    /// wait, and asks `stop` again and again while it waits. When `stop`
+    /// gives a code, the start fails with it and the progress `NotStarted`.
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure>;
 
     /// The failure of a command whose shell never reported that it started:
     /// how it ended, and what it wrote to its standard error.
@@ -157,8 +175,13 @@ pub trait Transport: Send + Sync {
 }
 
 impl<T: Transport + ?Sized> Transport for Arc<T> {
-    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
-        (**self).start(command, input)
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
+        (**self).start(command, input, stop)
     }
 
     fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {
@@ -189,7 +212,13 @@ impl Posix {
         input: Input,
         watch: Option<&Watch<'_>>,
     ) -> Result<Done, Failure> {
-        let call = Call::start(&*self.transport, &script.finish(body), input, Kind::Plain)?;
+        let call = Call::start(
+            &*self.transport,
+            &script.finish(body),
+            input,
+            Kind::Plain,
+            &|| watch.and_then(Watch::stop),
+        )?;
         call.finish(&*self.transport, watch)
     }
 
@@ -250,7 +279,13 @@ impl Machine for Posix {
             no_nul(value)?;
         }
         let input: Input = Box::new(Cursor::new(request.stdin.clone()));
-        let call = Call::start(&*self.transport, &script.finish(EXEC), input, Kind::Program)?;
+        let call = Call::start(
+            &*self.transport,
+            &script.finish(EXEC),
+            input,
+            Kind::Program,
+            &|| watch.stop(),
+        )?;
         call.exec(&*self.transport, name, watch, output)
     }
 
@@ -310,6 +345,7 @@ impl Machine for Posix {
             &script.finish(READ),
             empty(),
             Kind::Content,
+            &|| None,
         )?;
         call.reader(Arc::clone(&self.transport))
             .map_err(|f| about(f, path))
@@ -333,7 +369,7 @@ impl Machine for Posix {
                 if change.is_none() {
                     return Ok(false);
                 }
-                self.attributes(path, &change)?;
+                self.attributes(path, &change, None)?;
                 Ok(true)
             }
             Some(entry) => Err(wrong_kind(path, entry.kind, "a directory")),
@@ -423,12 +459,17 @@ impl Posix {
     }
 
     /// Gives an entry the owner, the group and the mode of `change`.
-    fn attributes(&self, path: &str, change: &Change) -> Result<(), Failure> {
+    fn attributes(
+        &self,
+        path: &str,
+        change: &Change,
+        watch: Option<&Watch<'_>>,
+    ) -> Result<(), Failure> {
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
         script.var("rcl_own", change.owner.as_deref().unwrap_or_default());
         script.var("rcl_mode", change.mode.as_deref().unwrap_or_default());
-        self.run(ATTRS, script, empty(), None)
+        self.run(ATTRS, script, empty(), watch)
             .map_err(|f| about(f, path))?;
         Ok(())
     }
@@ -446,7 +487,7 @@ fn write(machine: &Posix, request: &WriteRequest, watch: &Watch<'_>) -> Result<W
     script.var("rcl_p", &operand(path));
     script.var("rcl_size", &size);
     let done = machine
-        .run(LOOK, script, empty(), None)
+        .run(LOOK, script, empty(), Some(watch))
         .map_err(|f| about(f, path))?;
     let look = Look::parse(&done.stdout).ok_or_else(|| unreadable(path))?;
     let target = look.target.as_str();
@@ -504,7 +545,7 @@ fn write(machine: &Posix, request: &WriteRequest, watch: &Watch<'_>) -> Result<W
             return Ok(unchanged);
         }
         if !request.compare {
-            machine.attributes(target, &change)?;
+            machine.attributes(target, &change, Some(watch))?;
         }
         return Ok(changed);
     }

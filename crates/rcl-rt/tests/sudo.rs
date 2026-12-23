@@ -25,7 +25,7 @@ use rcl_rt::engine::{
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
-use rcl_rt::host::posix::{Channel, Input, Posix, Transport};
+use rcl_rt::host::posix::{Channel, Input, Posix, Stop, Transport};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{ExecRequest, Exit, Failure, Machine, Progress, WriteRequest};
 use rcl_rt::op::EXEC;
@@ -201,6 +201,55 @@ fn the_test_accepts_and_refuses() {
     }
 }
 
+/// A transport whose machine does not answer: a start waits until `stop`
+/// gives a code, or ten seconds.
+struct Quiet;
+
+impl Transport for Quiet {
+    fn start(&self, _: &[String], _: Input, stop: &Stop<'_>) -> Result<Box<dyn Channel>, Failure> {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Some(code) = stop() {
+                return Err(Failure::new(code, Progress::NotStarted, "stopped"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(Failure::new(
+            Code::CONNECTION_LOST,
+            Progress::NotStarted,
+            "the start was not stopped",
+        ))
+    }
+}
+
+#[test]
+fn the_test_of_a_machine_that_does_not_answer_ends() {
+    let second = Duration::from_secs(1);
+    // The limit of the test, the deadline, whether the run is canceled.
+    let rows = [
+        (second / 5, None, false, Code::ELEVATION_FAILED),
+        (10 * second, Some(SECOND / 5), false, Code::ELEVATION_FAILED),
+        (10 * second, None, true, Code::CANCELED),
+    ];
+    for (limit, deadline, cancel, code) in rows {
+        let transport = Sudo::new(Arc::new(Quiet), "root", None, limit).unwrap();
+        let clock = SystemClock::new();
+        if cancel {
+            clock.canceler().request();
+        }
+        let start = Instant::now();
+        let failure = transport
+            .test(&Watch {
+                clock: &clock,
+                deadline: deadline.map(|n| clock.elapsed() + n),
+            })
+            .unwrap_err();
+        assert_eq!(failure.code, code, "{failure}");
+        assert_eq!(failure.progress, Progress::NotStarted, "{failure}");
+        assert!(start.elapsed() < 4 * second, "{failure}");
+    }
+}
+
 #[test]
 fn calls_run_through_sudo_with_and_without_a_password() {
     for password in [None, Some("pw 2")] {
@@ -311,9 +360,14 @@ struct Recording {
 }
 
 impl Transport for Recording {
-    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
         self.lines.lock().unwrap().push(command.to_vec());
-        self.inner.start(command, input)
+        self.inner.start(command, input, stop)
     }
 }
 

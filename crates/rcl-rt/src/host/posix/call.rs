@@ -14,16 +14,16 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{COMMAND, Channel, Event, Input, KILL, Script, Transport, empty, with_said};
+use super::{
+    COMMAND, Channel, Event, Input, KILL, POLL, Script, Stop, Transport, empty, with_said,
+};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{ExecResult, Exit, Failure, Progress, Stream};
 
-/// How often a call that waits looks at its deadline and the cancellation.
-const POLL: Duration = Duration::from_millis(20);
-
 /// How long the machine waits for the start of the script that ends a
-/// process.
+/// process. The deadline of the call has passed by then, or the run is
+/// canceled, so neither can limit this wait.
 const KILLER_START: Duration = Duration::from_secs(10);
 
 /// How much text before the report of the bootstrap a call keeps, for the
@@ -101,19 +101,21 @@ fn said(bytes: &[u8]) -> String {
 }
 
 impl Call {
-    /// Starts `script` with `payload` after it on the standard input.
+    /// Starts `script` with `payload` after it on the standard input. `stop`
+    /// can end the wait for the start.
     pub(super) fn start(
         transport: &dyn Transport,
         script: &str,
         payload: Input,
         kind: Kind,
+        stop: &Stop<'_>,
     ) -> Result<Call, Failure> {
         let mark = mark();
         let lines = script.matches('\n').count();
         let header = format!("{mark}\n{lines}\n{script}").into_bytes();
         let input: Input = Box::new(Cursor::new(header).chain(payload));
         let command: Vec<String> = COMMAND.iter().map(|s| (*s).to_owned()).collect();
-        let channel = transport.start(&command, input)?;
+        let channel = transport.start(&command, input, stop)?;
         Ok(Call {
             channel: Some(channel),
             mark,
@@ -417,9 +419,11 @@ impl Call {
         };
         let mut script = Script::new();
         script.var("rcl_k", &target);
-        let started = match Call::start(transport, &script.finish(KILL), empty(), Kind::Plain) {
+        let until = Instant::now() + KILLER_START;
+        let late = || (Instant::now() >= until).then_some(Code::TIMEOUT);
+        let script = script.finish(KILL);
+        let started = match Call::start(transport, &script, empty(), Kind::Plain, &late) {
             Ok(mut killer) => {
-                let until = Instant::now() + KILLER_START;
                 while killer.report.is_none() && killer.end.is_none() {
                     let left = until.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -449,6 +453,18 @@ fn lost(message: &str) -> Failure {
         Code::CONNECTION_LOST,
         Progress::Unknown,
         format!("the connection to the machine was lost: {message}"),
+    )
+}
+
+/// The failure of a start that ended because its [`Stop`] gave `code`.
+pub(in crate::host) fn not_started(code: Code) -> Failure {
+    Failure::new(
+        code,
+        Progress::NotStarted,
+        format!(
+            "the call was ended before the machine started it: {}",
+            why(code)
+        ),
     )
 }
 
