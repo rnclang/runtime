@@ -202,6 +202,7 @@ impl Operation for File {
             Some(stream) => cx
                 .streams
                 .open(stream)
+                .map_err(Failure::before_change)
                 .and_then(|content| cx.machine.write_from(&request, content, &cx.watch())),
         };
         match written {

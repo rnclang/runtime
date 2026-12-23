@@ -245,6 +245,8 @@ pub struct Recorded<'a> {
     /// every record.
     days: u64,
     counts: Counts,
+    /// The output of the program is lost ([`Event::Unwritten`]).
+    unwritten: bool,
 }
 
 impl<'a> Recorded<'a> {
@@ -266,6 +268,7 @@ impl<'a> Recorded<'a> {
             record,
             days,
             counts: Counts::default(),
+            unwritten: false,
         }
     }
 
@@ -356,8 +359,8 @@ impl<'a> Recorded<'a> {
                 o.str("ended", &time(*t));
                 o.str("status", status.as_str());
                 let exit = match status {
-                    RunStatus::Success => "0",
-                    RunStatus::Failed => "1",
+                    RunStatus::Success if !self.unwritten => "0",
+                    _ => "1",
                 };
                 o.raw("exitStatus", exit);
                 if let Some(e) = e {
@@ -413,6 +416,7 @@ impl Sink for Recorded<'_> {
     /// The line comes first, so that a warning about it comes before the
     /// event `end`, which stays the last one (events.md, section 7).
     fn event(&mut self, event: &Event<'_>) {
+        self.unwritten |= matches!(event, Event::Unwritten { .. });
         self.write(event);
         self.sink.event(event);
     }
@@ -447,6 +451,7 @@ mod tests {
             record: Some(record),
             days: 90,
             counts: Counts::default(),
+            unwritten: false,
         };
         let at = Position::new("main.rcl", 1, 1);
         let time = Timestamp::default();

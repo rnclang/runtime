@@ -106,13 +106,14 @@ impl Reader {
     /// Notes a lost connection: the next operation that needs the session
     /// opens it again (sessions.md, section 2.3). What the operation did
     /// with the bytes that it got is known, although a lost connection
-    /// leaves the outcome of a call on that machine unknown.
+    /// leaves the outcome of a call on that machine unknown. After a deadline
+    /// and a cancellation the outcome of every operation is unknown.
     fn failed(&self, mut failure: Failure) -> Failure {
         if failure.code == Code::CONNECTION_LOST {
             self.session.lose(&self.ready);
             self.lost.store(true, Ordering::SeqCst);
         }
-        if failure.progress == Progress::Unknown {
+        if failure.progress == Progress::Unknown && !failure.is_stop() {
             failure.progress = Progress::Completed;
         }
         failure

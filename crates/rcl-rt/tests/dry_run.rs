@@ -1327,7 +1327,7 @@ fn the_report_shows_what_a_run_would_do() {
     assert_eq!(status, 0, "{err}");
     golden("dry-run-report.txt", &out);
     assert!(!out.contains("s3cr3t"), "{out}");
-    assert!(err.contains("planned Configure the server\n"), "{err}");
+    assert!(err.contains("planned  Configure the server\n"), "{err}");
     assert!(err.contains("0 changed"), "{err}");
 }
 

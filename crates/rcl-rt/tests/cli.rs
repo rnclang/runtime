@@ -544,6 +544,175 @@ fn the_argument_file() {
     }
 }
 
+/// An error in the argument file is one error: the parameters that the file
+/// gives are not missing. If the file cannot be read, nobody knows which
+/// ones it gives.
+#[test]
+fn an_error_in_the_argument_file_makes_no_parameter_missing() {
+    let params = vec![
+        Parameter {
+            primary: true,
+            ..param("n", "int", None)
+        },
+        param("name", "string", None),
+        param("other", "string", None),
+    ];
+    let missing = |name: &str| format!("the parameter {name} is required: give it with --{name}");
+    let rows: [(&str, &str, &[&str], Vec<String>); 5] = [
+        (
+            "a key that is no parameter",
+            "{n: 3, name: a, other: b, zzz: 1}",
+            &[],
+            vec![r#"the argument file f.yaml: /zzz: the scenario has no parameter "zzz""#.into()],
+        ),
+        (
+            "a value of another type",
+            "{n: x, name: a, other: b}",
+            &[],
+            vec!["the argument file f.yaml: RCL6103 /n: expected int, found a string".into()],
+        ),
+        (
+            "a parameter that the file does not give",
+            "{n: x, name: a}",
+            &[],
+            vec![
+                "the argument file f.yaml: RCL6103 /n: expected int, found a string".into(),
+                missing("other"),
+            ],
+        ),
+        (
+            "an error of the command line next to it",
+            "{n: x, name: a, other: b}",
+            &["--nope"],
+            vec![
+                "unknown option --nope".into(),
+                "the argument file f.yaml: RCL6103 /n: expected int, found a string".into(),
+            ],
+        ),
+        (
+            "a file that is no object",
+            "[1, 2]",
+            &[],
+            vec!["the argument file f.yaml: the document is not an object of arguments".into()],
+        ),
+    ];
+    for (name, file, argv, want) in rows {
+        let mut argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        argv.push("--args-file=f.yaml".into());
+        let read = |_: Input<'_>| Ok(file.to_owned());
+        let errors = bind(&params, &argv, &read).unwrap_err();
+        let errors: Vec<String> = errors.into_iter().map(|e| e.message).collect();
+        assert_eq!(errors, want, "{name}");
+    }
+}
+
+/// A standard output that fails with one kind of error.
+struct Failing(std::io::ErrorKind);
+
+impl std::io::Write for Failing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(self.0.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A program whose output is lost, as on a full disk, says so and ends with
+/// 1, although its run succeeded. A pipe whose reader has ended is no error
+/// (tool.md, section "Cancellation").
+#[test]
+fn an_output_that_cannot_be_written_is_a_failure_of_the_program() {
+    use std::io::ErrorKind::{BrokenPipe, StorageFull};
+    let params = vec![Parameter {
+        primary: true,
+        ..param("cmd", "list[string]", None)
+    }];
+    let output = "the output cannot be written: ";
+    let report = "the report of the dry run cannot be written: ";
+    let rows: [(&[&str], &str, &str); 6] = [
+        (&["deploy"], output, "error: "),
+        (&["--events=json", "deploy"], output, r#""event":"warning""#),
+        (&["--dry-run", "deploy"], report, "error: "),
+        (&["--dry-run", "--exit-code", "deploy"], report, "error: "),
+        (&["--help"], "standard output cannot be written: ", "app: "),
+        (
+            &["--version"],
+            "standard output cannot be written: ",
+            "app: ",
+        ),
+    ];
+    for (argv, message, start) in rows {
+        for kind in [StorageFull, BrokenPipe] {
+            let machine = Scripted::new("local", vec![ExecEntry::exit(&["deploy"], 0, "ok\n", "")]);
+            let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            let mut err = Vec::new();
+            let status = cli::run_with(
+                "app",
+                &program(),
+                &params,
+                &args,
+                &machine,
+                &rcl_rt::cli::secrets::System,
+                &mut Failing(kind),
+                &mut err,
+                Style::default(),
+            );
+            let err = String::from_utf8(err).unwrap();
+            let lines: Vec<&str> = err.lines().filter(|l| l.contains(message)).collect();
+            if kind == BrokenPipe {
+                let work_left = argv.contains(&"--exit-code");
+                let want = if work_left {
+                    exit::WORK_LEFT
+                } else {
+                    exit::SUCCESS
+                };
+                assert_eq!(status, want, "{argv:?}: {err}");
+                assert!(lines.is_empty(), "{argv:?}: {err}");
+                continue;
+            }
+            assert_eq!(status, exit::FAILED, "{argv:?}: {err}");
+            assert_eq!(lines.len(), 1, "{argv:?}: {err}");
+            assert!(lines[0].contains(start), "{argv:?}: {err}");
+            if argv.contains(&"--events=json") {
+                // The end of the run stays the last event.
+                let last = err.lines().last().unwrap();
+                assert!(last.contains(r#""event":"end""#), "{err}");
+                assert!(last.contains(r#""status":"success""#), "{err}");
+            }
+        }
+    }
+}
+
+/// The summary counts a step as the record of the run does (tool.md, section
+/// "The lines"): a process may have changed something.
+#[test]
+fn a_change_that_nobody_knows_counts_as_a_change() {
+    let params = vec![Parameter {
+        primary: true,
+        ..param("cmd", "list[string]", None)
+    }];
+    let machine = Scripted::new("local", vec![ExecEntry::exit(&["deploy"], 0, "ok\n", "")]);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    cli::run_with(
+        "app",
+        &program(),
+        &params,
+        &["deploy".into()],
+        &machine,
+        &rcl_rt::cli::secrets::System,
+        &mut out,
+        &mut err,
+        Style::default(),
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.starts_with("Success: 0 ok, 1 changed, 0 skipped, 0 failed"),
+        "{err}"
+    );
+}
+
 #[test]
 fn option_names() {
     let rows = [

@@ -615,7 +615,8 @@ pub(super) fn write<'a>(
 }
 
 /// Writes what a reader gives to the new file at `path`, piece by piece,
-/// until its end or a stop of `watch`.
+/// until its end or a stop of `watch`. The target is as it was after a
+/// stop, and the new file goes away.
 fn pour(from: &mut dyn Read, to: &mut File, path: &Path, watch: &Watch<'_>) -> Result<(), Failure> {
     let mut piece = vec![0u8; PIECE];
     loop {
@@ -625,8 +626,9 @@ fn pour(from: &mut dyn Read, to: &mut File, path: &Path, watch: &Watch<'_>) -> R
             } else {
                 "the deadline passed"
             };
-            return Err(fail(
+            return Err(Failure::new(
                 code,
+                Progress::Unknown,
                 say!(
                     "{} before the whole content arrived; the target is unchanged",
                     public(why)
@@ -750,7 +752,10 @@ impl New<'_> {
 
         step(Step::Content, &temp).map_err(|e| system(&e, "write", &temp.path))?;
         if self.unseen {
-            pour(content, &mut temp.file, &temp.path, watch)?;
+            pour(content, &mut temp.file, &temp.path, watch).map_err(|failure| Failure {
+                untouched: temp.discard(),
+                ..failure
+            })?;
             if self.old.is_some() && same_files(&temp.path, target)? {
                 return Ok(Written::default());
             }
@@ -1088,6 +1093,12 @@ impl Temp {
             }
         }
         unreachable!("the names do not end")
+    }
+
+    /// Removes the new file now, and gives whether it is gone.
+    fn discard(&mut self) -> bool {
+        self.keep = fs::remove_file(&self.path).is_ok();
+        self.keep
     }
 }
 

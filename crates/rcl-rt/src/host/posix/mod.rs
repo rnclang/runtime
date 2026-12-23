@@ -808,12 +808,11 @@ fn write(
         });
     }
     let new = machine.receive(target, source, watch)?;
-    let written = replace(machine, request, &look, Some(Content::New(&new)), watch);
-    if written.is_err() {
+    replace(machine, request, &look, Some(Content::New(&new)), watch).map_err(|mut failure| {
         // The call that takes the new file may not have started.
-        machine.discard(&new);
-    }
-    written
+        failure.untouched &= machine.discard(&new);
+        failure
+    })
 }
 
 /// Where the file that takes the place of a target gets its content.
@@ -869,7 +868,12 @@ fn replace(
     let same = match content {
         None => true,
         Some(Content::Bytes(bytes)) => look.content.as_deref() == Some(bytes),
-        Some(Content::New(new)) => new.size == old.size && machine.same(new, target, watch)?,
+        Some(Content::New(new)) => {
+            new.size == old.size
+                && machine
+                    .same(new, target, watch)
+                    .map_err(Failure::before_change)?
+        }
     };
     if same {
         if let Some(Content::New(new)) = content {

@@ -223,11 +223,11 @@ fn output_events_come_between_start_and_end_and_join_to_the_fields() {
 #[test]
 fn the_text_sink_shows_the_output_with_verbose_only() {
     let rows = [
-        ("without --verbose", false, "ok      Build\n"),
+        ("without --verbose", false, "changed? Build\n"),
         (
             "with --verbose",
             true,
-            "compiling\nwarning: unused\nok      Build\n",
+            "compiling\nwarning: unused\nchanged? Build\n",
         ),
     ];
     for (name, verbose, want) in rows {

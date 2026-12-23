@@ -248,6 +248,32 @@ fn the_outcome_of_a_host_has_a_line() {
     assert_eq!(hosts, want);
 }
 
+/// The record holds the exit status of the program, which is 1 if its
+/// output cannot be written, although the run succeeded.
+#[test]
+fn an_output_that_is_lost_is_in_the_exit_status() {
+    for (lost, exit) in [(false, 0), (true, 1)] {
+        let dir = Dir::new(if lost { "lost" } else { "kept" });
+        recorded(&dir.0, 90, &|sink| {
+            let time = moment("2026-12-22T10:02:41Z");
+            if lost {
+                let message = &"the output cannot be written".into();
+                sink.event(&Event::Unwritten { time, message });
+            }
+            sink.event(&Event::End {
+                time,
+                status: RunStatus::Success,
+                duration: 0,
+                error: None,
+            });
+        });
+        let record = fs::read_to_string(dir.0.join(FILE)).unwrap();
+        let end = record.lines().last().unwrap();
+        let want = format!(r#""status":"success","exitStatus":{exit},"#);
+        assert!(end.contains(&want), "{end}");
+    }
+}
+
 fn golden(name: &str, got: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")

@@ -339,6 +339,15 @@ pub enum Event<'a> {
         /// A text for people.
         message: &'a Shown,
     },
+    /// The program cannot write its output, or the report of a dry run, to
+    /// standard output, as on a full disk. It then ends with the status 1,
+    /// although the run succeeded. This comes before [`Event::End`].
+    Unwritten {
+        /// When it happened.
+        time: Timestamp,
+        /// A text for people.
+        message: &'a Shown,
+    },
     /// A line that only a run with `--verbose` reports to a person.
     Detail {
         /// When it happened.
@@ -417,6 +426,59 @@ impl Sink for Both<'_> {
 
     fn beat(&mut self, now: Timestamp) {
         self.0.beat(now);
+    }
+}
+
+/// A sink that passes every event on and holds back the end of the run, so
+/// that the program can write its output before it.
+pub(crate) struct Held<'a> {
+    sink: &'a mut dyn Sink,
+    end: Option<(Timestamp, RunStatus, i64, Option<RunError>)>,
+}
+
+impl<'a> Held<'a> {
+    /// A sink before `sink`.
+    pub(crate) fn new(sink: &'a mut dyn Sink) -> Held<'a> {
+        Held { sink, end: None }
+    }
+
+    /// Passes the end of the run on, after the failure `unwritten` to write
+    /// the output.
+    pub(crate) fn release(self, unwritten: Option<&Shown>) {
+        let Some((time, status, duration, error)) = self.end else {
+            return;
+        };
+        if let Some(message) = unwritten {
+            self.sink.event(&Event::Unwritten { time, message });
+        }
+        self.sink.event(&Event::End {
+            time,
+            status,
+            duration,
+            error: error.as_ref(),
+        });
+    }
+}
+
+impl Sink for Held<'_> {
+    fn event(&mut self, event: &Event<'_>) {
+        match *event {
+            Event::End {
+                time,
+                status,
+                duration,
+                error,
+            } => self.end = Some((time, status, duration, error.cloned())),
+            _ => self.sink.event(event),
+        }
+    }
+
+    fn wants_output(&self) -> bool {
+        self.sink.wants_output()
+    }
+
+    fn beat(&mut self, now: Timestamp) {
+        self.sink.beat(now);
     }
 }
 

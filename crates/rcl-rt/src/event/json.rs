@@ -358,7 +358,7 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
             o.end()
         }
         Event::Host { .. } | Event::Hosts { .. } | Event::Detail { .. } => String::new(),
-        Event::Warning { time, message } => {
+        Event::Warning { time, message } | Event::Unwritten { time, message } => {
             let mut o = head("warning", *time, None);
             o.str("message", message);
             o.end()

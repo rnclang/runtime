@@ -112,11 +112,11 @@ impl Posix {
         )?;
         let sent = match self.send(&mut call, &mut *reader, to, watch) {
             Ok(sent) => sent,
-            Err(failure) => {
+            Err(mut failure) => {
                 // The end of the input can reach the script before the
                 // signal does: it then reports the part as a whole.
                 if let Some(part) = Received::parse(call.printed()) {
-                    self.discard(&part);
+                    failure.untouched &= self.discard(&part);
                 }
                 return Err(failure);
             }
@@ -143,7 +143,7 @@ impl Posix {
 
     /// Copies `source` to the call until the end of either, and gives the
     /// number of bytes. A source that fails and a limit that passes end the
-    /// call.
+    /// call; the failure says whether that removed the new file.
     fn send(
         &self,
         call: &mut Call,
@@ -162,14 +162,18 @@ impl Posix {
                 } else {
                     "the deadline passed"
                 };
-                return Err(Failure::new(
+                let failure = Failure::new(
                     code,
-                    Progress::Completed,
+                    Progress::Unknown,
                     say!(
                         "{} before the whole content arrived; the target is unchanged",
                         public(why)
                     ),
-                ));
+                );
+                return Err(Failure {
+                    untouched: call.cleaned(),
+                    ..failure
+                });
             }
             let piece = match waiting.take() {
                 Some(piece) => piece,
@@ -192,7 +196,10 @@ impl Posix {
                     }
                     Err(e) => {
                         call.end(&*self.transport, to, &mut |_, _| {});
-                        return Err(Failure::of_content(e));
+                        return Err(Failure {
+                            untouched: call.cleaned(),
+                            ..Failure::of_content(e)
+                        });
                     }
                 },
             };
@@ -237,10 +244,12 @@ impl Posix {
     /// Removes a new file that did not take the place of its target. The
     /// limits of the call can have passed, so this has [`GONE`] of its own.
     /// If it fails, for example because the connection is lost, the file
-    /// stays: the failure that led here is the one to report.
-    pub(super) fn discard(&self, new: &Received) {
+    /// stays: the failure that led here is the one to report. Gives whether
+    /// the file is gone.
+    pub(super) fn discard(&self, new: &Received) -> bool {
         let grace = Grace::new(GONE);
-        let _ = self.remove(&new.path, Removal::File, &grace.watch());
+        self.remove(&new.path, Removal::File, &grace.watch())
+            .is_ok()
     }
 }
 
@@ -253,7 +262,7 @@ fn equal(a: impl Read, b: impl Read, watch: &Watch<'_>) -> Result<bool, Failure>
         if let Some(code) = watch.stop() {
             return Err(Failure::new(
                 code,
-                Progress::Completed,
+                Progress::Unknown,
                 "the call was ended while it compared the content; the target is unchanged",
             ));
         }
