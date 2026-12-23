@@ -592,10 +592,12 @@ impl Machine for Posix {
         write(self, request, Some(content), watch)
     }
 
-    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
         let path = &request.path;
         if let Some(entry) = self.entry(path, watch).map_err(Failure::before_change)? {
-            return self.existing_directory(request, &entry, watch);
+            return self
+                .existing_directory(request, &entry, watch)
+                .map(Written::from);
         }
         let mut script = Script::new();
         script.var("rcl_p", &operand(entry_path(path)));
@@ -609,11 +611,23 @@ impl Machine for Posix {
             .map_err(|f| about(f, path))?;
         // Another writer made something at the path since the look. Before
         // that the script can have made directories on the way.
-        let changed = match text(&done.stdout).trim_end() {
-            "found 0" => false,
-            "found 1" => true,
-            _ => return Ok(true),
-        };
+        let found = text(&done.stdout);
+        let changed = found.trim_end() != "found 0";
+        let warnings = done
+            .warnings
+            .into_iter()
+            .map(|(kind, reason)| match kind.as_str() {
+                "label" => unlabeled(path, &reason),
+                _ => say!(
+                    "a directory on the way to {} did not get the SELinux label of its path: {}",
+                    public(path),
+                    reason
+                ),
+            })
+            .collect();
+        if !found.starts_with("found ") {
+            return Ok(Written { changed, warnings });
+        }
         let set = self.entry(path, watch).and_then(|entry| match entry {
             Some(entry) => self.existing_directory(request, &entry, watch),
             None => Err(about(
@@ -625,8 +639,11 @@ impl Machine for Posix {
                 path,
             )),
         });
-        set.map(|set| changed || set)
-            .map_err(|f| f.after_change(changed))
+        set.map(|set| Written {
+            changed: changed || set,
+            warnings,
+        })
+        .map_err(|f| f.after_change(changed))
     }
 
     fn remove(&self, path: &str, removal: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
@@ -653,7 +670,7 @@ impl Machine for Posix {
         self.create_file(request, watch)
     }
 
-    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<Written, Failure> {
         no_nul(target)?;
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
@@ -661,7 +678,14 @@ impl Machine for Posix {
         let done = self
             .run(LINK, script, empty(), watch)
             .map_err(|f| about(f, path))?;
-        Ok(text(&done.stdout).trim_end() == "changed")
+        Ok(Written {
+            changed: text(&done.stdout).trim_end() == "changed",
+            warnings: done
+                .warnings
+                .iter()
+                .map(|(_, reason)| unlabeled(path, reason))
+                .collect(),
+        })
     }
 
     fn boot_id(&self, watch: &Watch<'_>) -> Result<String, Failure> {
@@ -716,7 +740,10 @@ impl Posix {
             warnings: done
                 .warnings
                 .into_iter()
-                .map(|(_, reason)| unflushed(dir, path, &reason))
+                .map(|(kind, reason)| match kind.as_str() {
+                    "label" => unlabeled(path, &reason),
+                    _ => unflushed(dir, path, &reason),
+                })
                 .collect(),
         })
     }
@@ -1428,6 +1455,37 @@ mod tests {
             assert!(!BOOTSTRAP.contains(bad), "{bad:?}");
         }
         assert!(!BOOTSTRAP.contains("\\\\") && !BOOTSTRAP.contains("\\'"));
+    }
+
+    /// The signals of `kill.sh`, with functions in the place of what it
+    /// starts. Only a group on macOS is stopped first, and only outside of
+    /// `sudo` (rnclang/runtime#301).
+    #[test]
+    fn the_signals_that_end_a_process() {
+        let rows = [
+            ("Darwin", "", "-77", "TERM STOP KILL"),
+            ("Darwin", "", "77", "TERM KILL"),
+            ("Darwin", "501", "-77", "TERM KILL"),
+            ("Linux", "", "-77", "TERM KILL"),
+        ];
+        for (kernel, sudo, target, want) in rows {
+            let script = format!(
+                "kill() {{ echo \"$*\"; }}; sleep() {{ :; }}; uname() {{ echo {kernel}; }}\n\
+                 rcl_k={target}\n{KILL}"
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("SUDO_UID", sudo)
+                .output()
+                .unwrap();
+            let want: String = want
+                .split(' ')
+                .map(|signal| format!("-{signal} {target}\n"))
+                .collect();
+            let name = format!("{kernel} {sudo} {target}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), want, "{name}");
+            assert!(output.status.success(), "{name}");
+        }
     }
 
     #[test]

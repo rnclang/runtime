@@ -117,6 +117,11 @@ rules! {
         s4_2_a_replaced_file_keeps_its_label
         s4_2_backup_gets_the_label_of_its_own_path
         s4_2_a_file_system_whose_files_have_one_label
+        s4_2_a_label_that_is_refused_fails_the_step
+        s4_2_a_label_of_the_policy_that_is_refused_is_a_warning
+        s4_7_new_directories_get_the_label_of_the_policy
+        s4_8_a_link_gets_the_label_of_the_policy
+        s5_2_the_file_of_random_string_gets_the_label_of_the_policy
     }
     sources {
         n10_4_a_file_gets_its_content_from_a_source

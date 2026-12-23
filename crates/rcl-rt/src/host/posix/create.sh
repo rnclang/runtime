@@ -3,7 +3,8 @@
 # new file in its directory, which only the user of the session can read; its
 # content; the owner rcl_user and the group rcl_group, if any; the mode
 # rcl_mode; a flush; a hard link to the path with ln, which fails if something
-# has the path; the removal of the new file under its own name. Prints "new",
+# has the path; the removal of the new file under its own name; the label of
+# the policy. A problem after the link is a warning. Prints "new",
 # or "exists" and the content of the regular file that has the path, before or
 # because another run made it first. A file is never replaced.
 rcl_nt=
@@ -41,6 +42,7 @@ if ln "$rcl_nt" "$rcl_p" 2>/dev/null; then
 	rm -f "$rcl_nt"
 	rcl_nt=
 	printf 'new\n'
+	rcl_label "$rcl_p" label
 	rcl_w=$(sync "$rcl_d" 2>&1) || rcl_warn sync "$rcl_w"
 	exit 0
 fi

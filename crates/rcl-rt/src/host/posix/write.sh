@@ -31,7 +31,7 @@ if rcl_blind "$rcl_mode"; then
 fi
 chmod "$rcl_mode" "$rcl_nt" || rcl_fail 5202 'cannot give its mode to a new file'
 if [ "$rcl_old" = 1 ] && [ -n "$rcl_se" ]; then
-	chcon --reference="$rcl_p" "$rcl_nt" || rcl_fail 5204 'cannot give its SELinux label to a new file'
+	chcon --reference="$rcl_p" "$rcl_nt" || rcl_fail 5202 'cannot give its SELinux label to a new file'
 fi
 if [ "$rcl_val" = 1 ]; then
 	rcl_search "$1" || rcl_fail 5206 'cannot be run to validate the new file'
@@ -74,20 +74,16 @@ if [ -n "$rcl_bk" ]; then
 	fi
 	chmod "$rcl_bkmode" "$rcl_bt" || rcl_fail 5202 'cannot be copied: the copy cannot get its mode'
 	if [ -n "$rcl_bo" ] && [ -n "$rcl_se" ]; then
-		chcon --reference="$rcl_bk" "$rcl_bt" || rcl_fail 5204 'cannot be copied: the copy cannot get the SELinux label of backup'
+		chcon --reference="$rcl_bk" "$rcl_bt" || rcl_fail 5202 'cannot be copied: the copy cannot get the SELinux label of backup'
 	fi
 	rcl_blind "$rcl_bkmode" || sync "$rcl_bt" || rcl_fail 5204 'cannot be copied: the copy cannot be flushed'
 	mv -f "$rcl_bt" "$rcl_bk" || rcl_fail 5204 'cannot be copied: the copy cannot replace backup'
 	rcl_bt=
-	if [ -z "$rcl_bo" ] && [ -n "$rcl_se" ]; then
-		rcl_w=$(restorecon "$rcl_bk" 2>&1) || rcl_warn label-backup "$rcl_w"
-	fi
+	[ -n "$rcl_bo" ] || rcl_label "$rcl_bk" label-backup
 	rcl_w=$(sync "$rcl_bd" 2>&1) || rcl_warn sync-backup "$rcl_w"
 fi
 mv -f "$rcl_nt" "$rcl_p" || rcl_fail 5204 'cannot be replaced by the new file'
 rcl_nt=
-if [ "$rcl_old" != 1 ] && [ -n "$rcl_se" ]; then
-	rcl_w=$(restorecon "$rcl_p" 2>&1) || rcl_warn label "$rcl_w"
-fi
+[ "$rcl_old" = 1 ] || rcl_label "$rcl_p" label
 rcl_w=$(sync "$rcl_dd" 2>&1) || rcl_warn sync "$rcl_w"
 exit 0

@@ -426,15 +426,25 @@ impl WriteRequest {
     }
 }
 
-/// What `write` did.
+/// What `write`, `directory` and `link` did.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Written {
-    /// Whether it changed anything.
+    /// Whether the call changed anything.
     pub changed: bool,
-    /// Problems after the new file took the place of the target, which do
-    /// not fail the call: a label or a flush of the directory. A tool
-    /// prints each one as a warning.
+    /// Problems that do not fail the call, because it did its work: a new
+    /// entry without the label of its path, or a directory that was not
+    /// flushed. A tool prints each one as a warning.
     pub warnings: Vec<Message>,
+}
+
+/// A call without a problem that changed something, or did not.
+impl From<bool> for Written {
+    fn from(changed: bool) -> Written {
+        Written {
+            changed,
+            warnings: Vec::new(),
+        }
+    }
 }
 
 /// What `directory` makes a directory have (operations.md, section 4.7).
@@ -816,8 +826,9 @@ pub trait Machine: Send + Sync {
     }
 
     /// Makes a directory exist with an owner, group and mode, creating the
-    /// directories on the way. Says whether it changed anything.
-    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
+    /// directories on the way. Every directory that it makes gets the
+    /// SELinux label that the policy has for its path.
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
         let _ = (request, watch);
         Err(unsupported(self.name(), "directory"))
     }
@@ -830,8 +841,9 @@ pub trait Machine: Send + Sync {
     }
 
     /// Makes `path` a symbolic link to `target`, replacing a link that
-    /// points elsewhere in one step. Says whether it changed anything.
-    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
+    /// points elsewhere in one step. A link that it makes gets the SELinux
+    /// label that the policy has for its path.
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<Written, Failure> {
         let _ = (path, target, watch);
         Err(unsupported(self.name(), "link"))
     }

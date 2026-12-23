@@ -55,6 +55,21 @@ fi
 echo "$sum  $dir/$image" | $check -c - >&2
 rm -f "$dir/disk.qcow2"
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$dir/disk.qcow2"
+# What the tests of refused labels need: a type that every user may read and
+# remove but nobody may give to a file, a directory where the policy asks for
+# it, and a file that has it. Only permissive mode lets a file get it.
+labels=
+if [ "$system" = almalinux ]; then
+    module='(type rcl_refused_t) (roletype object_r rcl_refused_t)
+        (allow unconfined_t rcl_refused_t (file (getattr open read ioctl lock map link unlink)))
+        (filecon "/var/www/refused/.*" any (system_u object_r rcl_refused_t ((s0) (s0))))'
+    module=$(echo "$module" | tr -s ' \n' ' ')
+    labels="
+  - echo '$module' >/root/rcl.cil && semodule -i /root/rcl.cil
+  - mkdir -p /var/www/refused && restorecon /var/www /var/www/refused
+  - echo old >/var/www/refused/old && chown rcl:rcl /var/www/refused/old
+  - setenforce 0 && chcon -t rcl_refused_t /var/www/refused/old; setenforce 1"
+fi
 echo 'instance-id: rcl-test' >"$dir/meta-data"
 cat >"$dir/user-data" <<END
 #cloud-config
@@ -71,7 +86,7 @@ chpasswd:
     - {name: rcl, password: '$password', type: text}
 runcmd:
   - echo '54321:x:4321:4321::/:/bin/false' >>/etc/passwd
-  - echo '54321:x:4321:' >>/etc/group
+  - echo '54321:x:4321:' >>/etc/group$labels
 END
 cloud-localds "$dir/seed.img" "$dir/user-data" "$dir/meta-data"
 rm "$dir/user-data"

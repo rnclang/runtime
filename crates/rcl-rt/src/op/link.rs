@@ -8,6 +8,7 @@ use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::FileKind;
 use crate::op::contract::{self, link};
 use crate::op::directory::{changed, wrong_kind};
+use crate::op::file::made;
 use crate::op::fs::{check_path, failed};
 
 /// The operation `link`.
@@ -33,7 +34,7 @@ impl Operation for Link {
         let path = args.get(link::PATH).as_str().unwrap_or_default();
         let to = args.get(link::TO).as_str().unwrap_or_default();
         match cx.machine.link(path, to, &cx.watch()) {
-            Ok(changed) => Outcome::success(Some(changed), Vec::new()),
+            Ok(done) => made(done),
             Err(f) => failed(f),
         }
     }

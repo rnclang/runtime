@@ -434,7 +434,7 @@ impl Machine for Careless {
         Local.write_from(request, content, watch).map(careless)
     }
 
-    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
         self.call()?;
         Local.directory(request, watch)
     }
@@ -444,7 +444,7 @@ impl Machine for Careless {
         Local.remove(path, removal, watch)
     }
 
-    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<Written, Failure> {
         self.call()?;
         Local.link(path, target, watch)
     }

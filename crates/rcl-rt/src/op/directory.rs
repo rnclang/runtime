@@ -7,10 +7,10 @@
 use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
-use crate::host::{DirectoryRequest, Failure, FileKind, Progress, Removal};
+use crate::host::{DirectoryRequest, Failure, FileKind, Progress, Removal, Written};
 use crate::message::public;
 use crate::op::contract::{self, directory};
-use crate::op::file::{STATES, absent, invalid};
+use crate::op::file::{STATES, absent, invalid, made};
 use crate::op::fs::{check_enum, check_path, check_range, failed};
 use crate::say;
 
@@ -56,7 +56,9 @@ impl Operation for Directory {
             {
                 return invalid("directory with state \"absent\" takes no owner, group or mode");
             }
-            cx.machine.remove(path, Removal::Directory, &cx.watch())
+            cx.machine
+                .remove(path, Removal::Directory, &cx.watch())
+                .map(Written::from)
         } else {
             let request = DirectoryRequest {
                 path: path.to_owned(),
@@ -67,7 +69,7 @@ impl Operation for Directory {
             cx.machine.directory(&request, &cx.watch())
         };
         match done {
-            Ok(changed) => Outcome::success(Some(changed), Vec::new()),
+            Ok(done) => made(done),
             Err(f) => failed(f),
         }
     }

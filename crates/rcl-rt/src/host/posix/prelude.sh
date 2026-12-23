@@ -22,6 +22,12 @@ rcl_go() {
 rcl_warn() {
 	printf '%s warn %s %s\n' "$rcl_m" "$1" "${2%%"$rcl_nl"*}"
 }
+# rcl_label PATH KIND: gives PATH, which the script made, the SELinux label
+# that the policy has for it. A problem there is a warning of KIND.
+rcl_label() {
+	[ -e /sys/fs/selinux ] || return 0
+	rcl_w=$(restorecon "$1" 2>&1) || rcl_warn "$2" "$rcl_w"
+}
 # rcl_variant: sets rcl_v to g for the stat of GNU and BusyBox, and to b for
 # that of BSD.
 rcl_variant() {

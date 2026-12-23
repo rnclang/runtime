@@ -624,16 +624,16 @@ impl host::Machine for Scoped<'_> {
         self.written(reply, watch)
     }
 
-    fn directory(&self, _: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
-        self.fields(self.op.name, watch)?.changed()
+    fn directory(&self, _: &DirectoryRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        Ok(self.fields(self.op.name, watch)?.changed()?.into())
     }
 
     fn remove(&self, _: &str, _: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
         self.fields(self.op.name, watch)?.changed()
     }
 
-    fn link(&self, _: &str, _: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
-        self.fields(self.op.name, watch)?.changed()
+    fn link(&self, _: &str, _: &str, watch: &Watch<'_>) -> Result<Written, Failure> {
+        Ok(self.fields(self.op.name, watch)?.changed()?.into())
     }
 
     fn create(&self, _: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {

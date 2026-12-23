@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use rcl_rt::Code;
 use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
 use rcl_rt::host::local::{Local, Step, System, Traced};
-use rcl_rt::host::{DirectoryRequest, Failure, Machine, Progress, WriteRequest, Written};
+use rcl_rt::host::{
+    CreateRequest, Created, DirectoryRequest, Failure, Machine, Progress, WriteRequest, Written,
+};
 
 /// A directory of its own for a test, removed at the end.
 struct Scratch(PathBuf);
@@ -124,7 +126,7 @@ fn a_new_entry_gets_its_mode_whatever_the_mask_is() {
     }
     // SAFETY: as above.
     unsafe { libc::umask(old) };
-    assert!(made.unwrap());
+    assert!(made.unwrap().changed);
     assert_eq!(mode(&s.path("a/dir")), 0o755, "a directory");
     for ((name, _, _, want), (path, written)) in rows.iter().zip(results) {
         assert!(written.unwrap().changed, "{name}");
@@ -390,7 +392,7 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
             Ok(1),
         ),
         (
-            "a label that cannot be given fails before the rename",
+            "a label that cannot be given fails before the rename, whatever the system says",
             old.clone(),
             Recorder {
                 selinux: true,
@@ -408,7 +410,7 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
                 "label of the new file",
                 "set label system_u:object_r:etc_t:s0",
             ],
-            Err(Code::FILE_ERROR),
+            Err(Code::PERMISSION_DENIED),
         ),
         (
             "without SELinux there is no label step",
@@ -455,6 +457,127 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
         }
         assert_eq!(s.leftovers(), Vec::<String>::new(), "{name}");
     }
+}
+
+/// What `directory`, `link` and `create` make gets the label of the policy,
+/// what they find keeps its own, and a problem with a label is a warning.
+#[test]
+fn what_a_call_makes_gets_the_label_of_the_policy() {
+    let s = Scratch::new("made");
+    fs::create_dir(s.path("there")).unwrap();
+    std::os::unix::fs::symlink("to", s.path("link")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", s.path("old-link")).unwrap();
+    let directory = |machine: &Traced, path: &str, watch: &Watch<'_>| {
+        let request = DirectoryRequest {
+            path: path.to_owned(),
+            ..DirectoryRequest::default()
+        };
+        machine.directory(&request, watch)
+    };
+    let link = |machine: &Traced, path: &str, watch: &Watch<'_>| machine.link(path, "to", watch);
+    let create = |machine: &Traced, path: &str, watch: &Watch<'_>| {
+        let request = CreateRequest {
+            path: path.to_owned(),
+            content: b"secret".to_vec(),
+            owner: None,
+            group: None,
+            mode: 0o600,
+        };
+        machine
+            .create(&request, watch)
+            .map(|created| match created {
+                Created::New { warnings, .. } => Written {
+                    changed: true,
+                    warnings,
+                },
+                Created::Exists(_) => false.into(),
+            })
+    };
+    type Call<'a> = &'a dyn Fn(&Traced, &str, &Watch<'_>) -> Result<Written, Failure>;
+    let rows: [(&str, Call<'_>, &str, &[&str]); 8] = [
+        ("a new directory", &directory, "new", &["new"]),
+        (
+            "a new directory and those on the way",
+            &directory,
+            "a/b/c",
+            &["a", "b", "c"],
+        ),
+        ("a directory that exists", &directory, "there", &[]),
+        ("a new link", &link, "new-link", &["new-link"]),
+        ("a link that replaces one", &link, "old-link", &["old-link"]),
+        ("a link that exists", &link, "link", &[]),
+        ("a new file of create", &create, "file", &["file"]),
+        ("a file that exists", &create, "file", &[]),
+    ];
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: None,
+    };
+    for fails in [false, true] {
+        for (name, call, path, labels) in rows {
+            let name = format!("{name}, a restorecon that fails: {fails}");
+            let recorder = Arc::new(Recorder {
+                selinux: true,
+                restorecon_fails: fails,
+                ..Recorder::default()
+            });
+            let done = call(&Traced(recorder.clone()), &s.path(path), &watch)
+                .unwrap_or_else(|f| panic!("{name}: {f}"));
+            let labeled: Vec<String> = recorder
+                .log()
+                .iter()
+                .filter_map(|line| line.strip_prefix("restorecon ").map(str::to_owned))
+                .collect();
+            assert_eq!(labeled, labels, "{name}");
+            let made = !labels.is_empty();
+            assert_eq!(done.changed, made, "{name}");
+            let warnings = if fails { labels.len() } else { 0 };
+            assert_eq!(done.warnings.len(), warnings, "{name}: {:?}", done.warnings);
+        }
+        // The second round makes everything again.
+        fs::remove_dir(s.path("new")).unwrap();
+        fs::remove_dir_all(s.path("a")).unwrap();
+        fs::remove_file(s.path("new-link")).unwrap();
+        fs::remove_file(s.path("old-link")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", s.path("old-link")).unwrap();
+        fs::remove_file(s.path("file")).unwrap();
+    }
+}
+
+/// A directory whose owner is refused has its label: the next try finds it
+/// and does not label a directory that exists.
+#[test]
+fn a_new_directory_has_its_label_before_a_later_step_fails() {
+    if root() {
+        eprintln!("skipped: root may give a directory to anybody");
+        return;
+    }
+    let s = Scratch::new("early");
+    let recorder = Arc::new(Recorder {
+        selinux: true,
+        ..Recorder::default()
+    });
+    let clock = SystemClock::new();
+    let request = DirectoryRequest {
+        path: s.path("a/new"),
+        owner: Some("0".to_owned()),
+        ..DirectoryRequest::default()
+    };
+    let watch = Watch {
+        clock: &clock,
+        deadline: None,
+    };
+    let failure = Traced(recorder.clone())
+        .directory(&request, &watch)
+        .unwrap_err();
+    assert_eq!(failure.code, Code::PERMISSION_DENIED, "{failure}");
+    assert!(failure.changed, "{failure}");
+    let log = recorder.log();
+    assert!(
+        log.contains(&"restorecon a".to_owned()) && log.contains(&"restorecon new".to_owned()),
+        "{log:?}"
+    );
 }
 
 /// A read and a list look at the limits of the call before each piece and

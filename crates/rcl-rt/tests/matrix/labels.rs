@@ -1,12 +1,14 @@
-//! The rules of operations.md, section 4.2, about the SELinux label of a
-//! file, and about a file system whose files all have one label. Both need a
-//! system of their own: SELinux belongs to the kernel, and a container may
-//! not mount. The job `Virtual machine` of CI has one (docs/testing.md).
+//! The rules of operations.md, sections 4.2, 4.7, 4.8 and 5.2, about the
+//! SELinux label of what an operation makes, and about a file system whose
+//! files all have one label. Both need a system of their own: SELinux
+//! belongs to the kernel, and a container may not mount. The job `Virtual
+//! machine` of CI has one (docs/testing.md).
 
-use rcl_rt::op::FILE;
+use rcl_rt::Code;
+use rcl_rt::op::{DIRECTORY, FILE, LINK, RANDOM_STRING};
 use rcl_rt::value::Value;
 
-use crate::on::{On, s, strs};
+use crate::on::{On, n, s, strs};
 
 /// Whether the machine has SELinux in enforcing mode. Where
 /// `RCL_TEST_SELINUX` is not empty, it must.
@@ -33,12 +35,44 @@ impl<'a> Site<'a> {
     /// `None` on a machine without SELinux in enforcing mode, or where the
     /// test cannot be root.
     fn new(on: &'a On) -> Option<Site<'a>> {
+        Site::below(
+            on,
+            "mkdir -p /var/www && restorecon /var/www && cd /var/www",
+        )
+    }
+
+    /// A directory for whose paths the policy has a label that nobody may
+    /// give to a file. Its file `old` has that label.
+    /// `vm.sh` prepares both, because a file gets the label only in
+    /// permissive mode, which every test would see.
+    fn refused(on: &'a On) -> Option<Site<'a>> {
+        let site = Site::below(on, "cd /var/www/refused || exit 0")?;
+        if site.dir.is_empty() {
+            let required = std::env::var("RCL_TEST_SELINUX").unwrap_or_default();
+            assert!(required.is_empty(), "vm.sh did not make /var/www/refused");
+            eprintln!("skipped: only the machine of vm.sh has a label that is refused");
+            return None;
+        }
+        // Another file would need the label, so this is a second name.
+        on.sh_as_root("ln \"$1/../old\" \"$1/old\"", &[&site.dir]);
+        let refused = site.sh(
+            "chcon --reference=old . 2>/dev/null && echo given || echo refused",
+            &[],
+        );
+        assert_eq!(refused, "refused", "the label {}", site.label("old"));
+        Some(site)
+    }
+
+    /// A directory of its own in the directory that the script enters.
+    fn below(on: &'a On, script: &str) -> Option<Site<'a>> {
         if !enforcing(on) {
             eprintln!("skipped: the machine has no SELinux in enforcing mode");
             return None;
         }
-        let script = "mkdir -p /var/www && restorecon /var/www && d=$(mktemp -d /var/www/rcl-XXXXXX) \
-                      && chmod 755 \"$d\" && chown \"$1:$2\" \"$d\" && printf %s \"$d\"";
+        let script = &format!(
+            "{script} && d=$(mktemp -d \"$PWD/rcl-XXXXXX\") \
+             && chmod 755 \"$d\" && chown \"$1:$2\" \"$d\" && printf %s \"$d\""
+        );
         let ids = [on.uid.to_string(), on.gid.to_string()];
         let dir = on.sh_as_root(script, &[&ids[0], &ids[1]]);
         if dir.is_none() {
@@ -77,7 +111,9 @@ impl<'a> Site<'a> {
 
 impl Drop for Site<'_> {
     fn drop(&mut self) {
-        let _ = self.on.sh_as_root("rm -rf \"$1\"", &[&self.dir]);
+        if !self.dir.is_empty() {
+            let _ = self.on.sh_as_root("rm -rf \"$1\"", &[&self.dir]);
+        }
     }
 }
 
@@ -185,6 +221,143 @@ pub fn s4_2_backup_gets_the_label_of_its_own_path(on: &On) {
     write("the next copy", "v3");
     assert_eq!(site.label("cgi-bin/copy"), copy, "the next copy");
     assert_eq!(site.sh("cat cgi-bin/copy", &[]), "v2");
+}
+
+/// A service that may no longer read its file is worse than a step that
+/// fails, so the old file stays.
+pub fn s4_2_a_label_that_is_refused_fails_the_step(on: &On) {
+    let Some(site) = Site::refused(on) else {
+        return;
+    };
+    site.sh("echo v1 >file", &[]);
+    let names = site.sh("ls -A", &[]);
+    for (row, args) in [
+        (
+            "a file that replaces another",
+            vec![site.at("old"), content("new")],
+        ),
+        (
+            "a copy that replaces an old copy",
+            vec![
+                site.at("file"),
+                content("v2"),
+                ("backup", s(&site.path("old"))),
+            ],
+        ),
+    ] {
+        on.refuses(row, &FILE, &args, Code::PERMISSION_DENIED);
+        assert_eq!(site.sh("cat old file", &[]), "old\nv1", "{row}");
+        assert_eq!(site.sh("ls -A", &[]), names, "{row}");
+    }
+}
+
+/// A directory with another label gives it to what is made in it.
+const ODD: &str = "mkdir odd && chcon -t etc_t odd";
+
+pub fn s4_7_new_directories_get_the_label_of_the_policy(on: &On) {
+    let Some(site) = Site::new(on) else { return };
+    site.sh(&format!("{ODD} && mkdir odd/there"), &[]);
+    on.changes("a new directory", &DIRECTORY, &[site.at("odd/new")]);
+    site.has_the_label_of_the_policy("a new directory", "odd/new", "httpd_sys_content_t");
+    let row = "with those on the way";
+    on.changes(row, &DIRECTORY, &[site.at("odd/a/b/c")]);
+    for name in ["odd/a", "odd/a/b", "odd/a/b/c"] {
+        site.has_the_label_of_the_policy(row, name, "httpd_sys_content_t");
+    }
+    // A label that differs is no reason for a change.
+    on.keeps("one that exists", &DIRECTORY, &[site.at("odd/there")]);
+    let mode = ("mode", n(0o700));
+    on.changes("another mode", &DIRECTORY, &[site.at("odd/there"), mode]);
+    assert_eq!(kind(&site.label("odd/there")), "etc_t", "one that exists");
+    assert_eq!(kind(&site.label("odd")), "etc_t", "one on the way");
+}
+
+pub fn s4_8_a_link_gets_the_label_of_the_policy(on: &On) {
+    let Some(site) = Site::new(on) else { return };
+    site.sh(
+        &format!("{ODD} && ln -s other odd/old && ln -s to odd/there"),
+        &[],
+    );
+    let to = ("to", s("to"));
+    for (row, name) in [
+        ("a new link", "odd/new"),
+        ("one that replaces another", "odd/old"),
+    ] {
+        on.changes(row, &LINK, &[site.at(name), to.clone()]);
+        site.has_the_label_of_the_policy(row, name, "httpd_sys_content_t");
+    }
+    on.keeps("one that exists", &LINK, &[site.at("odd/there"), to]);
+    assert_eq!(kind(&site.label("odd/there")), "etc_t", "one that exists");
+}
+
+pub fn s5_2_the_file_of_random_string_gets_the_label_of_the_policy(on: &On) {
+    let Some(site) = Site::new(on) else { return };
+    site.sh(&format!("{ODD} && echo kept >odd/there"), &[]);
+    let length = ("length", n(16));
+    let args = [site.at("odd/new"), length.clone()];
+    on.changes("a new file", &RANDOM_STRING, &args);
+    site.has_the_label_of_the_policy("a new file", "odd/new", "httpd_sys_content_t");
+    let args = [site.at("odd/there"), length];
+    on.keeps("one that exists", &RANDOM_STRING, &args);
+    assert_eq!(kind(&site.label("odd/there")), "etc_t", "one that exists");
+}
+
+/// What is there works, and nothing would make it anew, so each label that
+/// is missing is a warning.
+pub fn s4_2_a_label_of_the_policy_that_is_refused_is_a_warning(on: &On) {
+    let Some(site) = Site::refused(on) else {
+        return;
+    };
+    let to = ("to", s("to"));
+    let length = ("length", n(16));
+    site.sh("ln -s other link", &[]);
+    for (row, op, args, names) in [
+        (
+            "file",
+            &FILE as &'static dyn rcl_rt::engine::Operation,
+            vec![site.at("file"), content("text")],
+            vec!["file"],
+        ),
+        (
+            "directory",
+            &DIRECTORY,
+            vec![site.at("a/b")],
+            vec!["a", "a/b"],
+        ),
+        (
+            "a new link",
+            &LINK,
+            vec![site.at("new"), to.clone()],
+            vec!["new"],
+        ),
+        (
+            "a link that is replaced",
+            &LINK,
+            vec![site.at("link"), to],
+            vec!["link"],
+        ),
+        (
+            "random.string",
+            &RANDOM_STRING,
+            vec![site.at("secret"), length],
+            vec!["secret"],
+        ),
+    ] {
+        let ran = on.run(op, &args);
+        assert_eq!(
+            ran.show(&["status", "outcome", "changed"]),
+            "status=\"success\" outcome=\"completed\" changed=true",
+            "{row}: {} {}",
+            ran.code(),
+            ran.message()
+        );
+        assert_eq!(ran.warnings.len(), names.len(), "{row}: {:?}", ran.warnings);
+        for (name, warning) in names.iter().zip(&ran.warnings) {
+            assert!(warning.contains(&site.path(name)), "{row}: {warning}");
+            assert!(warning.contains("SELinux label"), "{row}: {warning}");
+        }
+        on.keeps(row, op, &args);
+    }
 }
 
 /// A file system that is mounted at the directory `mount` of the test, for
