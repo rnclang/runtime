@@ -36,8 +36,8 @@
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 
-use super::World;
-use super::channel::{self, Request};
+use super::Clock;
+use super::channel::{self, Channel, Request};
 use crate::clock::{Waited, Watch};
 use crate::diag::Code;
 use crate::host::{
@@ -52,8 +52,9 @@ use crate::value::{self, Type, Value, notation};
 /// A machine of the case, by its name: `local`, or a machine that a
 /// session reached.
 #[derive(Debug)]
-pub struct Machine<'w> {
-    world: &'w World,
+pub struct Machine {
+    channel: Arc<Channel>,
+    clock: Arc<Clock>,
     name: String,
     pub(super) kernel: Option<String>,
 }
@@ -71,12 +72,26 @@ fn protocol(message: impl Into<String>) -> Failure {
     Failure::new(Code::OPERATION_FAILED, Progress::Unknown, message)
 }
 
-impl<'w> Machine<'w> {
-    pub(crate) fn new(world: &'w World, name: &str) -> Machine<'w> {
+impl Machine {
+    pub(super) fn new(channel: &Arc<Channel>, clock: &Arc<Clock>, name: &str) -> Machine {
         Machine {
-            world,
+            channel: Arc::clone(channel),
+            clock: Arc::clone(clock),
             name: name.to_owned(),
             kernel: None,
+        }
+    }
+
+    /// Closes the session that reached the machine: the request `close`.
+    /// Gives the message of a failure.
+    pub(super) fn close(&self) -> Result<(), String> {
+        let request = Request::new("close").text("machine", &self.name);
+        match self.channel.request(request) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "the harness did not answer the closing of {}",
+                self.name
+            )),
         }
     }
 
@@ -90,7 +105,7 @@ impl<'w> Machine<'w> {
             .text("machine", &self.name)
             .text("operation", operation)
             .object("args", args);
-        let Some(answer) = self.world.channel.request(request) else {
+        let Some(answer) = self.channel.request(request) else {
             return Err(protocol(format!(
                 "the harness did not answer the call of {operation} on {}",
                 self.name
@@ -154,7 +169,7 @@ impl<'w> Machine<'w> {
     /// A watch without a deadline, for a call outside a try.
     fn unscoped(&self) -> Watch<'_> {
         Watch {
-            clock: &self.world.clock,
+            clock: &*self.clock,
             deadline: None,
         }
     }
@@ -360,7 +375,7 @@ fn file_info(value: &Value) -> Option<FileInfo> {
     })
 }
 
-impl host::Machine for Machine<'_> {
+impl host::Machine for Machine {
     fn name(&self) -> &str {
         &self.name
     }
@@ -400,7 +415,7 @@ impl host::Machine for Machine<'_> {
 
 /// The machine inside the try of one operation.
 struct Scoped<'a> {
-    machine: &'a Machine<'a>,
+    machine: &'a Machine,
     op: OpScope<'a>,
 }
 

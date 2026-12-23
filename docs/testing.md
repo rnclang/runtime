@@ -143,4 +143,5 @@ the limits, and that a message names a server only if its URL is public.
 engine against servers of the same kind: the judgment of the status,
 redirections and credentials, tries after a failure, the file that a
 download leaves, uploads, and dry runs. `tests/world.rs` covers the calls
-that the operations send to the harness in a test pack.
+that the operations send to the harness in a test pack, and the requests
+that open and close sessions there.

@@ -27,10 +27,21 @@ const CALL: &str = r#"{"request":"call","machine":"local","operation":"exec","ar
 /// The time that a run may take before the task ends it.
 const LIMIT: Duration = Duration::from_secs(30);
 
-/// A run case: the answers to the calls in their order, `cancelAt` in
-/// seconds, and what the run must give.
+/// The call of the program on the machine of its session `sudo`.
+const SUDO_CALL: &str = r#"{"request":"call","machine":"local-root","operation":"exec","args":{"cmd":["systemctl","restart","app"],"okCodes":[0],"readOnly":false}}"#;
+
+/// The try to open the session `sudo` through the machine of the program.
+const SUDO_OPEN: &str = r#"{"request":"open","type":"sudo","settings":{"user":"root","connectTimeout":{"$duration":"30s"}},"via":"local"}"#;
+
+/// The closing of the session `sudo`.
+const SUDO_CLOSE: &str = r#"{"request":"close","machine":"local-root"}"#;
+
+/// A run case: the number of the scenario in the program, the answers to the
+/// requests `open` and `call` in their order, `cancelAt` in seconds, and
+/// what the run must give.
 struct Case {
     name: &'static str,
+    scenario: usize,
     answers: &'static [&'static str],
     cancel_at: Option<i64>,
     status: i32,
@@ -53,9 +64,13 @@ const OK_3S: &str =
     r#"{"result":{"exitCode":0,"stdout":"","stderr":""},"duration":{"$duration":"3s"}}"#;
 const NOT_FOUND: &str = r#"{"failure":{"code":"RCL5102","message":"systemctl: not found"}}"#;
 
-const CASES: [Case; 5] = [
+const OPENED: &str = r#"{"machine":"local-root"}"#;
+const REFUSED: &str = r#"{"machine":"local-root","failure":{"code":"RCL5305"}}"#;
+
+const CASES: [Case; 7] = [
     Case {
         name: "success on the first try",
+        scenario: 0,
         answers: &[OK_1S],
         cancel_at: None,
         status: 0,
@@ -66,6 +81,7 @@ const CASES: [Case; 5] = [
     // The example of conformance/README.md.
     Case {
         name: "second try after a wait",
+        scenario: 0,
         answers: &[FAILED_2S, OK_3S],
         cancel_at: None,
         status: 0,
@@ -75,6 +91,7 @@ const CASES: [Case; 5] = [
     },
     Case {
         name: "both tries fail",
+        scenario: 0,
         answers: &[FAILED_2S, FAILED_2S],
         cancel_at: None,
         status: 1,
@@ -84,6 +101,7 @@ const CASES: [Case; 5] = [
     },
     Case {
         name: "canceled during a call",
+        scenario: 0,
         answers: &[OK_3S],
         cancel_at: Some(1),
         status: 1,
@@ -94,12 +112,34 @@ const CASES: [Case; 5] = [
     // A failure that did not start the process is tried again.
     Case {
         name: "the harness fails the call",
+        scenario: 0,
         answers: &[NOT_FOUND, NOT_FOUND],
         cancel_at: None,
         status: 1,
         stdout: "",
         requests: &[CALL, "sleep 5", CALL],
         end: ("failed", "5s", Some(("RCL5102", "main.rcl:1:1"))),
+    },
+    Case {
+        name: "a session of the harness",
+        scenario: 1,
+        answers: &[OPENED, OK_1S],
+        cancel_at: None,
+        status: 0,
+        stdout: "",
+        requests: &[SUDO_OPEN, SUDO_CALL, "sleep 1", SUDO_CLOSE],
+        end: ("success", "1s", None),
+    },
+    // A session that did not open is not closed.
+    Case {
+        name: "the harness fails the opening",
+        scenario: 1,
+        answers: &[REFUSED],
+        cancel_at: None,
+        status: 1,
+        stdout: "",
+        requests: &[SUDO_OPEN],
+        end: ("failed", "0s", Some(("RCL5305", "main.rcl:1:1"))),
     },
 ];
 
@@ -191,7 +231,7 @@ fn run_case(program: &Path, case: &'static Case) -> Result<()> {
     let harness = thread::spawn(move || serve(case, BufReader::new(requests), answers));
     if let Some(mut input) = child.stdin.take() {
         input
-            .write_all(br#"{"case":0,"args":{}}"#)
+            .write_all(format!(r#"{{"case":{},"args":{{}}}}"#, case.scenario).as_bytes())
             .map_err(|e| e.to_string())?;
     }
     let out = wait(child)?;
@@ -285,7 +325,8 @@ fn serve(
         };
         let get = |key: &str| members.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         let answer = match get("request") {
-            Some(Json::String(kind)) if kind == "call" => match calls.next() {
+            Some(Json::String(kind)) if kind == "close" => "{}".to_owned(),
+            Some(Json::String(kind)) if kind == "call" || kind == "open" => match calls.next() {
                 Some(answer) => (*answer).to_owned(),
                 None => return (seen, Some(format!("no answer is left for {text}"))),
             },

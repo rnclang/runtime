@@ -26,14 +26,16 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::json::Json as JsonSink;
 use rcl_rt::event::{Event, RunStatus, Sink};
-use rcl_rt::host::{Machine, Progress};
+use rcl_rt::host::Progress;
 use rcl_rt::op::{
     EXEC, FILE, FS_BYTES, FS_READ, FS_STREAM, HTTP_CHECK, HTTP_GET, HTTP_POST, HTTP_PUT,
     NET_DOWNLOAD, NET_UPLOAD, PROMPT_SECRET, RANDOM_STRING,
 };
+use rcl_rt::session::ssh::SSH;
+use rcl_rt::session::sudo::SUDO;
 use rcl_rt::session::{
-    Below, Connection, Means, Opened, Profile, Provider, SessionInfo, SessionType, Setting,
-    SettingType, Settings as Bound,
+    Below, Means, Opened, Profile, SessionInfo, SessionType, Setting, SettingType,
+    Settings as Bound,
 };
 use rcl_rt::value::json::{self, Json};
 use rcl_rt::value::{Type, Value, notation};
@@ -234,24 +236,11 @@ fn run_on(p: &Program, world: &World) -> RunResult {
 
 /// Runs `p` as [`run_on`] in the mode `mode`.
 fn run_as(p: &Program, world: &World, mode: &dyn Mode) -> RunResult {
-    run_with(
-        p,
-        world,
-        mode,
-        &rcl_rt::session::Direct::default(),
-        &mut Recorder::default(),
-    )
+    run_into(p, world, mode, &mut Recorder::default())
 }
 
-/// Runs `p` as [`run_as`] with the provider `provider`, and records the
-/// events in `sink`.
-fn run_with(
-    p: &Program,
-    world: &World,
-    mode: &dyn Mode,
-    provider: &dyn Provider,
-    sink: &mut dyn Sink,
-) -> RunResult {
+/// Runs `p` as [`run_as`] and gives its events to `sink`.
+fn run_into(p: &Program, world: &World, mode: &dyn Mode, sink: &mut dyn Sink) -> RunResult {
     let local = world.machine("local");
     let terminal = world.terminal();
     let mut env = Env {
@@ -259,7 +248,7 @@ fn run_with(
         sink,
         mode,
         target: &local,
-        provider,
+        provider: world,
         settings: Settings::default(),
         terminal: &terminal,
         run: RunInfo::default(),
@@ -730,11 +719,10 @@ fn a_dry_run_of_random_string_is_one_call() {
             ..Case::default()
         });
         let mut events = Vec::new();
-        let result = run_with(
+        let result = run_into(
             &program_of(exists),
             &world,
             &DryRun,
-            &rcl_rt::session::Direct::default(),
             &mut JsonSink::new(&mut events).verbose(true),
         );
         drop(world);
@@ -1069,50 +1057,6 @@ impl SessionType for Remote {
     }
 }
 
-/// Opens sessions with the requests `open` and `close`. The provider of
-/// the runtime comes with rnclang/runtime#157.
-struct Harness(&'static World);
-
-struct Lent {
-    world: &'static World,
-    machine: rcl_rt::world::Machine<'static>,
-}
-
-impl Connection for Lent {
-    fn machine(&self) -> &dyn Machine {
-        &self.machine
-    }
-
-    fn close(&self) -> Result<(), String> {
-        self.world
-            .close(self.machine.name())
-            .map_err(|f| f.to_string())
-    }
-}
-
-impl Provider for Harness {
-    fn open(
-        &self,
-        ty: &'static dyn SessionType,
-        settings: &Bound,
-        _: Below<'_>,
-        _: &Watch<'_>,
-    ) -> Opened {
-        let host = settings.text(0).unwrap_or_default();
-        let sent = [("host", Value::str(host))];
-        match self.0.open(ty.info().name, &sent, "local") {
-            Ok(machine) => Opened {
-                machine: host.to_owned(),
-                connection: Ok(std::sync::Arc::new(Lent {
-                    world: self.0,
-                    machine,
-                })),
-            },
-            Err(failure) => Opened::failed(host, failure),
-        }
-    }
-}
-
 /// The events of steps and sessions as the `calls` of a case.
 #[derive(Default)]
 struct Calls(Vec<String>);
@@ -1301,7 +1245,7 @@ fn a_stream_of_another_machine_is_read_with_fs_open() {
             "a session that cannot be opened",
             copy(),
             vec![],
-            vec![r#"{"failure":{"code":"RCL5303"}}"#],
+            vec![r#"{"machine":"build01","failure":{"code":"RCL5303"}}"#],
             Err(Code::AUTHENTICATION_FAILED),
             then(starts("file"), &["open build"]),
         ),
@@ -1373,9 +1317,8 @@ fn a_stream_of_another_machine_is_read_with_fs_open() {
             opens,
             ..Case::default()
         });
-        let world: &'static World = Box::leak(Box::new(world));
         let mut sink = Calls::default();
-        let result = run_with(&reads(step), world, &Run, &Harness(world), &mut sink);
+        let result = run_into(&reads(step), &world, &Run, &mut sink);
         match want {
             Ok(output) => {
                 assert_eq!(result.status, RunStatus::Success, "{name}: {result:?}");
@@ -1385,9 +1328,7 @@ fn a_stream_of_another_machine_is_read_with_fs_open() {
             Err(code) => assert_eq!(error_code(&result), Some(code), "{name}"),
         }
         assert_eq!(sink.0, calls, "{name}");
-        // SAFETY: the box was leaked above, and the run that borrowed the
-        // world has ended with its sessions.
-        drop(unsafe { Box::from_raw(std::ptr::from_ref(world).cast_mut()) });
+        drop(world);
         let t = harness.join().unwrap();
         assert_eq!((t.error, t.unused), (None, 0), "{name}: of {entries}");
     }
@@ -1453,13 +1394,7 @@ fn a_stream_of_the_same_machine_stays_there() {
         ..Case::default()
     });
     let mut sink = Calls::default();
-    let result = run_with(
-        &p,
-        &world,
-        &Run,
-        &rcl_rt::session::Direct::default(),
-        &mut sink,
-    );
+    let result = run_into(&p, &world, &Run, &mut sink);
     assert_eq!(result.status, RunStatus::Success, "{result:?}");
     drop(world);
     let t = harness.join().unwrap();
@@ -1503,9 +1438,8 @@ fn a_stream_is_canceled_with_its_reader_and_left_alone_in_a_dry_run() {
     ];
     for (i, (mode, case, sessions)) in rows.into_iter().enumerate() {
         let (world, harness) = start(case);
-        let world: &'static World = Box::leak(Box::new(world));
         let mut sink = Calls::default();
-        let result = run_with(&reads(copy()), world, mode, &Harness(world), &mut sink);
+        let result = run_into(&reads(copy()), &world, mode, &mut sink);
         if i == 0 {
             assert_eq!(error_code(&result), Some(Code::CANCELED));
         } else {
@@ -1516,55 +1450,299 @@ fn a_stream_is_canceled_with_its_reader_and_left_alone_in_a_dry_run() {
             );
         }
         assert_eq!(sink.0[2..], *sessions, "{:?}", sink.0);
-        // SAFETY: the box was leaked above, and the run that borrowed the
-        // world has ended with its sessions.
-        drop(unsafe { Box::from_raw(std::ptr::from_ref(world).cast_mut()) });
+        drop(world);
         let t = harness.join().unwrap();
         assert_eq!((t.error, t.unused), (None, 0));
     }
 }
 
-/// An opening gives the machine that the answer names, with the kernel of
-/// the answer if it has one; the engine compares it with the profile of the
-/// session. A failure of the harness is the failure of the try.
+/// The events of sessions, and the machine of each operation that started.
+#[derive(Default)]
+struct Machines(Vec<String>);
+
+impl Sink for Machines {
+    fn event(&mut self, event: &Event<'_>) {
+        let line = match event {
+            Event::Opening {
+                session, machine, ..
+            } => format!("opening {session} {machine}"),
+            Event::Closed {
+                session, machine, ..
+            } => format!("closed {session} {machine}"),
+            Event::Started { step, .. } => {
+                format!("started on {}", step.machine.unwrap_or("-"))
+            }
+            _ => return,
+        };
+        self.0.push(line);
+    }
+}
+
+/// Runs `p` against the harness of `case`, and gives the result of the run,
+/// its events of sessions and machines, and what the harness saw.
+fn run_sessions(p: &Program, case: Case) -> (RunResult, Vec<String>, Transcript) {
+    let (world, harness) = start(case);
+    let mut sink = Machines::default();
+    let result = run_into(p, &world, &Run, &mut sink);
+    drop(world);
+    (result, sink.0, harness.join().unwrap())
+}
+
+/// A program with the rows `rows` whose steps are `steps`.
+fn with_sessions(rows: Vec<SessionRow>, steps: Vec<Step>) -> Program {
+    let mut seq = Sequence::new(0, steps);
+    seq.sessions = rows;
+    program(seq)
+}
+
+fn row(index: usize) -> SessionAddr {
+    SessionAddr::Row { outward: 0, index }
+}
+
+/// The step that binds the settings of the row `row`, by their names.
+fn bind(row: usize, line: u32, ty: &dyn SessionType, settings: &[(&str, Value)]) -> Step {
+    Step::Session(Binding {
+        row,
+        pos: at(line),
+        args: settings
+            .iter()
+            .map(|(name, value)| {
+                let index = ty.info().setting_index(name).unwrap();
+                (index, lit(at(line), value.clone()))
+            })
+            .collect(),
+    })
+}
+
+/// The row and the settings of `web: ssh: host: "web01", user: "deploy"`.
+fn web() -> SessionRow {
+    SessionRow::new(SessionKind::Managed, "web", Some(&SSH)).profile("linux", Some("Linux"))
+}
+
+fn deploy() -> [(&'static str, Value); 3] {
+    [
+        ("host", Value::str("web01")),
+        ("user", Value::str("deploy")),
+        ("identity", Value::str("PRIVATE KEY")),
+    ]
+}
+
+/// `exec` of `cmd` on the row `index`.
+fn on(index: usize, line: u32, cmd: &str) -> Invocation {
+    exec(line, &[cmd]).target(row(index))
+}
+
+/// The request `open` for [`web`]: the settings that the declaration gives
+/// and the defaults, and no `via`.
+const OPEN_WEB: &str = r#"{"request":"open","type":"ssh","settings":{"host":"web01","port":22,"user":"deploy","os":"linux","identity":"PRIVATE KEY","agent":false,"verify":"known","connectTimeout":{"$duration":"30s"},"keepAlive":{"$duration":"30s"}}}"#;
+
+const LINUX: &str = r#"{"machine":"web01","kernel":"Linux"}"#;
+const DONE: &str = r#"{"result":{"exitCode":0,"stdout":"","stderr":""}}"#;
+
+fn call_on(machine: &str, cmd: &str) -> String {
+    format!(
+        r#"{{"request":"call","machine":"{machine}","operation":"exec","args":{{"cmd":["{cmd}"]}}}}"#
+    )
+}
+
+/// A session is opened at its first use and closed at the end, before the
+/// session that it works through. The harness names the machines, a secret
+/// has its real value, and `via` is the machine below: a `sudo` on the
+/// machine of the program works through `local`, and an `ssh` without `via`
+/// has none.
 #[test]
-fn open_gives_the_machine_and_its_kernel() {
-    let (world, harness) = start(Case {
+fn sessions_open_and_close_through_the_harness() {
+    let p = with_sessions(
+        vec![
+            web(),
+            SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(row(0)),
+            SessionRow::new(SessionKind::Undeclared, "sudo", Some(&SUDO)),
+        ],
+        vec![
+            bind(0, 1, &SSH, &deploy()),
+            bind(1, 2, &SUDO, &[]),
+            Step::Invoke(on(1, 3, "id")),
+            Step::Invoke(on(0, 4, "uname")),
+            Step::Invoke(on(2, 5, "whoami")),
+        ],
+    );
+    let case = Case {
+        world: vec![
+            entry("exec", r#"{"cmd":["id"]}"#, DONE).on("web01-root"),
+            entry("exec", r#"{"cmd":["uname"]}"#, DONE).on("web01"),
+            entry("exec", r#"{"cmd":["whoami"]}"#, DONE).on("local-root"),
+        ],
         opens: vec![
-            r#"{"machine":"web01","kernel":"Darwin"}"#,
-            r#"{"machine":"web02"}"#,
-            r#"{"failure":{"code":"RCL5301"}}"#,
+            LINUX,
+            r#"{"machine":"web01-root"}"#,
+            r#"{"machine":"local-root"}"#,
         ],
         ..Case::default()
-    });
-    let settings = [("host", Value::str("web01")), ("port", Value::MISSING)];
-    let open = || world.open("ssh", &settings, "local");
-    let machine = open().unwrap();
-    assert_eq!(rcl_rt::host::Machine::name(&machine), "web01");
-    assert_eq!(rcl_rt::host::Machine::kernel(&machine), Some("Darwin"));
-    // Dropping the machine sends nothing: only the engine closes a session.
-    drop(machine);
-    let machine = open().unwrap();
-    assert_eq!(rcl_rt::host::Machine::kernel(&machine), None);
-    world.close("web02").unwrap();
-    let failure = open().unwrap_err();
-    assert_eq!(
-        (failure.code, failure.progress),
-        (Code::HOST_UNREACHABLE, Progress::NotStarted)
-    );
-    drop(machine);
-    drop(world);
-    let t = harness.join().unwrap();
-    let opening = r#"{"request":"open","type":"ssh","settings":{"host":"web01"},"via":"local"}"#;
+    };
+    let (result, events, t) = run_sessions(&p, case);
+    assert_eq!(t.error, None);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let open_sudo = |via: &str| {
+        format!(
+            r#"{{"request":"open","type":"sudo","settings":{{"user":"root","connectTimeout":{{"$duration":"30s"}}}},"via":"{via}"}}"#
+        )
+    };
+    let close = |machine: &str| format!(r#"{{"request":"close","machine":"{machine}"}}"#);
     assert_eq!(
         t.requests,
         [
-            opening,
-            opening,
-            r#"{"request":"close","machine":"web02"}"#,
-            opening
+            OPEN_WEB.to_owned(),
+            open_sudo("web01"),
+            call_on("web01-root", "id"),
+            call_on("web01", "uname"),
+            open_sudo("local"),
+            call_on("local-root", "whoami"),
+            close("local-root"),
+            close("web01-root"),
+            close("web01"),
         ]
     );
+    assert_eq!(
+        events,
+        [
+            "opening web web01",
+            "opening root web01-root",
+            "started on web01-root",
+            "started on web01",
+            "opening sudo local-root",
+            "started on local-root",
+            "closed sudo local-root",
+            "closed root web01-root",
+            "closed web web01",
+        ]
+    );
+}
+
+/// A failure of the harness is the failure of the try, on the machine that
+/// it names. After `RCL5301`, the waits before the next tries are requests
+/// `sleep`.
+#[test]
+fn a_try_that_the_harness_fails_is_made_again() {
+    let p = with_sessions(
+        vec![web()],
+        vec![bind(0, 1, &SSH, &deploy()), Step::Invoke(on(0, 2, "uname"))],
+    );
+    let down = r#"{"machine":"web01","failure":{"code":"RCL5301"}}"#;
+    let (result, events, t) = run_sessions(
+        &p,
+        Case {
+            opens: vec![down; 3],
+            ..Case::default()
+        },
+    );
+    assert_eq!(t.error, None);
+    let error = result.error.unwrap();
+    assert_eq!(
+        (error.code, error.at.unwrap().line),
+        (Code::HOST_UNREACHABLE, 2)
+    );
+    assert_eq!(
+        t.requests,
+        [
+            OPEN_WEB.to_owned(),
+            sleep(1),
+            OPEN_WEB.to_owned(),
+            sleep(3),
+            OPEN_WEB.to_owned(),
+        ]
+    );
+    assert_eq!(events, ["opening web web01"; 3]);
+}
+
+/// The engine compares the kernel of the answer with the kernel of the row.
+/// After a difference the session was never open, so no request `close`
+/// follows (conformance/README.md, "The world protocol").
+#[test]
+fn another_kernel_fails_the_opening_without_a_close() {
+    let p = with_sessions(
+        vec![web()],
+        vec![bind(0, 1, &SSH, &deploy()), Step::Invoke(on(0, 2, "uname"))],
+    );
+    let (result, events, t) = run_sessions(
+        &p,
+        Case {
+            opens: vec![r#"{"machine":"web01","kernel":"Darwin"}"#],
+            ..Case::default()
+        },
+    );
+    assert_eq!(t.error, None);
+    assert_eq!(error_code(&result), Some(Code::SYSTEM_MISMATCH));
+    assert_eq!(t.requests, [OPEN_WEB]);
+    assert_eq!(events, ["opening web web01"]);
+}
+
+/// A call that fails with `RCL5304` closes the connection of its machine:
+/// the next operation opens the session again, and only the session that is
+/// open at the end is closed (sessions.md, section 9).
+#[test]
+fn a_lost_connection_is_opened_again_through_the_harness() {
+    let p = with_sessions(
+        vec![web()],
+        vec![
+            bind(0, 1, &SSH, &deploy()),
+            Step::Invoke(on(0, 2, "apply").policy(Policy::AllowFail, lit(at(2), Value::TRUE))),
+            Step::Invoke(on(0, 3, "check")),
+        ],
+    );
+    let web01 = |cmd: &'static str, answer: &'static str| entry("exec", cmd, answer).on("web01");
+    let (result, _, t) = run_sessions(
+        &p,
+        Case {
+            world: vec![
+                web01(
+                    r#"{"cmd":["apply"]}"#,
+                    r#"{"failure":{"code":"RCL5304"},"result":{"stdout":"","stderr":""}}"#,
+                ),
+                web01(r#"{"cmd":["check"]}"#, DONE),
+            ],
+            opens: vec![LINUX, LINUX],
+            ..Case::default()
+        },
+    );
+    assert_eq!(t.error, None);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        t.requests,
+        [
+            OPEN_WEB.to_owned(),
+            call_on("web01", "apply"),
+            OPEN_WEB.to_owned(),
+            call_on("web01", "check"),
+            r#"{"request":"close","machine":"web01"}"#.to_owned(),
+        ]
+    );
+}
+
+/// An answer to `open` that names no machine, or whose failure has no
+/// code, breaks the protocol: the operation fails with `RCL5006`.
+#[test]
+fn an_answer_to_open_that_breaks_the_protocol_fails_the_operation() {
+    let p = with_sessions(
+        vec![web()],
+        vec![bind(0, 1, &SSH, &deploy()), Step::Invoke(on(0, 2, "uname"))],
+    );
+    for (answer, part) in [
+        ("{}", "without a machine"),
+        (r#"{"machine":"web01","failure":{}}"#, "no code"),
+    ] {
+        let (result, _, t) = run_sessions(
+            &p,
+            Case {
+                opens: vec![answer],
+                ..Case::default()
+            },
+        );
+        assert_eq!(t.error, None);
+        let error = result.error.unwrap();
+        assert_eq!(error.code, Code::OPERATION_FAILED, "{answer}");
+        assert!(error.message.contains(part), "{answer}: {}", error.message);
+        assert_eq!(t.requests, [OPEN_WEB], "{answer}");
+    }
 }
 
 /// A channel that breaks does not end the program: the call fails with

@@ -1,13 +1,19 @@
-; A program of one case for the world protocol, the example of
-; conformance/README.md, "Built programs". Only a pack of the variant `test`
-; runs it on a scripted host; `cargo xtask abi-test --variant test` starts it
-; with RUNCIL_WORLD and stands for the machine `local`.
+; A program of two cases for the world protocol. Only a pack of the variant
+; `test` runs it on a scripted host; `cargo xtask abi-test --variant test`
+; starts it with RUNCIL_WORLD and stands for the machines.
+;
+; Case 0 is the example of conformance/README.md, "Built programs":
 ;
 ;   exec "systemctl restart app" as restart:
 ;       policy.attempts: 2
 ;       policy.delay: 5s
 ;
 ;   output: restart.attempts
+;
+; Case 1 works on a session without a declaration, which the harness opens
+; and closes (sessions.md, section 1.2):
+;
+;   sudo.exec "systemctl restart app"
 ;
 ; As a generated module, it gives `exec` the defaults that the checker
 ; binds: okCodes: [0] and readOnly: false.
@@ -17,6 +23,7 @@
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
 %prop = type { i64, i64, ptr, ptr, i64, ptr }
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
+%session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
@@ -26,6 +33,7 @@
 @s.systemctl = private unnamed_addr constant [9 x i8] c"systemctl"
 @s.restart = private unnamed_addr constant [7 x i8] c"restart"
 @s.app = private unnamed_addr constant [3 x i8] c"app"
+@s.sudo = private unnamed_addr constant [4 x i8] c"sudo"
 
 @positions = private constant [5 x %pos] [
   %pos { ptr @s.file, i64 8, i64 1, i64 1 },
@@ -62,12 +70,36 @@
   ptr null, i64 0, ptr null, i64 0, ptr null, i64 0
 }
 
-@cases = private constant [1 x ptr] [ptr @program]
+; The kind comes from `session_kinds` of abi.json: undeclared = 2.
+@sessions = private constant [1 x %session] [
+  %session { i64 2, ptr @s.sudo, i64 4, ptr @rcl_session_sudo, ptr null, ptr null, i64 0, ptr null, i64 0 }
+]
+
+; The key `target` (20) names the row of sudo.
+@props.sudo = private constant [1 x %prop] [
+  %prop { i64 20, i64 0, ptr null, ptr null, i64 0, ptr @sessions }
+]
+
+@steps.sudo = private constant [1 x %step] [
+  %step { i64 1, ptr @rcl_op_exec, i64 0, i64 0, ptr @args.exec, i64 3, ptr @props.sudo, i64 1, ptr null, ptr null, i64 0, ptr null, i64 0 }
+]
+
+@program.sudo = private constant %program {
+  ptr @positions, i64 5,
+  ptr null, i64 0,
+  i64 0,
+  ptr @steps.sudo, i64 1,
+  ptr null,
+  ptr null, i64 0,
+  ptr @sessions, i64 1, ptr null, i64 0, ptr null, i64 0
+}
+
+@cases = private constant [2 x ptr] [ptr @program, ptr @program.sudo]
 
 define i32 @main(i32 %argc, ptr %argv) {
 entry:
   call void @rcl_abi_1()
-  %status = call i32 @rcl_run_case(i32 %argc, ptr %argv, ptr @cases, i64 1)
+  %status = call i32 @rcl_run_case(i32 %argc, ptr %argv, ptr @cases, i64 2)
   ret i32 %status
 }
 

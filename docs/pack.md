@@ -191,12 +191,12 @@ section "Built programs".
 
 A program of this pack that starts with the variable `RUNCIL_WORLD=fd:R,W`
 works on no real machine. Both entries, `rcl_run` and `rcl_run_case`, read
-the variable. Every call of a machine, every time that passes, every
-secret and every line of a prompt is then a request to the harness. No
-signal cancels the run, because the harness cancels it on the clock of the
-case. A value that does not name two open file descriptors ends the program
-with the status 2. Without the variable, the program runs as one of a
-normal pack.
+the variable. Every call of a machine, every opening and closing of a
+session other than `local`, every time that passes, every secret and every
+line of a prompt is then a request to the harness. No signal cancels the
+run, because the harness cancels it on the clock of the case. A value that
+does not name two open file descriptors ends the program with the status 2.
+Without the variable, the program runs as one of a normal pack.
 
 The interface is the same: the variant exports no other function, and its
 `abi.ll` and `abi.json` are those of the normal pack. `pack.json` has the key
@@ -224,13 +224,13 @@ gives the reason in its pull request.
 the test pack, except that it does not check the size of the program with
 one `message`: a test pack also holds the scripted host. It runs every
 program again, without `RUNCIL_WORLD`. It also links
-`crates/rcl-rt-pack/tests/world.ll`, the example of conformance/README.md as
-a program of one case, and runs it in five run cases: the task stands for
-the harness on two pipes, answers the requests of the program, and compares
-the exit status, the standard output, every request, and the event `end`.
-Then it starts that program and the sample program with a value of
-`RUNCIL_WORLD` that names one descriptor, and expects the status 2 from both
-entries.
+`crates/rcl-rt-pack/tests/world.ll`, a program of two cases, the example of
+conformance/README.md and a step on a `sudo` session, and runs it in seven
+run cases: the task stands for the harness on two pipes, answers the
+requests of the program, and compares the exit status, the standard output,
+every request, and the event `end`. Then it starts that program and the
+sample program with a value of `RUNCIL_WORLD` that names one descriptor, and
+expects the status 2 from both entries.
 
 The workflow `Packs` builds and tests the four packs on Linux runners for
 Linux and on macOS runners for macOS, and writes the size of every file into

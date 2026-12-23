@@ -9,7 +9,7 @@
 //! | Request | Comes from |
 //! |---|---|
 //! | `call` | A call of a machine inside an operation ([`Machine`]) |
-//! | `open`, `close` | A session other than `local` ([`World::open`], [`World::close`]) |
+//! | `open`, `close` | A session other than `local`: the world is the [`Provider`](crate::session::Provider) of the run |
 //! | `sleep` | The clock of the case, when nothing in the run can go on ([`Clock`]) |
 //! | `secret` | The value of a secret of the entry scenario ([`Secrets`]) |
 //! | `terminal` | A line that a prompt reads ([`Terminal`]) |
@@ -30,14 +30,11 @@
 //! run, a call fails with `RCL5006` and the outcome `unknown`, a prompt has
 //! no terminal, and a secret has no value, so the run ends at once with
 //! the status 1.
-//!
-//! The engine has no sessions yet (rnclang/runtime#33). [`World::open`]
-//! and [`World::close`] are the requests that the provider of sessions will
-//! make.
 
 mod channel;
 mod clock;
 mod machine;
+mod session;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -74,11 +71,13 @@ pub fn progress(code: Code) -> Progress {
     }
 }
 
-/// The harness of a case, behind the two file descriptors.
+/// The harness of a case, behind the two file descriptors. Its machines
+/// share the channel and the clock with it, because the engine keeps the
+/// machine of a session as long as the session is open.
 #[derive(Debug)]
 pub struct World {
     channel: Arc<Channel>,
-    clock: Clock,
+    clock: Arc<Clock>,
 }
 
 impl World {
@@ -87,7 +86,7 @@ impl World {
     pub fn new(answers: File, requests: File) -> World {
         let channel = Arc::new(Channel::new(answers, requests));
         World {
-            clock: Clock::new(Arc::clone(&channel)),
+            clock: Arc::new(Clock::new(Arc::clone(&channel))),
             channel,
         }
     }
@@ -121,8 +120,8 @@ impl World {
 
     /// The machine `name` of the case. `local` is the machine of the
     /// program, which needs no `open`.
-    pub fn machine(&self, name: &str) -> Machine<'_> {
-        Machine::new(self, name)
+    pub fn machine(&self, name: &str) -> Machine {
+        Machine::new(&self.channel, &self.clock, name)
     }
 
     /// The terminal whose lines the harness gives.
@@ -136,76 +135,6 @@ impl World {
     /// The source of the secrets of the entry scenario.
     pub fn secrets(&self) -> Secrets<'_> {
         Secrets { world: self }
-    }
-
-    /// One try to open a session of the type `ty` with its `settings`,
-    /// through the machine `via`: the request `open`. Gives the machine that
-    /// the answer names, with the kernel that the answer gives, or the
-    /// failure of the answer.
-    ///
-    /// The engine compares the kernel with the profile of the session, as
-    /// for every type. After a difference it drops the machine and sends no
-    /// request `close`, because the session was never open
-    /// (design/runtime.md, section 13.18).
-    pub fn open(
-        &self,
-        ty: &str,
-        settings: &[(&str, Value)],
-        via: &str,
-    ) -> Result<Machine<'_>, Failure> {
-        let request = Request::new("open")
-            .text("type", ty)
-            .object("settings", settings.iter().map(|(k, v)| (*k, v)))
-            .text("via", via);
-        let Some(answer) = self.channel.request(request) else {
-            return Err(Failure::new(
-                Code::OPERATION_FAILED,
-                Progress::Unknown,
-                format!("the harness did not answer the opening of a session {ty}"),
-            ));
-        };
-        if let Some(doc) = answer.get("failure") {
-            let (code, message) = channel::failure(doc).unwrap_or((
-                Code::OPERATION_FAILED,
-                "the failure of the opening has no code RCLnnnn".to_owned(),
-            ));
-            let message = if message.is_empty() {
-                format!(
-                    "the session {ty} through {via} did not open: {}",
-                    code.name()
-                )
-            } else {
-                message
-            };
-            return Err(Failure::new(code, progress(code), message));
-        }
-        let Some(Json::String(name)) = answer.get("machine") else {
-            return Err(Failure::new(
-                Code::OPERATION_FAILED,
-                Progress::Unknown,
-                format!("the harness opened a session {ty} without naming its machine"),
-            ));
-        };
-        let mut machine = self.machine(name);
-        if let Some(Json::String(kernel)) = answer.get("kernel") {
-            machine.kernel = Some(kernel.clone());
-        }
-        Ok(machine)
-    }
-
-    /// Closes the session of the machine `name`: the request `close`.
-    pub fn close(&self, name: &str) -> Result<(), Failure> {
-        match self
-            .channel
-            .request(Request::new("close").text("machine", name))
-        {
-            Some(_) => Ok(()),
-            None => Err(Failure::new(
-                Code::OPERATION_FAILED,
-                Progress::Unknown,
-                format!("the harness did not answer the closing of {name}"),
-            )),
-        }
     }
 }
 
