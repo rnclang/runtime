@@ -84,6 +84,20 @@ impl Disk {
             .map(|(c, _, _)| c.clone())
             .collect()
     }
+
+    /// The answer to a call that says what it did.
+    fn done(&self, call: &str, line: String) -> Result<Written, Failure> {
+        match self.answer(line) {
+            Answer::Changed(changed) => Ok(changed.into()),
+            Answer::Written(warnings) => Ok(Written {
+                changed: true,
+                warnings: warnings.iter().map(|w| (*w).to_owned().into()).collect(),
+            }),
+            Answer::Fail(code) => Err(failure(code)),
+            Answer::FailAfterChange(code) => Err(failure(code).after_change(true)),
+            other => unexpected(call, &other),
+        }
+    }
 }
 
 fn failure(code: Code) -> Failure {
@@ -162,22 +176,10 @@ impl Machine for Disk {
         if let Some(cmd) = &request.validate {
             call += &format!(" validate={}", cmd.join(" "));
         }
-        match self.answer(call) {
-            Answer::Changed(changed) => Ok(Written {
-                changed,
-                warnings: Vec::new(),
-            }),
-            Answer::Written(warnings) => Ok(Written {
-                changed: true,
-                warnings: warnings.iter().map(|w| (*w).to_owned().into()).collect(),
-            }),
-            Answer::Fail(code) => Err(failure(code)),
-            Answer::FailAfterChange(code) => Err(failure(code).after_change(true)),
-            other => unexpected("write", &other),
-        }
+        self.done("write", call)
     }
 
-    fn directory(&self, request: &DirectoryRequest, _: &Watch<'_>) -> Result<bool, Failure> {
+    fn directory(&self, request: &DirectoryRequest, _: &Watch<'_>) -> Result<Written, Failure> {
         let mut call = format!("directory {}", request.path);
         for (name, value) in [("owner", &request.owner), ("group", &request.group)] {
             if let Some(v) = value {
@@ -187,12 +189,7 @@ impl Machine for Disk {
         if let Some(mode) = request.mode {
             call += &format!(" mode={mode:o}");
         }
-        match self.answer(call) {
-            Answer::Changed(changed) => Ok(changed),
-            Answer::Fail(code) => Err(failure(code)),
-            Answer::FailAfterChange(code) => Err(failure(code).after_change(true)),
-            other => unexpected("directory", &other),
-        }
+        self.done("directory", call)
     }
 
     fn remove(&self, path: &str, removal: Removal, _: &Watch<'_>) -> Result<bool, Failure> {
@@ -208,13 +205,8 @@ impl Machine for Disk {
         }
     }
 
-    fn link(&self, path: &str, target: &str, _: &Watch<'_>) -> Result<bool, Failure> {
-        match self.answer(format!("link {path} -> {target}")) {
-            Answer::Changed(changed) => Ok(changed),
-            Answer::Fail(code) => Err(failure(code)),
-            Answer::FailAfterChange(code) => Err(failure(code).after_change(true)),
-            other => unexpected("link", &other),
-        }
+    fn link(&self, path: &str, target: &str, _: &Watch<'_>) -> Result<Written, Failure> {
+        self.done("link", format!("link {path} -> {target}"))
     }
 }
 
@@ -1008,6 +1000,19 @@ fn directory_and_link() {
             ..Row::default()
         },
         Row {
+            name: "a label that a new directory did not get is a warning",
+            op: &DIRECTORY,
+            args: &[("path", r#""/srv/www""#)],
+            script: vec![(
+                "directory /srv/www",
+                Answer::Written(vec!["/srv/www did not get the SELinux label of its path"]),
+            )],
+            calls: &["directory /srv/www"],
+            result: r#"status="success" outcome="completed" changed=true attempts=1"#,
+            warnings: &["main.rcl:1:1: /srv/www did not get the SELinux label of its path"],
+            ..Row::default()
+        },
+        Row {
             name: "directory where a link is",
             op: &DIRECTORY,
             args: &[("path", r#""/opt/app/current""#)],
@@ -1085,6 +1090,19 @@ fn directory_and_link() {
             )],
             calls: &["link /usr/local/bin/app -> /opt/app/bin/app"],
             result: r#"status="success" outcome="completed" changed=true attempts=1"#,
+            ..Row::default()
+        },
+        Row {
+            name: "a label that a new link did not get is a warning",
+            op: &LINK,
+            args: &[("path", r#""/srv/www""#), ("to", r#""/opt/www""#)],
+            script: vec![(
+                "link /srv/www -> /opt/www",
+                Answer::Written(vec!["/srv/www did not get the SELinux label of its path"]),
+            )],
+            calls: &["link /srv/www -> /opt/www"],
+            result: r#"status="success" outcome="completed" changed=true attempts=1"#,
+            warnings: &["main.rcl:1:1: /srv/www did not get the SELinux label of its path"],
             ..Row::default()
         },
         Row {

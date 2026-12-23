@@ -130,16 +130,16 @@ impl Machine for Traced {
         write(&self.0, request, Some(content), watch)
     }
 
-    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
-        Local.directory(request, watch)
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        directory(&self.0, request, watch)
     }
 
     fn remove(&self, path: &str, removal: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
         Local.remove(path, removal, watch)
     }
 
-    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
-        Local.link(path, target, watch)
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<Written, Failure> {
+        link(&self.0, path, target, watch)
     }
 
     fn create(&self, request: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {
@@ -408,6 +408,29 @@ fn create(
     })
 }
 
+fn directory(
+    sys: &Arc<dyn System>,
+    request: &DirectoryRequest,
+    watch: &Watch<'_>,
+) -> Result<Written, Failure> {
+    let (sys, owned) = (Arc::clone(sys), request.clone());
+    call(&request.path, watch, move |_, caller| {
+        files::directory(&*sys, &owned, caller)
+    })
+}
+
+fn link(
+    sys: &Arc<dyn System>,
+    path: &str,
+    target: &str,
+    watch: &Watch<'_>,
+) -> Result<Written, Failure> {
+    let (sys, target) = (Arc::clone(sys), target.to_owned());
+    call(path, watch, move |path, caller| {
+        files::link(&*sys, path, &target, caller)
+    })
+}
+
 /// Both outputs and the status of a process.
 struct Collected {
     stdout: std::io::Result<Vec<u8>>,
@@ -626,11 +649,8 @@ impl Machine for Local {
         write(&os(), request, Some(content), watch)
     }
 
-    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
-        let owned = request.clone();
-        call(&request.path, watch, move |_, caller| {
-            files::directory(&owned, caller)
-        })
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        directory(&os(), request, watch)
     }
 
     fn remove(&self, path: &str, removal: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
@@ -639,11 +659,8 @@ impl Machine for Local {
         })
     }
 
-    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
-        let target = target.to_owned();
-        call(path, watch, move |path, caller| {
-            files::link(path, &target, caller)
-        })
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<Written, Failure> {
+        link(&os(), path, target, watch)
     }
 
     fn create(&self, request: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {

@@ -41,11 +41,12 @@ user may not read. Such a part runs where the test can become root: on
 `local` with `RCL_TEST_SUDO_PASSWORD`, and behind a server. A new rule goes
 into this program, and not into a test of one machine.
 
-## The SELinux label of a write
+## The SELinux label of what an operation makes
 
-A file that replaces another keeps the SELinux label of that file, and a new
-file gets the one that the policy has for its path (operations.md, section
-4.2). Two sets of tests cover this step:
+A file that replaces another keeps the SELinux label of that file, and what
+an operation makes, a file, a directory or a link, gets the one that the
+policy has for its path (operations.md, sections 4.2, 4.7, 4.8 and 5.2). Two
+sets of tests cover this step:
 
 - `crates/rcl-rt/tests/local_files.rs` uses a system that records its calls,
   so it runs on any host. It checks the order of the steps and what a failure
@@ -54,7 +55,11 @@ file gets the one that the policy has for its path (operations.md, section
   and one for a file system whose files all have one label: vfat, and a mount
   with the option `context`. They say `skipped` on a machine without SELinux
   in enforcing mode, and fail there if `RCL_TEST_SELINUX` is not empty. The
-  section "A real system in a virtual machine" says how to start one.
+  section "A real system in a virtual machine" says how to start one. The
+  rules about a label that is refused need `/var/www/refused`, which `vm.sh`
+  prepares with a policy module: a directory for whose paths the policy has a
+  label that nobody may give to a file, and a file that got this label in
+  permissive mode.
 
 ## A file system that hangs
 

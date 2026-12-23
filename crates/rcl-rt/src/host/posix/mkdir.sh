@@ -1,7 +1,9 @@
 # mkdir: creates the directory rcl_p and those on the way. The directory
 # itself is created so that only the user of the session can use it, then
 # gets the owner rcl_user and the group rcl_group, if any, and then the mode
-# rcl_mode. If another writer made something at rcl_p in the meantime, the
+# rcl_mode. Each new directory gets the label of the policy at once, because
+# a later try does not label a directory that exists. A problem there is a
+# warning. If another writer made something at rcl_p in the meantime, the
 # script prints "found" and rcl_c, and the runtime looks at it.
 rcl_known
 rcl_parent "$rcl_p"
@@ -27,6 +29,7 @@ while [ ! -d "$rcl_up" ]; do
 	done
 	if mkdir "$rcl_a"; then
 		rcl_c=1
+		rcl_label "$rcl_a" label-way
 	elif [ ! -d "$rcl_a" ]; then
 		rcl_fail "$(rcl_why "$rcl_d")" 'cannot be created: a directory on the way cannot be created'
 	fi
@@ -42,6 +45,7 @@ if ! (
 	rcl_fail "$(rcl_why "$rcl_up")" 'cannot be created'
 fi
 rcl_c=1
+rcl_label "$rcl_p" label
 if [ -n "$rcl_user$rcl_group" ]; then
 	rcl_chown "$rcl_p" || rcl_fail 5202 'cannot get the owner or the group'
 fi

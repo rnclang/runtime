@@ -13,7 +13,7 @@
 use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
-use crate::host::{Failure, FileKind, Progress, Removal, WriteRequest};
+use crate::host::{Failure, FileKind, Progress, Removal, WriteRequest, Written};
 use crate::message::{Message, public};
 use crate::op::contract::{self, file};
 use crate::op::fs::{as_bytes, check_enum, check_path, check_range, check_stream, failed, read};
@@ -29,6 +29,14 @@ pub static FILE: File = File;
 
 /// The values of `state` of `file` and `directory`.
 pub(crate) const STATES: [&str; 2] = ["present", "absent"];
+
+/// The success of a call of the machine, with its warnings.
+pub(crate) fn made(done: Written) -> Outcome {
+    Outcome {
+        warnings: done.warnings,
+        ..Outcome::success(Some(done.changed), Vec::new())
+    }
+}
 
 /// Arguments that do not go together: the try fails when it starts, before
 /// any call of the machine, at the operation and with the outcome
@@ -206,10 +214,7 @@ impl Operation for File {
                 .and_then(|content| cx.machine.write_from(&request, content, &cx.watch())),
         };
         match written {
-            Ok(written) => Outcome {
-                warnings: written.warnings,
-                ..Outcome::success(Some(written.changed), Vec::new())
-            },
+            Ok(written) => made(written),
             Err(f) => failed(f),
         }
     }

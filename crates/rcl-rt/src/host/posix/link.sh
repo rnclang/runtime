@@ -1,6 +1,7 @@
 # link: makes rcl_p a symbolic link to rcl_to. A link that points elsewhere
 # is replaced in one step: a new link next to it takes its place with mv.
-# Prints "same" or "changed".
+# The link that the script made gets the label of the policy, and a problem
+# there is a warning. Prints "same" or "changed".
 rcl_nt=
 trap rcl_drop EXIT
 trap 'exit 143' TERM HUP INT
@@ -41,3 +42,4 @@ else
 	ln -s -- "$rcl_to" "$rcl_p" || rcl_fail "$(rcl_why "$rcl_d")" 'cannot be created'
 fi
 printf 'changed\n'
+rcl_label "$rcl_p" label

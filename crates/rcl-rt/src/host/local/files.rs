@@ -69,13 +69,14 @@ pub enum Step {
     /// It is linked to the path as a hard link: the step of `create` in the
     /// place of the rename.
     Link,
-    /// A path that had no file gets the label of the policy.
+    /// What the call made, a file, a directory or a link, gets the label
+    /// of the policy.
     Restorecon,
     /// The directory of the target is flushed.
     FlushDirectory,
 }
 
-/// What `write` asks the machine.
+/// What the calls that make or replace something ask the machine.
 pub trait System: Send + Sync {
     /// Called before each step with the path of the file that the step
     /// works on: the new file, or the target for the last two steps. An
@@ -212,18 +213,42 @@ fn fail(code: Code, message: Message) -> Failure {
 /// otherwise `RCL5204`. An error that was made from a [`Failure`] is that
 /// one: the call has to end.
 fn system(e: &io::Error, what: impl Into<Message>, path: &Path) -> Failure {
-    if let Some(stopped) = e.get_ref().and_then(|e| e.downcast_ref::<Failure>()) {
-        return stopped.clone();
-    }
     let code = match e.raw_os_error() {
         Some(libc::EACCES | libc::EPERM) => Code::PERMISSION_DENIED,
         _ => Code::FILE_ERROR,
     };
+    system_with(code, e, what, path)
+}
+
+/// As [`system`], with `code` for a failure of the system.
+fn system_with(code: Code, e: &io::Error, what: impl Into<Message>, path: &Path) -> Failure {
+    if let Some(stopped) = e.get_ref().and_then(|e| e.downcast_ref::<Failure>()) {
+        return stopped.clone();
+    }
     let what = what.into();
     fail(
         code,
         say!("cannot {} {}: {}", what, public(path.display()), e),
     )
+}
+
+/// Gives `path`, which the call made, the label that the policy has for it.
+/// The call did its work, so a problem is a warning, and the limits of the
+/// call are not asked.
+fn label_new(sys: &dyn System, path: &Path, warnings: &mut Vec<Message>) {
+    if !sys.selinux() {
+        return;
+    }
+    let labeled = sys
+        .before(Step::Restorecon, path)
+        .and_then(|()| sys.restorecon(path));
+    if let Err(e) = labeled {
+        warnings.push(say!(
+            "{} did not get the SELinux label of its path: {}",
+            public(path.display()),
+            e
+        ));
+    }
 }
 
 /// The warning that the directory `dir` of `path` was not flushed.
@@ -834,7 +859,8 @@ impl New<'_> {
                     _ => Ok(()),
                 })
                 .map_err(|e| {
-                    system(
+                    system_with(
+                        Code::PERMISSION_DENIED,
                         &e,
                         say!("give the label of {} to", public(target.display())),
                         &temp.path,
@@ -871,17 +897,8 @@ impl New<'_> {
         temp.keep = true;
 
         // The rename was the point of success: what follows only warns.
-        if self.old.is_none()
-            && sys.selinux()
-            && let Err(e) = sys
-                .before(Step::Restorecon, target)
-                .and_then(|()| sys.restorecon(target))
-        {
-            warnings.push(say!(
-                "{} did not get the SELinux label of its path: {}",
-                public(target.display()),
-                e
-            ));
+        if self.old.is_none() {
+            label_new(sys, target, &mut warnings);
         }
         if let Err(e) = sys
             .before(Step::FlushDirectory, target)
@@ -1157,8 +1174,8 @@ impl Drop for Temp {
 
 /// `create` (operations.md, section 5.2): a new file next to the path,
 /// with its content, owner, group and mode, flushed, and then a hard link
-/// to the path. The new file is removed under its own name after the link,
-/// and after a failure.
+/// to the path, which gets the label of the policy. The new file is removed
+/// under its own name after the link, and after a failure.
 pub(super) fn create(
     sys: &dyn System,
     request: CreateRequest,
@@ -1234,6 +1251,7 @@ pub(super) fn create(
     }
     drop(temp);
     let mut warnings = Vec::new();
+    label_new(sys, path, &mut warnings);
     if let Err(e) = sys
         .before(Step::FlushDirectory, path)
         .and_then(|()| flush_directory(dir))
@@ -1277,7 +1295,11 @@ fn bare(path: &str) -> &str {
     if entry.is_empty() { path } else { entry }
 }
 
-pub(super) fn directory(request: &DirectoryRequest, caller: &Caller) -> Result<bool, Failure> {
+pub(super) fn directory(
+    sys: &dyn System,
+    request: &DirectoryRequest,
+    caller: &Caller,
+) -> Result<Written, Failure> {
     let path = Path::new(bare(&request.path));
     let wanted = Wanted::resolve(
         request.owner.as_deref(),
@@ -1285,8 +1307,8 @@ pub(super) fn directory(request: &DirectoryRequest, caller: &Caller) -> Result<b
         request.mode,
     )?;
     match existing_directory(path, &wanted, caller)? {
-        Some(changed) => Ok(changed),
-        None => create_directory(path, &wanted, caller),
+        Some(changed) => Ok(changed.into()),
+        None => create_directory(sys, path, &wanted, caller),
     }
 }
 
@@ -1309,16 +1331,17 @@ fn existing_directory(
 }
 
 /// Creates the directory `dir` and those on the way that do not exist, and
-/// sets `changed` when it created one. Another writer can create the same
+/// notes in `done` when it created one. Another writer can create the same
 /// directories at the same time.
-fn create_way(dir: &Path, changed: &mut bool, caller: &Caller) -> io::Result<()> {
+fn create_way(sys: &dyn System, dir: &Path, done: &mut Written, caller: &Caller) -> io::Result<()> {
     let mut create = |dir: &Path| match caller
         .check()
         .map_err(io::Error::from)
         .and_then(|()| fs::create_dir(dir))
     {
         Ok(()) => {
-            *changed = true;
+            done.changed = true;
+            label_new(sys, dir, &mut done.warnings);
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
@@ -1351,33 +1374,43 @@ fn file_on_the_way(path: &Path) -> Failure {
 
 /// Creates a directory and those on the way. The directory itself is
 /// created so that only the user of the session can use it, then gets its
-/// owner and group, then its mode.
-fn create_directory(path: &Path, wanted: &Wanted, caller: &Caller) -> Result<bool, Failure> {
+/// owner and group, then its mode. Each new directory gets its label at
+/// once: if a later step fails, the next try finds the directory, and does
+/// not label one that exists.
+fn create_directory(
+    sys: &dyn System,
+    path: &Path,
+    wanted: &Wanted,
+    caller: &Caller,
+) -> Result<Written, Failure> {
     let dir = parent(path);
-    let mut changed = false;
-    create_way(dir, &mut changed, caller).map_err(|e| {
+    let mut done = Written::default();
+    create_way(sys, dir, &mut done, caller).map_err(|e| {
         match e.kind() {
             io::ErrorKind::NotADirectory | io::ErrorKind::AlreadyExists => file_on_the_way(path),
             _ => system(&e, "create", dir),
         }
-        .after_change(changed)
+        .after_change(done.changed)
     })?;
-    caller.check().map_err(|f| f.after_change(changed))?;
+    caller.check().map_err(|f| f.after_change(done.changed))?;
     if let Err(e) = DirBuilder::new().mode(0o700).create(path) {
         // Another writer made something at the path since the look.
         if e.kind() == io::ErrorKind::AlreadyExists {
-            let found =
-                existing_directory(path, wanted, caller).map_err(|f| f.after_change(changed))?;
+            let found = existing_directory(path, wanted, caller)
+                .map_err(|f| f.after_change(done.changed))?;
             if let Some(set) = found {
-                return Ok(changed || set);
+                done.changed |= set;
+                return Ok(done);
             }
         }
         return Err(match e.kind() {
             io::ErrorKind::NotADirectory => file_on_the_way(path),
             _ => system(&e, "create", path),
         }
-        .after_change(changed));
+        .after_change(done.changed));
     }
+    done.changed = true;
+    label_new(sys, path, &mut done.warnings);
     let metadata =
         fs::symlink_metadata(path).map_err(|e| system(&e, "examine", path).after_change(true))?;
     let wanted = Wanted {
@@ -1386,7 +1419,7 @@ fn create_directory(path: &Path, wanted: &Wanted, caller: &Caller) -> Result<boo
     };
     set_attributes(path, &metadata, &wanted, 0o777, false, caller)
         .map_err(|f| f.after_change(true))?;
-    Ok(true)
+    Ok(done)
 }
 
 pub(super) fn remove(path: &str, removal: Removal, caller: &Caller) -> Result<bool, Failure> {
@@ -1418,21 +1451,25 @@ pub(super) fn remove(path: &str, removal: Removal, caller: &Caller) -> Result<bo
     }
 }
 
-pub(super) fn link(path: &str, to: &str, caller: &Caller) -> Result<bool, Failure> {
+pub(super) fn link(
+    sys: &dyn System,
+    path: &str,
+    to: &str,
+    caller: &Caller,
+) -> Result<Written, Failure> {
     let p = Path::new(path);
     match fs::symlink_metadata(p) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             let now = fs::read_link(p).map_err(|e| system(&e, "read the link", p))?;
             if now.as_os_str().as_bytes() == to.as_bytes() {
-                return Ok(false);
+                return Ok(false.into());
             }
             caller.check()?;
             replace_link(p, to, caller)?;
-            Ok(true)
         }
-        Ok(metadata) => Err(wrong_kind(p, &metadata, "a symbolic link")),
+        Ok(metadata) => return Err(wrong_kind(p, &metadata, "a symbolic link")),
         Err(e) if e.kind() == io::ErrorKind::NotFound && in_no_directory(path) => {
-            Err(no_directory(p))
+            return Err(no_directory(p));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             caller.check()?;
@@ -1443,11 +1480,13 @@ pub(super) fn link(path: &str, to: &str, caller: &Caller) -> Result<bool, Failur
                     system(&e, "create the link", p)
                 }
             })?;
-            Ok(true)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Err(no_directory(p)),
-        Err(e) => Err(system(&e, "examine", p)),
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Err(no_directory(p)),
+        Err(e) => return Err(system(&e, "examine", p)),
     }
+    let mut done = Written::from(true);
+    label_new(sys, p, &mut done.warnings);
+    Ok(done)
 }
 
 /// Makes a new link next to `path` and renames it over the old one, so
