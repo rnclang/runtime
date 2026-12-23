@@ -10,7 +10,7 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -51,24 +51,26 @@ fn resident() -> u64 {
 }
 
 /// Runs `work` alone. Gives how far the resident memory rose above its
-/// value at the start, how often it was looked at, and the time.
-fn growth(work: impl FnOnce()) -> (u64, u32, Duration) {
+/// value at the start, how often it was looked at, and the time. `work` gets
+/// the number of the looks so far.
+fn growth(work: impl FnOnce(&AtomicU32)) -> (u64, u32, Duration) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let start = resident();
     let began = Instant::now();
     let done = AtomicBool::new(false);
-    let (highest, looks) = thread::scope(|scope| {
+    let looks = AtomicU32::new(0);
+    let highest = thread::scope(|scope| {
         let watcher = scope.spawn(|| {
-            let (mut highest, mut looks) = (start, 0);
+            let mut highest = start;
             while !done.load(Ordering::SeqCst) {
                 highest = highest.max(resident());
-                looks += 1;
+                looks.fetch_add(1, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(20));
             }
-            (highest, looks)
+            highest
         });
         // Also after a panic, or the scope would wait for ever.
-        let result = catch_unwind(AssertUnwindSafe(work));
+        let result = catch_unwind(AssertUnwindSafe(|| work(&looks)));
         done.store(true, Ordering::SeqCst);
         let seen = watcher.join().unwrap();
         if let Err(panic) = result {
@@ -76,11 +78,11 @@ fn growth(work: impl FnOnce()) -> (u64, u32, Duration) {
         }
         seen
     });
-    (highest - start, looks, began.elapsed())
+    (highest - start, looks.into_inner(), began.elapsed())
 }
 
 fn within_the_limit(work: impl FnOnce()) {
-    let (grown, looks, took) = growth(work);
+    let (grown, looks, took) = growth(|_| work());
     println!(
         "{} KiB more memory in {looks} looks, {:.1} s",
         grown >> 10,
@@ -93,9 +95,13 @@ fn within_the_limit(work: impl FnOnce()) {
 /// The other tests mean something only if this one passes.
 #[test]
 fn the_measure_sees_memory_that_grows() {
-    let (grown, ..) = growth(|| {
+    let (grown, ..) = growth(|looks| {
         let block = vec![1_u8; usize::try_from(LIMIT).unwrap() + (8 << 20)];
-        thread::sleep(Duration::from_millis(500));
+        // One look can have started before the block was there.
+        let before = looks.load(Ordering::SeqCst);
+        while looks.load(Ordering::SeqCst) < before + 2 {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(std::hint::black_box(&block)[block.len() - 1], 1);
     });
     assert!(grown >= LIMIT, "only {grown} bytes more memory were seen");

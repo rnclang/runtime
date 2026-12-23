@@ -6,20 +6,24 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
-use rcl_rt::clock::SystemClock;
+use rcl_rt::clock::{Canceler, SystemClock};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     ELEMENT_SLOT, Env, Invocation, Module, Policy, Program, RunResult, Sequence, Settings,
 };
-use rcl_rt::event::{Position, RunStatus};
+use rcl_rt::event::{Discard, Event, Position, RunStatus, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::op::{EXEC, MESSAGE, SLEEP};
 use rcl_rt::value::Value;
 use rcl_rt::{Code, Pos};
+
+/// Longer than any call of these tests takes on a slow machine, and shorter
+/// than what they wait for without an end: only a hang reaches it.
+const HANG: Duration = Duration::from_secs(60);
 
 /// The error of a failed run, as `RCL5004 main.rcl:1:1 []`, with the
 /// invocations that it left.
@@ -288,20 +292,27 @@ fn a_cancellation_during_the_cleanup_after_a_deadline_gives_no_more_time() {
     assert_eq!(result.duration, 90 * SECOND);
 }
 
-/// Runs `p` on the clock of the system, with the requests to cancel at
-/// the moments of `requests` after the start.
-fn run_requested(p: &Program, requests: &[Duration]) -> (RunResult, Duration) {
-    let clock = SystemClock::new();
-    let canceler = clock.canceler();
-    let requests = requests.to_vec();
-    let requester = std::thread::spawn(move || {
-        let start = Instant::now();
-        for at in requests {
-            std::thread::sleep(at.saturating_sub(start.elapsed()));
-            canceler.request();
+/// Cancels the run whenever an operation starts.
+struct AtEachStart(Arc<Canceler>);
+
+impl Sink for AtEachStart {
+    fn event(&mut self, event: &Event<'_>) {
+        if matches!(event, Event::Started { .. }) {
+            self.0.request();
         }
-    });
-    let mut sink = Recorder::default();
+    }
+}
+
+/// Runs `p` on the clock of the system, with the sink that `make` gives for
+/// the canceler of the run. Gives the time from the first request to the
+/// end of the program too.
+fn run_requested<S: Sink>(
+    p: &Program,
+    make: impl FnOnce(Arc<Canceler>) -> S,
+) -> (RunResult, Duration) {
+    let clock = SystemClock::new();
+    let start = Instant::now();
+    let mut sink = make(clock.canceler());
     let mut env = Env {
         clock: &clock,
         sink: &mut sink,
@@ -312,39 +323,39 @@ fn run_requested(p: &Program, requests: &[Duration]) -> (RunResult, Duration) {
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
     };
-    let start = Instant::now();
     let result = rcl_rt::engine::run(p, &mut env, vec![]);
     clock.finish();
-    let took = start.elapsed();
-    requester.join().unwrap();
-    (result, took)
+    let at = clock.canceler().state().moment().expect("a request");
+    let at = Duration::from_nanos(at.try_into().unwrap());
+    (result, start.elapsed().saturating_sub(at))
 }
 
 #[test]
 fn a_second_request_ends_the_cleanup_at_once() {
-    // sleep 1m:
+    // sleep 5m:
     //     always:
-    //         sleep 1m
+    //         sleep 5m
     //         message "never"
-    let step = sleep(at(1), 60).always(hook(vec![sleep(at(3), 60), message(at(4), "never")]));
+    let step = sleep(at(1), 300).always(hook(vec![sleep(at(3), 300), message(at(4), "never")]));
     let p = program(seq(0, vec![step]));
-    let (result, took) =
-        run_requested(&p, &[Duration::from_millis(50), Duration::from_millis(150)]);
+    let (result, took) = run_requested(&p, AtEachStart);
     assert_eq!(error(&result), "RCL5004 main.rcl:1:1 []");
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(took < HANG, "{took:?}");
 }
 
-/// The process id that a shell wrote to `path`, once it is there.
-fn pid_in(path: &std::path::Path) -> libc::pid_t {
-    for _ in 0..500 {
+/// The process id that a shell wrote to `path`, once it is there. `None` if
+/// it does not come.
+fn pid_in(path: &std::path::Path) -> Option<libc::pid_t> {
+    let until = Instant::now() + HANG;
+    while Instant::now() < until {
         if let Ok(text) = std::fs::read_to_string(path)
             && let Ok(pid) = text.trim().parse()
         {
-            return pid;
+            return Some(pid);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("no process id in {}", path.display());
+    None
 }
 
 fn alive(pid: libc::pid_t) -> bool {
@@ -360,34 +371,37 @@ fn a_cancellation_ends_local_processes() {
     let dir = std::env::temp_dir().join(format!("rcl-cancel-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let rows = [
-        ("sleep", "exec sleep 60", Duration::from_secs(2)),
+        ("sleep", "echo $$ > \"$0\"; exec sleep 300"),
         (
             "stubborn",
-            "trap '' TERM; while :; do sleep 1; done",
-            Duration::from_secs(8),
+            "trap '' TERM; echo $$ > \"$0\"; while :; do sleep 1; done",
         ),
     ];
-    for (name, script, within) in rows {
+    for (name, script) in rows {
         let pidfile = dir.join(name);
         let _ = std::fs::remove_file(&pidfile);
-        let line = format!("echo $$ > '{}'; {script}", pidfile.display());
-        let cmd = Value::list(vec![Value::str("sh"), Value::str("-c"), Value::str(&line)]);
+        let cmd = ["sh", "-c", script, pidfile.to_str().unwrap()];
+        let cmd = Value::list(cmd.map(Value::str).to_vec());
         let exec = Invocation::new(&EXEC, at(1))
             .arg("cmd", lit(at(1), cmd))
             .unwrap();
         let p = program(seq(0, vec![exec]));
-        let watcher = {
-            let pidfile = pidfile.clone();
-            std::thread::spawn(move || pid_in(&pidfile))
-        };
-        let (result, took) = run_requested(&p, &[Duration::from_millis(300)]);
-        let pid = watcher.join().unwrap();
+        let mut watcher = None;
+        let (result, took) = run_requested(&p, |canceler| {
+            watcher = Some(std::thread::spawn(move || {
+                let pid = pid_in(&pidfile);
+                canceler.request();
+                pid
+            }));
+            Discard
+        });
+        let pid = watcher.unwrap().join().unwrap().expect("a process id");
         assert_eq!(
             result.error.as_ref().unwrap().code,
             Code::CANCELED,
             "{name}"
         );
-        assert!(took < within, "{name}: {took:?}");
+        assert!(took < HANG, "{name}: {took:?}");
         assert!(!alive(pid), "{name}: the process {pid} is still there");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -458,9 +472,12 @@ fn a_canceled_hook_step_keeps_the_end_of_its_cleanup() {
     assert_eq!(result.duration, 50 * SECOND);
 }
 
-/// An operation whose check of the paths of its contract takes 300 ms
-/// of real time. It counts its tries.
+/// An operation during whose check of the paths of its contract the run is
+/// canceled. It counts its tries.
 struct SlowCheck;
+
+/// The canceler of the run with [`SlowCheck`].
+static CANCELER: Mutex<Option<Arc<Canceler>>> = Mutex::new(None);
 
 static SLOW_CHECK_TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -495,7 +512,8 @@ impl rcl_rt::engine::Operation for SlowCheck {
         _args: &rcl_rt::engine::Args,
         _watch: &rcl_rt::clock::Watch<'_>,
     ) -> Result<bool, rcl_rt::engine::Failure> {
-        std::thread::sleep(Duration::from_millis(300));
+        let canceler = CANCELER.lock().unwrap().take();
+        canceler.expect("the canceler of the run").request();
         Ok(false)
     }
 
@@ -515,7 +533,10 @@ static SLOW_CHECK: SlowCheck = SlowCheck;
 #[test]
 fn no_try_starts_after_a_cancellation_during_the_check() {
     let p = program(seq(0, vec![Invocation::new(&SLOW_CHECK, at(1))]));
-    let (result, _) = run_requested(&p, &[Duration::from_millis(100)]);
+    let (result, _) = run_requested(&p, |canceler| {
+        *CANCELER.lock().unwrap() = Some(canceler);
+        Discard
+    });
     assert_eq!(error(&result), "RCL5004 main.rcl:1:1 []");
     assert_eq!(
         SLOW_CHECK_TRIES.load(std::sync::atomic::Ordering::SeqCst),

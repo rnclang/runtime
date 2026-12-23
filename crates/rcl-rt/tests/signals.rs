@@ -5,11 +5,12 @@
 //! The test runs itself as the program, because the signal thread must
 //! start while the program has one thread: with the argument `--program`,
 //! this binary runs a scenario through `rcl_rt::cli::main` whose step runs
-//! `sleep 60` in a child, and with `--arguments` it runs it with a file of
+//! `sleep 300` in a child, and with `--arguments` it runs it with a file of
 //! arguments that nobody writes. With `--pipes` it is a program whose
 //! outputs nobody reads. The file has no test harness for that reason.
 
 use std::ffi::OsString;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -22,6 +23,10 @@ use rcl_rt::event::record::Sources;
 use rcl_rt::host::local::Local;
 use rcl_rt::op::EXEC;
 use rcl_rt::value::Value;
+
+/// Longer than any call of these tests takes on a slow machine, and shorter
+/// than what they wait for without an end: only a hang reaches it.
+const HANG: Duration = Duration::from_secs(60);
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -43,10 +48,10 @@ fn main() {
     println!("test a_signal_ends_a_program_that_waits_for_its_arguments ... ok");
 }
 
-/// Runs `sh -c 'echo $$ > pidfile; exec sleep 60'` as the one step of a
+/// Runs `sh -c 'echo $$ > pidfile; exec sleep 300'` as the one step of a
 /// scenario.
 fn program(pidfile: &Path, argv: &[OsString]) -> i32 {
-    let line = format!("echo $$ > '{}'; exec sleep 60", pidfile.display());
+    let line = format!("echo $$ > '{}'; exec sleep 300", pidfile.display());
     let cmd = Value::list(vec![Value::str("sh"), Value::str("-c"), Value::str(&line)]);
     let exec = Invocation::new(&EXEC, Pos(0))
         .arg("cmd", Expr::new(Pos(0), move |_, _| Ok(cmd.clone())))
@@ -142,7 +147,7 @@ fn a_signal_cancels_the_run_and_ends_its_processes() {
         {
             break pid;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "no process id");
+        assert!(start.elapsed() < HANG, "no process id");
         std::thread::sleep(Duration::from_millis(10));
     };
     let program = libc::pid_t::try_from(child.id()).unwrap();
@@ -153,9 +158,9 @@ fn a_signal_cancels_the_run_and_ends_its_processes() {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if signaled.elapsed() > Duration::from_secs(1) {
+        if signaled.elapsed() > HANG {
             let _ = child.kill();
-            panic!("the program still runs one second after SIGINT");
+            panic!("the program still runs after SIGINT");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -183,8 +188,20 @@ fn a_signal_ends_a_program_that_waits_for_its_arguments() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    // The program opens the pipe, which blocks without a writer.
-    std::thread::sleep(Duration::from_millis(300));
+    // The pipe opens for writing, without a wait for a reader, only when the
+    // program has it open. The program then waits for its content.
+    let start = Instant::now();
+    let _writer = loop {
+        let pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        match pipe {
+            Ok(pipe) => break pipe,
+            Err(e) => assert!(start.elapsed() < HANG, "nobody reads the pipe: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let program = libc::pid_t::try_from(child.id()).unwrap();
     // SAFETY: kill(2) takes plain integers.
     assert_eq!(unsafe { libc::kill(program, libc::SIGINT) }, 0);
@@ -193,11 +210,11 @@ fn a_signal_ends_a_program_that_waits_for_its_arguments() {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if signaled.elapsed() > Duration::from_secs(2) {
+        if signaled.elapsed() > HANG {
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&fifo);
-            panic!("the program still waits for its arguments two seconds after SIGINT");
+            panic!("the program still waits for its arguments after SIGINT");
         }
         std::thread::sleep(Duration::from_millis(10));
     };

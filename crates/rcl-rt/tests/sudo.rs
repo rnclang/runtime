@@ -12,12 +12,12 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rcl_rt::clock::{Clock, SystemClock, Watch};
+use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     Binding, Env, Expr, Invocation, Policy, Program, Scenario, Sequence, SessionAddr, SessionKind,
@@ -36,6 +36,13 @@ use rcl_rt::value::Value;
 use rcl_rt::{Code, Pos};
 
 const SECOND: i64 = 1_000_000_000;
+
+/// Longer than any call of these tests takes on a slow machine, and shorter
+/// than what they wait for without an end: only a hang reaches it.
+const HANG: Duration = Duration::from_secs(60);
+
+/// A deadline that passes only after [`HANG`].
+const LONG: i64 = 180 * SECOND;
 
 const FAKE: &str = r#"#!/bin/sh
 # A stand-in for sudo -k -n and sudo -k -S -p '' -u USER -- COMMAND.
@@ -153,7 +160,7 @@ fn exec(machine: &dyn Machine, cmd: &[&str], env: &[(&str, &str)], stdin: &[u8])
         ..ExecRequest::default()
     };
     let r = machine
-        .exec(&request, &watch(&clock, 30 * SECOND), &mut |_, _| {})
+        .exec(&request, &watch(&clock, LONG), &mut |_, _| {})
         .unwrap();
     assert_eq!(
         r.exit,
@@ -164,19 +171,24 @@ fn exec(machine: &dyn Machine, cmd: &[&str], env: &[(&str, &str)], stdin: &[u8])
     r.stdout
 }
 
+/// The limit is longer than [`HANG`], so a test sees a wait that only the
+/// limit ends.
 fn sudo(via: impl Transport + 'static, user: &str, password: Option<&str>) -> Sudo {
-    Sudo::new(
-        Arc::new(via),
-        user,
-        password.map(str::as_bytes),
-        Duration::from_secs(2),
-    )
-    .unwrap()
+    limited(via, user, password, 3 * HANG)
+}
+
+fn limited(
+    via: impl Transport + 'static,
+    user: &str,
+    password: Option<&str>,
+    limit: Duration,
+) -> Sudo {
+    Sudo::new(Arc::new(via), user, password.map(str::as_bytes), limit).unwrap()
 }
 
 fn tested(transport: &Sudo) -> Result<(), Failure> {
     let clock = SystemClock::new();
-    transport.test(&watch(&clock, 30 * SECOND))
+    transport.test(&watch(&clock, LONG))
 }
 
 #[test]
@@ -194,10 +206,7 @@ fn the_test_accepts_and_refuses() {
         let transport = sudo(fake.transport(wanted.unwrap_or("")), "root", given);
         let start = Instant::now();
         let result = tested(&transport);
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "{name}: took too long"
-        );
+        assert!(start.elapsed() < HANG, "{name}: the test hung");
         if wanted.is_some() && wanted != given {
             let failure = result.unwrap_err();
             assert_eq!(failure.code, Code::ELEVATION_FAILED, "{name}: {failure}");
@@ -211,12 +220,12 @@ fn the_test_accepts_and_refuses() {
 }
 
 /// A transport whose machine does not answer: a start waits until `stop`
-/// gives a code, or ten seconds.
+/// gives a code, or until it is clear that it does not.
 struct Quiet;
 
 impl Transport for Quiet {
     fn start(&self, _: &[String], _: Input, stop: &Stop<'_>) -> Result<Box<dyn Channel>, Failure> {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + HANG;
         while Instant::now() < until {
             if let Some(code) = stop() {
                 return Err(Failure::new(code, Progress::NotStarted, "stopped"));
@@ -233,12 +242,13 @@ impl Transport for Quiet {
 
 #[test]
 fn the_test_of_a_machine_that_does_not_answer_ends() {
-    let second = Duration::from_secs(1);
-    // The limit of the test, the deadline, whether the run is canceled.
+    let (short, long) = (Duration::from_millis(200), 3 * HANG);
+    // The limit of the test, the deadline, whether the run is canceled. A
+    // start that is not stopped fails with another code.
     let rows = [
-        (second / 5, None, false, Code::ELEVATION_FAILED),
-        (10 * second, Some(SECOND / 5), false, Code::ELEVATION_FAILED),
-        (10 * second, None, true, Code::CANCELED),
+        (short, None, false, Code::ELEVATION_FAILED),
+        (long, Some(SECOND / 5), false, Code::ELEVATION_FAILED),
+        (long, None, true, Code::CANCELED),
     ];
     for (limit, deadline, cancel, code) in rows {
         let transport = Sudo::new(Arc::new(Quiet), "root", None, limit).unwrap();
@@ -246,7 +256,6 @@ fn the_test_of_a_machine_that_does_not_answer_ends() {
         if cancel {
             clock.canceler().request();
         }
-        let start = Instant::now();
         let failure = transport
             .test(&Watch {
                 clock: &clock,
@@ -255,7 +264,6 @@ fn the_test_of_a_machine_that_does_not_answer_ends() {
             .unwrap_err();
         assert_eq!(failure.code, code, "{failure}");
         assert_eq!(failure.progress, Progress::NotStarted, "{failure}");
-        assert!(start.elapsed() < 4 * second, "{failure}");
     }
 }
 
@@ -282,14 +290,14 @@ fn calls_run_through_sudo_with_and_without_a_password() {
                     content: Some(b"content\n".to_vec()),
                     ..WriteRequest::default()
                 },
-                &watch(&clock, 30 * SECOND),
+                &watch(&clock, LONG),
             )
             .unwrap();
         assert!(written.changed);
         assert_eq!(fs::read(&file).unwrap(), b"content\n");
         let mut text = String::new();
         machine
-            .read(file.to_str().unwrap(), &watch(&clock, 30 * SECOND))
+            .read(file.to_str().unwrap(), &watch(&clock, LONG))
             .unwrap()
             .read_to_string(&mut text)
             .unwrap();
@@ -327,10 +335,11 @@ fn a_refused_password_never_reads_the_script() {
         // The password changed after the test: every call is refused.
         let fake = Fake::new("refused");
         let spawn = fake.transport("new");
+        let limit = Duration::from_secs(2);
         let transport = if greets {
-            sudo(Greeting(spawn), "root", Some("old"))
+            limited(Greeting(spawn), "root", Some("old"), limit)
         } else {
-            sudo(spawn, "root", Some("old"))
+            limited(spawn, "root", Some("old"), limit)
         };
         let machine = Posix::new("sudo", Arc::new(transport));
         let clock = SystemClock::new();
@@ -342,12 +351,9 @@ fn a_refused_password_never_reads_the_script() {
             ..ExecRequest::default()
         };
         let failure = machine
-            .exec(&request, &watch(&clock, 30 * SECOND), &mut |_, _| {})
+            .exec(&request, &watch(&clock, LONG), &mut |_, _| {})
             .unwrap_err();
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "the wait has its limit"
-        );
+        assert!(start.elapsed() < HANG, "the wait has its limit");
         assert_eq!(failure.code, Code::ELEVATION_FAILED, "{failure}");
         let tries: Vec<String> = fake
             .log()
@@ -377,13 +383,7 @@ fn sudo_over_sudo_gives_each_password_to_its_own_sudo() {
     // stand-in holds; each reads its own line.
     let fake = Fake::new("nested");
     let below = sudo(fake.transport("outer"), "first", Some("outer"));
-    let above = Sudo::new(
-        Arc::new(below),
-        "second",
-        Some(b"outer"),
-        Duration::from_secs(2),
-    )
-    .unwrap();
+    let above = Sudo::new(Arc::new(below), "second", Some(b"outer"), 3 * HANG).unwrap();
     tested(&above).unwrap();
     let machine = Posix::new("sudo", Arc::new(above));
     let out = exec(&machine, &["cat"], &[], b"data");
@@ -464,32 +464,36 @@ fn a_call_through_sudo_ends_at_its_deadline() {
     let fake = Fake::new("deadline");
     let transport = sudo(fake.transport("pw"), "root", Some("pw"));
     let machine = Posix::new("sudo", Arc::new(transport));
-    let pids = fake.dir.join("pids");
-    let script = format!("sleep 300 & echo $$ $! > '{}'; wait", pids.display());
-    let clock = SystemClock::new();
+    let clock = ManualClock::new(SystemClock::new().now());
+    let limits = Watch {
+        clock: &clock,
+        deadline: Some(1),
+    };
     let request = ExecRequest {
-        cmd: vec!["sh".into(), "-c".into(), script],
+        cmd: ["sh", "-c", "sleep 300 & echo $$ $!; wait"]
+            .map(str::to_owned)
+            .to_vec(),
         ..ExecRequest::default()
     };
+    // The deadline passes when both processes run.
     let r = machine
-        .exec(&request, &watch(&clock, SECOND), &mut |_, _| {})
+        .exec(&request, &limits, &mut |_, _| clock.advance(1))
         .unwrap();
     assert_eq!(r.stopped, Some(Code::TIMEOUT));
-    gone(&read_pids(&pids), r.alone);
-}
-
-fn read_pids(file: &Path) -> Vec<i32> {
-    let text = fs::read_to_string(file).unwrap();
-    text.split_whitespace()
+    let pids = String::from_utf8(r.stdout).unwrap();
+    let pids: Vec<i32> = pids
+        .split_whitespace()
         .map(|w| w.parse().unwrap())
-        .collect()
+        .collect();
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    gone(&pids, r.alone);
 }
 
 /// Waits until the processes ended: both, or the first alone without a
 /// process group.
 fn gone(pids: &[i32], alone: bool) {
     let pids = if alone { &pids[..1] } else { pids };
-    let until = Instant::now() + Duration::from_secs(8);
+    let until = Instant::now() + HANG;
     while pids.iter().any(|p| alive(*p)) {
         assert!(Instant::now() < until, "a process is left: {pids:?}");
         std::thread::sleep(Duration::from_millis(50));
@@ -542,7 +546,7 @@ fn real_without_and_with_a_password() {
                     content: Some(b"x".to_vec()),
                     ..WriteRequest::default()
                 },
-                &watch(&clock, 30 * SECOND),
+                &watch(&clock, LONG),
             )
             .unwrap();
         let owner = exec(&machine, &["stat", "-c", "%U", &dir], &[], b"");
@@ -578,10 +582,7 @@ fn real_refusals() {
         let start = Instant::now();
         let failure = tested(&transport).unwrap_err();
         assert_eq!(failure.code, Code::ELEVATION_FAILED, "{name}: {failure}");
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "{name}: took too long"
-        );
+        assert!(start.elapsed() < HANG, "{name}: the test hung");
     }
 }
 

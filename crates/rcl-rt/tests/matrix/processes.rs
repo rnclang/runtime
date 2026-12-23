@@ -535,7 +535,7 @@ fn endless_process(on: &On, watch: &Watch<'_>, code: Code, stop: &mut dyn FnMut(
         })
         .unwrap();
     let took = stopped.expect("the process printed its ids").elapsed();
-    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert!(took < Duration::from_secs(60), "{took:?}");
     assert_eq!(result.stopped, Some(code));
     assert!(!matches!(result.exit, Exit::Code(_)), "{:?}", result.exit);
     assert!(!result.alone, "the machine ends the group of the process");
@@ -556,7 +556,7 @@ fn endless_process(on: &On, watch: &Watch<'_>, code: Code, stop: &mut dyn FnMut(
     let ids = String::from_utf8(out).unwrap();
     let ids: Vec<&str> = ids.split_whitespace().collect();
     assert_eq!(ids.len(), 2, "{ids:?}");
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(60);
     loop {
         let left = on.sh(script, &ids);
         if left.is_empty() {

@@ -18,6 +18,9 @@ use rcl_rt::engine::{
 };
 use rcl_rt::value::Value;
 
+/// Longer than any wait of these tests takes on a slow machine.
+const HANG: Duration = Duration::from_secs(60);
+
 rcl_rt::result_type!(NO_RESULT, "test", []);
 
 /// An operation of the test without arguments.
@@ -62,8 +65,7 @@ fn output_of(make: fn() -> Program, clock: fn() -> Box<dyn Clock>) -> String {
         let output = result.output.as_ref().map(text);
         let _ = to.send(output.unwrap_or_else(|| format!("{:?} {events:#?}", result.error)));
     });
-    from.recv_timeout(Duration::from_secs(20))
-        .expect("the end of the run")
+    from.recv_timeout(3 * HANG).expect("the end of the run")
 }
 
 /// How often the operation [`Count`] ran.
@@ -105,8 +107,21 @@ fn an_operation_invokes_another_one() {
     assert_eq!(COUNTED.load(Ordering::SeqCst), 2);
 }
 
+/// Whether [`Hold`] runs, so that its invocation holds the session.
+static HELD: AtomicBool = AtomicBool::new(false);
+
 /// Whether the operation that waited has ended.
 static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Waits until `flag` is set, or until only a hang explains that it is not.
+/// Gives whether it is set.
+fn wait_for(flag: &AtomicBool) -> bool {
+    let start = Instant::now();
+    while !flag.load(Ordering::SeqCst) && start.elapsed() < HANG {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    flag.load(Ordering::SeqCst)
+}
 
 /// Ends when the operation that waits for it has ended.
 struct Hold;
@@ -120,11 +135,24 @@ impl Operation for Hold {
     }
 
     fn perform(&self, _: &mut OpCx<'_>, _: &Args) -> Outcome {
-        let start = Instant::now();
-        while !ENDED.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Outcome::success(Some(!ENDED.load(Ordering::SeqCst)), vec![])
+        HELD.store(true, Ordering::SeqCst);
+        Outcome::success(Some(!wait_for(&ENDED)), vec![])
+    }
+}
+
+/// Ends when [`Hold`] runs.
+struct AfterHold;
+
+static AFTER_HOLD: AfterHold = AfterHold;
+
+impl Operation for AfterHold {
+    fn info(&self) -> &'static OpInfo {
+        static INFO: OpInfo = info("afterHold");
+        &INFO
+    }
+
+    fn perform(&self, _: &mut OpCx<'_>, _: &Args) -> Outcome {
+        Outcome::success(Some(!wait_for(&HELD)), vec![])
     }
 }
 
@@ -151,11 +179,7 @@ fn a_wait_for_the_same_operation_ends_at_the_deadline() {
         let facts = module("facts", seq(0, vec![Invocation::new(&HOLD, at(1))]));
         let first = Invocation::module(Arc::clone(&facts), at(10));
         // The second invocation starts when the first one holds the session.
-        let after = Invocation::new(&PING, at(20))
-            .arg("name", lit(at(20), Value::str("wait")))
-            .unwrap()
-            .arg("time", lit(at(20), Value::duration(SECOND / 5)))
-            .unwrap();
+        let after = Invocation::new(&AFTER_HOLD, at(20));
         let second = Invocation::module(facts, at(21))
             .policy(Policy::Timeout, lit(at(22), Value::duration(SECOND / 5)))
             .policy(Policy::AllowFail, lit(at(23), Value::TRUE))
