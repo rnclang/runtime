@@ -135,6 +135,8 @@ pub(super) struct Shape<'p> {
     module: Option<&'p str>,
     /// Whether it is a group.
     group: bool,
+    /// Whether it is an operation that is a module.
+    composed: bool,
     /// Whether its events name a machine.
     host: bool,
     /// Whether the policies decide its tries. A group and a module that is
@@ -155,6 +157,7 @@ pub(super) fn shape(body: &Body) -> Shape<'_> {
                 operation: info.event_name(),
                 module: None,
                 group: false,
+                composed: false,
                 host: info.host,
                 tries: true,
                 index: None,
@@ -166,6 +169,7 @@ pub(super) fn shape(body: &Body) -> Shape<'_> {
             operation: &m.name,
             module: (!m.operation).then_some(m.file.as_str()),
             group: false,
+            composed: m.operation,
             host: false,
             tries: m.operation,
             index: None,
@@ -176,6 +180,7 @@ pub(super) fn shape(body: &Body) -> Shape<'_> {
             operation: "group",
             module: None,
             group: true,
+            composed: false,
             host: false,
             tries: false,
             index: None,
@@ -2039,6 +2044,7 @@ fn step_info<'a>(
     StepInfo {
         module: shape.module,
         group: shape.group,
+        composed: shape.composed,
         title,
         machine: machine.filter(|_| shape.host),
         index: shape.index,

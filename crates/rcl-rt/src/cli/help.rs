@@ -124,7 +124,10 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         "  --tags <list>       Perform only the steps with one of these tags, separated by\n",
     );
     out.push_str("                      commas, and the steps with the tag always\n");
-    out.push_str("  --verbose           Show the output of processes\n");
+    out.push_str(
+        "  --verbose           Show the output of processes, and in the report of a dry\n",
+    );
+    out.push_str("                      run every element of a long list\n");
     out.push_str("  --version           Print the program name and runtime version\n");
     out
 }
