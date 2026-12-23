@@ -410,14 +410,16 @@ impl Posix {
             return Err(unreadable(path));
         }
         let dir = parent(path);
-        Ok(Created::New(
-            done.warnings
+        Ok(Created::New {
+            content: request.content.clone(),
+            warnings: done
+                .warnings
                 .into_iter()
                 .map(|(_, reason)| {
                     format!("the directory {dir} of {path} was not flushed: {reason}")
                 })
                 .collect(),
-        ))
+        })
     }
 
     /// Gives an entry the owner, the group and the mode of `change`.

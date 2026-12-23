@@ -8,6 +8,9 @@
 //! 2. The environment variable `RUNCIL_SECRET_` followed by the name.
 //! 3. A prompt on the terminal, without echo.
 //!
+//! The scripted host of the conformance protocol replaces all three: its
+//! [`Outside::secret`] asks the harness, and nothing else is read.
+//!
 //! A built program has no project, so the manifest of secrets.md is not a
 //! source here: `runcil run` turns its entries into options. All secrets
 //! are obtained before the first step, in the order of their declarations,
@@ -67,6 +70,14 @@ pub trait Outside {
     /// Asks on the terminal without echo and gives the line that was
     /// typed, without its end. `None` if the program has no terminal.
     fn prompt(&self, question: &str) -> Option<io::Result<Wiped>>;
+
+    /// The value of the secret `name` of the type `ty` from a source that
+    /// replaces all others, or `None` to use the sources of secrets.md,
+    /// section 8. An error is a text for people.
+    fn secret(&self, name: &str, ty: &Type) -> Option<Result<Value, String>> {
+        let _ = (name, ty);
+        None
+    }
 }
 
 /// The environment, the files and the terminal of the program.
@@ -164,6 +175,13 @@ pub fn obtain(
     let mut values = Vec::new();
     for (index, p) in params.iter().enumerate().filter(|(_, p)| p.secret) {
         let name = &p.name;
+        if let Some(got) = outside.secret(name, &p.ty) {
+            match got {
+                Ok(v) => values.push((index, v)),
+                Err(e) => errors.push(ArgError::new(format!("the secret {name}: {e}"))),
+            }
+            continue;
+        }
         let got = match given.iter().find(|(i, _)| *i == index).map(|(_, s)| s) {
             Some(Source::Env(var)) => match outside.var(var) {
                 None => Err(format!("the variable {var} is not set")),

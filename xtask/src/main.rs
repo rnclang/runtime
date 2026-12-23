@@ -6,30 +6,37 @@ mod abi_doc;
 mod abi_test;
 mod describe;
 mod pack;
+mod world;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use sha2::{Digest, Sha256};
 
+use crate::pack::Variant;
+
 const USAGE: &str = "usage: cargo xtask <task>
 
 Tasks:
-  pack --target <triple>     Build the pack of a target in target/packs/:
+  pack --target <triple> [--variant test]
+                             Build the pack of a target in target/packs/:
                              the directory <os>-<arch>/ and the archive
                              pack-<os>-<arch>.tar.zst. The targets are
                              x86_64-unknown-linux-musl,
                              aarch64-unknown-linux-musl,
-                             aarch64-apple-darwin and x86_64-apple-darwin
+                             aarch64-apple-darwin and x86_64-apple-darwin.
+                             The variant test, <os>-<arch>-test/, adds the
+                             scripted host of the conformance harness
   abi-doc [--check]          Build a host pack and update the ABI contract in
                              README.md. With --check, fail on drift without
                              changing the README
-  abi-test [--target <triple>]
+  abi-test [--target <triple>] [--variant test]
                              Build the pack of a target, the one of this
                              machine by default, link the modules of
                              crates/rcl-rt-pack/tests against it with the
                              linker of the Rust release, and run the
-                             programs if this machine can
+                             programs if this machine can. The variant test
+                             also runs the run cases of the scripted host
   spec                       Fetch the files of the specification that
                              spec.lock pins into rnclang/, if they are not
                              there, and print the directory
@@ -49,11 +56,19 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
         }
-        ["pack", "--target", target] => pack::pack(target),
+        ["pack", "--target", target] => pack::pack(target, Variant::Normal),
+        ["pack", "--target", target, "--variant", variant] => {
+            Variant::find(variant).and_then(|v| pack::pack(target, v))
+        }
         ["abi-doc"] => abi_doc::generate(false),
         ["abi-doc", "--check"] => abi_doc::generate(true),
-        ["abi-test"] => host_target().and_then(|t| abi_test::abi_test(&t)),
-        ["abi-test", "--target", target] => abi_test::abi_test(target),
+        ["abi-test"] => host_target().and_then(|t| abi_test::abi_test(&t, Variant::Normal)),
+        ["abi-test", "--variant", variant] => Variant::find(variant)
+            .and_then(|v| host_target().and_then(|t| abi_test::abi_test(&t, v))),
+        ["abi-test", "--target", target] => abi_test::abi_test(target, Variant::Normal),
+        ["abi-test", "--target", target, "--variant", variant] => {
+            Variant::find(variant).and_then(|v| abi_test::abi_test(target, v))
+        }
         ["spec", rest @ ..] => spec(rest),
         _ => {
             eprintln!("xtask: unknown arguments {args:?}\n\n{USAGE}");

@@ -17,7 +17,7 @@ const END: &str = "<!-- END GENERATED ABI -->";
 
 /// Build a new host pack so the command never uses a stale manifest.
 pub fn generate(check: bool) -> Result<()> {
-    let dir = pack::build(Target::find(&host_target()?)?)?;
+    let dir = pack::build(Target::find(&host_target()?)?, pack::Variant::Normal)?;
     let path = dir.join("abi.json");
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let abi = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;

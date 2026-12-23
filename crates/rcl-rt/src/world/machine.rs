@@ -1,0 +1,480 @@
+//! A machine whose calls are requests `call` to the harness.
+//!
+//! The harness answers per operation, with the name of the operation and
+//! its arguments. So the machine works inside the scope of the try
+//! ([`host::Machine::scoped`]), and each call of the machine is one request:
+//!
+//! | Call | Request |
+//! |---|---|
+//! | `stat` | `fs.stat` with `path`, inside a scope or not: the checks of `creates` and `removes`, and the two checks of `backup` |
+//! | `read` | `fs.bytes` with the arguments of the scope if it is `fs.bytes`; otherwise `fs.read` with `path` |
+//! | `list` | `fs.list` with the arguments of the scope |
+//! | `exec` | `exec` with the arguments of the scope; a `probe` has the name `exec` |
+//! | `write` | `file` with the arguments of the scope |
+//! | `directory`, `link`, `remove` | The operation of the scope with its arguments: `file`, `directory` or `link` |
+//! | `create` | `random.string` with the arguments of the scope |
+//!
+//! Outside a scope only `stat` and `read` can be asked; every other call
+//! fails with `RCL5006`.
+//!
+//! A call takes the `duration` of its answer on the clock of the case. If
+//! the deadline of the try or the cancellation of the run comes first, the
+//! call ends there and gives nothing: `exec` gives a process that the
+//! machine ended, with empty outputs, and every other call fails with
+//! `RCL5003` or `RCL5004` and the outcome `unknown`. A process that ends
+//! gives each of its outputs as one piece, if it is not empty.
+
+use std::io::{Cursor, Read};
+
+use super::World;
+use super::channel::{self, Request};
+use crate::clock::{Waited, Watch};
+use crate::diag::Code;
+use crate::host::{
+    self, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure,
+    FileInfo, FileKind, OpScope, Progress, Removal, Stream, WriteRequest, Written,
+};
+use crate::op::contract::FILE_INFO_TYPE;
+use crate::value::Field;
+use crate::value::json::Json;
+use crate::value::{Type, Value, notation};
+
+/// A machine of the case, by its name: `local`, or a machine that a
+/// session reached.
+#[derive(Debug)]
+pub struct Machine<'w> {
+    world: &'w World,
+    name: String,
+}
+
+/// What the harness answered to a call, before its time passed.
+struct Reply {
+    result: Option<Vec<(String, Json)>>,
+    failure: Option<(Code, String)>,
+    duration: i64,
+}
+
+/// A failure of the protocol: the harness answered something that is not
+/// the answer of a machine, or did not answer.
+fn protocol(message: impl Into<String>) -> Failure {
+    Failure::new(Code::OPERATION_FAILED, Progress::Unknown, message)
+}
+
+impl<'w> Machine<'w> {
+    pub(crate) fn new(world: &'w World, name: &str) -> Machine<'w> {
+        Machine {
+            world,
+            name: name.to_owned(),
+        }
+    }
+
+    /// Sends the request `call` for `operation` with `args`.
+    fn call<'v>(
+        &self,
+        operation: &str,
+        args: impl IntoIterator<Item = (&'v str, &'v Value)>,
+    ) -> Result<Reply, Failure> {
+        let request = Request::new("call")
+            .text("machine", &self.name)
+            .text("operation", operation)
+            .object("args", args);
+        let Some(answer) = self.world.channel.request(request) else {
+            return Err(protocol(format!(
+                "the harness did not answer the call of {operation} on {}",
+                self.name
+            )));
+        };
+        let result = match answer.get("result") {
+            None => None,
+            Some(Json::Object(members)) => Some(members.clone()),
+            Some(_) => return Err(protocol(format!("the result of {operation} is no object"))),
+        };
+        let failure = match answer.get("failure") {
+            None => None,
+            Some(doc) => Some(channel::failure(doc).ok_or_else(|| {
+                protocol(format!("the failure of {operation} has no code RCLnnnn"))
+            })?),
+        };
+        let duration = match answer.get("duration") {
+            None => 0,
+            Some(doc) => channel::duration(doc)
+                .ok_or_else(|| protocol(format!("the duration of {operation} is no duration")))?,
+        };
+        Ok(Reply {
+            result,
+            failure,
+            duration,
+        })
+    }
+
+    /// The fields of the result of a call that is not `exec`, after its
+    /// time: its failure, or the stop that came first.
+    fn finish(&self, operation: &str, reply: Reply, watch: &Watch<'_>) -> Result<Fields, Failure> {
+        match watch.wait(reply.duration) {
+            Waited::Done => {}
+            Waited::Deadline => return Err(ended(Code::TIMEOUT, operation)),
+            Waited::Canceled => return Err(ended(Code::CANCELED, operation)),
+        }
+        if let Some((code, message)) = reply.failure {
+            return Err(self.failure(operation, code, message));
+        }
+        match reply.result {
+            Some(members) => Ok(Fields {
+                operation: operation.to_owned(),
+                members,
+            }),
+            None => Err(protocol(format!(
+                "the harness answered {operation} with neither result nor failure"
+            ))),
+        }
+    }
+
+    /// A failure that the harness reports, with the outcome of its code.
+    fn failure(&self, operation: &str, code: Code, message: String) -> Failure {
+        let message = if message.is_empty() {
+            format!("{operation} on {} failed: {}", self.name, code.name())
+        } else {
+            message
+        };
+        Failure::new(code, super::progress(code), message)
+    }
+
+    /// A watch without a deadline, for a call outside a try.
+    fn unscoped(&self) -> Watch<'_> {
+        Watch {
+            clock: &self.world.clock,
+            deadline: None,
+        }
+    }
+
+    fn stat_in(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        let path_value = Value::str(path);
+        let reply = self.call("fs.stat", [("path", &path_value)])?;
+        let fields = self.finish("fs.stat", reply, watch)?;
+        let ty = Type::Nullable(Box::new(file_info_type()));
+        let output = fields.value("output", &ty)?;
+        if output.is_null() {
+            return Ok(None);
+        }
+        file_info(&output).map(Some).ok_or_else(|| {
+            protocol(format!(
+                "the output of fs.stat is no FileInfo: {}",
+                notation::write(&output)
+            ))
+        })
+    }
+
+    fn read_file(&self, path: &str, watch: &Watch<'_>) -> Result<Box<dyn Read + Send>, Failure> {
+        let path_value = Value::str(path);
+        let reply = self.call("fs.read", [("path", &path_value)])?;
+        let fields = self.finish("fs.read", reply, watch)?;
+        let text = fields.value("output", &Type::String)?;
+        let bytes = text.as_str().unwrap_or_default().as_bytes().to_vec();
+        Ok(Box::new(Cursor::new(bytes)))
+    }
+
+    /// The process of an answer to `exec`, after its time.
+    fn process(
+        &self,
+        reply: Reply,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let stopped = match watch.wait(reply.duration) {
+            Waited::Done => None,
+            Waited::Deadline => Some(Code::TIMEOUT),
+            Waited::Canceled => Some(Code::CANCELED),
+        };
+        if let Some(code) = stopped {
+            // The machine ends the process at the deadline or at the
+            // cancellation: it has no exit code and printed nothing.
+            return Ok(ExecResult {
+                exit: Exit::Signal(9),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stopped: Some(code),
+                alone: false,
+            });
+        }
+        let (failure, members) = match (reply.failure, reply.result) {
+            (Some((code, message)), None) => return Err(self.failure("exec", code, message)),
+            (failure, Some(members)) => (failure, members),
+            (None, None) => {
+                return Err(protocol(
+                    "the harness answered exec with neither result nor failure",
+                ));
+            }
+        };
+        let fields = Fields {
+            operation: "exec".to_owned(),
+            members,
+        };
+        let stdout = fields.output("stdout")?;
+        let stderr = fields.output("stderr")?;
+        let code = fields.value("exitCode", &Type::Nullable(Box::new(Type::Int)))?;
+        let (exit, stopped) = match failure {
+            None => match code.as_int().and_then(|c| i32::try_from(c).ok()) {
+                Some(c) => (Exit::Code(c), None),
+                None => return Err(protocol("the result of exec has no exitCode")),
+            },
+            // A process that a signal ended, with what it printed.
+            Some((Code::ENDED_BY_SIGNAL, _)) => (Exit::Signal(9), None),
+            // A process that the machine ended, with what arrived.
+            Some((code @ (Code::TIMEOUT | Code::CANCELED | Code::CONNECTION_LOST), _)) => {
+                (Exit::Unknown, Some(code))
+            }
+            Some((code, message)) => return Err(self.failure("exec", code, message)),
+        };
+        for (stream, bytes) in [(Stream::Stdout, &stdout), (Stream::Stderr, &stderr)] {
+            if !bytes.is_empty() {
+                output(stream, bytes);
+            }
+        }
+        Ok(ExecResult {
+            exit,
+            stdout,
+            stderr,
+            stopped,
+            alone: false,
+        })
+    }
+}
+
+/// The failure of a call that a stop ended before its time passed.
+fn ended(code: Code, operation: &str) -> Failure {
+    let why = if code == Code::CANCELED {
+        "the run was canceled"
+    } else {
+        "the deadline passed"
+    };
+    Failure::new(
+        code,
+        Progress::Unknown,
+        format!("{operation} was ended: {why} before it was over"),
+    )
+}
+
+/// The result fields of an answer.
+struct Fields {
+    operation: String,
+    members: Vec<(String, Json)>,
+}
+
+impl Fields {
+    /// The field `name` as a value of the type `ty`. A field that is not
+    /// there is Missing.
+    fn value(&self, name: &str, ty: &Type) -> Result<Value, Failure> {
+        match channel::member(&self.members, name) {
+            None => Ok(Value::MISSING),
+            Some(doc) => notation::from_json(doc, ty).map_err(|e| {
+                protocol(format!(
+                    "the field {name} of the result of {}: {e}",
+                    self.operation
+                ))
+            }),
+        }
+    }
+
+    /// `changed`.
+    fn changed(&self) -> Result<bool, Failure> {
+        self.value("changed", &Type::Bool)?
+            .as_bool()
+            .ok_or_else(|| protocol(format!("the result of {} has no changed", self.operation)))
+    }
+
+    /// An output of a process: a string, or bytes.
+    fn output(&self, name: &str) -> Result<Vec<u8>, Failure> {
+        let value = self.value(name, &Type::Any)?;
+        Ok(match (value.as_str(), value.as_bytes()) {
+            (Some(text), _) => text.as_bytes().to_vec(),
+            (None, Some(bytes)) => bytes.to_vec(),
+            (None, None) => Vec::new(),
+        })
+    }
+}
+
+/// The type `FileInfo` of the contract, for the reader of the notation.
+fn file_info_type() -> Type {
+    let fields = FILE_INFO_TYPE
+        .fields()
+        .iter()
+        .map(|name| {
+            Field::from(match name.as_str() {
+                "size" | "permissions" => Type::Int,
+                "modified" => Type::Datetime,
+                _ => Type::String,
+            })
+        })
+        .collect();
+    Type::Record(&FILE_INFO_TYPE, fields)
+}
+
+/// A [`FileInfo`] from a value of the type `FileInfo`. A field that the
+/// harness leaves out is empty or zero.
+fn file_info(value: &Value) -> Option<FileInfo> {
+    let record = value.as_record()?;
+    let text = |name: &str| {
+        record
+            .field(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let int = |name: &str| record.field(name).and_then(Value::as_int).unwrap_or(0);
+    let kind = match text("kind").as_str() {
+        "file" => FileKind::File,
+        "directory" => FileKind::Directory,
+        "link" => FileKind::Link,
+        _ => FileKind::Other,
+    };
+    Some(FileInfo {
+        name: text("name"),
+        path: text("path"),
+        kind,
+        size: u64::try_from(int("size")).unwrap_or(0),
+        modified: record
+            .field("modified")
+            .and_then(Value::as_datetime)
+            .map_or(0, |(secs, _)| secs),
+        mode: u32::try_from(int("permissions")).unwrap_or(0),
+    })
+}
+
+impl host::Machine for Machine<'_> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn scoped<'a>(&'a self, op: OpScope<'a>) -> Option<Box<dyn host::Machine + 'a>> {
+        Some(Box::new(Scoped { machine: self, op }))
+    }
+
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        _: &Watch<'_>,
+        _: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        Err(Failure::new(
+            Code::OPERATION_FAILED,
+            Progress::NotStarted,
+            format!(
+                "the scripted machine {} runs {:?} only for an operation",
+                self.name, request.cmd
+            ),
+        ))
+    }
+
+    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+        self.stat_in(path, &self.unscoped())
+    }
+
+    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+        self.read_file(path, &self.unscoped())
+    }
+}
+
+/// The machine inside the try of one operation.
+struct Scoped<'a> {
+    machine: &'a Machine<'a>,
+    op: OpScope<'a>,
+}
+
+impl Scoped<'_> {
+    /// The arguments of the operation by name.
+    fn args(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.op.names.iter().copied().zip(self.op.values)
+    }
+
+    /// The call of the operation of the scope, under `name`.
+    fn fields(&self, name: &str) -> Result<Fields, Failure> {
+        let reply = self.machine.call(name, self.args())?;
+        self.machine.finish(name, reply, &self.op.watch)
+    }
+}
+
+impl host::Machine for Scoped<'_> {
+    fn name(&self) -> &str {
+        &self.machine.name
+    }
+
+    fn exec(
+        &self,
+        _: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let reply = self.machine.call("exec", self.args())?;
+        self.machine.process(reply, watch, output)
+    }
+
+    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+        self.machine.stat_in(path, &self.op.watch)
+    }
+
+    fn list(&self, _: &str) -> Result<Vec<FileInfo>, Failure> {
+        let fields = self.fields("fs.list")?;
+        let ty = Type::List(Box::new(file_info_type()));
+        let output = fields.value("output", &ty)?;
+        output
+            .as_list()
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| {
+                file_info(entry).ok_or_else(|| protocol("an entry of fs.list is no FileInfo"))
+            })
+            .collect()
+    }
+
+    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+        if self.op.name != "fs.bytes" {
+            return self.machine.read_file(path, &self.op.watch);
+        }
+        let fields = self.fields("fs.bytes")?;
+        let bytes = fields.value("output", &Type::Bytes)?;
+        Ok(Box::new(Cursor::new(
+            bytes.as_bytes().unwrap_or_default().to_vec(),
+        )))
+    }
+
+    fn write(&self, _: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        let reply = self.machine.call("file", self.args())?;
+        let fields = self.machine.finish("file", reply, watch)?;
+        Ok(Written {
+            changed: fields.changed()?,
+            warnings: Vec::new(),
+        })
+    }
+
+    fn directory(&self, _: &DirectoryRequest) -> Result<bool, Failure> {
+        self.fields(self.op.name)?.changed()
+    }
+
+    fn remove(&self, _: &str, _: Removal) -> Result<bool, Failure> {
+        self.fields(self.op.name)?.changed()
+    }
+
+    fn link(&self, _: &str, _: &str) -> Result<bool, Failure> {
+        self.fields(self.op.name)?.changed()
+    }
+
+    fn create(&self, _: &CreateRequest) -> Result<Created, Failure> {
+        let fields = self.fields("random.string")?;
+        let output = fields.value("output", &Type::String)?;
+        let Some(value) = output.as_str() else {
+            return Err(protocol("the result of random.string has no output"));
+        };
+        // The file holds the value and a line feed (operations.md, section
+        // 5.2).
+        let mut content = value.as_bytes().to_vec();
+        content.push(b'\n');
+        if fields.changed()? {
+            Ok(Created::New {
+                content,
+                warnings: Vec::new(),
+            })
+        } else {
+            Ok(Created::Exists(content))
+        }
+    }
+}

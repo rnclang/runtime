@@ -13,5 +13,7 @@ pub mod host;
 pub mod op;
 pub mod secure;
 pub mod terminal;
+#[cfg(feature = "world")]
+pub mod world;
 // The engine and the checker use the same value types and operations.
 pub use rcl_value::{Code, EvalError, Kind, Pos, Value, diag, func, ops, table, text, value};

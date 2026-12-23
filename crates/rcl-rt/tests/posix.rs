@@ -753,7 +753,10 @@ fn create_makes_a_file_once() {
             mode: 0o640,
         };
         let made = machine.create(&request(&p("new"))).unwrap();
-        assert!(matches!(made, Created::New(_)), "{name}: {made:?}");
+        assert!(
+            matches!(&made, Created::New { content, .. } if content == b"value\n"),
+            "{name}: {made:?}"
+        );
         assert_eq!(fs::read(p("new")).unwrap(), b"value\n", "{name}");
         let mode = fs::metadata(p("new")).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o640, "{name}");

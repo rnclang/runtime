@@ -28,11 +28,12 @@ use super::{
     ArgError, Output, Parameter, Written, arguments, exit, run_bound, scrub_environment, secrets,
     signals,
 };
-use crate::clock::SystemClock;
+use crate::clock::{Clock, SystemClock};
 use crate::engine::Program;
 use crate::event::text::Style;
 use crate::host::Machine;
 use crate::host::local::Local;
+use crate::terminal::Tty;
 use crate::value::json::{self, Json};
 use crate::value::{Kind, Type, Value, notation};
 
@@ -204,6 +205,33 @@ pub type Load<'a> = dyn Fn(usize) -> (Program, Vec<Parameter>) + 'a;
 /// A signal cancels the run, and no process inherits a variable of a
 /// secret, as in [`super::main`].
 pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]) -> i32 {
+    // A program of the test variant of a pack that the conformance harness
+    // starts for a run case works on no real machine (conformance/README.md,
+    // "Built programs").
+    #[cfg(feature = "world")]
+    if let Some(value) = std::env::var_os(crate::world::ENV) {
+        return crate::world::with(program_name, &value, |world| {
+            run_on(
+                world.clock(),
+                &|| {},
+                program_name,
+                count,
+                load,
+                argv,
+                &mut std::io::stdin().lock(),
+                &world.secrets(),
+                Output {
+                    program_name,
+                    target: &world.machine("local"),
+                    terminal: &world.terminal(),
+                    stdout: &mut std::io::stdout(),
+                    stderr: &mut std::io::stderr(),
+                    style: Style::for_stderr(),
+                    written: Written::Notation,
+                },
+            )
+        });
+    }
     let clock = SystemClock::new();
     let status = run_on(
         &clock,
@@ -220,6 +248,7 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
         Output {
             program_name,
             target: &Local,
+            terminal: &Tty::controlling(),
             stdout: &mut std::io::stdout(),
             stderr: &mut std::io::stderr(),
             style: Style::for_stderr(),
@@ -258,6 +287,7 @@ pub fn run_with(
         Output {
             program_name,
             target,
+            terminal: &Tty::controlling(),
             stdout,
             stderr,
             style,
@@ -273,7 +303,7 @@ pub fn run_with(
 /// `--version` and `--help` need no input.
 #[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock and `bound`.
 fn run_on(
-    clock: &SystemClock,
+    clock: &dyn Clock,
     bound: &dyn Fn(),
     program_name: &str,
     count: usize,

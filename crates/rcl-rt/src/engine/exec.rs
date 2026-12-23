@@ -21,7 +21,7 @@ use crate::engine::repeat::{Limits, Place};
 use crate::engine::run::{Change, Engine, Fault, Scope, SeqEnd, Tally, aggregate};
 use crate::engine::{Body, Frame, Invocation, Policy, RESULT_SLOT, STEP_SLOTS, sequence_result};
 use crate::event::{DryEnd, Event, Position, Sink, StepInfo, StepState, Stream};
-use crate::host::Machine;
+use crate::host::{Machine, OpScope};
 use crate::ops;
 use crate::value::{Kind, RecordType, Value};
 
@@ -1175,13 +1175,26 @@ impl Engine<'_, '_> {
                     }
                 };
                 let cleanup_clock = InCleanup(clock);
-                let mut cx = OpCx {
-                    clock: if control.after_cancel() {
-                        &cleanup_clock
-                    } else {
-                        clock
+                let try_clock: &dyn Clock = if control.after_cancel() {
+                    &cleanup_clock
+                } else {
+                    clock
+                };
+                // A machine that answers per operation, such as the scripted
+                // host, gets the operation of the try.
+                let contract = op.info();
+                let scoped = self.env.target.scoped(OpScope {
+                    name: contract.event_name(),
+                    names: contract.args,
+                    values: args.values(),
+                    watch: Watch {
+                        clock: try_clock,
+                        deadline: limit,
                     },
-                    machine: self.env.target,
+                });
+                let mut cx = OpCx {
+                    clock: try_clock,
+                    machine: scoped.as_deref().unwrap_or(self.env.target),
                     deadline: limit,
                     output: &mut output,
                     dry_run: self.env.mode.dry_run(),

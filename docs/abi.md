@@ -809,6 +809,10 @@ operation and the slots of the frame of a step, and nothing else. An operation
 in `abi.json` has the keys `symbol`, `name`, `args` and `result` and no
 other, and its `result` starts with the common fields and `output`.
 
+With `--variant test`, the task builds the test pack, which has the same
+interface, and also runs the run cases of `crates/rcl-rt-pack/tests/world.ll`
+on the scripted host (docs/pack.md, section "The variant `test`").
+
 Every function of `abi.json` must be named by one of the modules in
 `crates/rcl-rt-pack/tests`, or the task fails. It links
 `crates/rcl-rt-pack/tests/record.ll` to check record binding from

@@ -80,11 +80,17 @@ impl Operation for RandomString {
                 .and_then(|m| u32::try_from(m).ok())
                 .unwrap_or(MODE),
         };
+        // The output is what the file holds after the call, also for a
+        // new file: the scripted host reports the value that the harness
+        // chose (conformance/README.md, "Cases of the run stage").
         match cx.machine.create(&request) {
-            Ok(Created::New(warnings)) => Outcome {
-                output: Value::string(value),
-                warnings,
-                ..Outcome::success(Some(true), Vec::new())
+            Ok(Created::New { content, warnings }) => match kept(path, content) {
+                Ok(kept) => Outcome {
+                    output: Value::string(kept),
+                    warnings,
+                    ..Outcome::success(Some(true), Vec::new())
+                },
+                Err(f) => failed(f.after_change(true)),
             },
             Ok(Created::Exists(content)) => match kept(path, content) {
                 Ok(kept) => Outcome::output(Value::string(kept)),

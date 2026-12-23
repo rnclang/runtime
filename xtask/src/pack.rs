@@ -80,13 +80,55 @@ impl Target {
     }
 }
 
+/// The kind of a pack: what its runtime holds besides what every program
+/// needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant {
+    /// The pack of programs that run on real machines.
+    Normal,
+    /// The pack of the conformance harness: the runtime with the cargo
+    /// feature `world`, the scripted host of conformance/README.md, "Built
+    /// programs".
+    Test,
+}
+
+/// The part of the names of the module `world` in the IR of `rt.bc`, in the
+/// legacy and in the v0 mangling of Rust.
+const WORLD_MANGLED: &str = "6rcl_rt5world";
+
+/// The prefix of the demangled names of the module `world`.
+const WORLD_DEMANGLED: &str = "rcl_rt::world::";
+
+impl Variant {
+    /// The variant of a value of `--variant`.
+    pub fn find(name: &str) -> Result<Variant> {
+        match name {
+            "test" => Ok(Variant::Test),
+            _ => Err(format!("no pack variant {name:?}; the variant is test")),
+        }
+    }
+
+    /// What the variant adds to the names of the pack and of its build.
+    fn suffix(self) -> &'static str {
+        match self {
+            Variant::Normal => "",
+            Variant::Test => "-test",
+        }
+    }
+}
+
+/// The name of a pack: `<os>-<arch>`, and `-test` for the variant `test`.
+pub fn name(target: &Target, variant: Variant) -> String {
+    format!("{}{}", target.name(), variant.suffix())
+}
+
 /// The task `pack`: builds the directory and the archive of the pack of a
 /// target and prints the size of every part.
-pub fn pack(triple: &str) -> Result<()> {
+pub fn pack(triple: &str, variant: Variant) -> Result<()> {
     let target = Target::find(triple)?;
-    let dir = build(target)?;
-    let archive = archive(target, &dir)?;
-    println!("pack {} in {}", target.name(), dir.display());
+    let dir = build(target, variant)?;
+    let archive = archive(&name(target, variant), &dir)?;
+    println!("pack {} in {}", name(target, variant), dir.display());
     for (path, size) in sizes(&dir)? {
         println!("{size:>12}  {path}");
     }
@@ -95,9 +137,9 @@ pub fn pack(triple: &str) -> Result<()> {
     Ok(())
 }
 
-/// Builds the directory of the pack of `target`, `target/packs/<os>-<arch>/`,
+/// Builds the directory of the pack of `target`, `target/packs/<name>/`,
 /// and gives its path.
-pub fn build(target: &Target) -> Result<PathBuf> {
+pub fn build(target: &Target, variant: Variant) -> Result<PathBuf> {
     if std::env::var_os("RUNCIL_SPEC_DIR").is_some_and(|v| !v.is_empty()) {
         return Err("RUNCIL_SPEC_DIR is set: a pack records the commit of spec.lock and the contract files of that commit, so it is built from the pinned files only".to_owned());
     }
@@ -106,9 +148,9 @@ pub fn build(target: &Target) -> Result<PathBuf> {
     let lock = rcl_spec::Lock::read(&root).map_err(|e| e.to_string())?;
     let bin = llvm_bin()?;
     let remaps = remaps(&root)?;
-    let rt = compile(target, &remaps)?;
+    let rt = compile(target, variant, &remaps)?;
 
-    let dir = root.join("target/packs").join(target.name());
+    let dir = root.join("target/packs").join(name(target, variant));
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -134,6 +176,7 @@ pub fn build(target: &Target) -> Result<PathBuf> {
     let module = Module::read(&ir)?;
     let abi = module.abi()?;
     module.check_operations()?;
+    check_world(&bin, &dir, &ir, variant)?;
     write(&dir.join("abi.ll"), &module.declarations(abi))?;
     write(&dir.join("abi.json"), &json_text(&module.abi_json(abi)))?;
     if target.darwin() {
@@ -145,7 +188,7 @@ pub fn build(target: &Target) -> Result<PathBuf> {
     }
     licenses(target, &root, &dir)?;
 
-    let pack = json!({
+    let mut pack = json!({
         "target": target.triple,
         "triple": module.triple,
         "datalayout": module.datalayout,
@@ -159,6 +202,9 @@ pub fn build(target: &Target) -> Result<PathBuf> {
         "link": link(target, &module)?,
         "files": digests(&dir)?,
     });
+    if variant == Variant::Test {
+        pack["variant"] = json!("test");
+    }
     write(&dir.join("pack.json"), &json_text(&pack))?;
     check_paths(&dir, &ir, &scan_prefixes(remaps))?;
     Ok(dir)
@@ -296,13 +342,14 @@ struct Runtime {
 /// the target directory of cargo changes between Rust releases. The flags
 /// of `remaps` apply to every crate of the build, so that no path of the
 /// build machine reaches the code.
-fn compile(target: &Target, remaps: &[(PathBuf, String)]) -> Result<Runtime> {
+fn compile(target: &Target, variant: Variant, remaps: &[(PathBuf, String)]) -> Result<Runtime> {
     let root = root();
     // Cargo runs rustc in the root of the workspace. The paths of `--emit`
     // are relative to it, because cargo puts a hash of the arguments into
     // the name of the object in `rt.a`, and an absolute path would make the
     // pack differ by directory.
-    let build = Path::new("target/packs/build").join(target.triple);
+    let build =
+        Path::new("target/packs/build").join(format!("{}{}", target.triple, variant.suffix()));
     let dir = root.join(&build);
     let rt = Runtime {
         bitcode: dir.join("rt.bc"),
@@ -335,6 +382,10 @@ fn compile(target: &Target, remaps: &[(PathBuf, String)]) -> Result<Runtime> {
         .env("CARGO_ENCODED_RUSTFLAGS", remap_flags(remaps)?)
         .env_remove("RUSTFLAGS")
         .args(["rustc", "--quiet", "--package", "rcl-rt-pack"])
+        .args(match variant {
+            Variant::Normal => &[][..],
+            Variant::Test => &["--features", "world"][..],
+        })
         .args(["--profile", "pack", "--crate-type", "staticlib"])
         .args(["--target", target.triple, "--"])
         .arg(emit))?;
@@ -344,6 +395,36 @@ fn compile(target: &Target, remaps: &[(PathBuf, String)]) -> Result<Runtime> {
         }
     }
     Ok(rt)
+}
+
+/// Fails if the runtime of a normal pack holds code of the module `world`,
+/// which only the variant `test` has, or if that of a test pack holds none,
+/// so that the check can see such code: the text of `rt.bc` and the
+/// symbols of `rt.a`.
+fn check_world(bin: &Path, dir: &Path, ir: &str, variant: Variant) -> Result<()> {
+    let symbols = run(Command::new(bin.join("llvm-nm"))
+        .arg("--demangle")
+        .arg(dir.join("rt.a")))?;
+    let found = [
+        ("rt.bc", ir.contains(WORLD_MANGLED)),
+        ("rt.a", symbols.contains(WORLD_DEMANGLED)),
+    ];
+    for (file, holds) in found {
+        match (variant, holds) {
+            (Variant::Normal, true) => {
+                return Err(format!(
+                    "{file} of a normal pack holds code of rcl_rt::world, which only the variant test has"
+                ));
+            }
+            (Variant::Test, false) => {
+                return Err(format!(
+                    "{file} of a test pack holds no code of rcl_rt::world, so the check cannot see it"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `libcompiler_builtins-<hash>.rlib` of the Rust release for a target.
@@ -933,17 +1014,17 @@ fn crates(target: &Target) -> Result<BTreeMap<String, PathBuf>> {
     Ok(out)
 }
 
-/// Packs the directory into `target/packs/pack-<os>-<arch>.tar.zst`.
+/// Packs the directory into `target/packs/pack-<name>.tar.zst`.
 ///
 /// The same files give the same archive. The task writes the tar itself,
 /// because the tar programs of macOS and Linux need different options for
 /// this: the entries are sorted by path, each directory before what it
 /// holds, and every entry has the time 0, the owner 0, the group 0, and the
 /// mode 0644, or 0755 for a directory and for a file that may be executed.
-fn archive(target: &Target, dir: &Path) -> Result<PathBuf> {
+fn archive(name: &str, dir: &Path) -> Result<PathBuf> {
     let base = dir.parent().unwrap_or(dir);
-    let tar = base.join(format!("pack-{}.tar", target.name()));
-    let out = base.join(format!("pack-{}.tar.zst", target.name()));
+    let tar = base.join(format!("pack-{name}.tar"));
+    let out = base.join(format!("pack-{name}.tar.zst"));
     let mut entries: BTreeMap<PathBuf, bool> = BTreeMap::new();
     for path in files(dir)? {
         let path = PathBuf::from(path);

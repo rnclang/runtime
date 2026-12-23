@@ -10,6 +10,11 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+[features]
+# The scripted host of the conformance protocol, for the test variant of a
+# pack (docs/pack.md).
+world = ["rcl-rt/world"]
+
 [dependencies]
 rcl-rt = { path = "../rcl-rt", features = ["pack-exports"] }
 

@@ -1,7 +1,8 @@
 //! The task `abi-test`: links modules written by hand against a pack in
 //! both link modes, as `runcil build` and `runcil run` will, checks that a
 //! program holds no symbol of an operation that it does not use, and runs
-//! the programs.
+//! the programs. With a test pack, it also runs the run cases of the
+//! scripted host (the module `world`).
 
 use std::fs;
 use std::io::Write;
@@ -11,8 +12,8 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::pack::{self, Target};
-use crate::{Result, host_target, llvm_bin, root, run};
+use crate::pack::{self, Target, Variant};
+use crate::{Result, host_target, llvm_bin, root, run, world};
 
 /// What the test program must do for each command line: the arguments,
 /// the exit status, the standard output, and a text in the standard error.
@@ -89,10 +90,11 @@ const BAD_ARCH: i32 = 86;
 
 /// Builds the pack of `triple`, compares its `abi.json` with docs/abi.md,
 /// links the modules of the test against it in both link modes, and runs
-/// the programs if this machine can.
-pub fn abi_test(triple: &str) -> Result<()> {
+/// the programs if this machine can. A test pack has the same interface,
+/// and its programs run the same without `RUNCIL_WORLD`.
+pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
     let target = Target::find(triple)?;
-    let pack = pack::build(target)?;
+    let pack = pack::build(target, variant)?;
     let read = |name: &str| -> Result<Value> {
         let path = pack.join(name);
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -104,7 +106,9 @@ pub fn abi_test(triple: &str) -> Result<()> {
     check_coverage(&abi)?;
 
     let bin = llvm_bin()?;
-    let dir = root().join("target/abi-test").join(target.name());
+    let dir = root()
+        .join("target/abi-test")
+        .join(pack::name(target, variant));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let sample = assemble(&bin, &pack, &manifest, &dir, "abi")?;
     let lean = assemble(&bin, &pack, &manifest, &dir, "message")?;
@@ -112,6 +116,10 @@ pub fn abi_test(triple: &str) -> Result<()> {
     let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
     let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
     let cases = assemble(&bin, &pack, &manifest, &dir, "cases")?;
+    let world = match variant {
+        Variant::Normal => None,
+        Variant::Test => Some(assemble(&bin, &pack, &manifest, &dir, "world")?),
+    };
 
     let mut programs = Vec::new();
     for mode in MODES {
@@ -121,6 +129,10 @@ pub fn abi_test(triple: &str) -> Result<()> {
         let record = link(&bin, &pack, &manifest, mode, &record, &dir)?;
         let functions = link(&bin, &pack, &manifest, mode, &functions, &dir)?;
         let cases = link(&bin, &pack, &manifest, mode, &cases, &dir)?;
+        let world = match &world {
+            Some(world) => Some(link(&bin, &pack, &manifest, mode, world, &dir)?),
+            None => None,
+        };
         // The sample uses `exec`, so a symbol of it shows that the check
         // can see one.
         let used = exec_symbols(&bin, &program)?;
@@ -164,7 +176,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
             }
         }
         println!("ok   {mode}: linked; only the program that uses exec holds its symbols");
-        programs.push((mode, program, lean, suite, record, functions, cases));
+        programs.push((mode, program, lean, suite, record, functions, cases, world));
     }
 
     let host = host_target()?;
@@ -173,7 +185,7 @@ pub fn abi_test(triple: &str) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean, suite, record, functions, cases) in &programs {
+    for (mode, program, lean, suite, record, functions, cases, world) in &programs {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
@@ -194,6 +206,11 @@ pub fn abi_test(triple: &str) -> Result<()> {
         run_record(mode, record, &dir)?;
         run_functions(mode, functions)?;
         run_program_of_cases(mode, cases)?;
+        if let Some(world) = world {
+            world::run(mode, world)?;
+            world::run_invalid(mode, world, r#"{"case":0,"args":{}}"#)?;
+            world::run_invalid(mode, program, "")?;
+        }
         outputs.push(out);
     }
     if outputs.windows(2).any(|w| w[0] != w[1]) {
@@ -349,7 +366,15 @@ fn run_program_of_cases(mode: &str, program: &Path) -> Result<()> {
 
 /// The modules of the test, without the extension, in
 /// `crates/rcl-rt-pack/tests`.
-const MODULES: [&str; 6] = ["abi", "message", "suite", "record", "functions", "cases"];
+const MODULES: [&str; 7] = [
+    "abi",
+    "message",
+    "suite",
+    "record",
+    "functions",
+    "cases",
+    "world",
+];
 
 /// Fails if a function of `abi.json` is named by no module of the test, so
 /// that each export is called at least once.
