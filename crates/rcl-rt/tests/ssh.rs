@@ -16,6 +16,7 @@
 //! program with a session row of the type `ssh`.
 
 mod common;
+mod ports;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -28,6 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{at, lit, program, strs};
+use ports::closed_port;
 use rcl_rt::Code;
 use rcl_rt::clock::{Clock, ManualClock, SystemClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
@@ -187,15 +189,6 @@ fn assert_failure(result: Result<Connection, Failure>, code: Code, part: &str) -
         "{failure} does not say {part:?}"
     );
     failure
-}
-
-/// A port of 127.0.0.1 that nothing listens on.
-fn closed_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// Settings that need no server.
@@ -371,12 +364,12 @@ fn ssh_row(name: &str) -> SessionRow {
 /// 13.18).
 #[test]
 fn a_port_that_refuses_is_tried_three_times() {
-    let port = closed_port();
+    let closed = closed_port();
     let mut sink = Lines::new();
     let result = run_still(
         vec![ssh_row("web")],
         vec![
-            bind(0, 1, offline_row("127.0.0.1", port, 20 * SECOND)),
+            bind(0, 1, offline_row("127.0.0.1", closed.port, 20 * SECOND)),
             exec_on(0, 2, &["true"]),
         ],
         &mut sink,
@@ -462,7 +455,8 @@ fn a_silent_machine_does_not_answer_and_a_cancellation_ends_the_tries() {
 
 #[test]
 fn settings_that_cannot_work_fail_before_any_try() {
-    let port = closed_port();
+    let closed = closed_port();
+    let port = closed.port;
     let mut none = offline("127.0.0.1", port);
     none.password = None;
     assert_failure(open(&none), Code::AUTHENTICATION_FAILED, "neither identity");
@@ -1029,15 +1023,16 @@ impl Server {
 fn real_a_server_that_starts_late_is_reached_by_the_third_try() {
     let server = server_or_skip!();
     let dir = Dir::new("late");
-    let port = closed_port();
+    let closed = closed_port();
     let (host, server_port) = (server.host.clone(), server.port);
-    let row = server.row("127.0.0.1", port, &dir.join("known_hosts"));
+    let row = server.row("127.0.0.1", closed.port, &dir.join("known_hosts"));
     let mut sink = Lines::new();
+    let mut closed = Some(closed);
     let mut waits = 0;
     sink.on_wait = Box::new(move || {
         waits += 1;
         if waits == 2 {
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let listener = closed.take().unwrap().listen();
             let server = Server {
                 host: host.clone(),
                 port: server_port,
@@ -1125,13 +1120,13 @@ fn real_sessions_in_the_engine() {
 /// The connection stops answering after the first step, and a new one works.
 /// The step on `root` loses the connection below `sudo` and opens both
 /// sessions again (sessions.md, section 6.3; rnclang/runtime#224), also if
-/// the test of `sudo` finds the loss. The limit of that test is longer than
-/// that of the connection: when it ends first, `sudo` failed.
+/// the test of `sudo` finds the loss, whichever of the two limits ends
+/// first: that of the test or that of the connection.
 #[test]
 fn real_sudo_recovers_from_a_connection_that_goes_quiet() {
     let server = server_or_skip!();
     let dir = Dir::new("below");
-    for (first, keep_alive) in [(1, 0), (1, 30), (0, 0)] {
+    for (first, keep_alive, limit) in [(1, 0, 9), (1, 30, 9), (0, 0, 9), (0, 0, 1)] {
         let forward = Forward::start(&server);
         let mut web = server.row("127.0.0.1", forward.port, &dir.join("known_hosts"));
         web.retain(|(name, _)| *name != session_ssh::CONNECT_TIMEOUT);
@@ -1142,7 +1137,10 @@ fn real_sudo_recovers_from_a_connection_that_goes_quiet() {
         ));
         let root = vec![
             (session_sudo::PASSWORD, Value::str(&server.password)),
-            (session_sudo::CONNECT_TIMEOUT, Value::duration(9 * SECOND)),
+            (
+                session_sudo::CONNECT_TIMEOUT,
+                Value::duration(limit * SECOND),
+            ),
         ];
         let Step::Invoke(id) = exec_on(1, 4, &["id", "-un"]) else {
             unreachable!()
@@ -1169,7 +1167,7 @@ fn real_sudo_recovers_from_a_connection_that_goes_quiet() {
             ],
             &mut sink,
         );
-        let row = format!("first step on {first}, keepAlive {keep_alive}s");
+        let row = format!("first step on {first}, keepAlive {keep_alive}s, test {limit}s");
         assert_eq!(
             result.status,
             RunStatus::Success,
@@ -1182,6 +1180,121 @@ fn real_sudo_recovers_from_a_connection_that_goes_quiet() {
         let opened = sink.lines.iter().filter(|l| l.contains("opening web"));
         assert_eq!(opened.count(), 2, "{row}: {:#?}", sink.lines);
     }
+}
+
+/// The connection of the jump host stops answering, and a new one works. The
+/// step on `inner` finds that this connection is lost, not the machine
+/// behind it, and opens both sessions again (sessions.md, section 6.3;
+/// rnclang/runtime#238), also if `inner` was not open before.
+#[test]
+fn real_a_session_behind_a_jump_host_that_goes_quiet_recovers() {
+    let server = server_or_skip!();
+    let dir = Dir::new("behind");
+    let known = dir.join("known_hosts");
+    for (first, keep_alive) in [(1, 0), (1, 30), (0, 0)] {
+        let forward = Forward::start(&server);
+        let limit = Value::duration(3 * SECOND);
+        let short = |mut row: Row| {
+            row.retain(|(name, _)| *name != session_ssh::CONNECT_TIMEOUT);
+            row.push((session_ssh::CONNECT_TIMEOUT, limit.clone()));
+            row.push((
+                session_ssh::KEEP_ALIVE,
+                Value::duration(keep_alive * SECOND),
+            ));
+            row
+        };
+        let Step::Invoke(id) = exec_on(1, 4, &["id", "-un"]) else {
+            unreachable!()
+        };
+        let id = id
+            .arg("readOnly", lit(at(4), Value::TRUE))
+            .unwrap()
+            .policy(Policy::Attempts, lit(at(4), Value::int(4)));
+        let mut sink = Lines::new();
+        let port = forward.port;
+        sink.on_first = Some(Box::new(move || forward.freeze()));
+        let result = run_program(
+            vec![
+                ssh_row("jump"),
+                ssh_row("inner").via(SessionAddr::Row {
+                    outward: 0,
+                    index: 0,
+                }),
+            ],
+            vec![
+                bind(0, 1, short(server.row("127.0.0.1", port, &known))),
+                bind(1, 2, short(server.row("target", 22, &known))),
+                exec_on(first, 3, &["true"]),
+                Step::Invoke(id),
+            ],
+            &mut sink,
+        );
+        let row = format!("first step on {first}, keepAlive {keep_alive}s");
+        assert_eq!(
+            result.status,
+            RunStatus::Success,
+            "{row}: {:?} {:#?}",
+            result.error,
+            sink.lines
+        );
+        let lines = timeless(&sink.lines);
+        let jumps = lines.iter().filter(|l| l.starts_with("opening jump"));
+        assert_eq!(jumps.count(), 2, "{row}: {lines:#?}");
+        // The loss is certain, so no further try goes through it.
+        assert!(
+            !lines.iter().any(|l| l.starts_with("waiting")),
+            "{row}: {lines:#?}"
+        );
+    }
+}
+
+/// A machine behind the jump host that does not answer is `RCL5301`, and the
+/// connection of the jump host stays.
+#[test]
+fn real_a_silent_machine_behind_a_jump_host_leaves_the_jump_host() {
+    let server = server_or_skip!();
+    let dir = Dir::new("silent");
+    let known = dir.join("known_hosts");
+    // An address for documentation (RFC 5737), which nothing has.
+    let mut inner = server.row("192.0.2.1", 22, &known);
+    inner.retain(|(name, _)| *name != session_ssh::CONNECT_TIMEOUT);
+    inner.push((session_ssh::CONNECT_TIMEOUT, Value::duration(SECOND)));
+    let Step::Invoke(id) = exec_on(1, 4, &["true"]) else {
+        unreachable!()
+    };
+    let mut sink = Lines::new();
+    let result = run_program(
+        vec![
+            ssh_row("jump"),
+            ssh_row("inner").via(SessionAddr::Row {
+                outward: 0,
+                index: 0,
+            }),
+        ],
+        vec![
+            bind(0, 1, server.row(&server.host, server.port, &known)),
+            bind(1, 2, inner),
+            Step::Invoke(id.policy(Policy::AllowFail, lit(at(4), Value::TRUE))),
+            exec_on(0, 5, &["id", "-un"]),
+        ],
+        &mut sink,
+    );
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let host = &server.host;
+    assert_eq!(
+        timeless(&sink.lines),
+        [
+            format!("opening jump {host}"),
+            "opening inner 192.0.2.1".to_owned(),
+            "waiting inner 1s".to_owned(),
+            "opening inner 192.0.2.1".to_owned(),
+            "waiting inner 3s".to_owned(),
+            "opening inner 192.0.2.1".to_owned(),
+            "finished main.rcl:4:1 - ".to_owned(),
+            format!("finished main.rcl:5:1 {host} rcl"),
+            format!("closed jump {host}"),
+        ]
+    );
 }
 
 /// A session with `os: "darwin"` to the Linux machine of the server fails

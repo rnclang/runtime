@@ -786,7 +786,8 @@ fn nothing_secret_goes_to_another_server() {
 #[test]
 fn a_message_names_another_server_only_if_it_is_public() {
     let machine = TestMachine::default();
-    let closed = format!("http://localhost:{}/", closed_port());
+    let nobody = closed_port();
+    let closed = format!("http://localhost:{}/", nobody.port);
     let to = closed.clone();
     let first = Server::new(None, move |_| answer(302, &[("Location", &to)], b""));
     let first = url(&first, "/");
@@ -939,7 +940,8 @@ fn the_error_of_a_header_quotes_its_name_only_if_that_is_public() {
 #[test]
 fn a_failure_says_how_far_the_request_got_and_decides_about_another_try() {
     let machine = TestMachine::default();
-    let nobody = format!("http://127.0.0.1:{}/", closed_port());
+    let closed = closed_port();
+    let nobody = format!("http://127.0.0.1:{}/", closed.port);
     let authority = Authority::new();
     let untrusted = Server::new(Some(authority.server("localhost", 2099)), |_| {
         answer(200, &[], b"")
@@ -1017,8 +1019,8 @@ fn a_failure_says_how_far_the_request_got_and_decides_about_another_try() {
 fn the_message_of_a_secret_url_names_no_server() {
     let machine = TestMachine::default();
     let s = Scratch::new("secret-url");
-    let port = closed_port();
-    let url = format!("http://127.0.0.1:{port}/token");
+    let closed = closed_port();
+    let url = format!("http://127.0.0.1:{}/token", closed.port);
     for (level, named) in [(Level::Public, true), (Level::Sensitive, false)] {
         for op in [&HTTP_GET as &'static dyn Operation, &NET_DOWNLOAD] {
             let mut call = call(op).value("url", Value::str(&url), level);
@@ -1026,7 +1028,11 @@ fn the_message_of_a_secret_url_names_no_server() {
                 call = call.text("to", s.path("file"));
             }
             let (_, _, message) = call.run(&machine).error.unwrap();
-            assert_eq!(message.contains(&port.to_string()), named, "{message}");
+            assert_eq!(
+                message.contains(&closed.port.to_string()),
+                named,
+                "{message}"
+            );
             assert!(!message.contains("token"), "{message}");
         }
     }
@@ -1244,8 +1250,9 @@ fn a_download_that_fails_leaves_the_target() {
         assert_eq!(s.names(), ["directory", "old"], "{to} {code}");
         assert_eq!(fs::read_to_string(&old).unwrap(), "old");
     }
+    let closed = closed_port();
     let ran = call(&NET_DOWNLOAD)
-        .text("url", format!("http://127.0.0.1:{}/", closed_port()))
+        .text("url", format!("http://127.0.0.1:{}/", closed.port))
         .text("to", &old)
         .run(&machine);
     assert_eq!(ran.code(), Some(Code::SERVER_UNREACHABLE));

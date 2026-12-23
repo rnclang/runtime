@@ -1690,6 +1690,122 @@ fn a_try_that_the_harness_fails_is_made_again() {
     assert_eq!(events, ["opening web web01"; 3]);
 }
 
+/// A failure `RCL5304` of an opening closes the connection of the machine
+/// below, so the next try of the operation opens that session again first.
+/// Every other failure leaves it open (sessions.md, sections 6.3 and 9). The
+/// rows are the cases of conformance/run/session-lifetime.yaml about `sudo`
+/// and about a jump host.
+#[test]
+fn an_opening_says_whether_the_session_below_is_lost() {
+    const INNER: &str = r#"{"machine":"inner"}"#;
+    const DOWN: &str = r#"{"machine":"inner","failure":{"code":"RCL5301"}}"#;
+    let lost = r#"{"machine":"inner","failure":{"code":"RCL5304"}}"#;
+    let refused = r#"{"machine":"inner","failure":{"code":"RCL5305"}}"#;
+    let behind = [
+        ("host", Value::str("app01")),
+        ("user", Value::str("deploy")),
+        ("identity", Value::str("PRIVATE KEY")),
+    ];
+    type Row<'a> = (
+        &'a str,
+        &'static dyn SessionType,
+        &'a [(&'a str, Value)],
+        Vec<&'static str>,
+        Option<Code>,
+        &'a [&'a str],
+    );
+    let rows: [Row<'_>; 4] = [
+        (
+            "the machine below did not start the test of sudo",
+            &SUDO,
+            &[],
+            vec![LINUX, lost, LINUX, INNER],
+            None,
+            &[
+                "open ssh",
+                "open sudo via web01",
+                "open ssh",
+                "open sudo via web01",
+                "inner exec",
+                "close inner",
+                "close web01",
+            ],
+        ),
+        (
+            "sudo refused",
+            &SUDO,
+            &[],
+            vec![LINUX, refused],
+            Some(Code::ELEVATION_FAILED),
+            &["open ssh", "open sudo via web01", "close web01"],
+        ),
+        (
+            "the jump host is lost",
+            &SSH,
+            &behind,
+            vec![LINUX, lost, LINUX, INNER],
+            None,
+            &[
+                "open ssh",
+                "open ssh via web01",
+                "open ssh",
+                "open ssh via web01",
+                "inner exec",
+                "close inner",
+                "close web01",
+            ],
+        ),
+        (
+            "the machine behind the jump host does not answer",
+            &SSH,
+            &behind,
+            vec![LINUX, DOWN, DOWN, INNER],
+            None,
+            &[
+                "open ssh",
+                "open ssh via web01",
+                "sleep 1",
+                "open ssh via web01",
+                "sleep 3",
+                "open ssh via web01",
+                "inner exec",
+                "close inner",
+                "close web01",
+            ],
+        ),
+    ];
+    for (name, ty, settings, opens, error, requests) in rows {
+        let p = with_sessions(
+            vec![
+                web(),
+                SessionRow::new(SessionKind::Managed, "inner", Some(ty)).via(row(0)),
+            ],
+            vec![
+                bind(0, 1, &SSH, &deploy()),
+                bind(1, 2, ty, settings),
+                Step::Invoke(
+                    on(1, 3, "migrate").policy(Policy::Attempts, lit(at(3), Value::int(2))),
+                ),
+            ],
+        );
+        let world = match error {
+            None => vec![entry("exec", r#"{"cmd":["migrate"]}"#, DONE).on("inner")],
+            Some(_) => Vec::new(),
+        };
+        let (result, _, t) = run_sessions(
+            &p,
+            Case {
+                world,
+                opens,
+                ..Case::default()
+            },
+        );
+        assert_eq!(t.error, None, "{name}");
+        assert_eq!(error_code(&result), error, "{name}: {:?}", result.error);
+        assert_eq!(short(&t.requests), requests, "{name}");
+    }
+}
+
 /// The engine compares the kernel of the answer with the kernel of the row.
 /// After a difference the session was never open, so no request `close`
 /// follows (conformance/README.md, "The world protocol").

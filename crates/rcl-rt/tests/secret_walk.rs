@@ -69,8 +69,9 @@ fn map(name: &str, value: &str) -> Value {
     Value::map(vec![(Value::str(name), Value::str(value))]).unwrap()
 }
 
-/// The forms in which an argument of the type `ty` gets the secret.
-fn forms(arg: &str, ty: &str, server: u16) -> Vec<Given> {
+/// The forms in which an argument of the type `ty` gets the secret. Nothing
+/// listens on the port `closed`.
+fn forms(arg: &str, ty: &str, server: u16, closed: u16) -> Vec<Given> {
     let whole = |value| Given(value, Some(vec![]));
     let s = |text: &str| text.replace('$', SECRET);
     match (arg, ty) {
@@ -81,7 +82,7 @@ fn forms(arg: &str, ty: &str, server: u16) -> Vec<Given> {
             "http://$.invalid/".to_owned(),
             "http://a:b:$@127.0.0.1/".to_owned(),
             "http://127.0.0.1/\n$".to_owned(),
-            format!("http://127.0.0.1:{}/$", closed_port()),
+            format!("http://127.0.0.1:{closed}/$"),
             format!("https://$@127.0.0.1:{server}/$"),
             format!("http://127.0.0.1:{server}/$?$"),
         ]
@@ -284,7 +285,7 @@ fn public(base: &[(&'static str, Value)], dir: &Path, server: u16) -> Vec<(Strin
 }
 
 /// Every operation that accepts a secret with every form of it.
-fn cases(dir: &Path, server: u16) -> Vec<Case> {
+fn cases(dir: &Path, server: u16, closed: u16) -> Vec<Case> {
     let known = operations();
     let mut cases = Vec::new();
     for contract in contracts(&[&["commands"], &["interfaces", "host", "commands"]]) {
@@ -311,7 +312,7 @@ fn cases(dir: &Path, server: u16) -> Vec<Case> {
                 "{arg} of {}",
                 info.name
             );
-            for (i, form) in forms(arg, ty, server).into_iter().enumerate() {
+            for (i, form) in forms(arg, ty, server, closed).into_iter().enumerate() {
                 let mut args = public(base, dir, server);
                 args.retain(|(name, _)| name != arg);
                 args.push((arg.clone(), form));
@@ -655,7 +656,8 @@ fn echo() -> Server {
 fn walk(name: &str, machine: &dyn Machine) {
     let dir = Dir::new(name);
     let server = echo();
-    let cases = cases(&dir.0, server.port);
+    let closed = closed_port();
+    let cases = cases(&dir.0, server.port, closed.port);
     assert!(cases.len() > 100, "{} cases", cases.len());
     for case in &cases {
         let program = program(vec![case.step()], vec![]);
@@ -716,7 +718,8 @@ fn quoted(name: &str, step: impl Fn() -> Step, dir: &Path) -> usize {
 fn no_output_shows_a_secret_that_a_machine_quotes() {
     let dir = Dir::new("careless");
     let server = echo();
-    let failed: usize = cases(&dir.0, server.port)
+    let closed = closed_port();
+    let failed: usize = cases(&dir.0, server.port, closed.port)
         .iter()
         .map(|case| quoted(&case.name, || case.step(), &dir.0))
         .sum();
@@ -993,7 +996,7 @@ impl Provider for Closed {
 fn no_output_shows_a_secret_setting_of_a_session() {
     let dir = Dir::new("sessions");
     let types: [&'static dyn SessionType; 2] = [&SUDO, &SSH];
-    let port = i64::from(closed_port());
+    let closed = closed_port();
     let known = dir.0.join("known");
     let mut checked = 0;
     for contract in contracts(&[&["sessions"]]) {
@@ -1007,12 +1010,12 @@ fn no_output_shows_a_secret_setting_of_a_session() {
         let info = ty.info();
         let public = [
             ("host", Value::str("127.0.0.1")),
-            ("port", Value::int(port)),
+            ("port", Value::int(closed.port.into())),
             ("verify", Value::str("new")),
             ("knownHosts", Value::str(known.to_str().unwrap())),
         ];
         for (arg, kind) in &contract.secrets {
-            for (i, form) in forms(arg, kind, 0).iter().enumerate() {
+            for (i, form) in forms(arg, kind, 0, closed.port).iter().enumerate() {
                 let index = |name: &str| info.setting_index(name);
                 let mut args: Vec<(usize, Expr)> = public
                     .iter()
