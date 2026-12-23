@@ -787,6 +787,11 @@ impl Engine<'_, '_> {
                                 if let Some(previous) = &last {
                                     before = aggregate(before, previous.changed);
                                 }
+                                if let (Some(session), Some(ready), Code::CONNECTION_LOST) =
+                                    (&places.target, &ready, failure.code)
+                                {
+                                    session.lose(ready);
+                                }
                                 // The process does not start, however far
                                 // the check itself got.
                                 let failure = failure.before_start();

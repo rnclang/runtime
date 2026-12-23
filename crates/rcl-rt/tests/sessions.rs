@@ -20,8 +20,8 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::{Event, RunStatus, Sink};
 use rcl_rt::host::scripted::Scripted;
-use rcl_rt::host::{ExecRequest, ExecResult, Failure, Machine, Progress, Stream};
-use rcl_rt::op::{REBOOT, SLEEP};
+use rcl_rt::host::{ExecRequest, ExecResult, Failure, FileInfo, Machine, Progress, Stream};
+use rcl_rt::op::{EXEC, REBOOT, SLEEP};
 use rcl_rt::session::sudo::SUDO;
 use rcl_rt::session::{
     Below, Connection, Constant, Means, Opened, Profile, Provider, SessionInfo, SessionType,
@@ -202,6 +202,14 @@ impl Machine for System {
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
         self.scripted.exec(request, watch, output)
+    }
+
+    fn stat(&self, _: &str, _: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        Err(Failure::new(
+            Code::CONNECTION_LOST,
+            Progress::Unknown,
+            "scripted",
+        ))
     }
 
     fn boot_id(&self, _: &Watch<'_>) -> Result<String, Failure> {
@@ -628,9 +636,145 @@ fn a_failed_opening_is_a_try_of_the_operation() {
 
 /// A call that fails with `RCL5304` loses the connection: nothing closes
 /// it, and the next operation that needs the session opens it again. A
-/// session that works through it is lost with it.
+/// session that works through it is lost with it. The loss of a `sudo`
+/// session is that of the session below it (rnclang/runtime#224), and so is
+/// that of its opening.
 #[test]
 fn a_lost_connection_is_opened_again_at_the_next_need() {
+    let lost = Code::CONNECTION_LOST;
+    let check = || {
+        let cmd = Value::list(vec![Value::str("true")]);
+        Invocation::new(&EXEC, at(4))
+            .arg("cmd", lit(at(4), cmd))
+            .unwrap()
+            .arg("creates", lit(at(4), Value::str("/lost")))
+            .unwrap()
+    };
+    let twice = |i: Invocation| i.policy(Policy::Attempts, lit(at(4), Value::int(2)));
+    let rows: [(&str, Lab, Invocation); 5] = [
+        (
+            "a call on ssh",
+            Lab::default(),
+            failing(4, lost).target(row(0)),
+        ),
+        (
+            "a call on sudo",
+            Lab::default(),
+            failing(4, lost).target(row(1)),
+        ),
+        ("a check on ssh", Lab::default(), check().target(row(0))),
+        ("a check on sudo", Lab::default(), check().target(row(1))),
+        (
+            "the opening of sudo",
+            Lab::failing(&[("root@web01", lost)]),
+            twice(here(4).target(row(1))),
+        ),
+    ];
+    for (name, lab, step) in rows {
+        // The opening of the last row fails at its own step.
+        let first = if name == "the opening of sudo" { 0 } else { 1 };
+        let p = program(steps(
+            vec![
+                remote("web"),
+                SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(row(0)),
+            ],
+            vec![
+                bind(0, 1, "web01"),
+                Step::Session(Binding {
+                    row: 1,
+                    pos: at(2),
+                    args: vec![],
+                }),
+                Step::Invoke(here(3).target(row(first))),
+                Step::Invoke(step.policy(Policy::AllowFail, lit(at(4), Value::TRUE))),
+                Step::Invoke(here(5).target(row(1))),
+            ],
+        ));
+        let (result, lines) = go(&p, &lab, &Virtual::new());
+        assert_eq!(result.status, RunStatus::Success, "{name}: {lines:#?}");
+        assert_eq!(
+            lab.log(),
+            [
+                "open web01",
+                "open root@web01",
+                "open web01",
+                "open root@web01",
+                "close root@web01",
+                "close web01",
+            ],
+            "{name}"
+        );
+    }
+}
+
+/// A type without `reconnect`, as `local`, loses no connection by a call of
+/// the `sudo` session above it: only `sudo` opens again.
+#[test]
+fn a_loss_on_sudo_leaves_a_session_that_cannot_connect_again() {
+    let p = program(steps(
+        vec![
+            SessionRow::new(SessionKind::Managed, "tty", Some(&SERIAL)),
+            SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(row(0)),
+        ],
+        vec![
+            bind(0, 1, "tty0"),
+            Step::Session(Binding {
+                row: 1,
+                pos: at(2),
+                args: vec![],
+            }),
+            Step::Invoke(
+                failing(3, Code::CONNECTION_LOST)
+                    .target(row(1))
+                    .policy(Policy::AllowFail, lit(at(3), Value::TRUE)),
+            ),
+            Step::Invoke(here(4).target(row(1))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(
+        lab.log(),
+        [
+            "open tty0",
+            "open root@tty0",
+            "open root@tty0",
+            "close root@tty0",
+            "close tty0"
+        ]
+    );
+}
+
+/// A loss that is reported late leaves a new connection as it is: the call
+/// on `root` runs for three seconds, and `web` opens again after one.
+#[test]
+fn an_old_loss_does_not_reach_a_new_connection() {
+    let lost = |line, seconds, session| {
+        failing(line, Code::CONNECTION_LOST)
+            .arg("time", lit(at(line), Value::duration(seconds * SECOND)))
+            .unwrap()
+            .target(session)
+            .policy(Policy::AllowFail, lit(at(line), Value::TRUE))
+    };
+    let web = SessionAddr::Row {
+        outward: 2,
+        index: 0,
+    };
+    let again = steps(
+        vec![],
+        vec![
+            Step::Invoke(lost(5, 1, web)),
+            Step::Invoke(here(6).target(web)),
+        ],
+    );
+    let group = steps(
+        vec![],
+        vec![
+            Step::Invoke(lost(4, 3, outer(1))),
+            Step::Invoke(Invocation::group(Arc::new(again), at(7))),
+        ],
+    );
     let p = program(steps(
         vec![
             remote("web"),
@@ -645,11 +789,9 @@ fn a_lost_connection_is_opened_again_at_the_next_need() {
             }),
             Step::Invoke(here(3).target(row(1))),
             Step::Invoke(
-                failing(4, Code::CONNECTION_LOST)
-                    .target(row(0))
-                    .policy(Policy::AllowFail, lit(at(4), Value::TRUE)),
+                Invocation::group(Arc::new(group), at(8)).concurrency(lit(at(8), Value::int(2))),
             ),
-            Step::Invoke(here(5).target(row(1))),
+            Step::Invoke(here(9).target(row(0))),
         ],
     ));
     let lab = Lab::default();
@@ -657,14 +799,8 @@ fn a_lost_connection_is_opened_again_at_the_next_need() {
     assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
     assert_eq!(
         lab.log(),
-        [
-            "open web01",
-            "open root@web01",
-            "open web01",
-            "open root@web01",
-            "close root@web01",
-            "close web01",
-        ]
+        ["open web01", "open root@web01", "open web01", "close web01"],
+        "{lines:#?}"
     );
 }
 

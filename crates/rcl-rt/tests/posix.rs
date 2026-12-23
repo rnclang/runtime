@@ -1317,9 +1317,11 @@ fn a_reboot_starts_the_program_of_the_system() {
             "systemctl reboot\n",
             Some((Code::OPERATION_FAILED, Progress::Unknown)),
         ),
-        // The shutdown ends the shell of the call too.
+        // The shutdown ends the shell of the call too. The program ignores
+        // its own signal: on macOS 27.2 a process that ends by a signal to
+        // its own group ends before the older members get it.
         (
-            "kill -KILL 0",
+            "trap '' TERM; kill -TERM 0",
             &["systemctl", "shutdown"],
             "systemctl reboot\n",
             Some((Code::CONNECTION_LOST, Progress::Unknown)),

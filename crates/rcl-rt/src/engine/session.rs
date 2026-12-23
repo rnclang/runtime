@@ -18,8 +18,9 @@
 //! always ready, reports nothing and is never closed.
 //!
 //! A connection is lost when it says so, or when a call failed with
-//! `RCL5304`; a session that works through it is lost with it. Nothing
-//! happens at that moment: the next operation that needs the session opens
+//! `RCL5304`; a session that works through it is lost with it. A session of
+//! the type `sudo` has no connection of its own, so its loss is that of the
+//! session below. Nothing happens at that moment: the next operation that needs the session opens
 //! it again. `reboot` ends the connections to its system and opens them
 //! again itself, with one try at a time ([`super::restart`]). When the run
 //! of a sequence ends, its sessions are closed in the reverse order of the
@@ -392,23 +393,24 @@ impl Session {
         }
     }
 
-    /// Marks the connection `ready` as lost, if the session still has it.
+    /// Marks the connection `ready` as lost, if the session still has it. A
+    /// session of the type `sudo` has no connection of its own: what was
+    /// lost is that of the session below it, on the same system. The
+    /// sessions that work through one of them are lost with it. A connection
+    /// that the session below made since then stays, and so does a session
+    /// that cannot connect again: `local` loses no connection.
     pub fn lose(&self, ready: &Ready) {
-        if let Ready::Open(open) = ready {
-            open.lost.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// Marks the connection `ready` as lost with its system: the session
-    /// below a session of the type `sudo` is one of the same system. The
-    /// sessions that work through one of them are lost with it.
-    pub fn lose_system(&self, ready: &Ready) {
-        self.lose(ready);
+        let Ready::Open(open) = ready else {
+            return;
+        };
+        open.lost.store(true, Ordering::SeqCst);
         if let (Some(ty), Some(below)) = (self.ty, &self.below)
             && ty.info().through_target()
+            && below.ty.is_none_or(|ty| ty.info().reconnect)
             && let Some(ready) = below.current()
+            && ready.round() == open.below
         {
-            below.lose_system(&ready);
+            below.lose(&ready);
         }
     }
 
@@ -613,6 +615,11 @@ impl Engine<'_, '_> {
         };
         // 3 and 4. The tries, outside the lock.
         let result = self.open(session, ty, round, below.as_ref(), need, tries);
+        if let (Err((failure, _)), Some(b), Some(ready)) = (&result, &session.below, &below)
+            && failure.code == Code::CONNECTION_LOST
+        {
+            b.lose(ready);
+        }
         let mut state = lock(&session.state);
         let ended = match result {
             Ok(open) => {
