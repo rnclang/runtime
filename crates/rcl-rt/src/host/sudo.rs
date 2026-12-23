@@ -11,9 +11,10 @@
 //! of the input. Both have `-k`: `sudo` ignores the credentials that it
 //! cached, so a wrong password and a missing one fail on every call, not
 //! only when the cache has expired. The rest of the input waits until the shell of the call
-//! has reported on its standard output: `sudo` then accepted the password
-//! or did not need it. Only the next line, the mark of the call, goes ahead,
-//! because the shell reads it before it reports. So a `sudo` that refuses
+//! has reported on its standard output, with the mark of the call: `sudo`
+//! then accepted the password or did not need it. Text that a login prints
+//! before that is no report. Only the next line, the mark of the call, goes
+//! ahead, because the shell reads it before it reports. So a `sudo` that refuses
 //! the password and asks again reads the mark and then the end of the
 //! input, and never a line of the script, whose values can be secret. The
 //! wait has the limit `connectTimeout`.
@@ -26,7 +27,7 @@ use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::posix::{COMMAND, Channel, Event, Input, POLL, Stop, Transport};
+use super::posix::{COMMAND, Channel, Event, Input, POLL, Stop, Transport, find};
 use super::{Connection, Exit, Failure, Progress, Stream};
 use crate::Code;
 use crate::clock::Watch;
@@ -233,7 +234,7 @@ impl Transport for Sudo {
             sent: 0,
             inner: input,
             phase: Phase::First,
-            head: Vec::with_capacity(8),
+            line: Vec::with_capacity(MARK.len()),
             gate: Arc::clone(&gate),
             until: Instant::now() + self.limit,
         };
@@ -241,6 +242,7 @@ impl Transport for Sudo {
         Ok(Box::new(Watched {
             inner: Some(channel),
             gate,
+            tail: Some(Vec::new()),
         }))
     }
 
@@ -308,10 +310,15 @@ enum State {
     Closed,
 }
 
+/// The start of the line with the mark of a call.
+const MARK: &[u8] = b"rclmark-";
+
 #[derive(Default)]
 struct Gate {
     state: Mutex<State>,
     changed: Condvar,
+    /// The mark of the call, once it went to `sudo`.
+    mark: Mutex<Option<Vec<u8>>>,
 }
 
 impl Gate {
@@ -367,8 +374,10 @@ struct Gated {
     sent: usize,
     inner: Input,
     phase: Phase,
-    /// The first bytes of the current line of the input before the mark.
-    head: Vec<u8>,
+    /// The current line of the input while it can be that of the mark:
+    /// nothing after [`MARK`] of a line that starts otherwise, which can be
+    /// a password.
+    line: Vec<u8>,
     gate: Arc<Gate>,
     until: Instant,
 }
@@ -405,15 +414,20 @@ impl Read for Gated {
                         buf[n] = byte[0];
                         n += 1;
                         if byte[0] == b'\n' {
-                            let mark = self.head == b"rclmark-";
-                            self.head.fill(0);
-                            self.head.clear();
-                            if mark {
+                            if self.line.starts_with(MARK) {
+                                *self
+                                    .gate
+                                    .mark
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) =
+                                    Some(std::mem::take(&mut self.line));
                                 self.phase = Phase::Wait;
                                 break;
                             }
-                        } else if self.head.len() < 8 {
-                            self.head.push(byte[0]);
+                            self.line.fill(0);
+                            self.line.clear();
+                        } else if self.line.len() < MARK.len() || self.line.starts_with(MARK) {
+                            self.line.push(byte[0]);
                         }
                     }
                     if n > 0 {
@@ -435,19 +449,41 @@ impl Read for Gated {
 }
 
 /// The channel of a command through `sudo` with a password: opens the gate
-/// of its input at the first output of the shell.
+/// of its input when the shell reports with the mark of the call.
 struct Watched {
     inner: Option<Box<dyn Channel>>,
     gate: Arc<Gate>,
+    /// The end of the standard output so far, in which the mark can have
+    /// started, until the shell reported.
+    tail: Option<Vec<u8>>,
+}
+
+impl Watched {
+    /// Looks for the report in the next bytes of the standard output.
+    fn look(&mut self, bytes: &[u8]) {
+        let mark = self
+            .gate
+            .mark
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (Some(tail), Some(mark)) = (&mut self.tail, &*mark) else {
+            return;
+        };
+        tail.extend_from_slice(bytes);
+        if find(tail, mark).is_some() {
+            self.gate.set(State::Open);
+            self.tail = None;
+        } else {
+            tail.drain(..tail.len().saturating_sub(mark.len()));
+        }
+    }
 }
 
 impl Channel for Watched {
     fn next(&mut self, wait: Option<Duration>) -> Option<Event> {
         let event = self.inner.as_mut()?.next(wait);
         match &event {
-            Some(Event::Output(Stream::Stdout, bytes)) if !bytes.is_empty() => {
-                self.gate.set(State::Open);
-            }
+            Some(Event::Output(Stream::Stdout, bytes)) => self.look(bytes),
             Some(Event::Exit(_) | Event::Lost(_)) => self.gate.set(State::Closed),
             _ => {}
         }

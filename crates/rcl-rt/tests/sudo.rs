@@ -303,36 +303,72 @@ fn calls_run_through_sudo_with_and_without_a_password() {
     }
 }
 
+/// A transport whose login prints a line on each output before the command
+/// runs, as a `.bashrc` can.
+struct Greeting(Spawn);
+
+impl Transport for Greeting {
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
+        let login = "echo Welcome; echo mind the disk >&2; exec \"$@\"";
+        let mut line: Vec<String> = ["sh", "-c", login, "sh"].map(str::to_owned).to_vec();
+        line.extend_from_slice(command);
+        self.0.start(&line, input, stop)
+    }
+}
+
 #[test]
 fn a_refused_password_never_reads_the_script() {
-    // The password changed after the test: every call is refused.
-    let fake = Fake::new("refused");
-    let transport = sudo(fake.transport("new"), "root", Some("old"));
+    for greets in [false, true] {
+        // The password changed after the test: every call is refused.
+        let fake = Fake::new("refused");
+        let spawn = fake.transport("new");
+        let transport = if greets {
+            sudo(Greeting(spawn), "root", Some("old"))
+        } else {
+            sudo(spawn, "root", Some("old"))
+        };
+        let machine = Posix::new("sudo", Arc::new(transport));
+        let clock = SystemClock::new();
+        let start = Instant::now();
+        let request = ExecRequest {
+            cmd: vec!["true".into()],
+            env: vec![("TOKEN".into(), "s3cr3t".into())],
+            stdin: b"s3cr3t input".to_vec(),
+            ..ExecRequest::default()
+        };
+        let failure = machine
+            .exec(&request, &watch(&clock, 30 * SECOND), &mut |_, _| {})
+            .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the wait has its limit"
+        );
+        assert_eq!(failure.code, Code::ELEVATION_FAILED, "{failure}");
+        let tries: Vec<String> = fake
+            .log()
+            .into_iter()
+            .filter_map(|l| l.strip_prefix("try ").map(str::to_owned))
+            .collect();
+        assert_eq!(tries.len(), 2, "{greets}: {tries:?}");
+        assert_eq!(tries[0], "old");
+        assert!(tries[1].starts_with("rclmark-"), "only the mark: {tries:?}");
+    }
+}
+
+/// The greeting does not get into the output of a call that `sudo` accepts.
+#[test]
+fn a_greeting_of_the_login_is_not_the_report_of_the_shell() {
+    let fake = Fake::new("greeting");
+    let transport = sudo(Greeting(fake.transport("pw")), "root", Some("pw"));
+    tested(&transport).unwrap();
     let machine = Posix::new("sudo", Arc::new(transport));
-    let clock = SystemClock::new();
-    let start = Instant::now();
-    let request = ExecRequest {
-        cmd: vec!["true".into()],
-        env: vec![("TOKEN".into(), "s3cr3t".into())],
-        stdin: b"s3cr3t input".to_vec(),
-        ..ExecRequest::default()
-    };
-    let failure = machine
-        .exec(&request, &watch(&clock, 30 * SECOND), &mut |_, _| {})
-        .unwrap_err();
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "the wait has its limit"
-    );
-    assert_eq!(failure.code, Code::ELEVATION_FAILED, "{failure}");
-    let tries: Vec<String> = fake
-        .log()
-        .into_iter()
-        .filter_map(|l| l.strip_prefix("try ").map(str::to_owned))
-        .collect();
-    assert_eq!(tries.len(), 2, "{tries:?}");
-    assert_eq!(tries[0], "old");
-    assert!(tries[1].starts_with("rclmark-"), "only the mark: {tries:?}");
+    let out = exec(&machine, &["cat"], &[], b"line one\nline two\n");
+    assert_eq!(out, b"line one\nline two\n");
 }
 
 #[test]
