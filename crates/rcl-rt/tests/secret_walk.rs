@@ -6,7 +6,9 @@
 //! that its type has, on the machine of the program and on one behind a
 //! shell, and lets every call to the machine fail once with a message that
 //! quotes the secret. An operation or an argument that the walk does not
-//! know fails it, so that nobody has to remember to add a new one.
+//! know fails it, so that nobody has to remember to add a new one. The same
+//! machine must not show the secret in a step with public arguments and
+//! `sensitive: true`, on the step or on an operation around it.
 
 mod servers;
 
@@ -21,8 +23,8 @@ use rcl_rt::cli::{self, secrets};
 use rcl_rt::clock::{SystemClock, Timestamp, Watch};
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{
-    Binding, Env, Expr, Invocation, Level, Match, Operation, Part, Program, RunInfo, Scenario,
-    Sensitive, Sequence, SessionAddr, SessionKind, SessionRow, Settings, Step, Stop,
+    Binding, Env, Expr, Invocation, Level, Match, Module, Operation, Part, Program, RunInfo,
+    Scenario, Sensitive, Sequence, SessionAddr, SessionKind, SessionRow, Settings, Step, Stop,
 };
 use rcl_rt::event::json::Json;
 use rcl_rt::event::record::{Recorded, Sources, Start};
@@ -260,6 +262,25 @@ impl Case {
     }
 }
 
+/// The public arguments `base` of an operation, with the directory and the
+/// server of the case.
+fn public(base: &[(&'static str, Value)], dir: &Path, server: u16) -> Vec<(String, Given)> {
+    base.iter()
+        .map(|(name, value)| {
+            let value = value.as_str().map_or_else(
+                || value.clone(),
+                |text| {
+                    Value::string(
+                        text.replace("$DIR", dir.to_str().unwrap())
+                            .replace("$URL", &format!("http://127.0.0.1:{server}/x")),
+                    )
+                },
+            );
+            ((*name).to_owned(), Given(value, None))
+        })
+        .collect()
+}
+
 /// Every operation that accepts a secret with every form of it.
 fn cases(dir: &Path, server: u16) -> Vec<Case> {
     let known = operations();
@@ -289,22 +310,8 @@ fn cases(dir: &Path, server: u16) -> Vec<Case> {
                 info.name
             );
             for (i, form) in forms(arg, ty, server).into_iter().enumerate() {
-                let mut args: Vec<(String, Given)> = base
-                    .iter()
-                    .filter(|(name, _)| name != arg)
-                    .map(|(name, value)| {
-                        let value = value.as_str().map_or_else(
-                            || value.clone(),
-                            |text| {
-                                Value::string(
-                                    text.replace("$DIR", dir.to_str().unwrap())
-                                        .replace("$URL", &format!("http://127.0.0.1:{server}/x")),
-                                )
-                            },
-                        );
-                        ((*name).to_owned(), Given(value, None))
-                    })
-                    .collect();
+                let mut args = public(base, dir, server);
+                args.retain(|(name, _)| name != arg);
                 args.push((arg.clone(), form));
                 cases.push(Case {
                     op: *op,
@@ -670,34 +677,98 @@ fn no_output_shows_a_secret_on_a_machine_behind_a_shell() {
     walk("posix", &Posix::new("web", Arc::new(Spawn::new())));
 }
 
+/// Lets every call to the machine in the program of `step` fail once with a
+/// message that quotes the secret, in both modes. Gives the number of the
+/// calls that failed.
+fn quoted(name: &str, step: impl Fn() -> Step, dir: &Path) -> usize {
+    let program = program(vec![step()], vec![]);
+    let mut failed = 0;
+    for (dry_run, mode) in [(false, &Run as &dyn Mode), (true, &DryRun)] {
+        for at in 0.. {
+            prepare(dir);
+            let machine = Careless::new(at);
+            let world = World {
+                machine: &machine,
+                provider: &Direct::default(),
+                terminal: &Typed(true),
+            };
+            let what = format!("{name}, call {at}, dry run {dry_run}");
+            assert_no_trace(&what, &outputs(&program, mode, &world, dir));
+            if machine.calls.load(Ordering::SeqCst) <= at {
+                break;
+            }
+            failed += 1;
+        }
+    }
+    failed
+}
+
 /// A message of a machine is redacted in a step that got a secret, whatever
 /// call it comes from.
 #[test]
 fn no_output_shows_a_secret_that_a_machine_quotes() {
     let dir = Dir::new("careless");
     let server = echo();
-    let mut failed = 0;
-    for case in cases(&dir.0, server.port) {
-        let program = program(vec![case.step()], vec![]);
-        for (dry_run, mode) in [(false, &Run as &dyn Mode), (true, &DryRun)] {
-            for at in 0.. {
-                prepare(&dir.0);
-                let machine = Careless::new(at);
-                let world = World {
-                    machine: &machine,
-                    provider: &Direct::default(),
-                    terminal: &Typed(true),
-                };
-                let what = format!("{}, call {at}, dry run {dry_run}", case.name);
-                assert_no_trace(&what, &outputs(&program, mode, &world, &dir.0));
-                if machine.calls.load(Ordering::SeqCst) <= at {
-                    break;
-                }
-                failed += 1;
+    let failed: usize = cases(&dir.0, server.port)
+        .iter()
+        .map(|case| quoted(&case.name, || case.step(), &dir.0))
+        .sum();
+    assert!(failed > 100, "{failed} calls failed");
+}
+
+/// The author can know more than the levels say: with `sensitive: true` a
+/// message quotes nothing, although every argument is public. The property
+/// of an operation that is a module, such as `file.line`, counts for every
+/// step inside it.
+#[test]
+fn no_output_shows_what_a_machine_quotes_in_a_sensitive_operation() {
+    let dir = Dir::new("sensitive");
+    let server = echo();
+    for (op, base) in operations() {
+        let info = op.info();
+        let plain = || {
+            let mut inv = Invocation::new(op, Pos(0));
+            for (pos, (name, given)) in (1..).zip(&public(&base, &dir.0, server.port)) {
+                inv = inv.arg(name, expr(pos, given).0).unwrap();
             }
+            inv
+        };
+        // The property covers the output and the fields of the contract.
+        let fields = || match info.event_name() {
+            "exec" => ["stdout", "stderr", "text"].map(String::from).to_vec(),
+            _ => vec!["output".to_owned()],
+        };
+        let around = |body: Step| {
+            let module = Module {
+                name: "file.line".to_owned(),
+                file: "std/prelude/file-line.rcl".to_owned(),
+                params: vec![],
+                seq: Arc::new(Sequence::new(0, vec![body])),
+                operation: true,
+                timeout: None,
+                once: false,
+            };
+            Invocation::module(Arc::new(module), Pos(8)).sensitive(vec!["output".to_owned()])
+        };
+        let own = || Step::Invoke(plain().sensitive(fields()));
+        let outer = || Step::Invoke(around(Step::Invoke(plain())));
+        // The steps of a group run on threads of their own.
+        let deeper = || {
+            let group = Sequence::new(0, vec![Step::Invoke(plain())]);
+            let each = Value::list(vec![Value::str("a"), Value::str("b")]);
+            let group = Invocation::group(Arc::new(group), Pos(9))
+                .each(Expr::new(Pos(10), move |_, _| Ok(each.clone())))
+                .concurrency(Expr::new(Pos(11), |_, _| Ok(Value::int(2))));
+            Step::Invoke(around(Step::Invoke(group)))
+        };
+        let steps: [(&str, &dyn Fn() -> Step); 3] =
+            [("its own", &own), ("around", &outer), ("threads", &deeper)];
+        for (place, step) in steps {
+            let name = format!("{}, sensitive {place}", info.name);
+            let failed = quoted(&name, step, &dir.0);
+            assert!(failed > 0 || info.machine.is_none(), "{name}");
         }
     }
-    assert!(failed > 100, "{failed} calls failed");
 }
 
 // ---- the settings of sessions ----

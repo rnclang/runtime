@@ -114,7 +114,7 @@ impl Engine<'_, '_> {
                     code: Code::INVALID_ARGUMENT,
                     pos: expr.pos,
                     message: say!("{} must be at least 1, not {}", public(name), n)
-                        .shown(expr.level),
+                        .shown(self.level(expr.level)),
                 },
                 Progress::NotStarted,
             )
@@ -272,7 +272,7 @@ impl Engine<'_, '_> {
             stop: None,
         });
         let slots: Vec<Mutex<Option<Done>>> = (0..count).map(|_| Mutex::new(None)).collect();
-        let env = self.env;
+        let (env, around) = (self.env, self.around);
         let workers = limits.concurrency.min(count);
         // The thread waits for its workers until the scope has joined them,
         // also when one of them panicked.
@@ -285,7 +285,7 @@ impl Engine<'_, '_> {
                     // The clock learns that the worker ended also when it
                     // unwinds, so a sleeping sibling can go on.
                     let _worker = worker;
-                    let mut engine = Engine::new(env);
+                    let mut engine = Engine::worker(env, around);
                     loop {
                         let i = {
                             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);

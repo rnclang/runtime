@@ -709,7 +709,10 @@ impl Engine<'_, '_> {
                     let (Body::Op(op), Bind::Op { args, action, .. }) = (&inv.body, &bind) else {
                         unreachable!("only an operation opens its session")
                     };
-                    let end = TryEnd::failed(failure.judged(quotable(inv, args)), Change::False);
+                    let end = TryEnd::failed(
+                        failure.judged(self.level(quotable(inv, args))),
+                        Change::False,
+                    );
                     self.let_pass(op.info(), *action, end, control)
                 }
                 opened => {
@@ -763,7 +766,7 @@ impl Engine<'_, '_> {
                                 // the check itself got.
                                 let failure = failure.before_start();
                                 let end = TryEnd::failed(
-                                    failure.judged(quotable(inv, args)),
+                                    failure.judged(self.level(quotable(inv, args))),
                                     Change::False,
                                 );
                                 last = Some(self.let_pass(op.info(), *action, end, control));
@@ -1304,7 +1307,7 @@ impl Engine<'_, '_> {
                     return Err(self.fault_at(
                         Code::INVALID_ARGUMENT,
                         pos,
-                        bad.message.shown(args.level()),
+                        bad.message.shown(self.level(args.level())),
                         Progress::NotStarted,
                     ));
                 }
@@ -1605,7 +1608,7 @@ impl Engine<'_, '_> {
                     dry_run: self.env.mode.dry_run(),
                     terminal: self.env.terminal,
                     streams: &streams,
-                    sensitive: !inv.sensitive.is_empty(),
+                    sensitive: !inv.sensitive.is_empty() || !self.around.is_public(),
                     session: session.as_ref().map(|s| s as &dyn SystemSession),
                 };
                 let (mut outcome, diff) = match action {
@@ -1617,7 +1620,7 @@ impl Engine<'_, '_> {
                 }
                 // A warning belongs to no step, so a quiet control reports
                 // it too. Its text names the step (events.md, section 7).
-                let level = quotable(inv, args);
+                let level = self.level(quotable(inv, args));
                 for warning in std::mem::take(&mut outcome.warnings) {
                     let message = say!("{}: {}", public(&at), warning).shown(level);
                     sink.event(&Event::Warning {
@@ -1707,6 +1710,10 @@ impl Engine<'_, '_> {
                 for (row, bound) in settings {
                     sessions[*row].bind(bound.clone());
                 }
+                let around = self.around;
+                if m.operation && !inv.sensitive.is_empty() {
+                    self.around = Level::Sensitive;
+                }
                 let end = self.sequence_from(
                     &m.seq,
                     *from,
@@ -1717,6 +1724,7 @@ impl Engine<'_, '_> {
                     sessions,
                     Which::All,
                 );
+                self.around = around;
                 // A run that left work out in a dry run keeps nothing.
                 if m.once
                     && !end.tally.left_out
