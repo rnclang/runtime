@@ -466,6 +466,27 @@ fn quotable(inv: &Invocation, args: &Args) -> Level {
     }
 }
 
+/// The end of a try that a stop with the code `code` ended while it waited
+/// for an operation that held the session `name`. Nothing of the try
+/// started, as when a stop ends the wait for an opening (sessions.md,
+/// section 6.4).
+fn waited(code: Code, name: &str) -> TryEnd {
+    let name = public(name);
+    let message = if code == Code::TIMEOUT {
+        say!(
+            "the deadline passed while another operation held the session {}",
+            name
+        )
+    } else {
+        say!(
+            "the run was canceled while another operation held the session {}",
+            name
+        )
+    };
+    let failure = Failure::new(code, Progress::NotStarted, message);
+    TryEnd::failed(failure.judged(Level::Public), Change::False)
+}
+
 impl Engine<'_, '_> {
     /// Performs the step `inv` of the sequence whose frame is `frame`: one
     /// execution, or one for every element of `each`. Gives the result to
@@ -1502,6 +1523,14 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// Why a wait of a try under `control` ends now, whose earliest deadline
+    /// is `limit`: `RCL5003` or `RCL5004`, or `None` to go on.
+    fn wait_ended(&self, limit: Option<i64>, control: &Control) -> Option<Code> {
+        let passed = limit.is_some_and(|limit| self.now() >= limit);
+        self.stop_of(control)
+            .or_else(|| passed.then_some(Code::TIMEOUT))
+    }
+
     /// One try: the operation on `target`, the machine of its session, or
     /// a run of the sequence of the module or of the group.
     #[allow(clippy::too_many_arguments)] // What a try needs from its execution.
@@ -1571,11 +1600,13 @@ impl Engine<'_, '_> {
                 };
                 // A session whose type performs one operation at a time is
                 // held for the try (sessions.md, section 2.3).
-                let _held = places
-                    .target
-                    .as_ref()
-                    .filter(|_| op.needs_session())
-                    .and_then(|s| s.exclusive(clock));
+                let _held = match places.target.as_ref().filter(|_| op.needs_session()) {
+                    None => None,
+                    Some(s) => match s.exclusive(clock, &|| self.wait_ended(limit, control)) {
+                        Ok(held) => held,
+                        Err(code) => return waited(code, &s.name),
+                    },
+                };
                 // A machine that answers per operation, such as the scripted
                 // host, gets the operation of the try.
                 let contract = op.info();
@@ -1690,8 +1721,16 @@ impl Engine<'_, '_> {
                 // the result that the connection of its session keeps
                 // (design/runtime.md, section 13.18). Two of them on one
                 // session run one after the other.
-                let _once = m.once.then(|| target.once(self.env.clock));
                 let key = Arc::as_ptr(&m.seq) as usize;
+                let clock = self.env.clock;
+                let _once = if m.once {
+                    match target.once(key, clock, &|| self.wait_ended(limit, control)) {
+                        Ok(held) => Some(held),
+                        Err(code) => return waited(code, &target.name),
+                    }
+                } else {
+                    None
+                };
                 if m.once
                     && let Some(ready) = target.current()
                     && let Some(kept) = target
