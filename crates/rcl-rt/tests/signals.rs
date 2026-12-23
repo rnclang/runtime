@@ -7,9 +7,12 @@
 //! this binary runs a scenario through `rcl_rt::cli::main` whose step runs
 //! `sleep 300` in a child, and with `--arguments` it runs it with a file of
 //! arguments that nobody writes. With `--pipes` it is a program whose
-//! outputs nobody reads. The file has no test harness for that reason.
+//! outputs nobody reads, and with `--hang` one that writes to a file system
+//! that never answers. The file has no test harness for that reason.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -17,11 +20,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rcl_rt::Pos;
-use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Sequence, Step};
+use rcl_rt::engine::{Expr, Invocation, Policy, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::record::Sources;
-use rcl_rt::host::local::Local;
-use rcl_rt::op::EXEC;
+use rcl_rt::host::local::{Local, Step as WriteStep, System, Traced};
+use rcl_rt::op::{EXEC, FILE};
 use rcl_rt::value::Value;
 
 /// Longer than any call of these tests takes on a slow machine, and shorter
@@ -40,12 +43,17 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "--pipes") {
         std::process::exit(piped(&args[2], &args[3..]));
     }
+    if args.get(1).is_some_and(|a| a == "--hang") {
+        std::process::exit(hanging(&args[2], &args[3]));
+    }
     a_run_goes_on_when_nobody_reads_its_outputs();
     println!("test a_run_goes_on_when_nobody_reads_its_outputs ... ok");
     a_signal_cancels_the_run_and_ends_its_processes();
     println!("test a_signal_cancels_the_run_and_ends_its_processes ... ok");
     a_signal_ends_a_program_that_waits_for_its_arguments();
     println!("test a_signal_ends_a_program_that_waits_for_its_arguments ... ok");
+    a_program_ends_although_a_call_on_a_file_never_returns();
+    println!("test a_program_ends_although_a_call_on_a_file_never_returns ... ok");
 }
 
 /// Runs `sh -c 'echo $$ > pidfile; exec sleep 300'` as the one step of a
@@ -91,6 +99,107 @@ fn piped(mark: &OsString, argv: &[OsString]) -> i32 {
         },
     };
     rcl_rt::cli::main("signals", &program, &Sources::default(), &[], argv, &Local)
+}
+
+/// A file system that never answers when a file is flushed.
+struct Hanging;
+
+impl System for Hanging {
+    fn before(&self, step: WriteStep, _: &Path) -> io::Result<()> {
+        if step != WriteStep::FlushFile {
+            return Ok(());
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn selinux(&self) -> bool {
+        false
+    }
+
+    fn label(&self, _: &Path) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn set_label(&self, _: &File, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn restorecon(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs a scenario that writes `file` on a file system that never answers,
+/// with a timeout, and then `mark` in its hook `always`.
+fn hanging(file: &OsString, mark: &OsString) -> i32 {
+    let text = |s: &str| {
+        let value = Value::str(s);
+        Expr::new(Pos(0), move |_, _| Ok(value.clone()))
+    };
+    let write = Invocation::new(&FILE, Pos(0))
+        .arg("path", text(file.to_str().unwrap()))
+        .unwrap()
+        .arg("content", text("new"))
+        .unwrap()
+        .policy(
+            Policy::Timeout,
+            Expr::new(Pos(0), |_, _| Ok(Value::duration(200_000_000))),
+        );
+    let line = format!("echo hook > '{}'", mark.display());
+    let cmd = Value::list(vec![Value::str("sh"), Value::str("-c"), Value::str(&line)]);
+    let hook = Invocation::new(&EXEC, Pos(0))
+        .arg("cmd", Expr::new(Pos(0), move |_, _| Ok(cmd.clone())))
+        .unwrap();
+    let seq = |step| Arc::new(Sequence::new(0, vec![Step::Invoke(step)]));
+    let group = Invocation::group(seq(write), Pos(0)).always(seq(hook));
+    let program = Program {
+        positions: vec![Position::new("main.rcl", 1, 1)],
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(0, vec![Step::Invoke(group)]),
+        },
+    };
+    let machine = Traced(Arc::new(Hanging));
+    rcl_rt::cli::main("signals", &program, &Sources::default(), &[], &[], &machine)
+}
+
+/// The step fails at its deadline, the hook runs, and the program ends with
+/// the thread of the call still in it (design/runtime.md, section 4.2).
+fn a_program_ends_although_a_call_on_a_file_never_returns() {
+    let dir = std::env::temp_dir().join(format!("rcl-signals-hang-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let (file, mark) = (dir.join("file"), dir.join("mark"));
+    let start = Instant::now();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .env("RUNCIL_HISTORY", "off")
+        .arg("--hang")
+        .args([&file, &mark])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("the program waits for a call that never returns");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut progress = String::new();
+    io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut progress).unwrap();
+    assert_eq!(status.code(), Some(1), "{progress}");
+    for part in ["RCL5003", file.to_str().unwrap(), "still in the kernel"] {
+        assert!(progress.contains(part), "{part}: {progress}");
+    }
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "hook\n");
+    assert!(!file.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A pipe without a reader is no signal to cancel, so the run goes on

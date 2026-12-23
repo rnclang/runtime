@@ -153,7 +153,9 @@ impl Fetch<'_> {
 
 impl Read for Fetch<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.step(buf).map_err(io::Error::from)
+        // Whatever ends a fetch leaves the target as it was.
+        self.step(buf)
+            .map_err(|f| io::Error::from(f.before_change()))
     }
 }
 
@@ -221,11 +223,13 @@ fn compare(cx: &OpCx<'_>, args: &Args) -> Result<Option<bool>, Failure> {
         .map(|written| Some(written.changed))
 }
 
-/// No failure leaves a changed target, so only a lost session leaves the
-/// outcome unknown (network.md, section 7).
+/// No failure leaves a changed target. So the outcome is unknown only after
+/// a lost session, and after a stop that came when the new file could
+/// already take the place of the target (network.md, section 7).
 fn known(failure: Failure) -> Failure {
+    let open = failure.code == Code::CONNECTION_LOST || failure.is_stop() && !failure.untouched;
     match failure.progress {
-        Progress::Unknown if failure.code != Code::CONNECTION_LOST => Failure {
+        Progress::Unknown if !open => Failure {
             progress: Progress::Completed,
             ..failure
         },

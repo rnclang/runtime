@@ -9,12 +9,16 @@
 //! cancellation started wait on [`InCleanup`], which only an abort stops
 //! (execution.md, section 8).
 
+use std::any::Any;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::diag::Code;
+
+/// What a machine keeps until the end of the run ([`Clock::kept`]).
+pub type Kept = Mutex<Option<Arc<dyn Any + Send + Sync>>>;
 
 /// A moment on the wall clock: seconds and nanoseconds since 1970 in UTC.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -93,6 +97,14 @@ pub trait Clock: Send + Sync {
     /// lets the thread run on its own.
     fn outlive(&self, ender: JoinHandle<()>) {
         drop(ender);
+    }
+
+    /// The place where the machine `local` keeps the threads that make its
+    /// calls on files, as long as this clock lives. The clock does not know
+    /// them, so that a program without such calls does not hold their code.
+    /// Only the clock of a program has the place.
+    fn kept(&self) -> Option<&Kept> {
+        None
     }
 
     /// A worker thread of the run starts (`true`) or ends (`false`). A
@@ -195,6 +207,7 @@ fn elapsed_since(start: Instant) -> i64 {
 pub struct SystemClock {
     start: Instant,
     canceler: Arc<Canceler>,
+    kept: Kept,
 }
 
 impl SystemClock {
@@ -209,6 +222,7 @@ impl SystemClock {
                 changed: Condvar::new(),
                 enders: Mutex::new(Vec::new()),
             }),
+            kept: Kept::default(),
         }
     }
 
@@ -276,6 +290,10 @@ impl Clock for SystemClock {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(ender);
+    }
+
+    fn kept(&self) -> Option<&Kept> {
+        Some(&self.kept)
     }
 }
 
@@ -393,6 +411,10 @@ impl Clock for InCleanup<'_> {
 
     fn outlive(&self, ender: JoinHandle<()>) {
         self.0.outlive(ender);
+    }
+
+    fn kept(&self) -> Option<&Kept> {
+        self.0.kept()
     }
 
     fn worker(&self, started: bool) {
