@@ -1,6 +1,6 @@
-//! The loader of sequence tables: `rcl_seq`, `rcl_handler`, `rcl_module`
-//! and the properties that name sequences (design/runtime.md, section
-//! 13.2). The tables are built by hand and leaked, as a table of a module
+//! The loader of sequence tables: `rcl_seq`, `rcl_handler`, `rcl_module`,
+//! `rcl_session` and the properties that name sequences and sessions
+//! (design/runtime.md, sections 13.2 and 13.15). The tables are built by hand and leaked, as a table of a module
 //! lives for the whole program.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -8,13 +8,16 @@ use std::ptr::null;
 use std::sync::Arc;
 
 use rcl_rt::abi::tables::{
-    self, KIND_GROUP, KIND_INVOCATION, PROPERTIES, RclArg, RclHandler, RclModule, RclPosition,
-    RclProgram, RclProp, RclSeq, RclStep, Thunk,
+    self, KIND_GROUP, KIND_INVOCATION, KIND_SESSION, PROPERTIES, RclArg, RclHandler, RclModule,
+    RclPosition, RclProgram, RclProp, RclSeq, RclSession, RclStep, SESSION_MANAGED,
+    SESSION_REQUIRED, SESSION_UNDECLARED, Thunk,
 };
 use rcl_rt::abi::*;
 use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
-use rcl_rt::engine::{Body, Cx, ELEMENT_SLOT, Env, Frame, Program, Settings, Step, run};
+use rcl_rt::engine::{
+    Body, Cx, ELEMENT_SLOT, Env, Frame, Program, SessionAddr, SessionKind, Settings, Step, run,
+};
 use rcl_rt::event::{Discard, RunStatus};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::value::Value;
@@ -77,6 +80,7 @@ fn with(name: &str, thunk: Thunk) -> RclProp {
         thunk: Some(thunk),
         seq: null(),
         level: 0,
+        session: null(),
     }
 }
 
@@ -95,6 +99,7 @@ fn changed_when() -> RclProp {
         thunk: Some(yes),
         seq: null(),
         level: 0,
+        session: null(),
     }
 }
 
@@ -155,6 +160,7 @@ fn names(name: &str, seq: *const RclSeq) -> RclProp {
         thunk: None,
         seq,
         level: 0,
+        session: null(),
     }
 }
 
@@ -169,6 +175,8 @@ fn sequence(steps: Vec<RclStep>, handlers: Vec<RclHandler>) -> *const RclSeq {
         handler_count: handlers.len(),
         output: None,
         output_level: 0,
+        sessions: null(),
+        session_count: 0,
     }))
 }
 
@@ -205,6 +213,8 @@ fn program(steps: Vec<RclStep>, handlers: Vec<RclHandler>) -> &'static RclProgra
         output: None,
         handlers: handlers.as_ptr(),
         handler_count: handlers.len(),
+        sessions: null(),
+        session_count: 0,
     }))
 }
 
@@ -257,6 +267,7 @@ fn a_step_in_a_group_notifies_a_handler_of_the_file() {
         sink: &mut sink,
         mode: &Run,
         target: &machine,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -291,6 +302,7 @@ fn a_repeated_step_with_workers() {
         sink: &mut sink,
         mode: &Run,
         target: &machine,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -316,6 +328,7 @@ fn a_table_named_twice_is_loaded_once() {
         seq: body,
         operation: 0,
         timeout: None,
+        once: 0,
     }));
     let invoke = |line: usize| RclStep {
         kind: KIND_INVOCATION,
@@ -370,6 +383,7 @@ fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
             seq,
             operation: 0,
             timeout: None,
+            once: 0,
         }))
     };
     let rows: Vec<(&str, Build)> = vec![
@@ -492,4 +506,488 @@ fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
         vec![group(2, vec![names("steps", body)])],
         vec![]
     )));
+}
+
+/// A session row, leaked with its table.
+fn session(kind: usize, name: &'static str, ty: *const SessionRef) -> RclSession {
+    RclSession {
+        kind,
+        name: name.as_ptr(),
+        name_len: name.len(),
+        r#type: ty,
+        via: null(),
+        profile: null(),
+        profile_len: 0,
+        kernel: null(),
+        kernel_len: 0,
+    }
+}
+
+/// A table of session rows. `via` gives, for a row, the index of an earlier
+/// row of the same table.
+fn rows(rows: Vec<RclSession>, via: &[(usize, usize)]) -> &'static [RclSession] {
+    let rows = leak(rows);
+    for &(row, of) in via {
+        let at: *const RclSession = &rows[of];
+        // SAFETY: the rows are leaked, and nothing else reads them yet.
+        unsafe { (*(&raw const rows[row]).cast_mut()).via = at };
+    }
+    rows
+}
+
+/// A property that names a session row, or the target with null.
+fn on_row(name: &str, row: *const RclSession) -> RclProp {
+    RclProp {
+        key: key(name),
+        pos: 0,
+        thunk: None,
+        seq: null(),
+        level: 0,
+        session: row,
+    }
+}
+
+/// `"root"` for the setting `user`.
+unsafe extern "C" fn root(_: *mut Cx, _: *const Frame<'_>, out: *mut Value) -> i32 {
+    // SAFETY: the engine passes a valid value.
+    unsafe { *out = Value::from_static("root") };
+    0
+}
+
+/// A step of the kind `session` for the row `slot`, with the settings
+/// `names`.
+fn binding(slot: usize, line: usize, names: &[&'static str]) -> RclStep {
+    let args = leak(
+        names
+            .iter()
+            .map(|name| RclArg {
+                name: name.as_ptr(),
+                name_len: name.len(),
+                pos: line - 1,
+                thunk: root,
+                level: 0,
+                parts: null(),
+                part_count: 0,
+            })
+            .collect(),
+    );
+    RclStep {
+        kind: KIND_SESSION,
+        op: null(),
+        pos: line - 1,
+        slot,
+        args: args.as_ptr(),
+        arg_count: args.len(),
+        props: null(),
+        prop_count: 0,
+        expr: None,
+        module: null(),
+        level: 0,
+        sensitive: null(),
+        sensitive_count: 0,
+    }
+}
+
+/// A sequence with session rows.
+fn sequence_with(steps: Vec<RclStep>, sessions: &'static [RclSession]) -> *const RclSeq {
+    let steps = leak(steps);
+    Box::leak(Box::new(RclSeq {
+        slots: 0,
+        steps: steps.as_ptr(),
+        step_count: steps.len(),
+        handlers: null(),
+        handler_count: 0,
+        output: None,
+        output_level: 0,
+        sessions: sessions.as_ptr(),
+        session_count: sessions.len(),
+    }))
+}
+
+/// A program with session rows.
+fn program_with(steps: Vec<RclStep>, sessions: &'static [RclSession]) -> &'static RclProgram {
+    let table = program(steps, vec![]);
+    Box::leak(Box::new(RclProgram {
+        sessions: sessions.as_ptr(),
+        session_count: sessions.len(),
+        ..*table
+    }))
+}
+
+/// A module with the sequence `seq`.
+fn module_of(seq: *const RclSeq, operation: usize, once: usize) -> &'static RclModule {
+    Box::leak(Box::new(RclModule {
+        name: "lib".as_ptr(),
+        name_len: 3,
+        file: "lib.rcl".as_ptr(),
+        file_len: 7,
+        params: null(),
+        param_count: 0,
+        seq,
+        operation,
+        timeout: None,
+        once,
+    }))
+}
+
+/// An invocation of `module` with `props`.
+fn invoke(module: &'static RclModule, line: usize, props: Vec<RclProp>) -> RclStep {
+    let props = leak(props);
+    RclStep {
+        kind: KIND_INVOCATION,
+        op: null(),
+        pos: line - 1,
+        slot: 0,
+        args: null(),
+        arg_count: 0,
+        props: props.as_ptr(),
+        prop_count: props.len(),
+        expr: None,
+        module,
+        level: 0,
+        sensitive: null(),
+        sensitive_count: 0,
+    }
+}
+
+/// The loader resolves every address of a session row: `target` of an
+/// invocation, `on` of a group, also a row of its own steps, `using` of a
+/// module invocation, and `via` of a row, to a number of sequences outward
+/// and an index (design/runtime.md, section 13.15).
+#[test]
+fn the_loader_resolves_the_addresses_of_session_rows() {
+    let main = rows(
+        vec![
+            session(SESSION_UNDECLARED, "local", &raw const rcl_session_local),
+            session(SESSION_MANAGED, "admin", &raw const rcl_session_sudo),
+        ],
+        &[],
+    );
+    let own = rows(
+        vec![session(
+            SESSION_MANAGED,
+            "root",
+            &raw const rcl_session_sudo,
+        )],
+        &[],
+    );
+    // SAFETY: the rows are leaked, and nothing else reads them yet.
+    unsafe { (*(&raw const own[0]).cast_mut()).via = &main[1] };
+    let body = sequence_with(
+        vec![
+            binding(0, 3, &["user"]),
+            exec(cmd_inner, 4, vec![on_row("target", &main[0])]),
+        ],
+        own,
+    );
+    let required = rows(vec![session(SESSION_REQUIRED, "backup", null())], &[]);
+    let lib = module_of(
+        sequence_with(
+            vec![exec(cmd_inner, 9, vec![on_row("target", &required[0])])],
+            required,
+        ),
+        0,
+        0,
+    );
+    let table = program_with(
+        vec![
+            binding(1, 1, &[]),
+            exec(cmd_inner, 2, vec![on_row("target", &main[0])]),
+            group(3, vec![names("steps", body), on_row("on", &own[0])]),
+            invoke(
+                lib,
+                5,
+                vec![on_row("target", &main[1]), on_row("using", null())],
+            ),
+        ],
+        main,
+    );
+    let program = load(table);
+    let seq = &program.scenario.seq;
+    let kinds: Vec<(SessionKind, &str)> = seq
+        .sessions
+        .iter()
+        .map(|r| (r.kind, r.name.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (SessionKind::Undeclared, "local"),
+            (SessionKind::Managed, "admin")
+        ]
+    );
+    let Step::Session(b) = &seq.steps[0] else {
+        panic!("a step of the kind session");
+    };
+    assert_eq!((b.row, b.args.len()), (1, 0));
+    let Step::Invoke(exec_inv) = &seq.steps[1] else {
+        panic!("an invocation");
+    };
+    assert_eq!(
+        exec_inv.target,
+        Some(SessionAddr::Row {
+            outward: 0,
+            index: 0
+        })
+    );
+    let Step::Invoke(g) = &seq.steps[2] else {
+        panic!("a group");
+    };
+    assert_eq!(g.on, Some(SessionAddr::Own(0)));
+    let Body::Group(inner) = &g.body else {
+        panic!("a group");
+    };
+    assert_eq!(
+        inner.sessions[0].via,
+        Some(SessionAddr::Row {
+            outward: 1,
+            index: 1
+        })
+    );
+    let Step::Session(b) = &inner.steps[0] else {
+        panic!("a step of the kind session");
+    };
+    assert_eq!(
+        (b.row, b.args[0].0),
+        (0, 1),
+        "user is the setting 1 of sudo"
+    );
+    let Step::Invoke(inside) = &inner.steps[1] else {
+        panic!("an invocation");
+    };
+    assert_eq!(
+        inside.target,
+        Some(SessionAddr::Row {
+            outward: 1,
+            index: 0
+        })
+    );
+    let Step::Invoke(m) = &seq.steps[3] else {
+        panic!("a module invocation");
+    };
+    assert_eq!(
+        m.target,
+        Some(SessionAddr::Row {
+            outward: 0,
+            index: 1
+        })
+    );
+    assert_eq!(m.using, [SessionAddr::Target]);
+    let Body::Module(lib) = &m.body else {
+        panic!("a module invocation");
+    };
+    let Step::Invoke(inside) = &lib.seq.steps[0] else {
+        panic!("an invocation");
+    };
+    assert_eq!(
+        inside.target,
+        Some(SessionAddr::Row {
+            outward: 0,
+            index: 0
+        })
+    );
+}
+
+/// A step on an undeclared `local` row works on the machine of the program,
+/// which nothing opens.
+#[test]
+fn a_step_on_a_local_row_runs_on_the_machine_of_the_program() {
+    let main = rows(
+        vec![session(
+            SESSION_UNDECLARED,
+            "local",
+            &raw const rcl_session_local,
+        )],
+        &[],
+    );
+    let program = load(program_with(
+        vec![exec(cmd_inner, 1, vec![on_row("target", &main[0])])],
+        main,
+    ));
+    let machine = Scripted::new("local", vec![ExecEntry::exit(&["inner"], 0, "", "")]);
+    let clock = ManualClock::new(Timestamp::default());
+    let mut sink = Discard;
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &Run,
+        target: &machine,
+        provider: &rcl_rt::session::Direct,
+        settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
+    };
+    let result = run(&program, &mut env, vec![]);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(machine.calls().len(), 1);
+}
+
+#[test]
+fn the_loader_refuses_a_table_of_sessions_that_the_generator_does_not_write() {
+    let sudo = &raw const rcl_session_sudo;
+    let local = &raw const rcl_session_local;
+    let one = move |kind| rows(vec![session(kind, "s", sudo)], &[]);
+    let rows_list: Vec<(&str, Build)> = vec![
+        (
+            "a required row in the program",
+            Box::new(|| {
+                program_with(
+                    vec![],
+                    rows(vec![session(SESSION_REQUIRED, "r", null())], &[]),
+                )
+            }),
+        ),
+        (
+            "a managed row without a type",
+            Box::new(|| {
+                program_with(
+                    vec![binding(0, 1, &[])],
+                    rows(vec![session(SESSION_MANAGED, "m", null())], &[]),
+                )
+            }),
+        ),
+        (
+            "a required row with a type",
+            Box::new(move || {
+                let required = rows(vec![session(SESSION_REQUIRED, "r", sudo)], &[]);
+                let lib = module_of(sequence_with(vec![], required), 0, 0);
+                program(vec![invoke(lib, 1, vec![on_row("using", null())])], vec![])
+            }),
+        ),
+        (
+            "a kind that does not exist",
+            Box::new(move || program_with(vec![], one(7))),
+        ),
+        (
+            "a managed row in a hook",
+            Box::new(move || {
+                let hook = sequence_with(vec![binding(0, 2, &[])], one(SESSION_MANAGED));
+                program(
+                    vec![exec(cmd_inner, 1, vec![names("always", hook)])],
+                    vec![],
+                )
+            }),
+        ),
+        (
+            "a via that names its own row",
+            Box::new(move || {
+                program_with(
+                    vec![binding(0, 1, &[])],
+                    rows(vec![session(SESSION_MANAGED, "m", sudo)], &[(0, 0)]),
+                )
+            }),
+        ),
+        (
+            "a via on a type without such a setting",
+            Box::new(move || {
+                program_with(
+                    vec![],
+                    rows(
+                        vec![
+                            session(SESSION_UNDECLARED, "sudo", sudo),
+                            session(SESSION_UNDECLARED, "local", local),
+                        ],
+                        &[(1, 0)],
+                    ),
+                )
+            }),
+        ),
+        (
+            "a managed row without a step of the kind session",
+            Box::new(move || program_with(vec![], one(SESSION_MANAGED))),
+        ),
+        (
+            "a managed row with two steps of the kind session",
+            Box::new(move || {
+                program_with(
+                    vec![binding(0, 1, &[]), binding(0, 2, &[])],
+                    one(SESSION_MANAGED),
+                )
+            }),
+        ),
+        (
+            "a step of the kind session after an invocation",
+            Box::new(move || {
+                program_with(
+                    vec![exec(cmd_inner, 1, vec![]), binding(0, 2, &[])],
+                    one(SESSION_MANAGED),
+                )
+            }),
+        ),
+        (
+            "a step of the kind session for an undeclared row",
+            Box::new(move || program_with(vec![binding(0, 1, &[])], one(SESSION_UNDECLARED))),
+        ),
+        (
+            "a setting that the type does not have",
+            Box::new(move || program_with(vec![binding(0, 1, &["bogus"])], one(SESSION_MANAGED))),
+        ),
+        (
+            "the setting that holds a session as an argument",
+            Box::new(move || program_with(vec![binding(0, 1, &["via"])], one(SESSION_MANAGED))),
+        ),
+        (
+            "a target that is no row around the step",
+            Box::new(move || {
+                let elsewhere = one(SESSION_UNDECLARED);
+                program(
+                    vec![exec(cmd_inner, 1, vec![on_row("target", &elsewhere[0])])],
+                    vec![],
+                )
+            }),
+        ),
+        (
+            "on outside a group",
+            Box::new(move || {
+                let main = one(SESSION_UNDECLARED);
+                program_with(vec![exec(cmd_inner, 1, vec![on_row("on", &main[0])])], main)
+            }),
+        ),
+        (
+            "using on an operation",
+            Box::new(|| {
+                program(
+                    vec![exec(cmd_inner, 1, vec![on_row("using", null())])],
+                    vec![],
+                )
+            }),
+        ),
+        (
+            "a binding of using too many",
+            Box::new(|| {
+                let lib = module_of(sequence(vec![], vec![]), 0, 0);
+                program(vec![invoke(lib, 1, vec![on_row("using", null())])], vec![])
+            }),
+        ),
+        (
+            "a required row without a binding",
+            Box::new(|| {
+                let required = rows(vec![session(SESSION_REQUIRED, "r", null())], &[]);
+                let lib = module_of(sequence_with(vec![], required), 0, 0);
+                program(vec![invoke(lib, 1, vec![])], vec![])
+            }),
+        ),
+        (
+            "once on a module that is no operation",
+            Box::new(|| {
+                let lib = module_of(sequence(vec![], vec![]), 0, 1);
+                program(vec![invoke(lib, 1, vec![])], vec![])
+            }),
+        ),
+        (
+            "a session on a key without one",
+            Box::new(move || {
+                let main = one(SESSION_UNDECLARED);
+                let mut prop = with("when", two);
+                prop.session = &main[0];
+                program_with(vec![exec(cmd_inner, 1, vec![prop])], main)
+            }),
+        ),
+    ];
+    for (name, table) in &rows_list {
+        assert!(refused(table()), "{name}");
+    }
+    // An operation that is a module may have once.
+    let lib = module_of(sequence(vec![], vec![]), 1, 1);
+    assert!(!refused(program(vec![invoke(lib, 1, vec![])], vec![])));
 }

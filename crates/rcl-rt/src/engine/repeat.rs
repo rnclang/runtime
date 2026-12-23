@@ -336,14 +336,16 @@ impl Engine<'_, '_> {
         let pos = |i: usize| match &steps[i] {
             Step::Invoke(inv) => inv.pos,
             Step::Match(m) => m.pos,
-            Step::Value { .. } => unreachable!("a batch holds no value rows"),
+            Step::Value { .. } | Step::Session(_) => unreachable!("a batch holds no value rows"),
         };
         let (done, stop) = self.work(steps.len(), limits, pos, control, |engine, i| {
             let mut tally = Tally::new();
             let (result, end) = match &steps[i] {
                 Step::Invoke(inv) => engine.execute(inv, shared, scope, control, &mut tally),
                 Step::Match(m) => engine.select(m, shared, scope, control, &mut tally),
-                Step::Value { .. } => unreachable!("a batch holds no value rows"),
+                Step::Value { .. } | Step::Session(_) => {
+                    unreachable!("a batch holds no value rows")
+                }
             };
             Done { result, end, tally }
         });
@@ -352,7 +354,7 @@ impl Engine<'_, '_> {
             let slot = match step {
                 Step::Invoke(inv) => inv.slot,
                 Step::Match(m) => m.slot,
-                Step::Value { .. } => None,
+                Step::Value { .. } | Step::Session(_) => None,
             };
             if let Some(slot) = slot {
                 frame.set(slot, d.result);

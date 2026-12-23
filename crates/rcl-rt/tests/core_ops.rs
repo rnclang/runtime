@@ -96,6 +96,7 @@ fn perform(inv: Invocation, clock: &ManualClock, mode: &dyn Mode, machine: &dyn 
                 steps: vec![Step::Invoke(inv)],
                 handlers: Vec::new(),
                 output: None,
+                sessions: Vec::new(),
             },
         },
     };
@@ -107,6 +108,7 @@ fn perform(inv: Invocation, clock: &ManualClock, mode: &dyn Mode, machine: &dyn 
             sink: &mut sink,
             mode,
             target: machine,
+            provider: &rcl_rt::session::Direct,
             settings: Settings::default(),
             terminal: &rcl_rt::terminal::NoTerminal,
             run: rcl_rt::engine::RunInfo::default(),

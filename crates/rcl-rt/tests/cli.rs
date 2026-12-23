@@ -575,6 +575,7 @@ fn program() -> Program {
                         ))),
                     }
                 })),
+                sessions: Vec::new(),
             },
         },
     }

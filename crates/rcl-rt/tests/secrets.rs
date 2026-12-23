@@ -89,6 +89,7 @@ fn events(program: &Program, machine: &dyn Machine) -> (String, Option<Code>) {
                 sink: &mut sink,
                 mode: &Run,
                 target: machine,
+                provider: &rcl_rt::session::Direct,
                 settings: Settings::default(),
                 terminal: &rcl_rt::terminal::NoTerminal,
                 run: rcl_rt::engine::RunInfo::default(),
@@ -240,6 +241,7 @@ fn a_secret_of_a_module_is_redacted_in_its_invocation() {
         seq: Arc::new(Sequence::new(2, vec![inner])),
         operation: false,
         timeout: None,
+        once: false,
     });
     let step = Step::Invoke(
         Invocation::module(module, Pos(0))

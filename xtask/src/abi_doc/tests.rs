@@ -22,6 +22,12 @@ The common fields are `status`, `outcome`, `succeeded`, `failed`, `skipped`,
 |---|---|---|---|---|
 | `rcl_op_echo` | `core/echo` | `text` | | Display the text. |
 
+## Symbols of session types
+
+| Symbol | Session type | Settings | Via | Meaning |
+|---|---|---|---|---|
+| `rcl_session_hop` | `core/hop` | `via`, `user` | `via` | Hop to a user. |
+
 ## Results without an operation
 
 | Name | Extra result fields | Meaning |
@@ -59,6 +65,10 @@ fn pack() -> Value {
         "operations": [{
             "symbol": "rcl_op_echo", "name": "core/echo", "args": ["text"], "result": LEADING_FIELDS
         }],
+        "sessions": [{
+            "symbol": "rcl_session_hop", "name": "core/hop", "settings": ["via", "user"], "via": "via"
+        }],
+        "session_kinds": {"managed": 0, "required": 1},
         "tables": [{"name": "rcl_step", "fields": [
             {"name": "kind", "optional": false}, {"name": "op", "optional": true}
         ]}],
@@ -82,6 +92,8 @@ fn the_readme_lists_named_parameters_operations_and_word_offsets() {
         "`invocation = 1`",
         "Property keys in `rcl_prop.key` are `policy.attempts = 4`, `when = 0`.",
         "Type kinds in `rcl_type.kind` are `int = 3`, `list = 9`.",
+        "Session kinds in `rcl_session.kind` are `managed = 0`, `required = 1`.",
+        "| `rcl_session_hop` | `core/hop` | `via`, `user` | `via` | Hop to a user. |",
         "| `sequence` | `output` | The result of a group. |",
         "### Frames\n\nA step has its own frame.",
         "| 2 | `result` | The result. |",
@@ -105,6 +117,10 @@ fn the_reference_must_match_the_fresh_pack() {
         ("/operations/0/result", json!(["result"])),
         ("/tables/0/fields/1/optional", json!(false)),
         ("/tables/0/fields/0/name", json!("renamed")),
+        ("/sessions/0/settings", json!(["user"])),
+        ("/sessions/0/via", json!(null)),
+        ("/sessions/0/name", json!("core/jump")),
+        ("/session_kinds", json!({})),
         ("/results", json!({})),
         ("/results/sequence", json!(["result"])),
         ("/step_frame/result", json!(1)),
@@ -122,6 +138,7 @@ fn every_group_and_entry_needs_documentation() {
         "### Entry",
         "Read a value.",
         "Display the text.",
+        "Hop to a user.",
         "Describe a step.",
         "The result of a group.",
         "The index.",

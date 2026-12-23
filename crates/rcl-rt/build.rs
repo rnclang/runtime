@@ -7,7 +7,10 @@
 //! the result fields, the deadline, the value of `changed` and the
 //! capabilities (design/runtime.md, section 3.3). Each operation of the
 //! runtime takes its constant from there, so the engine has no list of
-//! operation names, and the facts cannot disagree with the contract.
+//! operation names, and the facts cannot disagree with the contract. The
+//! session types of the contract get their facts the same way: their
+//! settings with defaults and limits, and their capabilities
+//! (design/runtime.md, section 13.19).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -92,6 +95,8 @@ fn nanos(text: &str) -> i64 {
         .parse()
         .unwrap_or_else(|_| panic!("core.yaml: the timeout {text:?} is not a number"));
     let unit = match unit {
+        "ns" => 1,
+        "ms" => 1_000_000,
         "s" => 1_000_000_000,
         "m" => 60 * 1_000_000_000,
         "h" => 3600 * 1_000_000_000,
@@ -128,7 +133,139 @@ fn generate(doc: &Node) -> String {
     for (name, op) in members(get(doc, "commands")) {
         operation(&mut out, contract, name, op, false);
     }
+    for (name, ty) in members(get(doc, "sessions")) {
+        session(&mut out, contract, name, ty);
+    }
     out
+}
+
+/// The facts of a session type (design/runtime.md, section 13.19): its
+/// settings with their defaults and limits, the setting that holds a
+/// session, where its profile comes from, and its capabilities.
+fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
+    let id = format!("SESSION_{}", constant(name));
+    let args = members(get(ty, "arguments"));
+    let caps = get(ty, "capabilities").unwrap_or(&Node::Null);
+    let index = |arg: &str| {
+        args.iter()
+            .position(|(k, _)| k == arg)
+            .unwrap_or_else(|| panic!("core.yaml: the session type {name} has no argument {arg}"))
+    };
+    let profile = match get(ty, "profile") {
+        Some(Node::Plain(s)) if s == "build" => "Profile::Build".to_owned(),
+        Some(p @ Node::Object(_)) => {
+            match (scalar(get(p, "session")), scalar(get(p, "argument"))) {
+                (Some(a), None) => format!("Profile::Session({})", index(a)),
+                (None, Some(a)) => format!("Profile::Argument({})", index(a)),
+                _ => panic!("core.yaml: the session type {name} has the profile {p:?}"),
+            }
+        }
+        other => panic!("core.yaml: the session type {name} has the profile {other:?}"),
+    };
+    let mut via = "None".to_owned();
+    let mut settings = Vec::new();
+    for (i, (arg, node)) in args.iter().enumerate() {
+        let what = format!("the setting {arg} of the session type {name}");
+        let kind = match scalar(get(node, "type")) {
+            Some("string") => "SettingType::String",
+            Some("int") => "SettingType::Int",
+            Some("bool") => "SettingType::Bool",
+            Some("duration") => "SettingType::Duration",
+            Some(t) if t.starts_with("session[") => {
+                assert_eq!(
+                    via, "None",
+                    "core.yaml: {name} has two settings that hold a session"
+                );
+                via = format!("Some({i})");
+                "SettingType::Session"
+            }
+            other => panic!("core.yaml: {what} has the type {other:?}"),
+        };
+        let sensitive = match scalar(get(node, "sensitive")) {
+            None | Some("reject") => "Sensitive::Reject",
+            Some("accept") => "Sensitive::Accept",
+            Some("expose") => "Sensitive::Expose",
+            Some(other) => panic!("core.yaml: {what} is {other:?}"),
+        };
+        // A number of the contract: an int, or a duration in nanoseconds.
+        let number = |key: &str| -> Option<i64> {
+            let node = get(node, key)?;
+            let n = match node {
+                Node::Object(_) => nanos(
+                    scalar(get(node, "$duration"))
+                        .unwrap_or_else(|| panic!("core.yaml: {what} has the {key} {node:?}")),
+                ),
+                _ => scalar(Some(node))
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or_else(|| panic!("core.yaml: {what} has the {key} {node:?}")),
+            };
+            Some(n)
+        };
+        let limit = |key: &str| number(key).map_or("None".to_owned(), |n| format!("Some({n})"));
+        let default = match (kind, get(node, "default")) {
+            (_, None) => "None".to_owned(),
+            ("SettingType::Int", _) => {
+                format!("Some(Constant::Int({}))", number("default").unwrap())
+            }
+            ("SettingType::Duration", _) => {
+                format!("Some(Constant::Duration({}))", number("default").unwrap())
+            }
+            ("SettingType::Bool", d) => match scalar(d) {
+                Some("true") => "Some(Constant::Bool(true))".to_owned(),
+                Some("false") => "Some(Constant::Bool(false))".to_owned(),
+                _ => panic!("core.yaml: {what} has the default {d:?}"),
+            },
+            ("SettingType::String", Some(Node::Plain(s) | Node::Str(s))) => {
+                format!("Some(Constant::Str({s:?}))")
+            }
+            (_, d) => panic!("core.yaml: {what} has the default {d:?}"),
+        };
+        let choices: Vec<String> = match get(node, "enum") {
+            None => Vec::new(),
+            Some(Node::Array(items)) => items
+                .iter()
+                .map(|n| format!("{:?}", scalar(Some(n)).expect("an enum holds text")))
+                .collect(),
+            Some(other) => panic!("core.yaml: {what} has the enum {other:?}"),
+        };
+        settings.push(format!(
+            "        Setting {{ name: {arg:?}, ty: {kind}, sensitive: {sensitive}, default: {default}, minimum: {}, maximum: {}, choices: &[{}] }},",
+            limit("minimum"),
+            limit("maximum"),
+            choices.join(", ")
+        ));
+    }
+    let _ = writeln!(
+        out,
+        "/// The facts of the session type `{name}` in its contract."
+    );
+    let _ = writeln!(out, "pub static {id}: SessionInfo = SessionInfo {{");
+    let _ = writeln!(out, "    contract: {contract:?},");
+    let _ = writeln!(out, "    name: {name:?},");
+    let _ = writeln!(out, "    settings: &[");
+    for line in &settings {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "    ],");
+    let _ = writeln!(out, "    via: {via},");
+    let _ = writeln!(out, "    profile: {profile},");
+    let _ = writeln!(out, "    reconnect: {},", flag(caps, "reconnect"));
+    let _ = writeln!(
+        out,
+        "    concurrent: {},",
+        flag(caps, "concurrentOperations")
+    );
+    let _ = writeln!(out, "}};\n");
+    let _ = writeln!(
+        out,
+        "/// The indexes of the settings of `{name}`, in the order of its contract."
+    );
+    let _ = writeln!(out, "pub mod {} {{", id.to_ascii_lowercase());
+    for (index, (arg, _)) in args.iter().enumerate() {
+        let _ = writeln!(out, "    /// The setting `{arg}`.");
+        let _ = writeln!(out, "    pub const {}: usize = {index};", constant(arg));
+    }
+    let _ = writeln!(out, "}}\n");
 }
 
 fn operation(out: &mut String, contract: &str, name: &str, op: &Node, host: bool) {

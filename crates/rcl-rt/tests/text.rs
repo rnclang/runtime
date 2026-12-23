@@ -107,6 +107,7 @@ fn every_status(clock: &'static ManualClock) -> Program {
                 steps: steps.into_iter().map(Step::Invoke).collect(),
                 handlers: Vec::new(),
                 output: None,
+                sessions: Vec::new(),
             },
         },
     }
@@ -137,6 +138,7 @@ fn failing_value() -> Program {
                 ],
                 handlers: Vec::new(),
                 output: None,
+                sessions: Vec::new(),
             },
         },
     }
@@ -156,6 +158,7 @@ fn render(program: impl FnOnce(&'static ManualClock) -> Program, style: Style) -
         sink: &mut sink as &mut dyn Sink,
         mode: &Run,
         target: &machine,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -247,6 +250,7 @@ fn a_step_reports_an_expression_error_once_at_the_expression() {
                         steps: vec![Step::Invoke(step)],
                         handlers: Vec::new(),
                         output: None,
+                        sessions: Vec::new(),
                     },
                 },
             },

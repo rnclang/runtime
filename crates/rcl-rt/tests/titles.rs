@@ -64,6 +64,7 @@ fn program(log: &Log, guard: bool, title: Option<&str>, attempts: i64, delay: i6
                 steps: vec![Step::Invoke(inv)],
                 handlers: Vec::new(),
                 output: None,
+                sessions: Vec::new(),
             },
         },
     }
@@ -217,6 +218,7 @@ fn the_title_is_evaluated_once_after_the_guard_and_carried_by_every_event() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                provider: &rcl_rt::session::Direct,
                 settings: Settings::default(),
                 terminal: &rcl_rt::terminal::NoTerminal,
                 run: rcl_rt::engine::RunInfo::default(),
@@ -245,6 +247,7 @@ fn a_title_that_fails_is_reported_once_at_its_position() {
             sink: &mut sink,
             mode: &Run,
             target: &machine,
+            provider: &rcl_rt::session::Direct,
             settings: Settings::default(),
             terminal: &rcl_rt::terminal::NoTerminal,
             run: rcl_rt::engine::RunInfo::default(),

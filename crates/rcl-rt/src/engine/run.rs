@@ -1,7 +1,7 @@
 //! One run of a scenario: binding the parameters, the runs of sequences
 //! with their handlers and outputs, and `match` steps.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::clock::{Clock, Timestamp};
 use crate::diag::{Code, EvalError, Pos};
@@ -9,13 +9,15 @@ use crate::engine::control::Control;
 use crate::engine::mode::Mode;
 use crate::engine::op::{self, Progress};
 use crate::engine::repeat::Limits;
+use crate::engine::session::{Session, Steps, Which};
 use crate::engine::{
-    Cx, Expr, Frame, Handler, Match, Notify, Param, Program, STEP_SLOTS, Sequence, Step, Stop,
-    sequence_result,
+    Binding, Cx, Expr, Frame, Handler, Match, Notify, Param, Program, STEP_SLOTS, Sequence, Step,
+    Stop, sequence_result,
 };
 use crate::event::{Event, Position, RunError, RunStatus, Sink, StepState};
 use crate::host::Machine;
 use crate::ops;
+use crate::session::{Provider, SessionType, Settings as Bound};
 use crate::terminal::Terminal;
 use crate::value::{Kind, RecordType, StrRef, Value, notation};
 
@@ -51,9 +53,13 @@ pub struct Env<'a> {
     pub sink: &'a mut dyn Sink,
     /// The mode of the run.
     pub mode: &'a dyn Mode,
-    /// The target of the entry scenario: the machine that an operation of
-    /// `host` works on when it names no session.
+    /// The machine of the program: the machine of a session of the type
+    /// `local`, which is the target of the entry scenario.
     pub target: &'a dyn Machine,
+    /// Who opens the other sessions: [`Direct`](crate::session::Direct)
+    /// for a program, or a scripted host (design/runtime.md, section
+    /// 13.19).
+    pub provider: &'a dyn Provider,
     /// The settings of the engine.
     pub settings: Settings,
     /// The terminal that prompts ask on (operations.md, section 5.1).
@@ -144,6 +150,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         clock: env.clock,
         mode: env.mode,
         target: env.target,
+        provider: env.provider,
         settings: env.settings,
         terminal: env.terminal,
         run: env.run.value(),
@@ -158,10 +165,13 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         "a run needs one argument for each parameter"
     );
     let mut frame = Frame::root(scenario.seq.slots);
+    // The target of the entry scenario is a session of the type `local`,
+    // which no table names (design/runtime.md, section 13.17).
+    let control = Control::default().with_target(Session::program("local"));
     let result = match engine.bind(&scenario.params, &mut frame, args) {
         Err(e) => Err(engine.fault(e, Progress::NotStarted).into_run_error()),
         Ok(()) => {
-            let end = engine.sequence(&scenario.seq, &mut frame, None, &Control::default());
+            let end = engine.sequence(&scenario.seq, &mut frame, None, &control);
             end.result
                 .map(|output| scenario.seq.output.as_ref().map(|_| output))
                 .map_err(Fault::into_run_error)
@@ -194,6 +204,7 @@ pub(super) struct Shared<'r> {
     pub clock: &'r dyn Clock,
     pub mode: &'r dyn Mode,
     pub target: &'r dyn Machine,
+    pub provider: &'r dyn Provider,
     pub settings: Settings,
     pub terminal: &'r dyn Terminal,
     /// The record `run`, which expressions read.
@@ -271,6 +282,10 @@ pub(super) struct Fault {
     /// A hook that starts later on the same way never runs past it
     /// (execution.md, section 8).
     pub cleanup: Option<i64>,
+    /// A setting of a session failed: the group or the module invocation
+    /// whose sequence it ends fails as with a failure of its binding
+    /// (sessions.md, section 2.1). The owner clears the mark.
+    pub binding: bool,
 }
 
 impl Fault {
@@ -388,9 +403,10 @@ pub(super) struct SeqEnd {
     pub result: Result<Value, Fault>,
 }
 
-/// The handlers of a run of a sequence that were notified, in the order of
-/// their first notification. Steps on several threads can notify, so the
-/// list has a lock.
+/// A run of a sequence: its sessions, one for each row of its table, and
+/// the handlers that were notified, in the order of their first
+/// notification. Steps on several threads can notify, so the list has a
+/// lock.
 pub(super) struct Scope<'p> {
     handlers: &'p [Handler],
     notified: Mutex<Vec<usize>>,
@@ -398,10 +414,16 @@ pub(super) struct Scope<'p> {
     /// became possible (dry-run.md, section 7).
     possible: Mutex<Vec<usize>>,
     parent: Option<&'p Scope<'p>>,
+    pub sessions: Vec<Arc<Session>>,
 }
 
 impl<'p> Scope<'p> {
-    fn new(seq: &'p Sequence, parent: Option<&'p Scope<'p>>, run_handlers: bool) -> Scope<'p> {
+    fn new(
+        seq: &'p Sequence,
+        parent: Option<&'p Scope<'p>>,
+        run_handlers: bool,
+        sessions: Vec<Arc<Session>>,
+    ) -> Scope<'p> {
         let notified = if run_handlers {
             (0..seq.handlers.len()).collect()
         } else {
@@ -412,7 +434,20 @@ impl<'p> Scope<'p> {
             notified: Mutex::new(notified),
             possible: Mutex::new(Vec::new()),
             parent,
+            sessions,
         }
+    }
+
+    /// The session of the row `index` of the run `outward` runs around
+    /// this one.
+    pub fn session(&self, outward: usize, index: usize) -> Arc<Session> {
+        let mut scope = self;
+        for _ in 0..outward {
+            scope = scope
+                .parent
+                .expect("an address names a sequence around the step");
+        }
+        Arc::clone(&scope.sessions[index])
     }
 
     /// Adds a handler to the list of its sequence, unless it is there.
@@ -512,6 +547,7 @@ impl Engine<'_, '_> {
             frames: Vec::new(),
             progress,
             cleanup: None,
+            binding: false,
         }
     }
 
@@ -530,6 +566,7 @@ impl Engine<'_, '_> {
             frames: Vec::new(),
             progress,
             cleanup: None,
+            binding: false,
         }
     }
 
@@ -614,22 +651,61 @@ impl Engine<'_, '_> {
         parent: Option<&Scope<'_>>,
         control: &Control,
     ) -> SeqEnd {
-        self.sequence_with(seq, frame, parent, control, Limits::ONE)
+        let target = control.target();
+        let sessions = self.make_sessions(
+            &seq.sessions,
+            parent,
+            target,
+            &Steps::Session(Arc::clone(target)),
+            &[],
+        );
+        self.sequence_in(
+            seq,
+            frame,
+            parent,
+            control,
+            Limits::ONE,
+            sessions,
+            Which::All,
+        )
     }
 
-    /// Runs a sequence whose steps run by `limits`: the sequence of a group
-    /// with `concurrency`.
-    pub(super) fn sequence_with(
+    /// Runs a sequence whose steps run by `limits`, with the sessions of
+    /// its rows, and closes those that `close` names at its end: the
+    /// sequence of a group, whose managed sessions are closed after its
+    /// hooks, and of a module, whose required rows are bound.
+    #[allow(clippy::too_many_arguments)] // What a run of a sequence needs.
+    pub(super) fn sequence_in(
         &mut self,
         seq: &Sequence,
         frame: &mut Frame<'_>,
         parent: Option<&Scope<'_>>,
         control: &Control,
         limits: Limits,
+        sessions: Vec<Arc<Session>>,
+        close: Which,
     ) -> SeqEnd {
-        let scope = Scope::new(seq, parent, self.env.settings.run_handlers);
+        self.sequence_from(seq, 0, frame, parent, control, limits, sessions, close)
+    }
+
+    /// Runs a sequence from its step `from`: the steps before it belong to
+    /// the binding of a module invocation, which ran them.
+    #[allow(clippy::too_many_arguments)] // What a run of a sequence needs.
+    pub(super) fn sequence_from(
+        &mut self,
+        seq: &Sequence,
+        from: usize,
+        frame: &mut Frame<'_>,
+        parent: Option<&Scope<'_>>,
+        control: &Control,
+        limits: Limits,
+        sessions: Vec<Arc<Session>>,
+        close: Which,
+    ) -> SeqEnd {
+        let scope = Scope::new(seq, parent, self.env.settings.run_handlers, sessions);
         let mut tally = Tally::new();
-        let mut result = self.steps(&seq.steps, frame, &scope, control, &mut tally, limits);
+        let steps = &seq.steps[from..];
+        let mut result = self.steps(steps, frame, &scope, control, &mut tally, limits);
         // The number of handlers of the list that ran or run.
         let mut next = 0;
         if result.is_ok() {
@@ -646,7 +722,7 @@ impl Engine<'_, '_> {
                     .find_map(|s| match s {
                         Step::Invoke(inv) => Some(inv.pos),
                         Step::Match(m) => Some(m.pos),
-                        Step::Value { .. } => None,
+                        Step::Value { .. } | Step::Session(_) => None,
                     })
                     .unwrap_or(handler.pos);
                 if let Err(stop) = self.start(first, &control) {
@@ -670,13 +746,13 @@ impl Engine<'_, '_> {
         // made run, is a step in the state unknown (dry-run.md, section 7).
         if result.is_ok() {
             for index in scope.only_possible() {
-                self.handler_event(&seq.handlers[index], "unknown");
+                self.handler_event(&seq.handlers[index], "unknown", control);
                 tally.add(&Value::UNKNOWN, Some(StepState::Unknown));
             }
         }
         if result.is_err() {
             for index in scope.rest(next) {
-                self.handler_event(&seq.handlers[index], "pending");
+                self.handler_event(&seq.handlers[index], "pending", control);
             }
         }
         let result = result.and_then(|()| match &seq.output {
@@ -685,15 +761,21 @@ impl Engine<'_, '_> {
                 .eval(expr, frame)
                 .map_err(|e| self.fault(e, Progress::Completed)),
         });
+        self.close_sessions(&seq.sessions, &scope.sessions, close);
         SeqEnd { tally, result }
     }
 
     /// Reports a handler that did not run: `pending` after a failure, or
     /// `unknown` for a handler that may run in a dry run.
-    fn handler_event(&mut self, handler: &Handler, state: &str) {
+    fn handler_event(&mut self, handler: &Handler, state: &str, control: &Control) {
         let time = self.env.clock.now();
         let at = self.position(handler.pos).clone();
-        let machine = self.env.target.name().to_owned();
+        // The machine of the target of the scope of the handler, if it is
+        // ready; otherwise the name of that session.
+        let target = control.target();
+        let machine = target
+            .machine_name(self.env.target)
+            .unwrap_or_else(|| target.name.clone());
         self.env.event(&Event::Handler {
             time,
             at: &at,
@@ -724,17 +806,25 @@ impl Engine<'_, '_> {
                 if tally.left_out {
                     control.after_left_out = true;
                 }
-                if let Step::Value { slot, expr } = step {
-                    let value = self
-                        .eval(expr, frame)
-                        .map_err(|e| self.fault(e, Progress::NotStarted))?;
-                    frame.set(*slot, value);
-                    rest = &rest[1..];
-                    continue;
+                match step {
+                    Step::Value { slot, expr } => {
+                        let value = self
+                            .eval(expr, frame)
+                            .map_err(|e| self.fault(e, Progress::NotStarted))?;
+                        frame.set(*slot, value);
+                        rest = &rest[1..];
+                        continue;
+                    }
+                    Step::Session(binding) => {
+                        self.bind_session(binding, frame, scope)?;
+                        rest = &rest[1..];
+                        continue;
+                    }
+                    Step::Invoke(_) | Step::Match(_) => {}
                 }
                 let end = rest
                     .iter()
-                    .position(|s| matches!(s, Step::Value { .. }))
+                    .position(|s| matches!(s, Step::Value { .. } | Step::Session(_)))
                     .unwrap_or(rest.len());
                 self.batch(&rest[..end], frame, scope, &control, tally, limits)?;
                 rest = &rest[end..];
@@ -768,9 +858,57 @@ impl Engine<'_, '_> {
                     }
                     end?;
                 }
+                Step::Session(binding) => self.bind_session(binding, frame, scope)?,
             }
         }
         Ok(())
+    }
+
+    /// Binds the settings of a managed session: each value with the frame
+    /// of the sequence, checked against the limits of the contract of its
+    /// type, and the defaults of the contract for the others
+    /// (design/runtime.md, section 13.18). A failure ends the run of the
+    /// sequence, and its owner fails as with a failure of its binding.
+    fn bind_session(
+        &mut self,
+        binding: &Binding,
+        frame: &Frame<'_>,
+        scope: &Scope<'_>,
+    ) -> Result<(), Fault> {
+        let session = &scope.sessions[binding.row];
+        let Some(ty) = session.ty() else {
+            // A session of the type `local` has no settings.
+            return Ok(());
+        };
+        let settings = self.settings(ty, binding, frame).map_err(|e| {
+            let mut fault = self.fault(e, Progress::NotStarted);
+            fault.binding = true;
+            fault
+        })?;
+        session.bind(settings);
+        Ok(())
+    }
+
+    /// The settings that a row of the kind `session` binds for a session
+    /// of the type `ty`: the defaults of the contract, and the values of
+    /// `args` with the frame of the sequence, each checked against the
+    /// limits of the contract (`RCL4005` at the value).
+    pub(super) fn settings(
+        &mut self,
+        ty: &'static dyn SessionType,
+        binding: &Binding,
+        frame: &Frame<'_>,
+    ) -> Result<Bound, EvalError> {
+        let info = ty.info();
+        let mut settings = Bound::defaults(info);
+        for (index, expr) in &binding.args {
+            let value = self.eval(expr, frame)?;
+            if let Err(message) = info.settings[*index].check(&value) {
+                return Err(EvalError::new(Code::INVALID_ARGUMENT, expr.pos, &message));
+            }
+            settings.set(*index, value);
+        }
+        Ok(settings)
     }
 
     /// A step starts only under a control that is not stopped. A sequence

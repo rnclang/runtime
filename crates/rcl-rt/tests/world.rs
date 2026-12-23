@@ -213,6 +213,7 @@ fn run_on(p: &Program, world: &World) -> RunResult {
         sink: &mut sink,
         mode: &Run,
         target: &local,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &terminal,
         run: RunInfo::default(),

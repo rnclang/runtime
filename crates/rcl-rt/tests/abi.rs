@@ -21,13 +21,14 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_position", 4),
         ("rcl_arg", 7),
         ("rcl_part", 3),
-        ("rcl_prop", 5),
+        ("rcl_prop", 6),
         ("rcl_step", 13),
         ("rcl_param", 17),
-        ("rcl_program", 10),
-        ("rcl_seq", 7),
+        ("rcl_program", 12),
+        ("rcl_seq", 9),
+        ("rcl_session", 9),
         ("rcl_handler", 4),
-        ("rcl_module", 9),
+        ("rcl_module", 10),
         ("rcl_test", 4),
         ("rcl_field", 2),
         ("rcl_record", 4),
@@ -220,6 +221,8 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
         output: Some(output),
         handlers: null(),
         handler_count: 0,
+        sessions: null(),
+        session_count: 0,
     }))
 }
 
@@ -239,6 +242,7 @@ fn execute(n: Option<i64>) -> rcl_rt::engine::RunResult {
         sink: &mut sink,
         mode: &Run,
         target: &machine,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -412,6 +416,8 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         output: Some(slot_0),
         handlers: null(),
         handler_count: 0,
+        sessions: null(),
+        session_count: 0,
     }));
     // SAFETY: the table is built above and lives for the whole program.
     let (program, _) = unsafe { tables::load(table) };
@@ -423,6 +429,7 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         sink: &mut sink,
         mode: &Run,
         target: &machine,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -497,6 +504,7 @@ fn the_supplied_argument_stays_distinct_from_the_bound_parameter() {
         sink: &mut sink,
         mode: &Run,
         target: &machine,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -574,8 +582,8 @@ fn the_tables_name_their_fields() {
         ),
         (
             "rcl_prop",
-            &["key", "pos", "thunk", "seq", "level"],
-            &["thunk", "seq", "level"],
+            &["key", "pos", "thunk", "seq", "level", "session"],
+            &["thunk", "seq", "level", "session"],
         ),
         (
             "rcl_step",
@@ -657,6 +665,8 @@ fn the_tables_name_their_fields() {
                 "output",
                 "handlers",
                 "handler_count",
+                "sessions",
+                "session_count",
             ],
             &[
                 "params",
@@ -666,6 +676,8 @@ fn the_tables_name_their_fields() {
                 "output",
                 "handlers",
                 "handler_count",
+                "sessions",
+                "session_count",
             ],
         ),
         (
@@ -678,6 +690,8 @@ fn the_tables_name_their_fields() {
                 "handler_count",
                 "output",
                 "output_level",
+                "sessions",
+                "session_count",
             ],
             &[
                 "steps",
@@ -686,6 +700,30 @@ fn the_tables_name_their_fields() {
                 "handler_count",
                 "output",
                 "output_level",
+                "sessions",
+                "session_count",
+            ],
+        ),
+        (
+            "rcl_session",
+            &[
+                "kind",
+                "name",
+                "name_len",
+                "type",
+                "via",
+                "profile",
+                "profile_len",
+                "kernel",
+                "kernel_len",
+            ],
+            &[
+                "type",
+                "via",
+                "profile",
+                "profile_len",
+                "kernel",
+                "kernel_len",
             ],
         ),
         ("rcl_handler", &["name", "name_len", "pos", "seq"], &[]),
@@ -701,8 +739,9 @@ fn the_tables_name_their_fields() {
                 "seq",
                 "operation",
                 "timeout",
+                "once",
             ],
-            &["params", "param_count", "operation", "timeout"],
+            &["params", "param_count", "operation", "timeout", "once"],
         ),
         ("rcl_test", &["pos", "name", "name_len", "check"], &[]),
         ("rcl_field", &["ptr", "len"], &[]),
@@ -744,7 +783,17 @@ fn the_tables_name_their_fields() {
     }
     assert_eq!(
         tables::KINDS,
-        [("value", 0), ("invocation", 1), ("group", 2), ("match", 3)]
+        [
+            ("value", 0),
+            ("invocation", 1),
+            ("group", 2),
+            ("match", 3),
+            ("session", 4)
+        ]
+    );
+    assert_eq!(
+        tables::SESSION_KINDS,
+        [("managed", 0), ("required", 1), ("undeclared", 2)]
     );
 }
 

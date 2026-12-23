@@ -69,6 +69,9 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
     let ops = abi["operations"]
         .as_array()
         .ok_or("abi.json has no operations")?;
+    let session_types = abi["sessions"]
+        .as_array()
+        .ok_or("abi.json has no sessions")?;
     let layouts = abi["tables"].as_array().ok_or("abi.json has no tables")?;
     let marker = format!("rcl_abi_{version}");
     if !fns.iter().any(|f| f["name"] == marker) {
@@ -87,6 +90,9 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
     let (_, operations) = section(doc, "Symbols of operations")?
         .split_once("\n| Symbol |")
         .ok_or("docs/abi.md has no operation table")?;
+    let (_, sessions) = section(doc, SESSIONS)?
+        .split_once("\n| Symbol |")
+        .ok_or("docs/abi.md has no table of session types")?;
     let (_, results) = section(doc, RESULTS)?
         .split_once("\n| Name |")
         .ok_or("docs/abi.md has no table of results without an operation")?;
@@ -95,13 +101,16 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
         .unwrap_or_default()
         .trim();
     let mut out = format!(
-        "## ABI {version}\n\n{} functions, {} operation symbols and {} tables. \
+        "## ABI {version}\n\n{} functions, {} operation symbols, {} session type symbols and {} tables. \
          All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. \
          Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. \
          See the [calling convention](docs/abi.md#rules) for ownership and error handling.\n\n\
          {groups}\n\n### Operations\n\n\
          Pass the address of the operation symbol in a step. Each result starts with {}. \
          Operation-specific fields follow in the order shown.\n\n| Symbol |{}\n\n\
+         ### Session types\n\n\
+         Pass the address of the session type symbol in a session row. \
+         The setting under Via is the `via` field of the row, not an argument.\n\n| Symbol |{}\n\n\
          ### Results without an operation\n\n\
          These results start with the common fields. `abi.json` gives them under `results`.\n\n\
          | Name |{}\n\n\
@@ -112,9 +121,11 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
          | Table | Purpose | Fields in word order |\n|---|---|---|\n",
         fns.len(),
         ops.len(),
+        session_types.len(),
         layouts.len(),
         names(&LEADING_FIELDS),
         operations.trim_end(),
+        sessions.trim_end(),
         results.trim_end()
     );
     let descriptions = section(doc, "Tables")?;
@@ -145,6 +156,7 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
         ("kinds", "Step kinds", "rcl_step.kind"),
         ("properties", "Property keys", "rcl_prop.key"),
         ("type_kinds", "Type kinds", "rcl_type.kind"),
+        ("session_kinds", "Session kinds", "rcl_session.kind"),
     ] {
         let kinds = abi[field]
             .as_object()
@@ -174,6 +186,9 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
 /// operation.
 const RESULTS: &str = "Results without an operation";
 
+/// The section of docs/abi.md with the session types.
+const SESSIONS: &str = "Symbols of session types";
+
 fn names(fields: &[&str]) -> String {
     fields
         .iter()
@@ -184,7 +199,8 @@ fn names(fields: &[&str]) -> String {
 
 /// Compares `abi.json` with docs/abi.md: the functions of "Exported
 /// functions" with their types, the operations of "Symbols of operations"
-/// with their arguments and result fields, and the fields of the tables in
+/// with their arguments and result fields, the session types of "Symbols
+/// of session types" with their settings, and the fields of the tables in
 /// their order with their marks. Nothing else may be in either.
 fn compare(abi: &Value, doc: &str) -> Result<()> {
     let mut errors = Vec::new();
@@ -211,6 +227,12 @@ fn compare(abi: &Value, doc: &str) -> Result<()> {
         "operations",
         operations(abi)?,
         documented_operations(doc)?,
+        true,
+    );
+    check(
+        "session types",
+        sessions(abi)?,
+        documented_sessions(doc)?,
         true,
     );
     check(
@@ -298,6 +320,42 @@ fn operations(abi: &Value) -> Result<Vec<String>> {
         ));
     }
     Ok(out)
+}
+
+/// The session types of `abi.json`, as `rcl_session_sudo core/sudo (via,
+/// user, ...) via via`, with `-` for a type without such a setting.
+fn sessions(abi: &Value) -> Result<Vec<String>> {
+    let list = abi["sessions"]
+        .as_array()
+        .ok_or("abi.json has no sessions")?;
+    let mut out = Vec::new();
+    for ty in list {
+        let symbol = ty["symbol"].as_str().unwrap_or_default();
+        if let Some(object) = ty.as_object() {
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            if keys != ["name", "settings", "symbol", "via"] {
+                return Err(format!(
+                    "abi.json: {symbol} has the keys {keys:?}, not name, settings, symbol and via"
+                ));
+            }
+        }
+        out.push(session(
+            symbol,
+            ty["name"].as_str().unwrap_or_default(),
+            &strings(&ty["settings"]),
+            ty["via"].as_str(),
+        ));
+    }
+    Ok(out)
+}
+
+fn session(symbol: &str, name: &str, settings: &[String], via: Option<&str>) -> String {
+    format!(
+        "{symbol} {name} ({}) via {}",
+        settings.join(", "),
+        via.unwrap_or("-")
+    )
 }
 
 /// The results of `abi.json` that belong to no operation, as `repeated ->
@@ -515,6 +573,39 @@ fn documented_operations(doc: &str) -> Result<Vec<String>> {
             inline(name)?,
             &field_names(args)?,
             &field_names(fields)?,
+        ));
+    }
+    Ok(out)
+}
+
+/// The session types of the table of "Symbols of session types" of
+/// docs/abi.md, as [`sessions`] writes them.
+fn documented_sessions(doc: &str) -> Result<Vec<String>> {
+    let (_, rows) = section(doc, SESSIONS)?
+        .split_once(
+            "\n| Symbol | Session type | Settings | Via | Meaning |\n|---|---|---|---|---|\n",
+        )
+        .ok_or("docs/abi.md: missing the header of the table of session types")?;
+    let mut out = Vec::new();
+    for line in rows.lines().take_while(|l| l.starts_with('|')) {
+        let row =
+            cells(line).ok_or_else(|| format!("docs/abi.md: invalid session type row {line:?}"))?;
+        let [symbol, name, settings, via, meaning] = row[..] else {
+            return Err(format!("docs/abi.md: expected five cells in {line:?}"));
+        };
+        if meaning.is_empty() {
+            return Err(format!("docs/abi.md: missing description for {symbol}"));
+        }
+        let via = if via.is_empty() {
+            None
+        } else {
+            Some(inline(via)?)
+        };
+        out.push(session(
+            inline(symbol)?,
+            inline(name)?,
+            &field_names(settings)?,
+            via,
         ));
     }
     Ok(out)

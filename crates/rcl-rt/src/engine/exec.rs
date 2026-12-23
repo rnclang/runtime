@@ -8,6 +8,8 @@
 //! output of the invocation, the hooks, `notify` and the publication are
 //! the same code for all of them.
 
+use std::sync::Arc;
+
 use crate::clock::{Cancellation, Clock, InCleanup, Waited, Watch};
 use crate::diag::{Code, EvalError};
 use crate::engine::control::Control;
@@ -19,10 +21,14 @@ use crate::engine::op::{
 use crate::engine::output::Pieces;
 use crate::engine::repeat::{Limits, Place};
 use crate::engine::run::{Change, Engine, Fault, Scope, SeqEnd, Tally, aggregate};
-use crate::engine::{Body, Frame, Invocation, Policy, RESULT_SLOT, STEP_SLOTS, sequence_result};
+use crate::engine::session::{Kept, Need, Session, Steps, Which};
+use crate::engine::{
+    Body, Frame, Invocation, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step, sequence_result,
+};
 use crate::event::{DryEnd, Event, Position, Sink, StepInfo, StepState, Stream};
 use crate::host::{Machine, OpScope};
 use crate::ops;
+use crate::session::Settings;
 use crate::value::{Kind, RecordType, Value};
 
 /// The common fields of a result (operations.md, section 1.1).
@@ -195,8 +201,13 @@ enum Bind {
         wanted: Action,
     },
     /// The frame of a module with its parameters bound. Every try runs the
-    /// sequence of the module in a copy of it.
-    Module(Frame<'static>),
+    /// sequence of the module in a copy of it, from the step `from`, with
+    /// the sessions of the rows of `settings` bound.
+    Module {
+        frame: Frame<'static>,
+        settings: Vec<(usize, Settings)>,
+        from: usize,
+    },
     /// A group has no arguments, and the limits of its steps.
     Group(Limits),
     /// A limit of a group is unknown in a dry run: the step is in the state
@@ -339,8 +350,29 @@ fn retried(code: Code) -> bool {
         Code::TIMEOUT,
         Code::CANCELED,
         Code::UNSUPPORTED_SYSTEM,
+        // A wrong key or password does not get better by repeating
+        // (sessions.md, section 6.1).
+        Code::HOST_KEY_REJECTED,
+        Code::AUTHENTICATION_FAILED,
+        Code::ELEVATION_FAILED,
     ]
     .contains(&code)
+}
+
+/// The sessions of one execution (design/runtime.md, section 13.17).
+#[derive(Default)]
+struct Places {
+    /// The session of an operation that needs one, or the target of the
+    /// sequence of a module.
+    target: Option<Arc<Session>>,
+    /// A module invocation: the sessions that `using` binds.
+    using: Vec<Arc<Session>>,
+    /// A group: the sessions of the rows of its steps, made when its guard
+    /// was found true.
+    group: Vec<Arc<Session>>,
+    /// A group with `on`: the target of its steps, its handlers and its
+    /// hooks.
+    on: Option<Arc<Session>>,
 }
 
 /// The end of an execution whose deadline, or whose control, stopped it
@@ -416,14 +448,32 @@ impl Engine<'_, '_> {
         shape.key = place.key;
 
         // 1. The guard. A false guard and a guard that cannot be evaluated
-        // run no hook.
+        // run no hook. Their events name the machine of the session of an
+        // operation if it is ready.
         if let Some(guard) = &inv.guard {
+            let ready = |engine: &Engine<'_, '_>| match &inv.body {
+                Body::Op(op) if op.needs_session() => engine
+                    .session_at(inv.target.unwrap_or(SessionAddr::Target), scope, control)
+                    .machine_name(engine.env.target),
+                _ => None,
+            };
             match self.eval(guard, &step) {
                 Ok(v) if v.kind() == Kind::Unknown => {
                     return self.unknown_step(inv, &shape, control, scope, tally);
                 }
                 Ok(v) if ops::truth(&v) => {}
-                Ok(_) => return self.skip(inv, &shape, control, None, started, tally),
+                Ok(_) => {
+                    let machine = ready(self);
+                    return self.skip(
+                        inv,
+                        &shape,
+                        control,
+                        None,
+                        machine.as_deref(),
+                        started,
+                        tally,
+                    );
+                }
                 Err(e) => {
                     let fault = self.fault(e, Progress::NotStarted);
                     let r = record(
@@ -432,11 +482,13 @@ impl Engine<'_, '_> {
                         Value::MISSING,
                         Vec::new(),
                     );
+                    let machine = ready(self);
                     self.finished(
                         inv,
                         &shape,
                         control,
                         None,
+                        machine.as_deref(),
                         0,
                         &r,
                         Some(&fault),
@@ -449,10 +501,24 @@ impl Engine<'_, '_> {
         }
         let found = self.now();
 
+        // The sessions of the execution. Those of the steps of a group are
+        // made now, before its title and its policies, so that its hooks
+        // have their target whatever fails later (design/runtime.md,
+        // section 13.18).
+        let places = self.places(inv, scope, control);
+        let hook_control = match &places.on {
+            Some(on) => control.with_target(Arc::clone(on)),
+            None => control.clone(),
+        };
+        let mut machine = places
+            .target
+            .as_ref()
+            .and_then(|s| s.machine_name(self.env.target));
+
         // 2 to 4. The title, the policies and the arguments. A failure of
         // the binding runs the hooks, and `allowFail` does not cover it.
         let mut title = None;
-        let (bound, bind, named) = match self.binding(inv, &step, found, control, &mut title) {
+        let (bound, mut bind, named) = match self.binding(inv, &step, found, control, &mut title) {
             Ok(bound) => bound,
             Err(fault) => {
                 let r = record(
@@ -465,17 +531,37 @@ impl Engine<'_, '_> {
                 // with its error, whatever the hooks do (section 4), unless
                 // the cancellation ended a hook step.
                 let (hook, cleanup) =
-                    self.hooks(inv, &mut step, &r, true, None, scope, control, tally);
+                    self.hooks(inv, &mut step, &r, true, None, scope, &hook_control, tally);
+                self.close_group(inv, &places);
                 let mut fault = self.canceled_hook(hook).unwrap_or(fault);
                 fault.cleanup = cleanup;
-                let (title, dry) = (title.as_deref(), DryEnd::default());
-                self.finished(inv, &shape, control, title, 0, &r, Some(&fault), dry);
+                self.finished(
+                    inv,
+                    &shape,
+                    control,
+                    title.as_deref(),
+                    machine.as_deref(),
+                    0,
+                    &r,
+                    Some(&fault),
+                    DryEnd::default(),
+                );
                 tally.add(&r, None);
                 return (r, Err(fault));
             }
         };
         if let Bind::Unknown = bind {
+            self.close_group(inv, &places);
             return self.unknown_step(inv, &shape, control, scope, tally);
+        }
+        // A dry run does not open a session with an unknown setting, and
+        // leaves out in full the operation that names it (dry-run.md,
+        // section 3.3).
+        if let (Some(session), Bind::Op { action, known, .. }) = (&places.target, &mut bind)
+            && session.unknown()
+        {
+            *action = Action::LeaveOut;
+            *known = false;
         }
         // An operation that is left out in full works on no machine. One
         // that checks a path first names it.
@@ -526,50 +612,136 @@ impl Engine<'_, '_> {
                 last = Some(expired(last, stop_code(self)));
                 break;
             }
-            // The paths of the contract are checked before each try
-            // (operations.md, section 3.6), also for an operation that a
-            // dry run leaves out. A check that fails starts no try, and its
-            // failure ends the execution. The deadline also covers the
-            // check.
-            if let (
-                Body::Op(op),
-                Bind::Op {
-                    args,
-                    known: true,
-                    action,
-                    ..
-                },
-            ) = (&inv.body, &bind)
-            {
-                match op.should_skip(self.env.target, args) {
-                    // The check can take time: a stop during it starts no
-                    // try either.
-                    Ok(false) if watch.passed() || self.stop_of(control).is_some() => {
-                        last = Some(expired(last, stop_code(self)));
-                        break;
-                    }
-                    Ok(false) => {}
-                    Ok(true) if last.is_none() => {
-                        return self.skip(inv, &shape, control, title, started, tally);
-                    }
-                    Ok(true) => break,
-                    Err(failure) => {
-                        if let Some(previous) = &last {
-                            before = aggregate(before, previous.changed);
+            // The session of an operation is made ready before each try,
+            // after its arguments are bound (design/runtime.md, section
+            // 13.18), unless a dry run leaves the operation out without a
+            // look at the machine. A failure there is a try without
+            // `started`, with the outcome notStarted.
+            let opened = match (&inv.body, &places.target, &bind) {
+                (
+                    Body::Op(op),
+                    Some(session),
+                    Bind::Op {
+                        args,
+                        action,
+                        known,
+                        ..
+                    },
+                ) if *action != Action::LeaveOut || (*known && op.checks_machine(args)) => {
+                    // Inside an operation that is a module, the events of
+                    // the session name the invocation of that operation.
+                    let pos = control.operation().unwrap_or(inv.pos);
+                    let at = self.position(pos).clone();
+                    let need = Need {
+                        at: pos,
+                        watch,
+                        control,
+                        step: step_info(&shape, &at, control, None, title),
+                    };
+                    Some(self.ready(session, &need))
+                }
+                _ => None,
+            };
+            let mut end = match opened {
+                Some(Err(failure)) => {
+                    machine = None;
+                    tries += 1;
+                    let end = TryEnd::of(Outcome::failure(failure, Some(false)));
+                    match (&inv.body, &bind) {
+                        (Body::Op(op), Bind::Op { action, .. }) => {
+                            self.let_pass(op.info(), *action, end, control)
                         }
-                        let end = TryEnd::of(Outcome::failure(failure, Some(false)));
-                        last = Some(self.let_pass(op.info(), *action, end, control));
-                        break;
+                        _ => end,
                     }
                 }
-            }
-            tries += 1;
-            let mut end = self.perform(
-                inv, &shape, &bind, &named, title, tries, &bound, limit, &step, scope, control,
-            );
-            if let (Body::Op(op), Bind::Op { action, .. }) = (&inv.body, &bind) {
-                end = self.let_pass(op.info(), *action, end, control);
-            }
+                opened => {
+                    let ready = opened.map(|r| r.expect("a failure of the opening ended above"));
+                    let target = ready
+                        .as_ref()
+                        .map_or(self.env.target, |r| r.machine(self.env.target));
+                    if ready.is_some() {
+                        machine = Some(target.name().to_owned());
+                    }
+                    // The paths of the contract are checked before each try
+                    // (operations.md, section 3.6), also for an operation
+                    // that a dry run leaves out. A check that fails starts no
+                    // try, and its failure ends the execution. The deadline
+                    // also covers the check.
+                    if let (
+                        Body::Op(op),
+                        Bind::Op {
+                            args,
+                            known: true,
+                            action,
+                            ..
+                        },
+                    ) = (&inv.body, &bind)
+                    {
+                        match op.should_skip(target, args) {
+                            // The check can take time: a stop during it starts
+                            // no try either.
+                            Ok(false) if watch.passed() || self.stop_of(control).is_some() => {
+                                last = Some(expired(last, stop_code(self)));
+                                break;
+                            }
+                            Ok(false) => {}
+                            Ok(true) if last.is_none() => {
+                                return self.skip(
+                                    inv,
+                                    &shape,
+                                    control,
+                                    title,
+                                    machine.as_deref(),
+                                    started,
+                                    tally,
+                                );
+                            }
+                            Ok(true) => break,
+                            Err(failure) => {
+                                if let Some(previous) = &last {
+                                    before = aggregate(before, previous.changed);
+                                }
+                                let end = TryEnd::of(Outcome::failure(failure, Some(false)));
+                                last = Some(self.let_pass(op.info(), *action, end, control));
+                                break;
+                            }
+                        }
+                    }
+                    tries += 1;
+                    let mut end = self.perform(
+                        inv,
+                        &shape,
+                        &bind,
+                        &named,
+                        title,
+                        tries,
+                        &bound,
+                        limit,
+                        &step,
+                        scope,
+                        control,
+                        &places,
+                        target,
+                        machine.as_deref(),
+                    );
+                    // A call that failed with RCL5304 lost the connection:
+                    // the next operation that needs the session opens it
+                    // again (design/runtime.md, section 13.18).
+                    if let (Some(session), Some(ready)) = (&places.target, &ready)
+                        && end
+                            .outcome
+                            .failure
+                            .as_ref()
+                            .is_some_and(|f| f.code == Code::CONNECTION_LOST)
+                    {
+                        session.lose(ready);
+                    }
+                    if let (Body::Op(op), Bind::Op { action, .. }) = (&inv.body, &bind) {
+                        end = self.let_pass(op.info(), *action, end, control);
+                    }
+                    end
+                }
+            };
             if let Some(previous) = &last {
                 before = aggregate(before, previous.changed);
             }
@@ -614,9 +786,12 @@ impl Engine<'_, '_> {
                 }
             }
 
+            // A setting of a session that failed inside the sequence is a
+            // failure of the binding, which is never tried again.
+            let binding = end.inner.as_ref().is_some_and(|f| f.binding);
             let again = match &end.outcome.failure {
                 None => false,
-                Some(_) if cause.is_some() => false,
+                Some(_) if cause.is_some() || binding => false,
                 Some(f) => {
                     i64::from(tries) < attempts
                         && retried(f.code)
@@ -637,11 +812,10 @@ impl Engine<'_, '_> {
             if bound.delay > 0 {
                 if !control.quiet {
                     let at = self.position(inv.pos).clone();
-                    let target = self.env.target;
                     let time = self.env.clock.now();
                     self.env.event(&Event::Waiting {
                         time,
-                        step: step_info(&shape, &at, control, target, title),
+                        step: step_info(&shape, &at, control, machine.as_deref(), title),
                         attempt: tries,
                         wait: bound.delay,
                         session: None,
@@ -708,6 +882,10 @@ impl Engine<'_, '_> {
             output = Value::MISSING;
         }
 
+        // A setting of a session that failed inside the sequence of a group
+        // or a module makes this execution fail as with a failure of its
+        // binding: `allowFail` does not cover it (sessions.md, section 2.1).
+        let binding = last.inner.as_ref().is_some_and(|f| f.binding);
         // The result as it will be published.
         let mut fault = match (cause, &last.outcome.failure) {
             (Some(e), _) => Some(self.fault(e, Progress::Completed)),
@@ -754,8 +932,8 @@ impl Engine<'_, '_> {
         // left-out work.
         let carried = fault.as_ref().and_then(|f| f.cleanup);
         let hook_control = match state {
-            Some(_) => control.after_left_out(),
-            None => control.clone(),
+            Some(_) => hook_control.after_left_out(),
+            None => hook_control,
         };
         let (hook, cleanup) = self.hooks(
             inv,
@@ -769,7 +947,13 @@ impl Engine<'_, '_> {
         );
         if let Some(f) = &mut fault {
             f.cleanup = cleanup;
+            // The mark ends at this execution: for the sequence around, it
+            // is the failure of a step.
+            f.binding = false;
         }
+        // The managed sessions of the steps of a group are closed after its
+        // hooks (sessions.md, section 2.4).
+        self.close_group(inv, &places);
 
         // 9. The publication.
         let dry = DryEnd {
@@ -777,7 +961,17 @@ impl Engine<'_, '_> {
             diff: diff.as_ref(),
             failure: passed.as_ref(),
         };
-        self.finished(inv, &shape, control, title, tries, &r, fault.as_ref(), dry);
+        self.finished(
+            inv,
+            &shape,
+            control,
+            title,
+            machine.as_deref(),
+            tries,
+            &r,
+            fault.as_ref(),
+            dry,
+        );
         tally.add(&r, state);
         // The failure that leaves carries the end of the cleanups that ran,
         // also when it is the failure of a hook step.
@@ -787,6 +981,7 @@ impl Engine<'_, '_> {
             }
             Some(f)
                 if !bound.allow_fail
+                    || binding
                     || f.code == Code::CANCELED
                     || (f.code == Code::TIMEOUT && stopped) =>
             {
@@ -813,12 +1008,14 @@ impl Engine<'_, '_> {
 
     /// Publishes the result of a skipped execution: a false guard, or a
     /// path of the contract that says that the work is done.
+    #[allow(clippy::too_many_arguments)] // The fields of the event and the tally.
     fn skip(
         &mut self,
         inv: &Invocation,
         shape: &Shape<'_>,
         control: &Control,
         title: Option<&str>,
+        machine: Option<&str>,
         started: i64,
         tally: &mut Tally,
     ) -> (Value, Result<(), Fault>) {
@@ -828,7 +1025,17 @@ impl Engine<'_, '_> {
             Value::MISSING,
             Vec::new(),
         );
-        self.finished(inv, shape, control, title, 0, &r, None, DryEnd::default());
+        self.finished(
+            inv,
+            shape,
+            control,
+            title,
+            machine,
+            0,
+            &r,
+            None,
+            DryEnd::default(),
+        );
         tally.add(&r, None);
         (r, Ok(()))
     }
@@ -853,7 +1060,17 @@ impl Engine<'_, '_> {
             state: Some(StepState::Unknown),
             ..DryEnd::default()
         };
-        self.finished(inv, &shape, control, None, 0, &Value::UNKNOWN, None, dry);
+        self.finished(
+            inv,
+            &shape,
+            control,
+            None,
+            None,
+            0,
+            &Value::UNKNOWN,
+            None,
+            dry,
+        );
         for n in &inv.notify {
             scope.maybe(*n);
         }
@@ -1012,7 +1229,44 @@ impl Engine<'_, '_> {
                     };
                     (p.name.as_str(), shown)
                 }));
-                Bind::Module(frame)
+                // The rows of the kind `session` at the top of the sequence
+                // belong to the binding of the invocation, with the `value`
+                // rows between them: they run once, before `started`
+                // (design/runtime.md, section 13.18).
+                let top = m
+                    .seq
+                    .steps
+                    .iter()
+                    .take_while(|s| matches!(s, Step::Value { .. } | Step::Session(_)))
+                    .count();
+                let from = m.seq.steps[..top]
+                    .iter()
+                    .rposition(|s| matches!(s, Step::Session(_)))
+                    .map_or(0, |last| last + 1);
+                let mut settings = Vec::new();
+                for s in &m.seq.steps[..from] {
+                    let bound = match s {
+                        Step::Value { slot, expr } => {
+                            self.eval(expr, &frame).map(|value| frame.set(*slot, value))
+                        }
+                        Step::Session(binding) => match m.seq.sessions[binding.row].ty {
+                            Some(ty) => self
+                                .settings(ty, binding, &frame)
+                                .map(|s| settings.push((binding.row, s))),
+                            None => Ok(()),
+                        },
+                        Step::Invoke(_) | Step::Match(_) => unreachable!("the top holds rows"),
+                    };
+                    bound.map_err(|e| {
+                        let fault = not_started(self, e);
+                        self.leave(inv, fault)
+                    })?;
+                }
+                Bind::Module {
+                    frame,
+                    settings,
+                    from,
+                }
             }
             // A group without `each` evaluates `concurrency` and
             // `maxFailures` for its steps, after its policies.
@@ -1116,8 +1370,8 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// One try: the operation, or a run of the sequence of the module or
-    /// of the group.
+    /// One try: the operation on `target`, the machine of its session, or
+    /// a run of the sequence of the module or of the group.
     #[allow(clippy::too_many_arguments)] // What a try needs from its execution.
     fn perform(
         &mut self,
@@ -1132,9 +1386,12 @@ impl Engine<'_, '_> {
         step: &Frame<'_>,
         scope: &Scope<'_>,
         control: &Control,
+        places: &Places,
+        target: &dyn Machine,
+        machine: Option<&str>,
     ) -> TryEnd {
         let at = self.position(inv.pos).clone();
-        let info = step_info(shape, &at, control, self.env.target, title);
+        let info = step_info(shape, &at, control, machine, title);
         if !control.quiet {
             let time = self.env.clock.now();
             self.env.event(&Event::Started {
@@ -1180,10 +1437,13 @@ impl Engine<'_, '_> {
                 } else {
                     clock
                 };
+                // A session whose type performs one operation at a time is
+                // held for the try (sessions.md, section 2.3).
+                let _held = places.target.as_ref().and_then(|s| s.exclusive(clock));
                 // A machine that answers per operation, such as the scripted
                 // host, gets the operation of the try.
                 let contract = op.info();
-                let scoped = self.env.target.scoped(OpScope {
+                let scoped = target.scoped(OpScope {
                     name: contract.event_name(),
                     names: contract.args,
                     values: args.values(),
@@ -1194,7 +1454,7 @@ impl Engine<'_, '_> {
                 });
                 let mut cx = OpCx {
                     clock: try_clock,
-                    machine: scoped.as_deref().unwrap_or(self.env.target),
+                    machine: scoped.as_deref().unwrap_or(target),
                     deadline: limit,
                     output: &mut output,
                     dry_run: self.env.mode.dry_run(),
@@ -1246,25 +1506,151 @@ impl Engine<'_, '_> {
                 }
                 end
             }
-            (Body::Module(m), Bind::Module(template)) => {
-                let mut frame = template.clone();
-                let inner = if m.operation {
-                    control.quiet().with_deadline(bound.deadline)
+            (
+                Body::Module(m),
+                Bind::Module {
+                    frame: template,
+                    settings,
+                    from,
+                },
+            ) => {
+                // The module runs on the session of its `target` row, or on
+                // the target of its control.
+                let target = places
+                    .target
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(control.target()));
+                let mut inner = if m.operation {
+                    control.quiet(inv.pos).with_deadline(bound.deadline)
                 } else {
                     control.deeper().with_deadline(bound.deadline)
                 };
-                let end = self.sequence(&m.seq, &mut frame, None, &inner);
+                inner = inner.with_target(Arc::clone(&target));
+                // An invocation of an operation with `once: session` gives
+                // the result that the connection of its session keeps
+                // (design/runtime.md, section 13.18). Two of them on one
+                // session run one after the other.
+                let _once = m.once.then(|| target.once(self.env.clock));
+                let key = Arc::as_ptr(&m.seq) as usize;
+                if m.once
+                    && let Some(ready) = target.current()
+                    && let Some(kept) = target
+                        .kept(&ready)
+                        .lock()
+                        .ok()
+                        .and_then(|k| k.get(&key).cloned())
+                {
+                    return TryEnd {
+                        output: kept.output,
+                        changed: kept.changed,
+                        ..TryEnd::of(Outcome::success(None, Vec::new()))
+                    };
+                }
+                let mut frame = template.clone();
+                let sessions = self.make_sessions(
+                    &m.seq.sessions,
+                    None,
+                    &target,
+                    &Steps::Session(Arc::clone(&target)),
+                    &places.using,
+                );
+                for (row, bound) in settings {
+                    sessions[*row].bind(bound.clone());
+                }
+                let end = self.sequence_from(
+                    &m.seq,
+                    *from,
+                    &mut frame,
+                    None,
+                    &inner,
+                    Limits::ONE,
+                    sessions,
+                    Which::All,
+                );
+                // A run that left work out in a dry run keeps nothing.
+                if m.once
+                    && !end.tally.left_out
+                    && let Ok(output) = &end.result
+                    && let Some(ready) = target.current()
+                    && let Ok(mut kept) = target.kept(&ready).lock()
+                {
+                    kept.insert(
+                        key,
+                        Kept {
+                            output: output.clone(),
+                            changed: end.tally.changed,
+                        },
+                    );
+                }
                 // An operation that is a module keeps the result of a try
                 // that ended, as every operation does.
                 self.ended(end, bound.deadline.filter(|_| !m.operation))
             }
             (Body::Group(seq), Bind::Group(limits)) => {
                 let mut frame = Frame::child(step, seq.slots);
-                let inner = control.deeper().with_deadline(bound.deadline);
-                let end = self.sequence_with(seq, &mut frame, Some(scope), &inner, *limits);
+                let mut inner = control.deeper().with_deadline(bound.deadline);
+                if let Some(on) = &places.on {
+                    inner = inner.with_target(Arc::clone(on));
+                }
+                // The undeclared sessions of the steps are closed when the
+                // steps end, before the hooks of the group.
+                let end = self.sequence_in(
+                    seq,
+                    &mut frame,
+                    Some(scope),
+                    &inner,
+                    *limits,
+                    places.group.clone(),
+                    Which::Undeclared,
+                );
                 self.ended(end, bound.deadline)
             }
             _ => unreachable!("the binding fits the body"),
+        }
+    }
+
+    /// The sessions of one execution of `inv`, a step of the sequence whose
+    /// run is `scope` (design/runtime.md, section 13.17).
+    fn places(&self, inv: &Invocation, scope: &Scope<'_>, control: &Control) -> Places {
+        let at = |addr: SessionAddr| self.session_at(addr, scope, control);
+        match &inv.body {
+            Body::Op(op) if op.needs_session() => Places {
+                target: Some(at(inv.target.unwrap_or(SessionAddr::Target))),
+                ..Places::default()
+            },
+            Body::Op(_) => Places::default(),
+            Body::Module(_) => Places {
+                target: inv.target.map(at),
+                using: inv.using.iter().map(|a| at(*a)).collect(),
+                ..Places::default()
+            },
+            Body::Group(seq) => {
+                let steps = match inv.on {
+                    Some(SessionAddr::Own(index)) => Steps::Own(index),
+                    Some(addr) => Steps::Session(at(addr)),
+                    None => Steps::Session(Arc::clone(control.target())),
+                };
+                let group =
+                    self.make_sessions(&seq.sessions, Some(scope), control.target(), &steps, &[]);
+                let on = match steps {
+                    _ if inv.on.is_none() => None,
+                    Steps::Own(index) => Some(Arc::clone(&group[index])),
+                    Steps::Session(session) => Some(session),
+                };
+                Places {
+                    group,
+                    on,
+                    ..Places::default()
+                }
+            }
+        }
+    }
+
+    /// Closes the managed sessions of the steps of a group, after its
+    /// hooks.
+    fn close_group(&self, inv: &Invocation, places: &Places) {
+        if let Body::Group(seq) = &inv.body {
+            self.close_sessions(&seq.sessions, &places.group, Which::Managed);
         }
     }
 
@@ -1373,6 +1759,7 @@ impl Engine<'_, '_> {
     }
 
     /// Reports the end of an execution, unless its control is quiet.
+    /// `machine` is the machine of the last try of an operation of `host`.
     #[allow(clippy::too_many_arguments)] // The fields of the event.
     fn finished(
         &mut self,
@@ -1380,6 +1767,7 @@ impl Engine<'_, '_> {
         shape: &Shape<'_>,
         control: &Control,
         title: Option<&str>,
+        machine: Option<&str>,
         attempt: u32,
         result: &Value,
         fault: Option<&Fault>,
@@ -1390,11 +1778,10 @@ impl Engine<'_, '_> {
         }
         let time = self.env.clock.now();
         let at = self.position(inv.pos).clone();
-        let target = self.env.target;
         let shown = redact_fields(result, &inv.sensitive);
         self.env.event(&Event::Finished {
             time,
-            step: step_info(shape, &at, control, target, title),
+            step: step_info(shape, &at, control, machine, title),
             attempt,
             result: shown.as_ref().unwrap_or(result),
             error_at: fault.and_then(|f| f.at.as_ref()),
@@ -1427,19 +1814,20 @@ fn redact_fields(result: &Value, sensitive: &[String]) -> Option<Value> {
     Some(Value::record(ty, fields))
 }
 
-/// The fields of the events of an execution.
+/// The fields of the events of an execution. `machine` is the machine of
+/// the session of an operation of `host`, if it is ready.
 fn step_info<'a>(
     shape: &Shape<'a>,
     at: &'a Position,
     control: &Control,
-    target: &'a dyn Machine,
+    machine: Option<&'a str>,
     title: Option<&'a str>,
 ) -> StepInfo<'a> {
     StepInfo {
         module: shape.module,
         group: shape.group,
         title,
-        machine: shape.host.then(|| target.name()),
+        machine: machine.filter(|_| shape.host),
         index: shape.index,
         key: shape.key,
         ..StepInfo::new(at, shape.operation, control.depth)

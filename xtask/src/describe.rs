@@ -1,13 +1,15 @@
 //! The parts of `abi.json` that come from the declarations of the runtime:
 //! the tables, the step kinds, the property keys, the operations, the
-//! results that belong to no operation and the slots of the frame of a step
-//! (design/architecture.md, section 5.6; design/runtime.md, section 13.2). The generator of `runcil` builds
-//! a table by the names of its fields and names an operation, its arguments
-//! and its result fields by contract, so it holds no layout and no name of
-//! its own.
+//! session kinds, the session types, the results that belong to no
+//! operation and the slots of the frame of a step (design/architecture.md,
+//! section 5.6; design/runtime.md, sections 13.2 and 13.15). The generator
+//! of `runcil` builds a table by the names of its fields and names an
+//! operation, its arguments and its result fields, and a session type and
+//! its settings, by contract, so it holds no layout and no name of its own.
 
 use rcl_rt::abi::tables::Table;
 use rcl_rt::engine::OpInfo;
+use rcl_rt::session::SessionInfo;
 use rcl_rt::value::RecordType;
 use serde_json::{Map, Value, json};
 
@@ -51,6 +53,26 @@ pub fn operations(ops: &[(&str, &OpInfo)]) -> Value {
                 "name": info.plan_name(),
                 "args": info.args,
                 "result": result,
+            })
+        })
+        .collect();
+    Value::Array(list)
+}
+
+/// Every session type: its symbol, its name as a plan has it (`core/sudo`),
+/// the names of its settings in the order of the contract, and the name of
+/// the setting that holds a session, or null (design/runtime.md, section
+/// 13.15).
+pub fn sessions(types: &[(&str, &SessionInfo)]) -> Value {
+    let list: Vec<Value> = types
+        .iter()
+        .map(|(symbol, info)| {
+            let settings: Vec<&str> = info.settings.iter().map(|s| s.name).collect();
+            json!({
+                "symbol": symbol,
+                "name": info.plan_name(),
+                "settings": settings,
+                "via": info.via.map(|i| info.settings[i].name),
             })
         })
         .collect();

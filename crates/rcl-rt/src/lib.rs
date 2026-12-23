@@ -12,6 +12,7 @@ pub mod event;
 pub mod host;
 pub mod op;
 pub mod secure;
+pub mod session;
 pub mod terminal;
 #[cfg(feature = "world")]
 pub mod world;

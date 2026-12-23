@@ -982,6 +982,7 @@ fn run_beating(
             sink: &mut Locked(shared),
             mode,
             target,
+            provider: &crate::session::Direct,
             settings,
             terminal,
             run,

@@ -5,9 +5,12 @@
 //! as [`FILE_INFO_TYPE`], an [`OpInfo`] for every operation, with its result
 //! type, and a module of argument indexes in the order of the contract, such
 //! as [`file::CONTENT`]. An operation of the runtime takes its
-//! facts from here and adds only its work.
+//! facts from here and adds only its work. Each session type of the
+//! contract has a [`SessionInfo`], such as [`SESSION_SUDO`], and a module of
+//! setting indexes, such as [`session_sudo::USER`].
 
 use crate::engine::op::{Changed, DEFAULT_TIMEOUT, OpInfo, Planning, Sensitive};
+use crate::session::{Constant, Profile, SessionInfo, Setting, SettingType};
 use crate::value::{RecordType, StrRef};
 
 include!(concat!(env!("OUT_DIR"), "/core.rs"));

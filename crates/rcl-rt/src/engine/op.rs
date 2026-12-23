@@ -340,6 +340,14 @@ pub trait Operation: Send + Sync {
         false
     }
 
+    /// Whether a try needs its session ready: an operation of the interface
+    /// `host` does (sessions.md, section 1.3). The engine makes the session
+    /// ready before each try and gives the operation its machine. An
+    /// operation that needs no session works on the machine of the program.
+    fn needs_session(&self) -> bool {
+        self.info().host
+    }
+
     /// Whether the invocation only reads, so that its `changed` is always
     /// false, whatever `changedWhen` says (execution.md, section 3.3).
     fn read_only(&self, _args: &Args) -> bool {

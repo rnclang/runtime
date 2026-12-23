@@ -10,7 +10,8 @@
 //! Record values borrow their type tables. [`load`] turns the other tables
 //! into the tables of the engine once, wrapping each generated function in
 //! a closure, so that a built program and `runcil run` drive the same
-//! engine. It evaluates nothing while it loads.
+//! engine. It evaluates nothing while it loads, and it resolves every
+//! address of a session row, as it resolves every `notify`.
 
 pub use rcl_value::layout::{Field, Table, is_word};
 
@@ -19,13 +20,14 @@ use std::sync::Arc;
 
 use crate::cli::Parameter;
 use crate::engine::{
-    self, Cx, Expr, Frame, Invocation, Level, Match, Module, Notify, Part, Policy, Program,
-    Scenario, Sequence, Step, Stop,
+    self, Binding, Body, Cx, Expr, Frame, Invocation, Level, Match, Module, Notify, Part, Policy,
+    Program, Scenario, Sequence, SessionAddr, SessionKind, SessionRow, Step, Stop,
 };
 use crate::event::Position;
+use crate::session::SettingType;
 use crate::value::{RecordType, StrRef, Value};
 
-use super::{OpRef, RclBinding, RclFragment, RclMember, RclTemplate, RclType, types};
+use super::{OpRef, RclBinding, RclFragment, RclMember, RclTemplate, RclType, SessionRef, types};
 
 /// The function of an expression: `i32 (ptr ctx, ptr frame, ptr out)`. It
 /// returns 0 for a value, 1 for an error that it stored in the context, 2
@@ -34,11 +36,12 @@ pub type Thunk =
     unsafe extern "C" fn(ctx: *mut Cx, frame: *const Frame<'_>, out: *mut Value) -> i32;
 
 /// The step kinds of [`RclStep::kind`] by name.
-pub const KINDS: [(&str, usize); 4] = [
+pub const KINDS: [(&str, usize); 5] = [
     ("value", KIND_VALUE),
     ("invocation", KIND_INVOCATION),
     ("group", KIND_GROUP),
     ("match", KIND_MATCH),
+    ("session", KIND_SESSION),
 ];
 
 /// The kind of a step that is an entry of `values`.
@@ -53,10 +56,30 @@ pub const KIND_GROUP: usize = 2;
 /// The kind of a step that is a `match` step.
 pub const KIND_MATCH: usize = 3;
 
+/// The kind of a step that binds the settings of a managed session.
+pub const KIND_SESSION: usize = 4;
+
+/// The kinds of [`RclSession::kind`] by name (design/runtime.md, section
+/// 13.15).
+pub const SESSION_KINDS: [(&str, usize); 3] = [
+    ("managed", SESSION_MANAGED),
+    ("required", SESSION_REQUIRED),
+    ("undeclared", SESSION_UNDECLARED),
+];
+
+/// An entry of a `sessions` block.
+pub const SESSION_MANAGED: usize = 0;
+
+/// `session name: T` of a module.
+pub const SESSION_REQUIRED: usize = 1;
+
+/// The name of a session type that stands for a session.
+pub const SESSION_UNDECLARED: usize = 2;
+
 /// The keys of [`RclProp::key`] by name: the optional parts of a step, as
 /// the source spells them, and the sequences that a step holds
 /// (design/runtime.md, section 13.2).
-pub const PROPERTIES: [(&str, usize); 19] = [
+pub const PROPERTIES: [(&str, usize); 22] = [
     ("when", PROP_WHEN),
     ("title", PROP_TITLE),
     ("output", PROP_OUTPUT),
@@ -76,6 +99,9 @@ pub const PROPERTIES: [(&str, usize); 19] = [
     ("each", PROP_EACH),
     ("concurrency", PROP_CONCURRENCY),
     ("maxFailures", PROP_MAX_FAILURES),
+    ("on", PROP_ON),
+    ("target", PROP_TARGET),
+    ("using", PROP_USING),
 ];
 
 const PROP_WHEN: usize = 0;
@@ -97,6 +123,9 @@ const PROP_NOTIFY: usize = 15;
 const PROP_EACH: usize = 16;
 const PROP_CONCURRENCY: usize = 17;
 const PROP_MAX_FAILURES: usize = 18;
+const PROP_ON: usize = 19;
+const PROP_TARGET: usize = 20;
+const PROP_USING: usize = 21;
 
 /// The keys that a step of each kind can have.
 fn allowed(kind: usize) -> &'static [usize] {
@@ -117,6 +146,8 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_EACH,
             PROP_CONCURRENCY,
             PROP_MAX_FAILURES,
+            PROP_TARGET,
+            PROP_USING,
         ],
         KIND_GROUP => &[
             PROP_WHEN,
@@ -129,8 +160,10 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_EACH,
             PROP_CONCURRENCY,
             PROP_MAX_FAILURES,
+            PROP_ON,
         ],
         KIND_MATCH => &[PROP_SUBJECT, PROP_CASE, PROP_ELSE],
+        KIND_SESSION => &[],
         _ => &[],
     }
 }
@@ -201,6 +234,9 @@ crate::table! {
         /// The level of the value of the function: 0 public, 1 marked, 2
         /// sensitive.
         optional level: usize,
+        /// The session of `on`, `target` and `using`: a row of a table of
+        /// sessions. Null for the target of the scope.
+        optional session: *const RclSession,
     }
 }
 
@@ -312,6 +348,10 @@ crate::table! {
         optional handlers: *const RclHandler,
         /// The number of handlers.
         optional handler_count: usize,
+        /// The sessions of the entry scenario.
+        optional sessions: *const RclSession,
+        /// The number of sessions.
+        optional session_count: usize,
     }
 }
 
@@ -333,6 +373,38 @@ crate::table! {
         optional output: Option<Thunk>,
         /// The level of the output: 0 public, 1 marked, 2 sensitive.
         optional output_level: usize,
+        /// The sessions of the sequence, in the order of their rows.
+        optional sessions: *const RclSession,
+        /// The number of sessions.
+        optional session_count: usize,
+    }
+}
+
+crate::table! {
+    /// A session of a sequence: a managed, a required or an undeclared
+    /// session (design/runtime.md, section 13.15). Its address names it.
+    pub struct RclSession as rcl_session {
+        /// A number of `session_kinds` in `abi.json`.
+        pub kind: usize,
+        /// The bytes of the name: the field `session` of events.
+        pub name: *const u8,
+        /// The length of the name.
+        pub name_len: usize,
+        /// The address of the symbol of the session type, such as
+        /// `@rcl_session_sudo`. Null for a required session.
+        optional r#type: *const SessionRef,
+        /// The session that the setting of the type that holds a session
+        /// names, or null if the setting is not given.
+        optional via: *const RclSession,
+        /// The bytes of the name of the profile of the session, for a type
+        /// that names its profile with a setting.
+        optional profile: *const u8,
+        /// The length of the profile.
+        optional profile_len: usize,
+        /// The bytes of the key `kernel` of that profile, or null.
+        optional kernel: *const u8,
+        /// The length of the kernel.
+        optional kernel_len: usize,
     }
 }
 
@@ -371,6 +443,10 @@ crate::table! {
         optional operation: usize,
         /// The default deadline of such an operation, a duration, or null.
         optional timeout: Option<Thunk>,
+        /// 1 for `once: session`: the result of an invocation is kept with
+        /// the connection of its session. Only an operation without
+        /// parameters has it.
+        optional once: usize,
     }
 }
 
@@ -465,8 +541,9 @@ pub(super) unsafe fn positions(rows: &[RclPosition]) -> Vec<Position> {
 /// have, a step kind that does not exist, a key that the kind of the step
 /// does not have or that stands twice, a group without `steps`, an
 /// invocation with both or neither of an operation and a module, a
-/// `notify` that names no handler of a sequence around the step, or two
-/// handlers with one table (design/runtime.md, section 13.2).
+/// `notify` that names no handler of a sequence around the step, two
+/// handlers with one table (design/runtime.md, section 13.2), or a table of
+/// sessions that section 13.15 refuses.
 ///
 /// # Safety
 ///
@@ -508,11 +585,15 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
         }
         let mut loader = Loader::default();
         let seq = loader.parts(
-            table.slots,
-            items(table.steps, table.step_count),
-            items(table.handlers, table.handler_count),
-            table.output,
-            0,
+            Parts {
+                slots: table.slots,
+                steps: items(table.steps, table.step_count),
+                handlers: items(table.handlers, table.handler_count),
+                output: table.output,
+                output_level: 0,
+                sessions: items(table.sessions, table.session_count),
+            },
+            Role::Program,
             &mut Vec::new(),
         );
         let program = Program {
@@ -565,29 +646,69 @@ struct Loader {
     handlers: HashSet<usize>,
 }
 
-/// The handlers of the sequences around a step, from the outermost to the
-/// innermost, up to the sequence of the module or the entry scenario.
-type Around = Vec<&'static [RclHandler]>;
+/// A sequence around a step: its handlers and its sessions.
+struct Outer {
+    handlers: &'static [RclHandler],
+    sessions: &'static [RclSession],
+}
+
+/// The sequences around a step, from the outermost to the innermost, up to
+/// the sequence of the module or the entry scenario.
+type Around = Vec<Outer>;
+
+/// The parts of a sequence, from an `rcl_seq` or the `rcl_program`.
+struct Parts {
+    slots: usize,
+    steps: &'static [RclStep],
+    handlers: &'static [RclHandler],
+    output: Option<Thunk>,
+    output_level: usize,
+    sessions: &'static [RclSession],
+}
+
+/// What a sequence is to its owner: which kinds of session rows its table
+/// can hold (design/runtime.md, section 13.15).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    /// The entry scenario: managed and undeclared rows.
+    Program,
+    /// The sequence of a module: managed, required and undeclared rows.
+    Module,
+    /// The `steps` of a group: managed and undeclared rows.
+    Steps,
+    /// A hook or a handler: undeclared rows.
+    Hook,
+    /// A case of a `match` step: no row.
+    Case,
+}
+
+impl Role {
+    fn holds(self, kind: SessionKind) -> bool {
+        match self {
+            Role::Program | Role::Steps => kind != SessionKind::Required,
+            Role::Module => true,
+            Role::Hook => kind == SessionKind::Undeclared,
+            Role::Case => false,
+        }
+    }
+}
 
 impl Loader {
-    /// A sequence from its parts. Its handlers join `around` while its
-    /// steps and handlers are loaded.
+    /// A sequence from its parts. Its handlers and its sessions join
+    /// `around` while its steps and handlers are loaded.
     ///
     /// # Safety
     ///
     /// The parts are valid, as [`load`] requires.
-    unsafe fn parts(
-        &mut self,
-        slots: usize,
-        steps: &'static [RclStep],
-        handlers: &'static [RclHandler],
-        output: Option<Thunk>,
-        output_level: usize,
-        around: &mut Around,
-    ) -> Sequence {
-        around.push(handlers);
-        let mut seq = Sequence::new(slots, Vec::new());
-        for h in handlers {
+    unsafe fn parts(&mut self, parts: Parts, role: Role, around: &mut Around) -> Sequence {
+        around.push(Outer {
+            handlers: parts.handlers,
+            sessions: parts.sessions,
+        });
+        let mut seq = Sequence::new(parts.slots, Vec::new());
+        // SAFETY: by the contract of the function.
+        seq.sessions = unsafe { sessions(parts.sessions, role, around) };
+        for h in parts.handlers {
             assert!(
                 self.handlers.insert(h.seq as usize),
                 "two handlers have one table"
@@ -596,17 +717,46 @@ impl Loader {
             let (name, inner) = unsafe {
                 (
                     text(h.name, h.name_len).expect("a handler has a name"),
-                    self.seq(h.seq, around),
+                    self.seq(h.seq, Role::Hook, around),
                 )
             };
             seq = seq.handler(name, pos_of(h.pos), inner);
         }
-        for s in steps {
+        // The steps of the kind `session` bind the managed rows in their
+        // order, among the first rows of values (section 13.15).
+        let mut managed = (0..seq.sessions.len())
+            .filter(|&i| seq.sessions[i].kind == SessionKind::Managed)
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut before = true;
+        for s in parts.steps {
+            if s.kind == KIND_SESSION {
+                assert!(
+                    before,
+                    "a step of the kind session follows a step that is neither a value nor a session"
+                );
+                assert_eq!(
+                    Some(s.slot),
+                    managed.next(),
+                    "the steps of the kind session bind the managed rows in their order"
+                );
+                // SAFETY: by the contract of the function.
+                let step = unsafe { binding(s, &seq.sessions[s.slot]) };
+                seq.steps.push(step);
+                continue;
+            }
+            before &= s.kind == KIND_VALUE;
             // SAFETY: by the contract of the function.
             let step = unsafe { self.step(s, around) };
             seq.steps.push(step);
         }
-        seq.output = output.map(|f| wrap(0, f).level(level(output_level)));
+        assert!(
+            managed.next().is_none(),
+            "every managed row has a step of the kind session"
+        );
+        seq.output = parts
+            .output
+            .map(|f| wrap(0, f).level(level(parts.output_level)));
         around.pop();
         seq
     }
@@ -616,7 +766,7 @@ impl Loader {
     /// # Safety
     ///
     /// `ptr` points to a valid table, as [`load`] requires.
-    unsafe fn seq(&mut self, ptr: *const RclSeq, around: &mut Around) -> Arc<Sequence> {
+    unsafe fn seq(&mut self, ptr: *const RclSeq, role: Role, around: &mut Around) -> Arc<Sequence> {
         assert!(!ptr.is_null(), "a sequence has a table");
         if let Some(seq) = self.seqs.get(&(ptr as usize)) {
             return Arc::clone(seq);
@@ -625,11 +775,15 @@ impl Loader {
         let seq = unsafe {
             let t = &*ptr;
             Arc::new(self.parts(
-                t.slots,
-                items(t.steps, t.step_count),
-                items(t.handlers, t.handler_count),
-                t.output,
-                t.output_level,
+                Parts {
+                    slots: t.slots,
+                    steps: items(t.steps, t.step_count),
+                    handlers: items(t.handlers, t.handler_count),
+                    output: t.output,
+                    output_level: t.output_level,
+                    sessions: items(t.sessions, t.session_count),
+                },
+                role,
                 around,
             ))
         };
@@ -650,6 +804,10 @@ impl Loader {
         // SAFETY: by the contract of the function.
         let module = unsafe {
             let m = &*ptr;
+            assert!(
+                m.once == 0 || (m.operation != 0 && m.param_count == 0),
+                "only an operation without parameters has once"
+            );
             Arc::new(Module {
                 name: text(m.name, m.name_len)
                     .expect("a module has a name")
@@ -658,9 +816,10 @@ impl Loader {
                     .expect("a module has a file")
                     .to_owned(),
                 params: params(items(m.params, m.param_count)),
-                seq: self.seq(m.seq, &mut Vec::new()),
+                seq: self.seq(m.seq, Role::Module, &mut Vec::new()),
                 operation: m.operation != 0,
                 timeout: m.timeout.map(|f| wrap(0, f)),
+                once: m.once != 0,
             })
         };
         self.modules.insert(ptr as usize, Arc::clone(&module));
@@ -703,19 +862,26 @@ impl Loader {
                 p.key
             );
             assert!(
-                matches!(p.key, PROP_CASE | PROP_NOTIFY) || !seen.contains(&p.key),
+                matches!(p.key, PROP_CASE | PROP_NOTIFY | PROP_USING) || !seen.contains(&p.key),
                 "the property {} is given twice",
                 p.key
             );
             seen.push(p.key);
+            let session = matches!(p.key, PROP_ON | PROP_TARGET | PROP_USING);
+            assert!(
+                session || p.session.is_null(),
+                "the property {} names no session",
+                p.key
+            );
             let sequence = matches!(
                 p.key,
                 PROP_STEPS | PROP_ON_FAILURE | PROP_ALWAYS | PROP_CASE | PROP_ELSE | PROP_NOTIFY
             );
-            let function = !matches!(
-                p.key,
-                PROP_STEPS | PROP_ON_FAILURE | PROP_ALWAYS | PROP_ELSE | PROP_NOTIFY
-            );
+            let function = !session
+                && !matches!(
+                    p.key,
+                    PROP_STEPS | PROP_ON_FAILURE | PROP_ALWAYS | PROP_ELSE | PROP_NOTIFY
+                );
             assert_eq!(
                 p.seq.is_null(),
                 !sequence,
@@ -745,7 +911,7 @@ impl Loader {
                     continue;
                 }
                 // SAFETY: by the contract of the function.
-                let seq = unsafe { self.seq(p.seq, around) };
+                let seq = unsafe { self.seq(p.seq, Role::Case, around) };
                 match p.thunk {
                     Some(pattern) => cases.push((wrap(p.pos, pattern), seq)),
                     None => otherwise = Some(seq),
@@ -769,7 +935,36 @@ impl Loader {
                 .find(|p| p.key == PROP_STEPS)
                 .expect("a group has steps");
             // SAFETY: by the contract of the function.
-            Invocation::group(unsafe { self.seq(steps.seq, around) }, pos)
+            let mut inv =
+                Invocation::group(unsafe { self.seq(steps.seq, Role::Steps, around) }, pos);
+            if let Some(on) = props.iter().find(|p| p.key == PROP_ON) {
+                // SAFETY: by the contract of the function.
+                let own = unsafe { items((*steps.seq).sessions, (*steps.seq).session_count) };
+                let addr = match own.iter().position(|r| std::ptr::eq(r, on.session)) {
+                    Some(index) => {
+                        let Body::Group(seq) = &inv.body else {
+                            unreachable!("a group")
+                        };
+                        assert_eq!(
+                            seq.sessions[index].kind,
+                            SessionKind::Managed,
+                            "on names a managed row of its own group"
+                        );
+                        // An undeclared row works through the target of the
+                        // steps, so it stands after the row of `on`.
+                        assert!(
+                            seq.sessions[..index]
+                                .iter()
+                                .all(|r| r.kind != SessionKind::Undeclared || r.via.is_some()),
+                            "an undeclared row of a group stands after the row of its on"
+                        );
+                        SessionAddr::Own(index)
+                    }
+                    None => address(around, on.session),
+                };
+                inv = inv.on(addr);
+            }
+            inv
         } else {
             assert!(
                 s.op.is_null() != s.module.is_null(),
@@ -785,6 +980,10 @@ impl Loader {
                 "an invocation without each has no concurrency and no maxFailures"
             );
             let inv = if s.module.is_null() {
+                assert!(
+                    props.iter().all(|p| p.key != PROP_USING),
+                    "an operation has no using"
+                );
                 // SAFETY: by the contract of the function.
                 Invocation::new(unsafe { *s.op }, pos)
             } else {
@@ -799,6 +998,17 @@ impl Loader {
                         "a module invocation has only the policies timeout and allowFail"
                     );
                 }
+                let required = module
+                    .seq
+                    .sessions
+                    .iter()
+                    .filter(|r| r.kind == SessionKind::Required)
+                    .count();
+                assert_eq!(
+                    props.iter().filter(|p| p.key == PROP_USING).count(),
+                    required,
+                    "a module invocation binds each required session of the module once"
+                );
                 Invocation::module(module, pos)
             };
             let mut inv = inv;
@@ -853,13 +1063,15 @@ impl Loader {
                 PROP_CONCURRENCY => inv.concurrency(expr()),
                 PROP_MAX_FAILURES => inv.max_failures(expr()),
                 // SAFETY: by the contract of the function.
-                PROP_ON_FAILURE => inv.on_failure(unsafe { self.seq(p.seq, around) }),
+                PROP_ON_FAILURE => inv.on_failure(unsafe { self.seq(p.seq, Role::Hook, around) }),
                 // SAFETY: by the contract of the function.
-                PROP_ALWAYS => inv.always(unsafe { self.seq(p.seq, around) }),
+                PROP_ALWAYS => inv.always(unsafe { self.seq(p.seq, Role::Hook, around) }),
                 PROP_NOTIFY => {
                     let n = resolve(around, p.seq);
                     inv.notify(n.outward, n.index)
                 }
+                PROP_TARGET => inv.target(address(around, p.session)),
+                PROP_USING => inv.using(address(around, p.session)),
                 _ => inv,
             };
         }
@@ -883,16 +1095,130 @@ fn level(n: usize) -> Level {
 /// The handler whose table is `seq`, among the handlers of the sequences
 /// around a step, from the innermost outward.
 fn resolve(around: &Around, seq: *const RclSeq) -> Notify {
-    for (outward, handlers) in around.iter().rev().enumerate() {
-        if let Some(index) = handlers.iter().position(|h| h.seq == seq) {
+    for (outward, outer) in around.iter().rev().enumerate() {
+        if let Some(index) = outer.handlers.iter().position(|h| h.seq == seq) {
             return Notify { outward, index };
         }
     }
     panic!("a notify names no handler of a sequence around the step")
 }
 
+/// The address of the session row at `row`, among the tables of the
+/// sequences around a step, from the innermost outward. A null row is the
+/// target.
+fn address(around: &Around, row: *const RclSession) -> SessionAddr {
+    if row.is_null() {
+        return SessionAddr::Target;
+    }
+    for (outward, outer) in around.iter().rev().enumerate() {
+        if let Some(index) = outer.sessions.iter().position(|r| std::ptr::eq(r, row)) {
+            return SessionAddr::Row { outward, index };
+        }
+    }
+    panic!("an address names no session row of a sequence around the step")
+}
+
+/// The session rows of a sequence. `around` ends with the sequence itself.
+///
+/// # Safety
+///
+/// The rows are valid, as [`load`] requires.
+unsafe fn sessions(rows: &'static [RclSession], role: Role, around: &Around) -> Vec<SessionRow> {
+    let mut out = Vec::with_capacity(rows.len());
+    for (index, r) in rows.iter().enumerate() {
+        let kind = match r.kind {
+            SESSION_MANAGED => SessionKind::Managed,
+            SESSION_REQUIRED => SessionKind::Required,
+            SESSION_UNDECLARED => SessionKind::Undeclared,
+            other => panic!("a session row of the kind {other}"),
+        };
+        assert!(
+            role.holds(kind),
+            "a session row of the kind {kind:?} in the table of a sequence of the role {role:?}"
+        );
+        // SAFETY: by the contract of the function.
+        let (name, ty, profile, kernel) = unsafe {
+            (
+                text(r.name, r.name_len).expect("a session row has a name"),
+                (!r.r#type.is_null()).then(|| *r.r#type),
+                text(r.profile, r.profile_len),
+                text(r.kernel, r.kernel_len),
+            )
+        };
+        assert_eq!(
+            ty.is_none(),
+            kind == SessionKind::Required,
+            "a required row has no type, and every other row has one"
+        );
+        let mut row = SessionRow::new(kind, name, ty);
+        if !r.via.is_null() {
+            assert!(
+                ty.is_some_and(|t| t.info().via.is_some()),
+                "the session {name} has no setting that holds a session"
+            );
+            let addr = address(around, r.via);
+            if let SessionAddr::Row {
+                outward: 0,
+                index: i,
+            } = addr
+            {
+                assert!(i < index, "the via of {name} names an earlier row");
+            }
+            row = row.via(addr);
+        }
+        if let Some(profile) = profile {
+            row = row.profile(profile, kernel);
+        } else {
+            assert!(
+                kernel.is_none(),
+                "the session {name} has a kernel without a profile"
+            );
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// A step of the kind `session` for the managed row `row`.
+///
+/// # Safety
+///
+/// The step is valid, as [`load`] requires.
+unsafe fn binding(s: &RclStep, row: &SessionRow) -> Step {
+    assert!(
+        s.op.is_null() && s.module.is_null() && s.expr.is_none() && s.prop_count == 0,
+        "a step of the kind session has only its row and its settings"
+    );
+    let info = row.ty.expect("a managed row has a type").info();
+    // SAFETY: by the contract of the function.
+    let args = unsafe { items(s.args, s.arg_count) };
+    let mut settings = Vec::with_capacity(args.len());
+    for a in args {
+        // SAFETY: by the contract of the function.
+        let name = unsafe { text(a.name, a.name_len) }.expect("a setting has a name");
+        let index = info
+            .setting_index(name)
+            .unwrap_or_else(|| panic!("the session type {} has no setting {name}", info.name));
+        assert!(
+            info.settings[index].ty != SettingType::Session,
+            "the setting {name} that holds a session is the via of the row"
+        );
+        assert!(a.part_count == 0, "a setting of a session has no path");
+        assert!(
+            settings.iter().all(|(i, _)| *i != index),
+            "the setting {name} is given twice"
+        );
+        settings.push((index, wrap(a.pos, a.thunk).level(level(a.level))));
+    }
+    Step::Session(Binding {
+        row: s.slot,
+        pos: pos_of(s.pos),
+        args: settings,
+    })
+}
+
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 18] = [
+pub const TABLES: [Table; 19] = [
     RclPosition::TABLE,
     RclArg::TABLE,
     RclPart::TABLE,
@@ -901,6 +1227,7 @@ pub const TABLES: [Table; 18] = [
     RclParam::TABLE,
     RclProgram::TABLE,
     RclSeq::TABLE,
+    RclSession::TABLE,
     RclHandler::TABLE,
     RclModule::TABLE,
     RclTest::TABLE,
@@ -955,6 +1282,11 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclSeq::TABLE.name,
             RclSeq::WORDS,
             RclSeq::fields_not_words(),
+        ),
+        (
+            RclSession::TABLE.name,
+            RclSession::WORDS,
+            RclSession::fields_not_words(),
         ),
         (
             RclHandler::TABLE.name,

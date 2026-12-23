@@ -2,8 +2,8 @@
 //! everything that it starts (design/runtime.md, section 13.8).
 //!
 //! A control holds the depth for events, whether the sequence is inside an
-//! operation that is a module, the deadlines of the groups and module
-//! invocations around, and the end of a cleanup. A control is stopped when
+//! operation that is a module, the target, the deadlines of the groups and
+//! module invocations around, and the end of a cleanup. A control is stopped when
 //! the run is canceled, or one of its deadlines or its cleanup has passed.
 //! A step, an iteration and a try start only under a control that is not
 //! stopped, and a try runs until the earliest moment of its control.
@@ -12,8 +12,11 @@
 //! it: the cancellation does not end the cleanup that it started. An abort
 //! stops every control.
 
+use std::sync::Arc;
+
+use super::session::Session;
 use crate::clock::Cancellation;
-use crate::diag::Code;
+use crate::diag::{Code, Pos};
 
 /// The control of a run of a sequence.
 #[derive(Clone, Debug, Default)]
@@ -24,6 +27,13 @@ pub(super) struct Control {
     /// The sequence is inside an operation that is a module: no step
     /// reports an event, and no invocation has a default deadline.
     pub quiet: bool,
+    /// The target: the session that an operation without a `target` row
+    /// works on (design/runtime.md, section 13.17). Only a control that
+    /// the run did not start has none.
+    target: Option<Arc<Session>>,
+    /// The invocation of the operation that is a module around the
+    /// sequence.
+    operation: Option<Pos>,
     /// The deadlines of the groups and module invocations around, as
     /// values of [`Clock::elapsed`](crate::clock::Clock).
     deadlines: Vec<i64>,
@@ -49,6 +59,24 @@ impl Control {
         }
     }
 
+    /// The same control with the target `target`.
+    pub fn with_target(&self, target: Arc<Session>) -> Control {
+        Control {
+            target: Some(target),
+            ..self.clone()
+        }
+    }
+
+    /// The target.
+    ///
+    /// # Panics
+    ///
+    /// If the control has none: the run gives the first control its
+    /// target, and every other control is a copy.
+    pub fn target(&self) -> &Arc<Session> {
+        self.target.as_ref().expect("a control has a target")
+    }
+
     /// The same control with one more deadline.
     pub fn with_deadline(&self, deadline: Option<i64>) -> Control {
         let mut control = self.clone();
@@ -64,12 +92,22 @@ impl Control {
         }
     }
 
-    /// The same control, quiet.
-    pub fn quiet(&self) -> Control {
+    /// The same control, quiet, inside the operation that is a module at
+    /// `at`.
+    pub fn quiet(&self, at: Pos) -> Control {
         Control {
             quiet: true,
+            operation: self.operation.or(Some(at)),
             ..self.clone()
         }
+    }
+
+    /// The position of the invocation of the outermost operation that is a
+    /// module around the sequence, if there is one: the field `at` of the
+    /// events of a session that a step inside it opens (design/runtime.md,
+    /// section 13.20).
+    pub fn operation(&self) -> Option<Pos> {
+        self.operation
     }
 
     /// The earliest moment of the control: of its deadlines and its
@@ -135,6 +173,8 @@ impl Control {
         Control {
             depth: self.depth,
             quiet: self.quiet,
+            target: self.target.clone(),
+            operation: self.operation,
             deadlines: self
                 .deadlines
                 .iter()

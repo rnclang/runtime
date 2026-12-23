@@ -64,6 +64,7 @@ fn scenario(params: Vec<Param>, slots: usize, output: Option<Expr>) -> Program {
                 slots,
                 steps: Vec::new(),
                 handlers: Vec::new(),
+                sessions: Vec::new(),
                 output,
             },
         },

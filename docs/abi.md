@@ -361,6 +361,23 @@ of the script after them.
 | `rcl_op_prompt_secret` | `core/prompt.secret` | `text`, `default`, `confirm` | | Ask as `prompt` with the echo of the terminal off. With `confirm`, ask twice and ask both again if the answers differ. |
 | `rcl_op_random_string` | `core/random.string` | `length`, `alphabet`, `path`, `owner`, `group`, `mode` | | Give `length` characters of `alphabet` from the source of randomness of the system as `output`. With `path`, give the value of the file at the path, or create the file with the value and a line feed in one step through a new file and a hard link, with the mode `0o600` without `mode`. Fail with `RCL4005` at the operation for `owner`, `group` or `mode` without `path`. |
 
+## Symbols of session types
+
+A session row names its type by the address of a symbol, as a step names
+its operation. Generated code takes the address and never reads the symbol,
+so a program without a session of a type holds no code of it. `abi.ll`
+declares every symbol. A session type is named as a plan names it, from
+the contract and the type, such as `core/sudo`. A setting is named by the
+name of the contract. `abi.json` gives every type under `sessions`, with
+its settings in the order of the contract and `via`, the setting that holds
+a session, or null. That setting is no argument of the step of the kind
+`session`: it is the field `via` of the row (section "Tables").
+
+| Symbol | Session type | Settings | Via | Meaning |
+|---|---|---|---|---|
+| `rcl_session_local` | `core/local` | | | The machine of the program. It is always ready, reports no event and is never closed. The target of the entry scenario is such a session, which no table names. |
+| `rcl_session_sudo` | `core/sudo` | `via`, `user`, `password`, `connectTimeout` | `via` | Runs every command of the session below as `user` through `sudo`, and tests the elevation once when it opens. Without `via` it works through the target. The machine is `user@<machine below>`. |
+
 ## Results without an operation
 
 A group, a `match` step, a module invocation and a repeated step have a
@@ -430,7 +447,8 @@ not write: a key that the kind of the step does not have or that stands
 twice, a group without `steps`, an invocation with both or neither of `op`
 and `module`, `concurrency` or `maxFailures` on an invocation without
 `each`, a `notify` that names no handler of a sequence around the step, two
-handlers with one table.
+handlers with one table. It refuses the tables of sessions that the section
+`rcl_session` lists.
 
 ### `rcl_position`
 
@@ -486,7 +504,9 @@ Give a step one of its optional parts, such as a guard or a policy, or one of it
 properties in the order of the source, each key once except `case` and
 `notify`. The engine evaluates the guard first and the title second, then
 the policies in the order of the list, except `policy.changedWhen` and
-`policy.failedWhen` (execution.md, section 2).
+`policy.failedWhen` (execution.md, section 2). The keys `on`, `target` and
+`using` name a session row in `session` and have neither `thunk` nor
+`seq`; every other key leaves `session` null.
 
 | Key | `thunk` | `seq` | When the engine evaluates it |
 |---|---|---|---|
@@ -509,13 +529,17 @@ the policies in the order of the list, except `policy.changedWhen` and
 | `each` | The collection, a list or a map | | First, with the frame of the step whose three slots are Missing. The step is repeated for every element |
 | `concurrency` | `int` of at least 1 | | After `each`. Of the iterations; for a group without `each`, of its steps, after its policies |
 | `maxFailures` | `int` of at least 1 | | With `concurrency`. After so many failures no further iteration or step starts |
+| `on` | | | A group. The target of its steps, its handlers and its hooks: a row around the group, or a managed row of the `steps` of the group itself. At most once |
+| `target` | | | An invocation. The session before the head: an operation works on it, and a module has it as the target of its sequence. At most once |
+| `using` | | | A module invocation. One row for each required row of the module, in the order of those rows. A null `session` is the target of the step |
 
 A policy value outside its limits fails the step with `RCL4005` at the
 position of the property. `output`, `policy.changedWhen` and
 `policy.failedWhen` read the result of the try in the slot `result` of the
 frame of the step (section "Frames"). `pos` of a row is the position of its
 value: for a sequence the first word of the block, for `case` the pattern,
-for `notify` the name of the handler.
+for `notify` the name of the handler, for a session the name of the
+session.
 
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
@@ -524,6 +548,7 @@ for `notify` the name of the handler.
 | 2 | `thunk` | yes | The function of the value; null for a key without one |
 | 3 | `seq` | yes | The `rcl_seq` of the key; null for a key without one |
 | 4 | `level` | yes | The level of the value of `thunk`, such as a guard or an `output` that reads a secret |
+| 5 | `session` | yes | The `rcl_session` row of `on`, `target` and `using`; null for the target of the scope |
 
 ### `rcl_step`
 
@@ -532,26 +557,35 @@ Evaluate a value, invoke an operation or a module, run a group or select a case,
 The entries in the `kind` row come from `kinds` in `abi.json`. An
 invocation names exactly one of an operation and a module. A group takes
 the keys `when`, `title`, `policy.timeout`, `policy.allowFail`, `each`,
-`concurrency`, `maxFailures`, `steps`, `on failure` and `always`; a
-`match` step takes `subject`, `case` and `else`. A module invocation takes the policies `timeout` and `allowFail`
-only, unless the module is an operation. Its arguments are named by the
-parameters of the module.
+`concurrency`, `maxFailures`, `steps`, `on failure`, `always` and `on`;
+a `match` step takes `subject`, `case` and `else`; an invocation also takes
+`target` and `using`. A module invocation takes the policies `timeout` and
+`allowFail` only, unless the module is an operation. Its arguments are
+named by the parameters of the module.
 
-| Word | Field | Optional | `value` | `invocation` | `group` | `match` |
-|---|---|---|---|---|---|---|
-| 0 | `kind` | | 0 | 1 | 2 | 3 |
-| 1 | `op` | yes | null | The address of `rcl_op_…`, or null | null | null |
-| 2 | `pos` | | The position of the entry | The position of the head | The position of the head | The position of the head |
-| 3 | `slot` | | The slot of the value | The slot of the result plus 1, or 0 | The same | The same |
-| 4 | `args` | yes | null | The arguments, in the order of the source | null | null |
-| 5 | `arg_count` | yes | 0 | Their number | 0 | 0 |
-| 6 | `props` | yes | null | The `rcl_prop` rows, in the order of the source | The same | The same |
-| 7 | `prop_count` | yes | 0 | Their number | The same | The same |
-| 8 | `expr` | yes | The expression | null | null | null |
-| 9 | `module` | yes | null | The `rcl_module`, or null | null | null |
-| 10 | `level` | yes | The level of the expression | 0 | 0 | 0 |
-| 11 | `sensitive` | yes | null | The `rcl_field` rows of the sensitive fields of the result, or null | null | null |
-| 12 | `sensitive_count` | yes | 0 | Their number | 0 | 0 |
+A step of the kind `session` binds the settings of a managed row of
+`sessions` of its sequence. There is one for each managed row, in the order
+of the rows, among the `value` steps before every other step. Its `args`
+are the settings that the declaration gives, named by the contract, each
+without `parts`; the setting that holds a session is `via` of the row. The
+function of a setting receives the frame of the sequence, as an entry of
+values does.
+
+| Word | Field | Optional | `value` | `invocation` | `group` | `match` | `session` |
+|---|---|---|---|---|---|---|---|
+| 0 | `kind` | | 0 | 1 | 2 | 3 | 4 |
+| 1 | `op` | yes | null | The address of `rcl_op_…`, or null | null | null | null |
+| 2 | `pos` | | The position of the entry | The position of the head | The position of the head | The position of the head | The position of the name of the session |
+| 3 | `slot` | | The slot of the value | The slot of the result plus 1, or 0 | The same | The same | The index of the managed row in `sessions` |
+| 4 | `args` | yes | null | The arguments, in the order of the source | null | null | The settings |
+| 5 | `arg_count` | yes | 0 | Their number | 0 | 0 | Their number |
+| 6 | `props` | yes | null | The `rcl_prop` rows, in the order of the source | The same | The same | null |
+| 7 | `prop_count` | yes | 0 | Their number | The same | The same | 0 |
+| 8 | `expr` | yes | The expression | null | null | null | null |
+| 9 | `module` | yes | null | The `rcl_module`, or null | null | null | null |
+| 10 | `level` | yes | The level of the expression | 0 | 0 | 0 | 0 |
+| 11 | `sensitive` | yes | null | The `rcl_field` rows of the sensitive fields of the result, or null | null | null | null |
+| 12 | `sensitive_count` | yes | 0 | Their number | 0 | 0 | 0 |
 
 The sensitive fields of an invocation are those of secrets.md, section 3:
 the fields that the contract or the property `sensitive` marks, and
@@ -599,7 +633,7 @@ invocation redacts it.
 
 ### `rcl_program`
 
-Locate the entry frame, its steps, parameters, output and handlers.
+Locate the entry frame, its steps, parameters, output, handlers and sessions.
 
 The entry scenario stays in the program table. The loader reads it like an
 `rcl_seq`.
@@ -616,10 +650,12 @@ The entry scenario stays in the program table. The loader reads it like an
 | 7 | `output` | yes | The function of the output; null for none |
 | 8 | `handlers` | yes | The handlers of the entry scenario, in the order of their declarations |
 | 9 | `handler_count` | yes | Their number |
+| 10 | `sessions` | yes | The `rcl_session` rows of the entry scenario. None is required |
+| 11 | `session_count` | yes | Their number |
 
 ### `rcl_seq`
 
-Hold the steps, handlers and output of a module, a group, a hook, a case or a handler.
+Hold the steps, handlers, output and sessions of a module, a group, a hook, a case or a handler.
 
 The generator writes one table for each sequence of the source and one for
 each module. A module invoked in ten places is one table.
@@ -633,6 +669,50 @@ each module. A module invoked in ten places is one table.
 | 4 | `handler_count` | yes | Their number |
 | 5 | `output` | yes | The function of the output, called with the frame of the sequence; null for none |
 | 6 | `output_level` | yes | The level of the output |
+| 7 | `sessions` | yes | The `rcl_session` rows of the sequence |
+| 8 | `session_count` | yes | Their number |
+
+### `rcl_session`
+
+Declare a session of a sequence: managed, required or undeclared.
+
+A run of the sequence has one session for each row, and the engine closes
+them in the reverse order of the rows when the run ends. An address names a
+row, so the generator writes these tables without `unnamed_addr`. The kinds
+come from `session_kinds` in `abi.json`.
+
+| Kind | In the source | `type` | Stands in the table of |
+|---|---|---|---|
+| `managed` | An entry of a `sessions` block | The symbol of its type | A scenario, a module, or the `steps` of a group |
+| `required` | `session name: T` | null | A module |
+| `undeclared` | The name of a session type that stands for a session, such as `sudo` in `sudo.exec` | The symbol of that type | A scenario, a module, the `steps` of a group, a hook or a handler |
+
+The managed and the required rows come first, in the order of their
+declarations, then the undeclared rows in the order of their first use. An
+undeclared row that `via` of a managed row names stands before that row. A
+case of a `match` step has no rows. The loader resolves every address of a
+row once: it looks in the tables of the sequences around the place, from
+the innermost outward, up to the module or the entry scenario. It refuses a
+row whose kind does not fit its table, a managed or undeclared row without
+`type` and a required row with one, a `via` on a type without a setting
+that holds a session or one that names its own row or a later row, a
+managed row without exactly one step of the kind `session`, such steps out
+of the order of the rows or after a step that is neither a `value` nor a
+`session`, a setting that the type does not have, an address that is no row
+around the place, a number of `using` rows that is not the number of
+required rows of the module, and `using` on an operation.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `kind` | | The number of the kind |
+| 1 | `name` | | The name of the declaration, or of the type for an undeclared row: the field `session` of events |
+| 2 | `name_len` | | The name length in bytes |
+| 3 | `type` | yes | The address of `rcl_session_…`; null for a required row |
+| 4 | `via` | yes | The row of the session that the setting `via` names; null if the setting is not given. Then a type that works through the target, such as `sudo`, works through the target of the sequence, or of the steps for an undeclared row |
+| 5 | `profile` | yes | The name of the profile of the session, for a type whose contract names its profile with an argument, such as `ssh` |
+| 6 | `profile_len` | yes | The profile length in bytes |
+| 7 | `kernel` | yes | The key `kernel` of that profile, which the machine must report; null for none |
+| 8 | `kernel_len` | yes | The kernel length in bytes |
 
 ### `rcl_handler`
 
@@ -668,6 +748,7 @@ aliases of one module are two tables with the same `params` and `seq`.
 | 6 | `seq` | | The steps, handlers and output of its scenario |
 | 7 | `operation` | yes | 1 for an operation that is a module, 0 otherwise |
 | 8 | `timeout` | yes | A function that gives the default deadline of such an operation, a duration; null for 10 minutes |
+| 9 | `once` | yes | 1 for `once: session`: the connection of the session of an invocation keeps its output and `changed`, and a later invocation on the same connection gives them without running the sequence. Only an operation without parameters has it |
 
 ### `rcl_test`
 

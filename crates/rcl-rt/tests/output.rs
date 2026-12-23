@@ -117,6 +117,7 @@ fn exec_program(title: Option<&'static str>) -> Program {
                 steps: vec![Step::Invoke(inv)],
                 handlers: Vec::new(),
                 output: None,
+                sessions: Vec::new(),
             },
         },
     }
@@ -203,6 +204,7 @@ fn output_events_come_between_start_and_end_and_join_to_the_fields() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                provider: &rcl_rt::session::Direct,
                 settings: Settings::default(),
                 terminal: &rcl_rt::terminal::NoTerminal,
                 run: rcl_rt::engine::RunInfo::default(),
@@ -246,6 +248,7 @@ fn the_text_sink_shows_the_output_with_verbose_only() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                provider: &rcl_rt::session::Direct,
                 settings: Settings::default(),
                 terminal: &rcl_rt::terminal::NoTerminal,
                 run: rcl_rt::engine::RunInfo::default(),
