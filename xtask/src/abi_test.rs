@@ -345,22 +345,41 @@ fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
         (
             "default.yaml",
             "server: {hosts: [web, db]}\n",
-            Some(serde_json::json!({"hosts": ["web", "db"], "port": 8080})),
+            serde_json::json!({"hosts": ["web", "db"], "port": 8080}),
         ),
         (
             "explicit.json",
             r#"{"server":{"hosts":[],"port":null,"zone":"eu"}}"#,
-            Some(serde_json::json!({"hosts":[],"port":null,"zone":"eu"})),
+            serde_json::json!({"hosts":[],"port":null,"zone":"eu"}),
         ),
         (
             "plain.yaml",
             "server: {hosts: [web, 1.20]}\n",
-            Some(serde_json::json!({"hosts": ["web", "1.20"], "port": 8080})),
+            serde_json::json!({"hosts": ["web", "1.20"], "port": 8080}),
         ),
-        ("invalid.yaml", "server: {hosts: [web, null]}\n", None),
-        ("invalid.json", r#"{"server":{"hosts":["web",1]}}"#, None),
     ];
-    for (name, data, expected) in cases {
+    // The place of a value that does not fit, also outside the limits.
+    let invalid = [
+        (
+            "invalid.yaml",
+            "server: {hosts: [web, null]}\n",
+            "/server/hosts/1",
+        ),
+        (
+            "invalid.json",
+            r#"{"server":{"hosts":["web",1]}}"#,
+            "/server/hosts/1",
+        ),
+        ("low.yaml", "server: {hosts: [], port: 0}\n", "/server/port"),
+        (
+            "high.json",
+            r#"{"server":{"hosts":[],"port":65536}}"#,
+            "/server/port",
+        ),
+    ];
+    let cases = cases.map(|(name, data, want)| (name, data, Ok(want)));
+    let invalid = invalid.map(|(name, data, place)| (name, data, Err(place)));
+    for (name, data, expected) in cases.into_iter().chain(invalid) {
         let path = dir.join(name);
         fs::write(&path, data).map_err(|e| e.to_string())?;
         let out = start(program)
@@ -369,14 +388,14 @@ fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
             .output()
             .map_err(|e| e.to_string())?;
         let ok = match expected {
-            Some(want) => {
+            Ok(want) => {
                 out.status.success()
                     && serde_json::from_slice::<Value>(&out.stdout).ok() == Some(want)
             }
-            None => {
+            Err(place) => {
                 out.status.code() == Some(2)
                     && out.stdout.is_empty()
-                    && String::from_utf8_lossy(&out.stderr).contains("/server/hosts/1")
+                    && String::from_utf8_lossy(&out.stderr).contains(place)
             }
         };
         if !ok {

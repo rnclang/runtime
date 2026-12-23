@@ -60,6 +60,8 @@ fn eager_symbols_and_checked_calls_agree() {
         optional: 0,
         default_value: null(),
         default_len: 0,
+        minimum: null(),
+        maximum: null(),
     };
     let record = RecordType::leak("Item", &["key"]);
     let item = RclType {

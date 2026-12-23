@@ -360,7 +360,7 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_field` | Name a field of a record with a UTF-8 constant. | `ptr`, `len` |
 | `rcl_record` | Describe a record type with a name, field array and field names that live for the whole program. | `name`, `name_len`, `fields`, `count` |
 | `rcl_type` | Describe the type of a parameter or a nested value without parsing its display text. | `kind`, `inner?`, `record?`, `members?` |
-| `rcl_member` | Bind a record field according to its checked type, presence rule and constant default. | `ty`, `optional`, `default_value?`, `default_len?` |
+| `rcl_member` | Bind a record field according to its checked type, presence rule and constant default. | `ty`, `optional`, `default_value?`, `default_len?`, `minimum?`, `maximum?` |
 | `rcl_binding` | Initialize one slot of a template from a generated expression. | `slot`, `init`, `reads?`, `read_count?` |
 | `rcl_template` | Describe the frame and functions of a template independently of its caller. | `param_count`, `slots`, `bindings?`, `binding_count?`, `body` |
 | `rcl_fragment` | Describe one list insertion in a formatted block or external template. | `index`, `indent`, `indent_len`, `line_feed`, `separator` |

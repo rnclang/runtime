@@ -4,14 +4,14 @@
 ;
 ;   type Server:
 ;       hosts: list[string]
-;       port: int? = 8080
+;       port: int? = 8080, from 1 to 65535
 ;       zone?: string
 ;   param server: Server
 ;   output: server
 
 %field = type { ptr, i64 }
 %record = type { ptr, i64, ptr, i64 }
-%member = type { ptr, i64, ptr, i64 }
+%member = type { ptr, i64, ptr, i64, ptr, ptr }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
@@ -23,6 +23,8 @@
 @port = private constant [4 x i8] c"port"
 @zone = private constant [4 x i8] c"zone"
 @default = private constant [4 x i8] c"8080"
+@first = private constant i64 1
+@last = private constant i64 65535
 
 @fields = private constant [3 x %field] [
   %field { ptr @hosts, i64 5 },
@@ -36,9 +38,9 @@
 @type.hosts = private constant %type { i64 9, ptr @type.string, ptr null, ptr null }
 @type.port = private constant %type { i64 1, ptr @type.int, ptr null, ptr null }
 @members = private constant [3 x %member] [
-  %member { ptr @type.hosts, i64 0, ptr null, i64 0 },
-  %member { ptr @type.port, i64 0, ptr @default, i64 4 },
-  %member { ptr @type.string, i64 1, ptr null, i64 0 }
+  %member { ptr @type.hosts, i64 0, ptr null, i64 0, ptr null, ptr null },
+  %member { ptr @type.port, i64 0, ptr @default, i64 4, ptr @first, ptr @last },
+  %member { ptr @type.string, i64 1, ptr null, i64 0, ptr null, ptr null }
 ]
 @type.server = private constant %type { i64 11, ptr null, ptr @record, ptr @members }
 

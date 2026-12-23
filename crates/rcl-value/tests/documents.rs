@@ -1,6 +1,6 @@
 //! The document examples in conformance/evaluate/documents.yaml.
 
-use rcl_value::func::{json, yaml};
+use rcl_value::func::{conversion, json, yaml};
 use rcl_value::value::{Field, RecordType, Type, Value};
 use rcl_value::{Code, Pos};
 
@@ -426,4 +426,64 @@ fn the_depth_limit_counts_expanded_aliases() {
         yaml::parse(&source).err().map(|e| e.code),
         Some(Code::LIMIT_EXCEEDED)
     );
+}
+
+/// A field with limits (values.md, section 12.3), such as `port` of `Host`.
+/// A limit of zero is a limit, and `null` has none.
+#[test]
+fn a_value_outside_the_limits_of_a_field_does_not_fit() {
+    let limited = |ty: Type, minimum, maximum| Field {
+        minimum,
+        maximum,
+        ..ty.into()
+    };
+    let names = &["port", "weight", "wait"];
+    let host = Type::Record(
+        RecordType::leak("Host", names),
+        vec![
+            limited(Type::Int, Some(1), Some(65535)),
+            limited(ty("int?"), Some(0), None),
+            Field {
+                default: Some(Value::duration(0)),
+                ..limited(Type::Duration, None, Some(60_000_000_000))
+            },
+        ],
+    );
+    let hosts = Type::List(Box::new(host));
+    let rows = [
+        (r#"[{"port": 1, "weight": 0, "wait": "60s"}]"#, Ok(())),
+        (r#"[{"port": 65535, "weight": null}]"#, Ok(())),
+        (
+            r#"[{"port": 1, "weight": 0}, {"port": 0, "weight": -1}]"#,
+            Err(("/1/port", "int from 1 to 65535")),
+        ),
+        (
+            r#"[{"weight": -1, "port": 65536}]"#,
+            Err(("/0/weight", "int? of at least 0")),
+        ),
+        (
+            r#"[{"port": 22, "weight": 1, "wait": "61s"}]"#,
+            Err(("/0/wait", "duration of at most 1m")),
+        ),
+    ];
+    for (text, want) in rows {
+        let want = want.map_err(|(at, expected)| {
+            let message = format!("expected {expected}, found a value outside the limits");
+            (Code::INVALID_EXTERNAL_DATA, at.to_owned(), message)
+        });
+        let dynamic = json::decode(text, &Type::Any).unwrap();
+        for (name, got) in [
+            ("json", json::decode(text, &hosts)),
+            ("yaml", yaml::decode(text, &hosts)),
+            ("bind", conversion::bind(&dynamic, &hosts)),
+        ] {
+            // For `bind`, a string is no duration, and a map is in the
+            // order of its keys and not of the document.
+            if name == "bind" && (text.contains("wait") || text.contains(r#"-1, "port"#)) {
+                continue;
+            }
+            let got = got.map(|_| ()).map_err(|e| (e.code, e.at, e.message));
+            assert_eq!(got, want, "{name}: {text}");
+        }
+    }
 }

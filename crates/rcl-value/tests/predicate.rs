@@ -11,9 +11,8 @@ fn pair() -> Type {
         &PAIR,
         vec![
             Field {
-                ty: Type::List(Box::new(Type::Nullable(Box::new(Type::String)))),
                 optional: true,
-                default: None,
+                ..Type::List(Box::new(Type::Nullable(Box::new(Type::String)))).into()
             },
             Type::Int.into(),
         ],

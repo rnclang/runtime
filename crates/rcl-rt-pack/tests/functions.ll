@@ -27,7 +27,7 @@
 %type = type { i64, ptr, ptr, ptr }
 %field = type { ptr, i64 }
 %record = type { ptr, i64, ptr, i64 }
-%member = type { ptr, i64, ptr, i64 }
+%member = type { ptr, i64, ptr, i64, ptr, ptr }
 %call = type { ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, i64 }
 
 @file = private constant [13 x i8] c"functions.rcl"
@@ -41,7 +41,7 @@
 @s.key = private constant [3 x i8] c"key"
 @item.fields = private constant [1 x %field] [%field { ptr @s.key, i64 3 }]
 @item.record = private constant %record { ptr @s.item, i64 4, ptr @item.fields, i64 1 }
-@item.members = private constant [1 x %member] [%member { ptr @type.int, i64 0, ptr null, i64 0 }]
+@item.members = private constant [1 x %member] [%member { ptr @type.int, i64 0, ptr null, i64 0, ptr null, ptr null }]
 @type.item = private constant %type { i64 11, ptr null, ptr @item.record, ptr @item.members }
 @type.items = private constant %type { i64 9, ptr @type.item, ptr null, ptr null }
 

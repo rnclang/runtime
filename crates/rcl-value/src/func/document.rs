@@ -424,7 +424,20 @@ pub(super) fn record<'k, 'v, T: 'v>(
                 format!("expected {}, found an undeclared field {key:?}", rt.name()),
             ));
         };
-        values[index] = decode(value, &fields[index].ty, &path)?;
+        let field = &fields[index];
+        let value = decode(value, &field.ty, &path)?;
+        if !field.admits(&value) {
+            // The message does not quote the number, which can be a secret.
+            return Err(DecodeError::new(
+                Code::INVALID_EXTERNAL_DATA,
+                path,
+                format!(
+                    "expected {}, found a value outside the limits",
+                    field.expected()
+                ),
+            ));
+        }
+        values[index] = value;
     }
     for (i, (v, field)) in values.iter_mut().zip(fields).enumerate() {
         if v.is_missing() {

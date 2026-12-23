@@ -30,6 +30,11 @@ crate::table! {
         optional default_value: *const u8,
         /// The number of bytes of the default.
         optional default_len: usize,
+        /// The least value of an `int`, or of a `duration` in nanoseconds.
+        /// A pointer and not the number, because zero is a limit too.
+        optional minimum: *const i64,
+        /// The greatest value.
+        optional maximum: *const i64,
     }
 }
 
@@ -154,6 +159,10 @@ pub(super) unsafe fn decode(row: *const RclType) -> Type {
                     ty,
                     optional: member.optional != 0,
                     default,
+                    // SAFETY: a limit is a constant or absent.
+                    minimum: unsafe { member.minimum.as_ref() }.copied(),
+                    // SAFETY: as above.
+                    maximum: unsafe { member.maximum.as_ref() }.copied(),
                 });
             }
             Type::Record(record, fields)

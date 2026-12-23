@@ -7,7 +7,7 @@
 
 %field = type { ptr, i64 }
 %record = type { ptr, i64, ptr, i64 }
-%member = type { ptr, i64, ptr, i64 }
+%member = type { ptr, i64, ptr, i64, ptr, ptr }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
@@ -42,16 +42,16 @@
 @type.groups = private constant %type { i64 9, ptr @type.string, ptr null, ptr null }
 @type.vars = private constant %type { i64 10, ptr @type.any, ptr null, ptr null }
 @host.members = private constant [6 x %member] [
-  %member { ptr @type.string, i64 0, ptr null, i64 0 },
-  %member { ptr @type.string, i64 1, ptr null, i64 0 },
-  %member { ptr @type.int, i64 0, ptr null, i64 0 },
-  %member { ptr @type.string, i64 1, ptr null, i64 0 },
-  %member { ptr @type.groups, i64 0, ptr null, i64 0 },
-  %member { ptr @type.vars, i64 0, ptr null, i64 0 }
+  %member { ptr @type.string, i64 0, ptr null, i64 0, ptr null, ptr null },
+  %member { ptr @type.string, i64 1, ptr null, i64 0, ptr null, ptr null },
+  %member { ptr @type.int, i64 0, ptr null, i64 0, ptr null, ptr null },
+  %member { ptr @type.string, i64 1, ptr null, i64 0, ptr null, ptr null },
+  %member { ptr @type.groups, i64 0, ptr null, i64 0, ptr null, ptr null },
+  %member { ptr @type.vars, i64 0, ptr null, i64 0, ptr null, ptr null }
 ]
 @type.host = private constant %type { i64 11, ptr null, ptr @host, ptr @host.members }
 @type.hosts = private constant %type { i64 9, ptr @type.host, ptr null, ptr null }
-@inventory.members = private constant [1 x %member] [%member { ptr @type.hosts, i64 0, ptr null, i64 0 }]
+@inventory.members = private constant [1 x %member] [%member { ptr @type.hosts, i64 0, ptr null, i64 0, ptr null, ptr null }]
 @type.inventory = private constant %type { i64 11, ptr null, ptr @inventory.record, ptr @inventory.members }
 
 @param = private constant %param {

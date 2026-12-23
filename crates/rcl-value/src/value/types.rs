@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use super::{RecordType, Value};
+use super::{RecordType, Value, format_duration};
 
 /// A type of the language, as far as the runtime reads values of it.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +47,37 @@ pub struct Field {
     pub optional: bool,
     /// The checked default. An explicit null in the data blocks it.
     pub default: Option<Value>,
+    /// The least value of an `int` or a `duration`, in nanoseconds for a
+    /// duration (contracts/README.md, section "Types").
+    pub minimum: Option<i64>,
+    /// The greatest value of an `int` or a `duration`.
+    pub maximum: Option<i64>,
+}
+
+impl Field {
+    /// Whether a value of the type of the field is within its limits.
+    pub(crate) fn admits(&self, value: &Value) -> bool {
+        let number = value.as_int().or_else(|| value.as_duration());
+        number.is_none_or(|n| {
+            self.minimum.is_none_or(|min| n >= min) && self.maximum.is_none_or(|max| n <= max)
+        })
+    }
+
+    /// The type with the limits, for a message.
+    pub(crate) fn expected(&self) -> String {
+        let limit = |n| match self.ty {
+            Type::Duration => format_duration(n),
+            Type::Nullable(ref ty) if **ty == Type::Duration => format_duration(n),
+            _ => n.to_string(),
+        };
+        let ty = &self.ty;
+        match (self.minimum, self.maximum) {
+            (Some(min), Some(max)) => format!("{ty} from {} to {}", limit(min), limit(max)),
+            (Some(min), None) => format!("{ty} of at least {}", limit(min)),
+            (None, Some(max)) => format!("{ty} of at most {}", limit(max)),
+            (None, None) => ty.to_string(),
+        }
+    }
 }
 
 /// A field that is not optional.
@@ -56,6 +87,8 @@ impl From<Type> for Field {
             ty,
             optional: false,
             default: None,
+            minimum: None,
+            maximum: None,
         }
     }
 }

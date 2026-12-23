@@ -30,20 +30,14 @@ fn server() -> Type {
     Type::Record(
         &SERVER,
         vec![
+            Type::String.into(),
             Field {
-                ty: Type::String,
-                optional: false,
-                default: None,
-            },
-            Field {
-                ty: Type::Nullable(Box::new(Type::Int)),
-                optional: false,
                 default: Some(Value::int(80)),
+                ..Type::Nullable(Box::new(Type::Int)).into()
             },
             Field {
-                ty: Type::String,
                 optional: true,
-                default: None,
+                ..Type::String.into()
             },
         ],
     )

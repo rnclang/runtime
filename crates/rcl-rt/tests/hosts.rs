@@ -44,9 +44,8 @@ const RESULT: usize = 7;
 
 fn inventory() -> Type {
     let field = |ty: &str, optional: bool| Field {
-        ty: Type::parse(ty).unwrap(),
         optional,
-        default: None,
+        ..Type::parse(ty).unwrap().into()
     };
     let names = &["name", "address", "port", "user", "groups", "vars"];
     let host = Type::Record(
