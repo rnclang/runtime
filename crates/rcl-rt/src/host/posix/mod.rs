@@ -71,7 +71,7 @@ pub const BOOTSTRAP: &str = concat!(
 pub const COMMAND: [&str; 5] = ["sh", "-c", "eval \"$1\"", "rcl", BOOTSTRAP];
 
 /// The scripts, by name, for tests that read them.
-pub const SCRIPTS: [(&str, &str); 13] = [
+pub const SCRIPTS: [(&str, &str); 14] = [
     ("prelude.sh", PRELUDE),
     ("stat.sh", STAT),
     ("list.sh", LIST),
@@ -85,6 +85,7 @@ pub const SCRIPTS: [(&str, &str); 13] = [
     ("create.sh", CREATE),
     ("exec.sh", EXEC),
     ("kill.sh", KILL),
+    ("kernel.sh", KERNEL),
 ];
 
 const PRELUDE: &str = include_str!("prelude.sh");
@@ -100,6 +101,7 @@ const LINK: &str = include_str!("link.sh");
 const CREATE: &str = include_str!("create.sh");
 const EXEC: &str = include_str!("exec.sh");
 const KILL: &str = include_str!("kill.sh");
+const KERNEL: &str = include_str!("kernel.sh");
 
 /// The input of a command: the transport copies it to the standard input
 /// and then closes that.
@@ -193,6 +195,7 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
 pub struct Posix {
     name: String,
     transport: Arc<dyn Transport>,
+    kernel: Option<String>,
 }
 
 impl Posix {
@@ -201,6 +204,53 @@ impl Posix {
         Posix {
             name: name.to_owned(),
             transport,
+            kernel: None,
+        }
+    }
+
+    /// The machine with the name of its kernel, which its session type
+    /// read when the session opened, as [`Posix::read_kernel`] does.
+    #[must_use]
+    pub fn with_kernel(mut self, kernel: &str) -> Posix {
+        self.kernel = Some(kernel.to_owned());
+        self
+    }
+
+    /// Reads the name of the kernel of the machine with `uname -s`, for a
+    /// session type that reads it in its try (sessions.md, section 4.2).
+    /// A machine that gives no name fails with `RCL5307`. A read that does
+    /// not end before the deadline of `watch`, or whose connection is lost,
+    /// fails with `RCL5301`, which may be tried again. Every failure has
+    /// the outcome notStarted: the session is not open yet.
+    pub fn read_kernel(&self, watch: &Watch<'_>) -> Result<String, Failure> {
+        let not_named = |why: &str| {
+            Failure::new(
+                Code::SYSTEM_MISMATCH,
+                Progress::NotStarted,
+                format!("the machine {} did not name its system: {why}", self.name),
+            )
+        };
+        let done = self
+            .run(KERNEL, Script::new(), empty(), Some(watch))
+            .map_err(|failure| match failure.code {
+                Code::SYSTEM_MISMATCH => not_named(&failure.message),
+                Code::CONNECTION_LOST | Code::TIMEOUT | Code::CANCELED => Failure::new(
+                    Code::HOST_UNREACHABLE,
+                    Progress::NotStarted,
+                    format!(
+                        "the machine {} did not name its system in time: {}",
+                        self.name, failure.message
+                    ),
+                ),
+                _ => Failure {
+                    progress: Progress::NotStarted,
+                    ..failure
+                },
+            })?;
+        let out = text(&done.stdout);
+        match out.lines().next().map(str::trim) {
+            Some(name) if !name.is_empty() => Ok(name.to_owned()),
+            _ => Err(not_named("uname -s printed nothing")),
         }
     }
 
@@ -241,6 +291,10 @@ impl Posix {
 impl Machine for Posix {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn kernel(&self) -> Option<&str> {
+        self.kernel.as_deref()
     }
 
     fn exec(

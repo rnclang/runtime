@@ -466,6 +466,15 @@ pub trait Machine: Send + Sync {
     /// The name of the machine, for events.
     fn name(&self) -> &str;
 
+    /// The name of the kernel of the machine, as `uname -s` prints it, if
+    /// its session type read it when the session opened. The engine
+    /// compares it with the kernel of the profile of the session
+    /// (sessions.md, section 4.2). A machine of the program, and one that
+    /// has the system of the session below it, give none.
+    fn kernel(&self) -> Option<&str> {
+        None
+    }
+
     /// The machine for the calls of one try of the operation `op`, or
     /// `None` if this machine works the same for every operation. The
     /// scripted host of the conformance protocol answers per operation,

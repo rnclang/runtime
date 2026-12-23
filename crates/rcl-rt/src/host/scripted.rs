@@ -91,6 +91,7 @@ struct State {
 #[derive(Debug)]
 pub struct Scripted {
     name: String,
+    kernel: Option<String>,
     state: Mutex<State>,
 }
 
@@ -99,11 +100,20 @@ impl Scripted {
     pub fn new(name: &str, entries: Vec<ExecEntry>) -> Scripted {
         Scripted {
             name: name.to_owned(),
+            kernel: None,
             state: Mutex::new(State {
                 entries: entries.into_iter().map(|e| (e, false)).collect(),
                 calls: Vec::new(),
             }),
         }
+    }
+
+    /// The machine with the name of its kernel, as a session type that
+    /// reads it gives it.
+    #[must_use]
+    pub fn with_kernel(mut self, kernel: &str) -> Scripted {
+        self.kernel = Some(kernel.to_owned());
+        self
     }
 
     /// The calls of `exec` that the machine received, in their order.
@@ -126,6 +136,10 @@ impl Scripted {
 impl Machine for Scripted {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn kernel(&self) -> Option<&str> {
+        self.kernel.as_deref()
     }
 
     fn exec(

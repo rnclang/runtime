@@ -83,7 +83,9 @@ impl SessionType for SshType {
             let connection = means.part(Driver::new).open_once(&ssh, via, watch)?;
             let transport: Arc<dyn Transport> = Arc::new(connection.clone());
             let remote: Arc<dyn Connection> = Arc::new(Remote {
-                machine: Posix::new(host, transport),
+                // The driver read the kernel in the try, within
+                // connectTimeout; the engine compares it.
+                machine: Posix::new(host, transport).with_kernel(connection.kernel()),
                 connection,
             });
             Ok(remote)

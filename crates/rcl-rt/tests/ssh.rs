@@ -1084,6 +1084,50 @@ fn real_sessions_in_the_engine() {
     );
 }
 
+/// A session with `os: "darwin"` to the Linux machine of the server fails
+/// with `RCL5307` when it opens, before any process of the scenario runs
+/// there, and is not tried again (sessions.md, section 4.2).
+#[test]
+fn real_a_machine_of_another_system_is_found_before_any_process() {
+    let server = server_or_skip!();
+    let dir = Dir::new("system");
+    let known = dir.join("known_hosts");
+    let marker = format!("/tmp/rcl-ssh-system-{}", std::process::id());
+    let mut row = server.row(&server.host, server.port, &known);
+    row.push((session_ssh::OS, Value::str("darwin")));
+    let mut sink = Lines::new();
+    let result = run_program(
+        vec![ssh_row("mac").profile("darwin", Some("Darwin"))],
+        vec![bind(0, 1, row), exec_on(0, 2, &["touch", &marker])],
+        &mut sink,
+    );
+    let error = result.error.expect("the machine of the server runs Linux");
+    assert_eq!(error.code, Code::SYSTEM_MISMATCH, "{error:?}");
+    for part in [
+        server.host.as_str(),
+        "Linux",
+        "darwin",
+        "Darwin",
+        "setting os",
+    ] {
+        assert!(error.message.contains(part), "{part}: {}", error.message);
+    }
+    let host = &server.host;
+    assert_eq!(
+        sink.lines,
+        [
+            format!("0s opening mac {host}"),
+            "finished main.rcl:2:1 - ".to_owned()
+        ]
+    );
+    let connection = open(&server.settings(server.port, &known)).unwrap();
+    let test = format!("if [ -e {marker} ]; then echo ran; else echo none; fi");
+    assert_eq!(
+        output(&machine(&connection), &["sh", "-c", &test]),
+        "none\n"
+    );
+}
+
 /// Twenty programs meet twenty new machines at the same moment: each has a
 /// driver of its own and adds its line under the lock of the file.
 #[test]
