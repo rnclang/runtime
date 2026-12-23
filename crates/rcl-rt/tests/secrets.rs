@@ -724,6 +724,11 @@ fn argv(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
 }
 
+/// The error for the option `--name` of the secret `name`.
+fn no_option(name: &str) -> String {
+    format!("--{name}: {name} is a secret: give it with --secret-env, --secret-file or --secret-fd")
+}
+
 /// Binds the arguments and obtains the secrets: the value of each secret
 /// as text, or the errors.
 fn obtain(words: &[&str], outside: &Fake) -> Result<Vec<String>, Vec<String>> {
@@ -874,11 +879,40 @@ fn the_first_source_that_applies_gives_the_value() {
                 "--secret-file: the secret token is given twice".to_owned(),
             ]),
         ),
+        // No message shows what can be the value of a secret.
         (
             "a secret is no option",
-            &["--token=x"],
+            &["--token=hunter2"],
             Fake::default(),
-            Err(vec!["unknown option --token".to_owned()]),
+            Err(vec![no_option("token")]),
+        ),
+        (
+            "a secret as an option with the value after it",
+            &["--token", "hunter2"],
+            Fake::default(),
+            Err(vec![no_option("token")]),
+        ),
+        (
+            "a secret as an option twice",
+            &["--token", "hunter2", "--token=hunter3", "--key", "-hunter4"],
+            Fake::default(),
+            Err(vec![
+                no_option("token"),
+                no_option("token"),
+                no_option("key"),
+            ]),
+        ),
+        (
+            "a value with spaces",
+            &["--token", "hunter2", "hunter3"],
+            Fake::default(),
+            Err(vec![no_option("token")]),
+        ),
+        (
+            "a secret as an option without a value",
+            &["--token"],
+            Fake::default(),
+            Err(vec![no_option("token")]),
         ),
         (
             "an option without a name",
@@ -889,6 +923,32 @@ fn the_first_source_that_applies_gives_the_value() {
     ];
     for (name, words, fake, want) in rows {
         assert_eq!(obtain(words, &fake), want, "{name}");
+    }
+}
+
+/// A person who gives a secret like a parameter gets the value back in no
+/// message, with a primary parameter and in every spelling of the name.
+#[test]
+fn no_error_of_an_option_shows_a_secret() {
+    let mut size = Parameter::new("size", Type::Int);
+    size.primary = true;
+    let params = [size, Parameter::secret("apiToken", Type::String)];
+    let read = |_: Input<'_>| Err(io::Error::from(io::ErrorKind::NotFound));
+    for name in ["--apiToken", "--api-token", "--api_token", "--apitoken"] {
+        let inline = format!("{name}=hunter2");
+        let rows: [&[&str]; 5] = [
+            &["1", &inline],
+            &["1", name, "hunter2"],
+            &[name, "hunter2", "1"],
+            &["--size=1", name, "hunter2", "hunter3"],
+            &["1", name, "--hunter2"],
+        ];
+        for words in rows {
+            let errors = cli::bind(&params, &argv(words), &read).unwrap_err();
+            let errors: Vec<String> = errors.into_iter().map(|e| e.message).collect();
+            let want = no_option("apiToken").replace("--apiToken", name);
+            assert_eq!(errors, [want], "{words:?}");
+        }
     }
 }
 
@@ -909,8 +969,8 @@ fn an_argument_file_gives_no_secret() {
     let errors = cli::bind(&params, &argv(&["--args-file", "a.yaml"]), &read).unwrap_err();
     assert_eq!(
         errors[0].message,
-        "the argument file a.yaml: /token: token is a secret, which an argument file \
-         never gives: use --secret-env, --secret-file or --secret-fd"
+        "the argument file a.yaml: /token: token is a secret: give it with --secret-env, \
+         --secret-file or --secret-fd"
     );
 }
 

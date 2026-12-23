@@ -31,9 +31,9 @@ use std::io::{Read, Write};
 
 use super::history::{Choice, History, Surroundings};
 use super::{
-    ArgError, Bound, Input, Output, Parameter, Written, bind, bind_over, exit, over_hosts,
-    read_input, run_bound, scrub_environment, secrets, settle, signals, tag_names, with_inventory,
-    with_secrets,
+    ArgError, Bound, Input, Output, Parameter, Written, bind, bind_over, descriptors, exit,
+    over_hosts, read_input, run_bound, scrub_environment, secrets, settle, signals, tag_names,
+    with_inventory, with_secrets,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::engine::{Program, tags};
@@ -205,6 +205,7 @@ pub type Load<'a> = dyn Fn(usize) -> (Sources, Program, Vec<Parameter>) + 'a;
 /// A signal cancels the run, and no process inherits a variable of a
 /// secret, as in [`super::main`].
 pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]) -> i32 {
+    let closed = descriptors::fill();
     // A program of the test variant of a pack that the conformance harness
     // starts for a run case works on no real machine (conformance/README.md,
     // "Built programs").
@@ -246,7 +247,7 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
         load,
         argv,
         &mut std::io::stdin().lock(),
-        &secrets::System,
+        &secrets::System::new(closed),
         Output {
             program_name,
             target: &Local,

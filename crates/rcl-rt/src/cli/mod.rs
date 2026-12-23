@@ -21,6 +21,7 @@
 //! reported together, and nothing runs.
 
 pub mod case;
+pub mod descriptors;
 mod help;
 pub mod history;
 mod hosts;
@@ -403,23 +404,26 @@ fn map_option(how: &str, ty: &Type, words: &[String], errors: &mut Vec<ArgError>
     let mut entries = Vec::with_capacity(words.len());
     for word in words {
         let Some((key, text)) = word.split_once('=') else {
-            errors.push(ArgError::new(format!(
-                "{how}: expected key=value, got {word:?}"
-            )));
+            report(
+                errors,
+                format_args!("{how}: expected key=value, got {word:?}"),
+            );
             continue;
         };
         let first = keys.insert(key);
         if !first {
-            errors.push(ArgError::new(format!(
-                "{how}: the key {key:?} is given twice"
-            )));
+            report(
+                errors,
+                format_args!("{how}: the key {key:?} is given twice"),
+            );
         }
         match parse_text(ty, text) {
             Some(value) if first => entries.push((Value::str(key), value)),
             Some(_) => {}
-            None => errors.push(ArgError::new(format!(
-                "{how}: {text:?} for key {key:?} is not a value of the type {ty}"
-            ))),
+            None => report(
+                errors,
+                format_args!("{how}: {text:?} for key {key:?} is not a value of the type {ty}"),
+            ),
         }
     }
     Value::map(entries).expect("only the first occurrence of a key is inserted")
@@ -450,6 +454,87 @@ fn value_of(inline: Option<String>, args: &[String], next: &mut usize) -> Option
         *next += usize::from(value.is_some());
         value
     })
+}
+
+/// Adds the error `message` to `errors`. It is one function, and not
+/// inlined, because every program holds the code of all these errors.
+#[inline(never)]
+fn report(errors: &mut Vec<ArgError>, message: fmt::Arguments<'_>) {
+    errors.push(ArgError::new(message.to_string()));
+}
+
+/// Adds the error `what` about the option `name`.
+fn wrong(errors: &mut Vec<ArgError>, name: &str, what: &str) {
+    report(errors, format_args!("the option --{name} {what}"));
+}
+
+/// Adds the error for the secret `name` that something at `at` tries to give.
+fn no_secret(errors: &mut Vec<ArgError>, at: &str, name: &str) {
+    report(
+        errors,
+        format_args!(
+            "{at}: {name} is a secret: give it with --secret-env, --secret-file or --secret-fd"
+        ),
+    );
+}
+
+/// The unknown options of a command line.
+#[derive(Default)]
+struct Unknown {
+    /// Whether there was one.
+    came: bool,
+    /// Whether an argument after it was left out as unclear.
+    hides_positional: bool,
+    /// The place of the argument after the last one, if that had no value.
+    next: Option<usize>,
+}
+
+impl Unknown {
+    /// Reports the option `arg`, which is the argument `at`, counted from 1.
+    /// Gives how many arguments after it are its value for certain: a person
+    /// gave a secret of `params` like a parameter.
+    fn option(
+        &mut self,
+        params: &[Parameter],
+        arg: &str,
+        at: usize,
+        errors: &mut Vec<ArgError>,
+    ) -> usize {
+        let (name, alone) = match arg.split_once('=') {
+            Some((name, _)) => (name, false),
+            None => (arg, true),
+        };
+        let hidden = self.next == Some(at);
+        self.came = true;
+        self.next = alone.then_some(at + 1);
+        let secret = params
+            .iter()
+            .find(|p| p.secret && p.named() && spells(name, &p.name));
+        if let Some(p) = secret {
+            no_secret(errors, name, &p.name);
+            return usize::from(alone);
+        }
+        if hidden {
+            report(
+                errors,
+                format_args!("the argument {at} is an unknown option"),
+            );
+        } else {
+            report(errors, format_args!("unknown option {name}"));
+        }
+        0
+    }
+}
+
+/// Whether a person can mean the parameter `name` with the option `option`:
+/// they differ in hyphens, underscores and case only.
+fn spells(option: &str, name: &str) -> bool {
+    fn plain(s: &str) -> impl Iterator<Item = u8> {
+        s.bytes()
+            .filter(|b| !matches!(b, b'-' | b'_'))
+            .map(|b| b.to_ascii_lowercase())
+    }
+    plain(option).eq(plain(name))
 }
 
 /// Adds the tags of a list with commas to those that an option gave before.
@@ -510,10 +595,10 @@ fn bind_over(
         .filter_map(|(i, a)| match a.to_str() {
             Some(s) => Some(s.to_owned()),
             None => {
-                errors.push(ArgError::new(format!(
-                    "the argument {} is not valid UTF-8",
-                    i + 1
-                )));
+                report(
+                    &mut errors,
+                    format_args!("the argument {} is not valid UTF-8", i + 1),
+                );
                 None
             }
         })
@@ -521,11 +606,17 @@ fn bind_over(
 
     let mut i = 0;
     let mut options_ended = false;
+    // An argument after an unknown option can be a value that a person meant
+    // for it, and so a secret. No message shows such an argument.
+    let mut unknown = Unknown::default();
     while i < args.len() {
         let arg = &args[i];
         i += 1;
         if options_ended || arg == "-" || !arg.starts_with('-') {
-            positional.push(arg.clone());
+            match unknown.came {
+                true => unknown.hides_positional = true,
+                false => positional.push(arg.clone()),
+            }
             continue;
         }
         if arg == "--" {
@@ -536,7 +627,7 @@ fn bind_over(
             return Ok(Bound::Help);
         }
         let Some(body) = arg.strip_prefix("--") else {
-            errors.push(ArgError::new(format!("unknown option {arg}")));
+            i += unknown.option(params, arg, i, &mut errors);
             continue;
         };
         let (name, inline) = match body.split_once('=') {
@@ -558,26 +649,24 @@ fn bind_over(
                 "exit-code" if inline.is_none() => options.exit_code = true,
                 "no-history" if inline.is_none() => {
                     if no_history {
-                        errors.push(ArgError::new("the option --no-history is given twice"));
+                        wrong(&mut errors, name, "is given twice");
                     }
                     no_history = true;
                 }
                 "list-tags" if inline.is_none() => {
                     if list_tags {
-                        errors.push(ArgError::new("the option --list-tags is given twice"));
+                        wrong(&mut errors, name, "is given twice");
                     }
                     list_tags = true;
                 }
                 "help" | "version" | "verbose" | "run-handlers" | "dry-run" | "exit-code"
-                | "no-history" | "list-tags" => {
-                    errors.push(ArgError::new(format!("the option --{name} takes no value")))
-                }
+                | "no-history" | "list-tags" => wrong(&mut errors, name, "takes no value"),
                 "history" => {
                     let value = value_of(inline, &args, &mut i);
                     match value.filter(|v| !v.is_empty()) {
-                        None => errors.push(ArgError::new("the option --history needs a path")),
+                        None => wrong(&mut errors, name, "needs a path"),
                         Some(_) if history.is_some() => {
-                            errors.push(ArgError::new("the option --history is given twice"));
+                            wrong(&mut errors, name, "is given twice");
                         }
                         Some(path) => history = Some(path),
                     }
@@ -588,12 +677,9 @@ fn bind_over(
                         _ => &mut limit,
                     };
                     match value_of(inline, &args, &mut i) {
-                        None => {
-                            errors.push(ArgError::new(format!("the option --{name} needs a value")))
-                        }
+                        None => wrong(&mut errors, name, "needs a value"),
                         Some(_) if place.is_some() => {
-                            errors
-                                .push(ArgError::new(format!("the option --{name} is given twice")));
+                            wrong(&mut errors, name, "is given twice");
                         }
                         Some(value) => *place = Some(value),
                     }
@@ -608,14 +694,15 @@ fn bind_over(
                     let value = value_of(inline, &args, &mut i);
                     match value.as_deref() {
                         _ if events_given => {
-                            errors.push(ArgError::new("the option --events is given twice"));
+                            wrong(&mut errors, name, "is given twice");
                         }
                         Some("text") => options.events = Events::Text,
                         Some("json") => options.events = Events::Json,
-                        Some(other) => errors.push(ArgError::new(format!(
-                            "the option --events takes text or json, not {other:?}"
-                        ))),
-                        None => errors.push(ArgError::new("the option --events needs a value")),
+                        Some(other) => report(
+                            &mut errors,
+                            format_args!("the option --events takes text or json, not {other:?}"),
+                        ),
+                        None => wrong(&mut errors, name, "needs a value"),
                     }
                     events_given = true;
                 }
@@ -626,12 +713,13 @@ fn bind_over(
                     };
                     match value_of(inline, &args, &mut i) {
                         Some(list) if add_tags(tags, &list) => {}
-                        Some(list) => errors.push(ArgError::new(format!(
-                            "the option --{name} takes tags with commas between them, not {list:?}"
-                        ))),
-                        None => {
-                            errors.push(ArgError::new(format!("the option --{name} needs a value")))
-                        }
+                        Some(list) => report(
+                            &mut errors,
+                            format_args!(
+                                "the option --{name} takes tags with commas between them, not {list:?}"
+                            ),
+                        ),
+                        None => wrong(&mut errors, name, "needs a value"),
                     }
                 }
                 "secret-env" | "secret-file" | "secret-fd" => {
@@ -641,14 +729,14 @@ fn bind_over(
                 "args-file" => {
                     let value = value_of(inline, &args, &mut i);
                     match value {
-                        None => errors.push(ArgError::new("the option --args-file needs a path")),
+                        None => wrong(&mut errors, name, "needs a path"),
                         Some(_) if args_file.is_some() => {
-                            errors.push(ArgError::new("the option --args-file is given twice"));
+                            wrong(&mut errors, name, "is given twice");
                         }
                         Some(path) => args_file = Some(path),
                     }
                 }
-                _ => errors.push(ArgError::new(format!("unknown option --{name}"))),
+                _ => i += unknown.option(params, arg, i, &mut errors),
             }
             continue;
         };
@@ -662,13 +750,13 @@ fn bind_over(
                 args[i - 1].clone()
             }
             None => {
-                errors.push(ArgError::new(format!("the option --{name} needs a value")));
+                wrong(&mut errors, name, "needs a value");
                 continue;
             }
         };
         let g = &mut given[index];
         if g.by_option && !matches!(base(&p.ty), Type::List(_) | Type::Map(_)) {
-            errors.push(ArgError::new(format!("the option --{name} is given twice")));
+            wrong(&mut errors, name, "is given twice");
             continue;
         }
         g.by_option = true;
@@ -683,9 +771,10 @@ fn bind_over(
         };
     }
     if history.is_some() && no_history {
-        errors.push(ArgError::new(
-            "the options --history and --no-history exclude each other",
-        ));
+        report(
+            &mut errors,
+            format_args!("the options --history and --no-history exclude each other"),
+        );
     }
     options.history = match history {
         Some(dir) => history::Choice::Directory(dir),
@@ -693,28 +782,40 @@ fn bind_over(
         None => history::Choice::Default,
     };
     if options.exit_code && !options.dry_run {
-        errors.push(ArgError::new("the option --exit-code needs --dry-run"));
+        report(
+            &mut errors,
+            format_args!("the option --exit-code needs --dry-run"),
+        );
     }
 
     if !positional.is_empty() {
         match primary {
-            None => errors.push(ArgError::new(format!(
-                "unexpected argument {:?}: the scenario has no primary parameter",
-                positional[0]
-            ))),
+            None => report(
+                &mut errors,
+                format_args!(
+                    "unexpected argument {:?}: the scenario has no primary parameter",
+                    positional[0]
+                ),
+            ),
             Some(index) => {
                 let p = &params[index];
                 let g = &mut given[index];
                 if g.by_option {
-                    errors.push(ArgError::new(format!(
-                        "{} is given both as --{} and as a positional argument",
-                        p.name, p.option
-                    )));
+                    report(
+                        &mut errors,
+                        format_args!(
+                            "{} is given both as --{} and as a positional argument",
+                            p.name, p.option
+                        ),
+                    );
                 } else if element(&p.ty).is_none() && positional.len() > 1 {
-                    errors.push(ArgError::new(format!(
-                        "unexpected argument {:?}: {} takes one value",
-                        positional[1], p.name
-                    )));
+                    report(
+                        &mut errors,
+                        format_args!(
+                            "unexpected argument {:?}: {} takes one value",
+                            positional[1], p.name
+                        ),
+                    );
                     g.positional = true;
                 } else {
                     g.positional = true;
@@ -722,6 +823,11 @@ fn bind_over(
                 }
             }
         }
+    }
+
+    if let (Some(index), true) = (primary, unknown.hides_positional) {
+        // Perhaps it is there, so it is not reported as missing.
+        given[index].positional = true;
     }
 
     if let (Some(index), Some(path)) = (inventory, &hosts) {
@@ -733,7 +839,10 @@ fn bind_over(
             Err(e) => errors.extend(e),
         }
     } else if limit.is_some() {
-        errors.push(ArgError::new("the option --limit needs --inventory"));
+        report(
+            &mut errors,
+            format_args!("the option --limit needs --inventory"),
+        );
     }
     // Whether the argument file gives the parameter, with an error or not.
     let mut in_file = vec![false; params.len()];
@@ -767,17 +876,23 @@ fn bind_over(
             format!("--{}", p.option)
         };
         if inventory == Some(index) {
-            errors.push(ArgError::new(format!(
-                "{how}: --inventory gives the parameter {} its hosts",
-                p.name
-            )));
+            report(
+                &mut errors,
+                format_args!(
+                    "{how}: --inventory gives the parameter {} its hosts",
+                    p.name
+                ),
+            );
             continue;
         }
         if !on_command_line(&p.ty) {
-            errors.push(ArgError::new(format!(
-                "{how}: a value of the type {} is given through the argument file",
-                p.ty
-            )));
+            report(
+                &mut errors,
+                format_args!(
+                    "{how}: a value of the type {} is given through the argument file",
+                    p.ty
+                ),
+            );
             continue;
         }
         let value = match base(&p.ty) {
@@ -787,9 +902,10 @@ fn bind_over(
                 for text in &g.values {
                     match parse_text(e, text) {
                         Some(v) => items.push(v),
-                        None => errors.push(ArgError::new(format!(
-                            "{how}: {text:?} is not a value of the type {e}"
-                        ))),
+                        None => report(
+                            &mut errors,
+                            format_args!("{how}: {text:?} is not a value of the type {e}"),
+                        ),
                     }
                 }
                 Value::list(items)
@@ -797,10 +913,13 @@ fn bind_over(
             _ => match parse_text(&p.ty, &g.values[0]) {
                 Some(v) => v,
                 None => {
-                    errors.push(ArgError::new(format!(
-                        "{how}: {:?} is not a value of the type {}",
-                        g.values[0], p.ty
-                    )));
+                    report(
+                        &mut errors,
+                        format_args!(
+                            "{how}: {:?} is not a value of the type {}",
+                            g.values[0], p.ty
+                        ),
+                    );
                     continue;
                 }
             },
@@ -828,10 +947,10 @@ fn bind_over(
             } else {
                 format!("--{}", p.option)
             };
-            errors.push(ArgError::new(format!(
-                "the parameter {} is required: give it with {how}",
-                p.name
-            )));
+            report(
+                &mut errors,
+                format_args!("the parameter {} is required: give it with {how}", p.name),
+            );
         }
     }
 
@@ -878,29 +997,32 @@ fn secret_option(
     errors: &mut Vec<ArgError>,
 ) {
     let Some((name, text)) = value.and_then(|v| v.split_once('=')) else {
-        errors.push(ArgError::new(format!(
-            "the option --{option} needs a value name=source"
-        )));
+        report(
+            errors,
+            format_args!("the option --{option} needs a value name=source"),
+        );
         return;
     };
     let Some(index) = params
         .iter()
         .position(|p| p.secret && p.named() && p.name == name)
     else {
-        errors.push(ArgError::new(format!(
-            "--{option}: the scenario has no secret {name:?}"
-        )));
+        report(
+            errors,
+            format_args!("--{option}: the scenario has no secret {name:?}"),
+        );
         return;
     };
     if options.secrets.iter().any(|(i, _)| *i == index) {
-        errors.push(ArgError::new(format!(
-            "--{option}: the secret {name} is given twice"
-        )));
+        report(
+            errors,
+            format_args!("--{option}: the secret {name} is given twice"),
+        );
         return;
     }
     match secrets::Source::of(option, text) {
         Ok(source) => options.secrets.push((index, source)),
-        Err(e) => errors.push(ArgError::new(format!("--{option}: {e}"))),
+        Err(e) => report(errors, format_args!("--{option}: {e}")),
     }
 }
 
@@ -944,23 +1066,27 @@ fn read_args_file(
     for (key, node) in members.iter() {
         let at = pointer("", key);
         let Some(index) = params.iter().position(|p| p.named() && p.name == **key) else {
-            errors.push(ArgError::new(format!(
-                "the argument file {path}: {at}: the scenario has no parameter {key:?}"
-            )));
+            report(
+                &mut errors,
+                format_args!(
+                    "the argument file {path}: {at}: the scenario has no parameter {key:?}"
+                ),
+            );
             continue;
         };
         if params[index].secret {
-            errors.push(ArgError::new(format!(
-                "the argument file {path}: {at}: {key} is a secret, which an argument \
-                 file never gives: use --secret-env, --secret-file or --secret-fd"
-            )));
+            let at = format!("the argument file {path}: {at}");
+            no_secret(&mut errors, &at, key);
             continue;
         }
         if inventory::binds(&params[index].ty) {
-            errors.push(ArgError::new(format!(
-                "the argument file {path}: {at}: --inventory gives the parameter {key} \
+            report(
+                &mut errors,
+                format_args!(
+                    "the argument file {path}: {at}: --inventory gives the parameter {key} \
                  its hosts, and an argument file never does"
-            )));
+                ),
+            );
             continue;
         }
         let value = to_value(node, &params[index].ty, &at);
@@ -1067,6 +1193,7 @@ pub fn main(
     argv: &[OsString],
     machine: &dyn Machine,
 ) -> i32 {
+    let closed = descriptors::fill();
     signals::ignore_closed_pipes();
     // A program of the test variant of a pack that a conformance harness
     // starts works on no real machine (conformance/README.md, "Built
@@ -1111,7 +1238,7 @@ pub fn main(
         argv,
         machine,
         &Direct::default(),
-        &secrets::System,
+        &secrets::System::new(closed),
         Some(History {
             surroundings: &Surroundings::system(),
             sources,

@@ -328,7 +328,9 @@ impl<W: Write + Send> Text<W> {
     ) -> io::Result<()> {
         self.clear()?;
         let indent = "  ".repeat(step.depth);
-        if step.operation != "message" {
+        // An import can have the alias `message` (language.md, section 13.10).
+        let message = step.operation == "message" && step.module.is_none();
+        if !message {
             // A parameter of a module can have the name `cmd` too.
             let command = args
                 .iter()
@@ -348,7 +350,7 @@ impl<W: Write + Send> Text<W> {
                 minutes: 0,
             });
         }
-        if step.operation == "message" {
+        if message {
             let text = args
                 .iter()
                 .find(|(name, _)| *name == "text")

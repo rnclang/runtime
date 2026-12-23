@@ -421,7 +421,7 @@ fn a_case_takes_the_options() {
             &argv,
             &mut input.as_bytes(),
             &Scripted::new("no process runs", Vec::new()),
-            &System,
+            &System::default(),
             &mut stdout,
             &mut stderr,
             Style::default(),

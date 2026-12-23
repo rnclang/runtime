@@ -363,6 +363,51 @@ fn failed_exec() -> Value {
     Value::record(&rcl_rt::op::contract::EXEC_RESULT, fields)
 }
 
+/// An import can have the alias `message` (language.md, section 13.10). The
+/// progress shows the module as any other one, and none of its arguments.
+#[test]
+fn a_module_with_the_alias_message_is_no_message() {
+    let at = Position::new("site.rcl", 3, 1);
+    let time = Timestamp::default();
+    let shown = |name, module, arg, end: Option<&Value>| {
+        let step = StepInfo {
+            module,
+            ..StepInfo::new(&at, name, 0)
+        };
+        let mut sink = Text::new(Vec::new(), Style::default());
+        sink.event(&Event::Started {
+            time,
+            step,
+            attempt: 1,
+            args: &[(arg, Value::from_static("deploy done"))],
+        });
+        if let Some(result) = end {
+            sink.event(&Event::Finished {
+                time,
+                step,
+                attempt: 1,
+                result,
+                error: None,
+                dry: DryEnd::default(),
+            });
+        }
+        String::from_utf8(sink.into_inner()).unwrap()
+    };
+    assert_eq!(shown("message", None, "text", None), "deploy done\n");
+    let module = Some("notify.rcl");
+    let failed = failed_exec();
+    for arg in ["text", "subject"] {
+        assert_eq!(shown("message", module, arg, None), "", "{arg}");
+        let other = shown("notify", module, arg, Some(&failed));
+        assert!(other.contains("failed   notify"), "{arg}: {other}");
+        assert_eq!(
+            shown("message", module, arg, Some(&failed)),
+            other.replace("notify", "message"),
+            "{arg}"
+        );
+    }
+}
+
 /// Two iterations run the same step on machines of one name, each on a
 /// thread of its own. The block of a failure has the command of that try.
 #[test]

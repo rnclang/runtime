@@ -16,10 +16,12 @@
 //! are obtained before the first step, in the order of their declarations,
 //! and all that cannot be obtained are reported together.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::FromRawFd;
 
+use super::descriptors::{self, Closed};
 use super::signals::Held;
 use super::{ArgError, Origin, Parameter, base};
 use crate::diag::Code;
@@ -86,8 +88,22 @@ pub trait Outside {
     }
 }
 
-/// The environment, the files and the terminal of the program.
-pub struct System;
+/// The environment, the files and the terminal of the program, with the
+/// standard descriptors that no secret comes from.
+///
+/// It is for a program with one thread: after a secret from a standard
+/// descriptor it opens `/dev/null` under the same number, and another thread
+/// could take the number in between. A program obtains its secrets before it
+/// starts its first thread.
+#[derive(Debug, Default)]
+pub struct System(Cell<Closed>);
+
+impl System {
+    /// The surroundings of a program that started with `closed` closed.
+    pub(super) fn new(closed: Closed) -> System {
+        System(Cell::new(closed))
+    }
+}
 
 impl Outside for System {
     fn var(&self, name: &str) -> Option<OsString> {
@@ -103,16 +119,20 @@ impl Outside for System {
     fn fd(&self, fd: i32) -> io::Result<Wiped> {
         // SAFETY: fcntl(2) with F_GETFD only asks whether the descriptor
         // is open.
-        if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
-            return Err(io::Error::last_os_error());
+        if self.0.get().has(fd) || unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
         // SAFETY: the descriptor is open, and the program has no other
         // owner for it: it was handed over for this secret. The file
         // closes it when it is dropped.
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
         let mut out = Wiped::default();
-        file.read_to_end(&mut out.0)?;
-        Ok(out)
+        let read = file.read_to_end(&mut out.0);
+        drop(file);
+        // The secret can be the standard input. The next file must not get
+        // its number.
+        self.0.set(self.0.get().and(descriptors::fill()));
+        read.map(|_| out)
     }
 
     fn prompt(&self, question: &str) -> Option<io::Result<Wiped>> {
