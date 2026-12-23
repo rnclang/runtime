@@ -5,6 +5,7 @@
 mod tests;
 
 use super::{Cx, RclType, Value, ops, position, store, types};
+use crate::value::Kind;
 
 macro_rules! checked {
     ($name:ident, $op:ident, $doc:literal) => {
@@ -260,6 +261,27 @@ pub unsafe extern "C" fn rcl_narrow(value: *const Value, ty: *const RclType, out
 pub unsafe extern "C" fn rcl_is_missing(value: *const Value, out: *mut Value) {
     // SAFETY: the slots stay initialized and distinct through the call.
     unsafe { *out = Value::bool((*value).is_missing()) };
+}
+
+/// Return 2 if a dry run reads an unknown value here, and 0 otherwise. With
+/// `whole` 1 the caller reads all of the value, so an unknown part counts.
+/// With 0 it reads the value alone, before it selects one part.
+///
+/// # Safety
+///
+/// `ctx` is the context that the engine passed to the function. `value`
+/// points to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_v_known(ctx: *const Cx, value: *const Value, whole: i32) -> i32 {
+    // SAFETY: by the contract of the function.
+    let (ctx, value) = unsafe { (&*ctx, &*value) };
+    let known = !ctx.dry_run()
+        || if whole == 0 {
+            value.kind() != Kind::Unknown
+        } else {
+            value.is_known()
+        };
+    if known { 0 } else { 2 }
 }
 
 /// Test for an explicit null. A missing slot is not null.

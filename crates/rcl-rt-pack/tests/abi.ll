@@ -397,6 +397,11 @@ entry:
   %i4 = getelementptr [6 x %v], ptr %items, i64 0, i64 4
   %i5 = getelementptr [6 x %v], ptr %items, i64 0, i64 5
   %shown = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 4)
+  %base = call i32 @rcl_v_known(ptr %ctx, ptr %shown, i32 0)
+  %unknown = icmp ne i32 %base, 0
+  br i1 %unknown, label %exit, label %known
+
+known:
   call void @rcl_rec_get(ptr %shown, i64 13, ptr %i0)
   call void @rcl_rec_get(ptr %shown, i64 12, ptr %i1)
   %count = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 1)
@@ -419,7 +424,7 @@ rest:
   br label %exit
 
 exit:
-  %status = phi i32 [ %sum, %entry ], [ 0, %rest ]
+  %status = phi i32 [ %base, %entry ], [ %sum, %known ], [ 0, %rest ]
   call void @rcl_v_drop(ptr %one)
   call void @rcl_v_drop(ptr %run)
   call void @rcl_v_drop(ptr %id)

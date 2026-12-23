@@ -345,3 +345,33 @@ fn indexes_and_absence_distinguish_null_from_missing() {
         }
     }
 }
+
+#[test]
+fn only_a_dry_run_reads_an_unknown_value() {
+    use crate::value::{RecordType, StrRef};
+    static FIELDS: [StrRef; 2] = [StrRef::new("exitCode"), StrRef::new("stdout")];
+    static RESULT: RecordType = RecordType::new("Result", &FIELDS);
+    let result = |stdout| Value::record(&RESULT, vec![Value::int(0), stdout]);
+    let map = |v| Value::map(vec![(Value::str("a"), v)]).unwrap();
+    // Each row: a value, and the statuses in a dry run for a read of the
+    // value alone and of all of it.
+    let rows = [
+        (Value::MISSING, 0, 0),
+        (Value::str("text"), 0, 0),
+        (result(Value::str("text")), 0, 0),
+        (result(Value::MISSING), 0, 0),
+        (Value::UNKNOWN, 2, 2),
+        (result(Value::UNKNOWN), 0, 2),
+        (Value::list(vec![Value::int(1), Value::UNKNOWN]), 0, 2),
+        (map(Value::UNKNOWN), 0, 2),
+        (Value::list(vec![map(result(Value::UNKNOWN))]), 0, 2),
+    ];
+    for (value, alone, whole) in rows {
+        for (dry_run, want) in [(false, (0, 0)), (true, (alone, whole))] {
+            let ctx = Cx::new(dry_run);
+            // SAFETY: the context and the value live through the calls.
+            let got = unsafe { (rcl_v_known(&ctx, &value, 0), rcl_v_known(&ctx, &value, 1)) };
+            assert_eq!(got, want, "{value:?}, dry run: {dry_run}");
+        }
+    }
+}

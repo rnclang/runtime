@@ -47,6 +47,7 @@ mod record;
 mod stream;
 mod types;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -349,6 +350,37 @@ impl Value {
     /// Whether the value is `null`.
     pub fn is_null(&self) -> bool {
         self.kind() == Kind::Null
+    }
+
+    /// Whether all of the value is known: neither the value nor an element,
+    /// an entry or a field inside it is Unknown.
+    pub fn is_known(&self) -> bool {
+        self.is_known_beside(&mut BTreeSet::new())
+    }
+
+    /// `seen` holds the lists, maps and records that were looked at. Values
+    /// share them, so the same one can be inside a value many times. The
+    /// search ends at the first Unknown, so a second look finds nothing.
+    fn is_known_beside(&self, seen: &mut BTreeSet<u64>) -> bool {
+        let kind = self.kind();
+        if matches!(kind, Kind::List | Kind::Map | Kind::Record) && !seen.insert(self.payload) {
+            return true;
+        }
+        match kind {
+            Kind::Unknown => false,
+            Kind::List => self
+                .as_list()
+                .unwrap_or_default()
+                .iter()
+                .all(|v| v.is_known_beside(seen)),
+            Kind::Map => self
+                .as_map()
+                .is_none_or(|m| m.iter().all(|(_, v)| v.is_known_beside(seen))),
+            Kind::Record => self
+                .as_record()
+                .is_none_or(|r| r.fields().iter().all(|v| v.is_known_beside(seen))),
+            _ => true,
+        }
     }
 
     /// The truth value of a `bool`.
