@@ -491,7 +491,8 @@ fn a_request_goes_through_the_proxy_of_the_machine() {
 fn a_proxy_that_cannot_be_used_is_not_passed_over() {
     let server = Server::new(None, |_| answer(200, &[], b"direct"));
     let url = format!("http://{NAMED}:{}/", server.port);
-    let closed = format!("http://127.0.0.1:{}", closed_port());
+    let nobody = closed_port();
+    let closed = format!("http://127.0.0.1:{}", nobody.port);
     let tunnel = Server::new(None, |_| answer(403, &[], b""));
     let refusing = format!("http://127.0.0.1:{}", tunnel.port);
     for (proxy, url, why) in [
@@ -553,10 +554,11 @@ fn a_server_that_is_not_reached_did_not_get_the_request() {
         drop(stream);
     });
     let closing = listen(drop);
+    let nobody = closed_port();
     let short = Duration::from_millis(300);
     for (url, limit, why) in [
         (
-            format!("http://127.0.0.1:{}/", closed_port()),
+            format!("http://127.0.0.1:{}/", nobody.port),
             LIMIT,
             // An ssh server does not say why a connection failed.
             if through_ssh() {
@@ -659,7 +661,7 @@ fn a_message_names_a_server_only_if_its_url_is_public() {
         ),
         (
             &direct,
-            format!("https://localhost:{closed}/token"),
+            format!("https://localhost:{}/token", closed.port),
             "localhost",
         ),
         (

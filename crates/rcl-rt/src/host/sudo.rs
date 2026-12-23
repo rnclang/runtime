@@ -112,8 +112,9 @@ impl Sudo {
     /// of the input where it waits for its mark, and ends with the exit code
     /// 125 of its bootstrap. If `sudo` refuses the password, it reads the
     /// end of the input when it asks again, and fails at once. Anything but
-    /// the exit code 125 within `connectTimeout` fails with `RCL5305`; a lost
-    /// connection below fails with `RCL5304`.
+    /// the exit code 125 within `connectTimeout` fails with `RCL5305`. If
+    /// the machine below did not start the command by then, or its
+    /// connection was lost, `sudo` said nothing: that is `RCL5304`.
     pub fn test(&self, watch: &Watch<'_>) -> Result<(), Failure> {
         let command: Vec<String> = COMMAND.iter().map(|s| (*s).to_owned()).collect();
         let input: Input = match &self.password {
@@ -133,6 +134,7 @@ impl Sudo {
             .start(&self.command(&command), input, &stop)
             .map_err(|f| match f.code {
                 Code::CONNECTION_LOST => f,
+                Code::TIMEOUT if watch.stop().is_none() => self.unreached(),
                 Code::CANCELED | Code::TIMEOUT => self.unanswered(f.code),
                 _ => self.failed(f.message),
             })?;
@@ -164,6 +166,20 @@ impl Sudo {
                 }
             }
         }
+    }
+
+    /// The failure of a test whose command the machine below did not start
+    /// within the limit.
+    fn unreached(&self) -> Failure {
+        Failure::new(
+            Code::CONNECTION_LOST,
+            Progress::NotStarted,
+            say!(
+                "the connection is lost: the machine did not start sudo as the user {} within {}s",
+                public(&self.user),
+                public(self.limit.as_secs_f64())
+            ),
+        )
     }
 
     /// The failure of a test that was ended with `code` before `sudo`

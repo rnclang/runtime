@@ -23,7 +23,10 @@
 //! because nothing was done before the login. A try has the limit
 //! `connectTimeout` and covers the connection, the check of the key of the
 //! machine, the login, and the name of the kernel that `uname -s` prints
-//! (sessions.md, sections 4.2 and 6.3).
+//! (sessions.md, sections 4.2 and 6.3). A try through another connection
+//! that reaches no machine asks the machine of that connection whether it
+//! is still there: if not, that connection is lost, `RCL5304`, and the
+//! engine opens it again.
 //!
 //! The key of the machine is checked against `hostKey`, or against the file
 //! of known hosts, which [`known`] reads and writes. The login tries the
@@ -42,6 +45,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use russh::client;
+use tokio::time::error::Elapsed;
 use zeroize::Zeroizing;
 
 use super::posix::POLL;
@@ -50,6 +54,10 @@ use crate::clock::Watch;
 use crate::diag::Code;
 use crate::message::{Message, Say, public};
 use crate::say;
+
+/// How long the machine that another connection goes through has to answer
+/// when that connection could not be opened in time.
+const ANSWER: Duration = Duration::from_secs(5);
 
 /// How a machine that the file of known hosts does not name is treated
 /// (the setting `verify`).
@@ -246,7 +254,7 @@ impl Driver {
     /// the connection `via` if it is given (sessions.md, sections 4.2 and
     /// 6.3; design/runtime.md, section 4.4): within `connectTimeout` and the
     /// deadline of `watch`. `RCL5301` is the failure that the engine may try
-    /// again.
+    /// again. `RCL5304` says that the connection `via` is lost.
     pub fn open_once(
         &self,
         settings: &Settings,
@@ -280,14 +288,21 @@ impl Driver {
             let target = Arc::clone(target);
             let via = via.map(|c| Arc::clone(&c.open));
             background.handle.spawn(async move {
-                let result = tokio::time::timeout(span, login::attempt(target, via)).await;
-                let _ = sender.send(result);
+                let result = tokio::time::timeout(span, login::attempt(target, via.clone())).await;
+                let lost = match &via {
+                    Some(via) if !cut => via.lost(&result).await,
+                    _ => false,
+                };
+                let _ = sender.send((result, lost));
             })
         };
         let result = loop {
-            if watch.clock.canceled() {
+            if let Some(code) = watch.stop() {
                 task.abort();
-                return Err(canceled(&target.label()));
+                return Err(match code {
+                    Code::CANCELED => canceled(&target.label()),
+                    _ => timed_out(&target.label()),
+                });
             }
             match receiver.recv_timeout(POLL) {
                 Ok(result) => break result,
@@ -302,9 +317,22 @@ impl Driver {
             }
         };
         let (handle, kernel) = match result {
-            Ok(opened) => opened?,
-            Err(_) if cut => return Err(timed_out(&target.label())),
-            Err(_) => {
+            (_, true) => {
+                let via = via.map(|c| c.open.label.clone()).unwrap_or_default();
+                return Err(Failure::new(
+                    Code::CONNECTION_LOST,
+                    Progress::NotStarted,
+                    say!(
+                        "the machine {} cannot be reached through {}: the connection to {} was lost",
+                        public(target.label()),
+                        public(&via),
+                        public(&via)
+                    ),
+                ));
+            }
+            (Ok(opened), _) => opened?,
+            (Err(_), _) if cut => return Err(timed_out(&target.label())),
+            (Err(_), _) => {
                 return Err(Failure::new(
                     Code::HOST_UNREACHABLE,
                     Progress::NotStarted,
@@ -361,6 +389,27 @@ impl Open {
         self.handle
             .as_ref()
             .expect("the handle stays until the connection is dropped")
+    }
+
+    /// Whether this connection is lost, after a try to open another one
+    /// through it ended with `result` (design/runtime.md, section 13.18).
+    /// After a try that did not end in time, only an answer of the machine
+    /// tells: a connection whose other side is gone stays open.
+    async fn lost<T>(&self, result: &Result<Result<T, Failure>, Elapsed>) -> bool {
+        match result {
+            Ok(Ok(_)) => return false,
+            Ok(Err(failure)) if failure.code != Code::HOST_UNREACHABLE => return false,
+            Ok(Err(_)) => {}
+            Err(_) => {
+                let limit = ANSWER.min(self.limit);
+                let answer = tokio::time::timeout(limit, self.handle().send_ping()).await;
+                if !matches!(answer, Ok(Ok(()))) {
+                    return true;
+                }
+            }
+        }
+        // A ping ends also when the connection does.
+        self.handle().is_closed()
     }
 }
 

@@ -26,7 +26,7 @@ use rcl_rt::engine::{
 use rcl_rt::event::{Event, Position, RunStatus, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
-use rcl_rt::host::posix::{Channel, Input, Posix, Stop, Transport};
+use rcl_rt::host::posix::{self, Channel, Input, Posix, Stop, Transport};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{ExecRequest, Exit, Failure, Machine, Progress, WriteRequest};
 use rcl_rt::op::EXEC;
@@ -220,11 +220,27 @@ fn the_test_accepts_and_refuses() {
 }
 
 /// A transport whose machine does not answer: a start waits until `stop`
-/// gives a code, or until it is clear that it does not.
-struct Quiet;
+/// gives a code, or until it is clear that it does not. With `starts`, the
+/// command starts and says nothing.
+struct Quiet {
+    starts: bool,
+}
+
+/// The channel of a command that says nothing.
+struct Mute;
+
+impl Channel for Mute {
+    fn next(&mut self, wait: Option<Duration>) -> Option<posix::Event> {
+        std::thread::sleep(wait.unwrap_or(HANG));
+        None
+    }
+}
 
 impl Transport for Quiet {
     fn start(&self, _: &[String], _: Input, stop: &Stop<'_>) -> Result<Box<dyn Channel>, Failure> {
+        if self.starts {
+            return Ok(Box::new(Mute));
+        }
         let until = Instant::now() + HANG;
         while Instant::now() < until {
             if let Some(code) = stop() {
@@ -233,25 +249,30 @@ impl Transport for Quiet {
             std::thread::sleep(Duration::from_millis(5));
         }
         Err(Failure::new(
-            Code::CONNECTION_LOST,
+            Code::OPERATION_FAILED,
             Progress::NotStarted,
             "the start was not stopped",
         ))
     }
 }
 
+/// Only a `sudo` that ran can have failed. The connection below is lost if
+/// the machine did not start it (sessions.md, section 6.3).
 #[test]
 fn the_test_of_a_machine_that_does_not_answer_ends() {
     let (short, long) = (Duration::from_millis(200), 3 * HANG);
-    // The limit of the test, the deadline, whether the run is canceled. A
-    // start that is not stopped fails with another code.
+    // Whether the command starts, the limit of the test, the deadline, and
+    // whether the run is canceled. A start that is not stopped fails with
+    // another code. The engine gives a deadline its own code.
     let rows = [
-        (short, None, false, Code::ELEVATION_FAILED),
-        (long, Some(SECOND / 5), false, Code::ELEVATION_FAILED),
-        (long, None, true, Code::CANCELED),
+        (false, short, None, false, Code::CONNECTION_LOST),
+        (true, short, None, false, Code::ELEVATION_FAILED),
+        (false, long, Some(SECOND / 5), false, Code::ELEVATION_FAILED),
+        (false, long, None, true, Code::CANCELED),
+        (true, long, None, true, Code::CANCELED),
     ];
-    for (limit, deadline, cancel, code) in rows {
-        let transport = Sudo::new(Arc::new(Quiet), "root", None, limit).unwrap();
+    for (starts, limit, deadline, cancel, code) in rows {
+        let transport = Sudo::new(Arc::new(Quiet { starts }), "root", None, limit).unwrap();
         let clock = SystemClock::new();
         if cancel {
             clock.canceler().request();
