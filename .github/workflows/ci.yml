@@ -48,6 +48,14 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      # A link in a comment that leads nowhere, or from a public item to a
+      # private one.
+      - name: Documentation
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features
+
       # The scripts of host::posix run against dash, bash and the shell of
       # BusyBox. With RCL_TEST_SHELLS=all a missing shell fails the tests,
       # and so does a machine that RCL_TEST_MACHINES names.

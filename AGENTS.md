@@ -74,7 +74,8 @@ depends on the runtime issue then closes the criterion.
   machines as parameters, so that a test can replace them.
 - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` pass. An
   `#[allow(...)]` names the lint and says why in a comment.
-- Every crate and every public item has a doc comment.
+- Every crate and every public item has a doc comment. `cargo doc --no-deps`
+  passes with `RUSTDOCFLAGS="-D warnings"`.
 - `unsafe` belongs in the module `abi`. Anywhere else it needs a comment that
   says why it is sound, and every `unsafe` block has a `// SAFETY:` comment.
 - Every dependency has a license that `deny.toml` allows, because the runtime

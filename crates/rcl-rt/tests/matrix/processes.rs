@@ -293,6 +293,20 @@ pub fn s3_1_a_program_that_cannot_start(on: &On) {
         "{}",
         ran.message()
     );
+    // A file that starts like a binary and that the system refuses, with
+    // lines that a shell could run. The shell of another machine may try it
+    // (sessions.md, section 5.1).
+    if on.local {
+        let lines = format!("\necho ran >'{}'\nexit 0\n", on.path("ran"));
+        for (row, start) in [
+            ("a binary of Linux", b"\x7fELF"),
+            ("a binary of macOS", b"\xcf\xfa\xed\xfe"),
+        ] {
+            on.put("binary", [start, lines.as_bytes()].concat(), 0o755);
+            on.refuses(row, &EXEC, &[cmd(&on.path("binary"))], Code::START_FAILED);
+            assert!(on.found("ran").is_none(), "{row}: a shell ran it");
+        }
+    }
     if !on.is_root() {
         let args = [cmd("true"), within("locked")];
         on.refuses(
