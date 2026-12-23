@@ -85,7 +85,7 @@ impl Report {
         }
         let _ = writeln!(out, " (changed: {})", changed(result));
         for d in dry.diff.into_iter().chain(dry.diffs) {
-            diff(out, d);
+            d.write(out);
         }
         if let Some(failure) = dry.failure {
             let _ = writeln!(
@@ -123,8 +123,9 @@ fn changed(result: &Value) -> String {
     }
 }
 
-/// The difference of a file, each line indented under its step.
-fn diff(out: &mut String, d: &Diff) {
+/// The difference of a file, each line indented under its step. Only
+/// [`Diff`] names this function.
+pub(crate) fn diff(out: &mut String, d: &Diff) {
     let large = |content: &[u8]| content.len() > DIFF_LIMIT;
     let text = match d.texts() {
         Some((before, after)) if !d.before.as_deref().is_some_and(large) && !large(&d.after) => {

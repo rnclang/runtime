@@ -160,7 +160,9 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
             ));
         }
         // A shared dispatcher would retain every implementation in a
-        // program that calls only a few standard functions.
+        // program that calls only a few standard functions. The report of a
+        // dry run would do the same with the difference of a file, which
+        // only `file` makes.
         for path in [&lean, &suite] {
             let unexpected = symbols_matching(&bin, path, |s| {
                 [
@@ -171,13 +173,15 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                     "rcl_value::func::regex::",
                     "rcl_value::func::encoding::",
                     "rcl_value::func::version::",
+                    "rcl_rt::event::unified::",
+                    "sha2::",
                 ]
                 .iter()
                 .any(|name| s.contains(name))
             })?;
             if !unexpected.is_empty() {
                 return Err(format!(
-                    "{mode}: {} retains unused standard functions {unexpected:?}",
+                    "{mode}: {} retains unused functions {unexpected:?}",
                     path.display()
                 ));
             }

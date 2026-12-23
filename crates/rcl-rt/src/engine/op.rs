@@ -4,6 +4,7 @@
 use super::stream::Streams;
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
+use crate::event::report;
 pub use crate::host::{Failure, Progress};
 use crate::host::{Machine, Stream};
 use crate::terminal::Terminal;
@@ -385,7 +386,7 @@ pub trait Operation: Send + Sync {
 /// The difference of the content of a file in a dry run (operations.md,
 /// section 4.5). An event shows it if both contents are text; the report
 /// for a person names the size and the digest of any other content.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub struct Diff {
     /// The path of the file.
     pub path: String,
@@ -393,9 +394,39 @@ pub struct Diff {
     pub before: Option<Vec<u8>>,
     /// The new content.
     pub after: Vec<u8>,
+    /// Writes the difference for the report of a dry run. Every program has
+    /// the report, and only one with `file` makes a difference: through this
+    /// pointer it alone links the unified format and SHA-256.
+    write: fn(&mut String, &Diff),
 }
 
+impl PartialEq for Diff {
+    fn eq(&self, other: &Diff) -> bool {
+        // Every difference has the same `write`, and the address of a
+        // function says nothing about it.
+        (&self.path, &self.before, &self.after) == (&other.path, &other.before, &other.after)
+    }
+}
+
+impl Eq for Diff {}
+
 impl Diff {
+    /// The difference of the file `path`, whose content becomes `after`.
+    pub fn new(path: String, before: Option<Vec<u8>>, after: Vec<u8>) -> Diff {
+        Diff {
+            path,
+            before,
+            after,
+            write: report::diff,
+        }
+    }
+
+    /// Writes the difference as the report of a dry run shows it, each line
+    /// indented under its step.
+    pub(crate) fn write(&self, out: &mut String) {
+        (self.write)(out, self);
+    }
+
     /// The old and the new content as text: the field `diff` of the event
     /// `finished`. `None` if one of them is not valid UTF-8.
     pub fn texts(&self) -> Option<(Option<&str>, &str)> {

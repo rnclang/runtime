@@ -7,8 +7,7 @@
 //! [`MOST_EDITS`] and shows everything between the first and the last
 //! change as replaced: a diff of that size is not read line by line.
 //!
-//! The crate `similar` 3.3 added 217 KB to every program, because the
-//! report belongs to the command line that every program has.
+//! The crate `similar` 3.3 added 217 KB to a program.
 
 use std::fmt::Write;
 
