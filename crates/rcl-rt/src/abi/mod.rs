@@ -33,6 +33,7 @@ use std::os::unix::ffi::OsStringExt;
 use crate::cli;
 use crate::diag::Pos;
 use crate::engine::{Cx, Frame, OpInfo, Operation};
+use crate::host::Unused;
 use crate::ops;
 use crate::session::{SessionInfo, SessionType};
 use crate::value::{RecordType, Value};
@@ -267,9 +268,14 @@ pub unsafe extern "C" fn rcl_run(
     // SAFETY: the caller passes `argc` valid C strings.
     let (name, args) = unsafe { command_line(argc, argv) };
     // SAFETY: the caller passes a valid program table.
-    let (sources, (program, params)) =
-        unsafe { (tables::sources(&*program), tables::load(&*program)) };
-    cli::main(&name, &program, &sources, &params, &args)
+    let (sources, (program, params, machine)) = unsafe {
+        (
+            tables::sources(&*program),
+            tables::load_with_machine(&*program),
+        )
+    };
+    let machine = machine.unwrap_or(&Unused);
+    cli::main(&name, &program, &sources, &params, &args, machine)
 }
 
 /// Runs one case of a program of cases: reads `{"case": N, "args": {...}}`

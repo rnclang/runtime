@@ -21,6 +21,7 @@ use rcl_rt::cli::{self, Parameter};
 use rcl_rt::engine::{Expr, Invocation, Param, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::record::Sources;
+use rcl_rt::host::local::Local;
 use rcl_rt::op::EXEC;
 use rcl_rt::value::json::{self, Json};
 use rcl_rt::value::{Type, Value};
@@ -30,7 +31,7 @@ fn main() {
     match args.get(1).and_then(|a| a.to_str()) {
         Some("--program") => {
             let (sources, program, params) = scenario();
-            let status = cli::main("history", &program, &sources, &params, &args[2..]);
+            let status = cli::main("history", &program, &sources, &params, &args[2..], &Local);
             std::process::exit(status);
         }
         Some("--cases") => {

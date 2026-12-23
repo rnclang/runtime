@@ -25,6 +25,7 @@ use crate::engine::{
 };
 use crate::event::Position;
 use crate::event::record::Sources;
+use crate::host::Machine;
 use crate::session::SettingType;
 use crate::value::{RecordType, StrRef, Value};
 
@@ -574,6 +575,20 @@ pub(super) unsafe fn positions(rows: &[RclPosition]) -> Vec<Position> {
 /// program, its type descriptions are complete and acyclic, and its
 /// functions have the signature [`Thunk`].
 pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
+    // SAFETY: by the contract of the function.
+    let (program, params, _) = unsafe { load_with_machine(table) };
+    (program, params)
+}
+
+/// Loads a program table as [`load`] does, with the machine of the program
+/// that its operations name, or `None` if none of them uses a machine.
+///
+/// # Safety
+///
+/// As for [`load`].
+pub unsafe fn load_with_machine(
+    table: &RclProgram,
+) -> (Program, Vec<Parameter>, Option<&'static dyn Machine>) {
     // SAFETY: by the contract of the function, for every read below.
     unsafe {
         let positions = positions(items(table.positions, table.position_count));
@@ -626,7 +641,7 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
                 seq,
             },
         };
-        (program, cli)
+        (program, cli, loader.machine)
     }
 }
 
@@ -693,6 +708,8 @@ struct Loader {
     modules: HashMap<usize, Arc<Module>>,
     /// The tables of the handlers that were seen.
     handlers: HashSet<usize>,
+    /// The machine of the program, from the first operation that names it.
+    machine: Option<&'static dyn Machine>,
 }
 
 /// A sequence around a step: its handlers and its sessions.
@@ -1034,7 +1051,9 @@ impl Loader {
                     "an operation has no using"
                 );
                 // SAFETY: by the contract of the function.
-                Invocation::new(unsafe { *s.op }, pos)
+                let op = unsafe { *s.op };
+                self.machine = self.machine.or(op.info().machine);
+                Invocation::new(op, pos)
             } else {
                 // SAFETY: by the contract of the function.
                 let module = unsafe { self.module(s.module) };

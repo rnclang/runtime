@@ -253,6 +253,7 @@ static WHERE_INFO: OpInfo = OpInfo {
     name: "where",
     args: &["fail", "time"],
     host: true,
+    machine: None,
     result: &WHERE_RESULT,
     timeout: None,
     reconciliation: false,

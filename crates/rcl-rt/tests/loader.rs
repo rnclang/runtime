@@ -655,6 +655,55 @@ fn invoke(module: &'static RclModule, line: usize, props: Vec<RclProp>) -> RclSt
     }
 }
 
+/// The machine comes from the operations of the program, wherever they are,
+/// so that a program without one does not link it.
+#[test]
+fn the_loader_finds_the_machine_of_the_program() {
+    let message = || RclStep {
+        op: &raw const rcl_op_message,
+        args: null(),
+        arg_count: 0,
+        ..exec(cmd_inner, 1, Vec::new())
+    };
+    let steps = |step| sequence(vec![step], Vec::new());
+    let on_machine = || steps(exec(cmd_inner, 2, Vec::new()));
+    let rows: [(&str, &RclProgram, Option<&str>); 6] = [
+        ("no step", program(Vec::new(), Vec::new()), None),
+        ("message", program(vec![message()], Vec::new()), None),
+        (
+            "exec after message",
+            program(vec![message(), exec(cmd_inner, 2, Vec::new())], Vec::new()),
+            Some("local"),
+        ),
+        (
+            "exec in a group",
+            program(
+                vec![group(1, vec![names("steps", on_machine())])],
+                Vec::new(),
+            ),
+            Some("local"),
+        ),
+        (
+            "exec in a handler",
+            program(vec![message()], vec![handler("restarted", 1, on_machine())]),
+            Some("local"),
+        ),
+        (
+            "exec in a module",
+            program(
+                vec![invoke(module_of(on_machine(), 0, 0), 1, Vec::new())],
+                Vec::new(),
+            ),
+            Some("local"),
+        ),
+    ];
+    for (name, table, want) in rows {
+        // SAFETY: the tables are built in this file and leaked.
+        let (_, _, machine) = unsafe { tables::load_with_machine(table) };
+        assert_eq!(machine.map(|m| m.name()), want, "{name}");
+    }
+}
+
 /// The loader resolves every address of a session row: `target` of an
 /// invocation, `on` of a group, also a row of its own steps, `using` of a
 /// module invocation, and `via` of a row, to a number of sequences outward

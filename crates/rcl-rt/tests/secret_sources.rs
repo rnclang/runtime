@@ -20,6 +20,7 @@ use rcl_rt::cli::Parameter;
 use rcl_rt::engine::{Expr, Invocation, Level, Param, Part, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::record::Sources;
+use rcl_rt::host::local::Local;
 use rcl_rt::op::EXEC;
 use rcl_rt::value::{Type, Value};
 
@@ -62,7 +63,14 @@ fn program(dir: &OsString, argv: &[OsString]) -> i32 {
         },
     };
     let params = [Parameter::secret("token", Type::String)];
-    rcl_rt::cli::main("secrets", &program, &Sources::default(), &params, argv)
+    rcl_rt::cli::main(
+        "secrets",
+        &program,
+        &Sources::default(),
+        &params,
+        argv,
+        &Local,
+    )
 }
 
 fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
