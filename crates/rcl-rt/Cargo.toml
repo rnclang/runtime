@@ -24,7 +24,7 @@ httparse = { version = "1", default-features = false }
 libc = { version = "0.2.191", default-features = false }
 rcl-value = { path = "../rcl-value" }
 ring = "0.17"
-russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "cipher-aes-ctr", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = { version = "0.11.3", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
