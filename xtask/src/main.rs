@@ -18,7 +18,7 @@ use crate::pack::Variant;
 const USAGE: &str = "usage: cargo xtask <task>
 
 Tasks:
-  pack --target <triple> [--variant test]
+  pack --target <triple> [--variant test | --tag <tag>]
                              Build the pack of a target in target/packs/:
                              the directory <os>-<arch>/ and the archive
                              pack-<os>-<arch>.tar.zst. The targets are
@@ -26,7 +26,9 @@ Tasks:
                              aarch64-unknown-linux-musl,
                              aarch64-apple-darwin and x86_64-apple-darwin.
                              The variant test, <os>-<arch>-test/, adds the
-                             scripted host of the conformance harness
+                             scripted host of the conformance harness. With
+                             --tag, the pack is for the release of that tag,
+                             which is v and the version in Cargo.toml
   abi-doc [--check]          Build a host pack and update the ABI contract in
                              README.md. With --check, fail on drift without
                              changing the README
@@ -59,6 +61,9 @@ fn main() -> ExitCode {
         ["pack", "--target", target] => pack::pack(target, Variant::Normal),
         ["pack", "--target", target, "--variant", variant] => {
             Variant::find(variant).and_then(|v| pack::pack(target, v))
+        }
+        ["pack", "--target", target, "--tag", tag] => {
+            pack::check_tag(tag).and_then(|()| pack::pack(target, Variant::Normal))
         }
         ["abi-doc"] => abi_doc::generate(false),
         ["abi-doc", "--check"] => abi_doc::generate(true),

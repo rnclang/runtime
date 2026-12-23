@@ -241,9 +241,13 @@ the summary of the run. It also runs the test of the variant `test` for each
 target, without an archive. Then it writes `SHA256SUMS` of the four archives
 of the normal packs.
 
-A tag `v*` creates the release of the tag with these five files. Every other
-run, such as that of a pull request or a manual start, does the same work and
-publishes nothing. `toolchain.lock` of rnclang/runcil names the archives by
-their digests, so a published release is never changed: the workflow fails if
-the tag has a release. If a run for a tag fails before that, start its failed
-jobs again. A mistake in a published pack needs a new tag.
+A tag `v*` creates the release of the tag with these five files. The tag is
+`v` and the `version` in `Cargo.toml`, which every program prints with
+`--version`, so a pull request sets the version before the tag. The workflow
+refuses another tag before it builds anything.
+
+Every other run, such as that of a pull request or a manual start, does the
+same work and publishes nothing. `toolchain.lock` of rnclang/runcil names the
+archives by their digests, so a published release is never changed: the
+workflow fails if the tag has a release. If a run for a tag fails before that,
+start its failed jobs again. A mistake in a published pack needs a new tag.
