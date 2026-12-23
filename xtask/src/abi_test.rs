@@ -31,7 +31,7 @@ const CASES: [(&[&str], i32, &str, &str); 13] = [
         &["Ann", "--count=5"],
         0,
         "[\"Hello, Ann one two three\",0,6,true,true,{\"name\":\"Ann\",\"count\":5}]\n",
-        "ok      Print Ann",
+        "ok       Print Ann",
     ),
     (
         &["--label=env=prod", "--label", "a=x=y"],
@@ -43,7 +43,7 @@ const CASES: [(&[&str], i32, &str, &str); 13] = [
         &["--verbose", "Ann"],
         0,
         "[\"Hello, Ann one two three\",0,3,true,true,{\"name\":\"Ann\"}]\n",
-        "Hello, Ann one two three\nok      Print Ann",
+        "Hello, Ann one two three\nok       Print Ann",
     ),
     (
         &["--label=env=prod", "--label=env=prod"],
@@ -74,7 +74,7 @@ const CASES: [(&[&str], i32, &str, &str); 13] = [
         &["--tags=show"],
         0,
         "[\"Hello, world one two three\",0,3,true,true,{}]\n",
-        "ok      Print world",
+        "ok       Print world",
     ),
     (
         &["--tags=greet"],

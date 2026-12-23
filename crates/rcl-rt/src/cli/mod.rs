@@ -48,7 +48,7 @@ use crate::event::json::Json;
 use crate::event::record::{Recorded, Sources, Start};
 use crate::event::report::Report;
 use crate::event::text::{Style, Text};
-use crate::event::{Both, Event, RunStatus, Sink};
+use crate::event::{Both, Event, Held, RunStatus, Sink};
 use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
@@ -735,14 +735,25 @@ fn bind_over(
     } else if limit.is_some() {
         errors.push(ArgError::new("the option --limit needs --inventory"));
     }
+    // Whether the argument file gives the parameter, with an error or not.
+    let mut in_file = vec![false; params.len()];
     if let Some(path) = &args_file {
         match read_args_file(params, path, read) {
-            Ok(file) => {
+            Ok((file, wrong)) => {
                 for (index, value) in file {
-                    values[index] = Some(value);
+                    in_file[index] = true;
+                    values[index] = value;
                 }
+                errors.extend(wrong);
             }
-            Err(e) => errors.extend(e),
+            Err(e) => {
+                // Nobody knows what the file gives. It never gives hosts.
+                in_file.fill(true);
+                if let Some(index) = inventory {
+                    in_file[index] = false;
+                }
+                errors.push(e);
+            }
         }
     }
 
@@ -798,8 +809,8 @@ fn bind_over(
         values[index] = Some(value);
     }
 
-    // A parameter that the command line gave, with an error or not, is not
-    // reported again as missing.
+    // A parameter that the command line or the argument file gave, with an
+    // error or not, is not reported again as missing.
     for (index, ((p, v), g)) in params.iter().zip(&values).zip(&given).enumerate() {
         let hosts_given = inventory == Some(index) && hosts.is_some();
         if matches!(p.origin, Origin::Option | Origin::Inventory(_))
@@ -807,6 +818,7 @@ fn bind_over(
             && p.required()
             && !g.by_option
             && !g.positional
+            && !in_file[index]
             && !hosts_given
         {
             let how = if inventory == Some(index) {
@@ -892,26 +904,23 @@ fn secret_option(
     }
 }
 
+/// The parameters that an argument file names, by their index. One whose
+/// value has an error has no value here.
+type FileArgs = Vec<(usize, Option<Value>)>;
+
 /// Reads the argument file: YAML, or JSON if the name ends in `.json`. Gives
-/// the values by the index of their parameter.
+/// what it holds with the errors of its entries, or the error of the file as
+/// a whole.
 fn read_args_file(
     params: &[Parameter],
     path: &str,
     read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
-) -> Result<Vec<(usize, Value)>, Vec<ArgError>> {
-    let fail = |e: DecodeError| {
-        vec![ArgError::new(format!(
-            "the argument file {path}: {} {e}",
-            e.code
-        ))]
-    };
-    let text = read(Input::File(path)).map_err(|e| {
-        vec![ArgError::new(format!(
-            "the argument file {path} cannot be read: {e}"
-        ))]
-    })?;
+) -> Result<(FileArgs, Vec<ArgError>), ArgError> {
+    let fail = |e: DecodeError| ArgError::new(format!("the argument file {path}: {} {e}", e.code));
+    let text = read(Input::File(path))
+        .map_err(|e| ArgError::new(format!("the argument file {path} cannot be read: {e}")))?;
     if text.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let doc = if path.ends_with(".json") {
         json::parse(&text)
@@ -921,12 +930,12 @@ fn read_args_file(
     .map_err(fail)?;
     let members = match doc {
         Node::Object(members) => members,
-        Node::Null => return Ok(Vec::new()),
-        Node::Plain(ref text) if text.is_empty() => return Ok(Vec::new()),
+        Node::Null => return Ok(Default::default()),
+        Node::Plain(ref text) if text.is_empty() => return Ok(Default::default()),
         _ => {
-            return Err(vec![ArgError::new(format!(
+            return Err(ArgError::new(format!(
                 "the argument file {path}: the document is not an object of arguments"
-            ))]);
+            )));
         }
     };
     let mut errors = Vec::new();
@@ -954,19 +963,10 @@ fn read_args_file(
             )));
             continue;
         }
-        match to_value(&node, &params[index].ty, &at) {
-            Ok(v) => out.push((index, v)),
-            Err(e) => errors.push(ArgError::new(format!(
-                "the argument file {path}: {} {e}",
-                e.code
-            ))),
-        }
+        let value = to_value(&node, &params[index].ty, &at);
+        out.push((index, value.map_err(|e| errors.push(fail(e))).ok()));
     }
-    if errors.is_empty() {
-        Ok(out)
-    } else {
-        Err(errors)
-    }
+    Ok((out, errors))
 }
 
 /// Reads a file or standard input.
@@ -1008,25 +1008,25 @@ fn settle(
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
 ) -> Result<(Vec<Option<Value>>, Options), i32> {
+    let mut print = |text: &str| {
+        Err(match put(stdout, text) {
+            Ok(()) => exit::SUCCESS,
+            Err(e) => {
+                let _ = writeln!(stderr, "{program}: standard output cannot be written: {e}");
+                exit::FAILED
+            }
+        })
+    };
     match bound {
         Ok(Bound::Run(values, options)) => Ok((values, options)),
         Ok(Bound::Version) => {
-            let _ = writeln!(
-                stdout,
-                "{program} (Runcil runtime {})",
-                env!("CARGO_PKG_VERSION")
-            );
-            Err(exit::SUCCESS)
+            let version = env!("CARGO_PKG_VERSION");
+            print(&format!("{program} (Runcil runtime {version})\n"))
         }
-        Ok(Bound::Help) => {
-            let _ = stdout.write_all(help(program, params).as_bytes());
-            Err(exit::SUCCESS)
-        }
+        Ok(Bound::Help) => print(&help(program, params)),
         Ok(Bound::Tags) => {
-            for tag in tags {
-                let _ = writeln!(stdout, "{tag}");
-            }
-            Err(exit::SUCCESS)
+            let lines: String = tags.iter().map(|tag| format!("{tag}\n")).collect();
+            print(&lines)
         }
         Err(errors) => {
             for e in &errors {
@@ -1035,6 +1035,16 @@ fn settle(
             let _ = writeln!(stderr, "Run {program} --help for the options.");
             Err(exit::USAGE)
         }
+    }
+}
+
+/// Writes `text` to standard output. Nobody reads a pipe whose reader has
+/// ended, so such an output is no error (tool.md, section "Cancellation").
+fn put(stdout: &mut dyn Write, text: &str) -> std::io::Result<()> {
+    let written = stdout.write_all(text.as_bytes());
+    match written.and_then(|()| stdout.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
     }
 }
 
@@ -1335,11 +1345,6 @@ fn run_bound(
     // the scenario there, for the case to compare.
     let mut report = (options.dry_run && written == Written::Json)
         .then(|| Report::new(&options.tags).verbose(options.verbose));
-    let mut both;
-    if let Some(report) = &mut report {
-        both = Both(sink, report);
-        sink = &mut both;
-    }
     let mut recorded;
     if let Some(history) = history.filter(|_| !options.dry_run)
         && let Some((dir, days)) = place(history.surroundings, &options.history, sink, run.started)
@@ -1366,6 +1371,15 @@ fn run_bound(
         ..Settings::default()
     };
     let mode: &dyn Mode = if options.dry_run { &DryRun } else { &Run };
+    let mut held = Held::new(sink);
+    let mut both;
+    let sink: &mut dyn Sink = match &mut report {
+        Some(report) => {
+            both = Both(&mut held, report);
+            &mut both
+        }
+        None => &mut held,
+    };
     let result = {
         let mut hosts;
         let sink: &mut dyn Sink = match (options.hosts, over_hosts(params)) {
@@ -1381,23 +1395,23 @@ fn run_bound(
             program, args, clock, terminal, sink, mode, target, provider, settings, run,
         )
     };
-    if let Some(report) = report {
-        let _ = stdout
-            .write_all(report.finish().as_bytes())
-            .and_then(|()| stdout.flush());
-    }
+    // The report takes the place of the output.
+    let (what, text) = match report {
+        Some(report) => ("the report of the dry run", Some(report.finish())),
+        None => {
+            let line = result.output.as_ref().map(|output| match written {
+                Written::Json => json::encode(output),
+                Written::Notation => notation::write(output),
+            });
+            ("the output", line.map(|line| line + "\n"))
+        }
+    };
+    let lost = text.and_then(|text| put(stdout, &text).err());
+    let lost = lost.map(|e| Shown::from(public(format!("{what} cannot be written: {e}"))));
+    held.release(lost.as_ref());
     match result.status {
+        _ if lost.is_some() => exit::FAILED,
         RunStatus::Success => {
-            // The report takes the place of the output.
-            let line = match written {
-                Written::Json if options.dry_run => None,
-                Written::Json => result.output.as_ref().map(json::encode),
-                Written::Notation => result.output.as_ref().map(notation::write),
-            };
-            if let Some(line) = line {
-                let _ = writeln!(stdout, "{line}");
-                let _ = stdout.flush();
-            }
             if options.exit_code && result.work_left {
                 exit::WORK_LEFT
             } else {

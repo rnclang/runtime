@@ -85,7 +85,11 @@ fn every_status(clock: &'static ManualClock) -> Program {
             .arg("changed", lit(2, Value::FALSE))
             .unwrap()
             .title(text("Check the configuration")),
-        Invocation::new(work(0), Pos(3)),
+        Invocation::new(work(0), Pos(3))
+            .arg("changed", lit(3, Value::FALSE))
+            .unwrap(),
+        // Nobody knows whether it changed something.
+        Invocation::new(work(0), Pos(6)).title(text("Tell the other servers")),
         Invocation::new(work(0), Pos(4))
             .guard(lit(4, Value::FALSE))
             .title(text("Restart the service")),
@@ -229,7 +233,7 @@ fn no_color_on_a_terminal() {
     let colors = got.replace("\r\x1b[2K", "");
     assert!(!colors.contains('\x1b'), "a color: {colors:?}");
     assert!(
-        got.contains("running Install the package\r\x1b[2Kchanged Install the package (2.5s)\n"),
+        got.contains("running  Install the package\r\x1b[2Kchanged  Install the package (2.5s)\n"),
         "{got:?}"
     );
 }
@@ -338,7 +342,7 @@ fn a_skipped_step_with_a_title() {
     let got = String::from_utf8(sink.into_inner()).unwrap();
     assert_eq!(
         got,
-        "  skipped Unpack the archive\nSuccess: 0 ok, 0 changed, 1 skipped, 0 failed in 0.0s\n"
+        "  skipped  Unpack the archive\nSuccess: 0 ok, 0 changed, 1 skipped, 0 failed in 0.0s\n"
     );
 }
 

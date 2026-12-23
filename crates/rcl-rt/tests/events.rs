@@ -349,9 +349,9 @@ fn a_step_that_runs_long_prints_a_line_each_minute() {
             Style::default(),
             180,
             false,
-            "running Migrate the database on db1 (1m00s)\n\
-             running Migrate the database on db1 (2m00s)\n\
-             running Migrate the database on db1 (3m00s)\n",
+            "running  Migrate the database on db1 (1m00s)\n\
+             running  Migrate the database on db1 (2m00s)\n\
+             running  Migrate the database on db1 (3m00s)\n",
         ),
         (
             "a step of 59 seconds prints none",
@@ -365,14 +365,14 @@ fn a_step_that_runs_long_prints_a_line_each_minute() {
             Style::default(),
             61,
             true,
-            "running Migrate the database on db1 (1m00s)\n",
+            "running  Migrate the database on db1 (1m00s)\n",
         ),
         (
             "on a terminal only the line of the running step is shown",
             terminal,
             180,
             false,
-            "running Migrate the database",
+            "running  Migrate the database",
         ),
     ];
     for (name, style, seconds, wait, want) in rows {
@@ -382,7 +382,7 @@ fn a_step_that_runs_long_prints_a_line_each_minute() {
 
 #[test]
 fn verbose_shows_a_step_that_its_guard_skipped() {
-    let rows = [(false, ""), (true, "skipped exec at main.rcl:2:1\n")];
+    let rows = [(false, ""), (true, "skipped  exec at main.rcl:2:1\n")];
     for (verbose, want) in rows {
         let program = Program {
             positions: (1..=2).map(|l| Position::new("main.rcl", l, 1)).collect(),

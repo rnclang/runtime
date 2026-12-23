@@ -3,9 +3,10 @@
 //! It writes, on standard error by default:
 //!
 //! - one line for each step that has a title, when it ends: its status
-//!   (`ok`, `changed`, `skipped`, `failed`, and in a dry run also `planned`
-//!   or `unknown`, dry-run.md, section 4), the title, and the duration if
-//!   it is above one second. A step whose guard is false has no title,
+//!   (`ok`, `changed`, `changed?` if nobody knows whether it changed
+//!   something, `skipped`, `failed`, and in a dry run also `planned` or
+//!   `unknown`, dry-run.md, section 4), the title, and the duration if it
+//!   is above one second. A step whose guard is false has no title,
 //!   because the title is evaluated after the guard (execution.md, section
 //!   2); it is only counted;
 //! - the text of `message`, as it is;
@@ -21,7 +22,9 @@
 //!   name and its error, and at the end the hosts by outcome, with the value
 //!   of `--limit` that selects those where the scenario did not succeed;
 //! - a warning of the tool, on a line of its own;
-//! - a last line that counts the steps by status and gives the duration;
+//! - a last line that counts the steps by status and gives the duration. As
+//!   in the record of the run, a step that may have changed something counts
+//!   as changed;
 //! - with `--verbose`, the output of processes while they run, as it is, a
 //!   line for each step that its guard skipped: `skipped`, the name of the
 //!   operation and the position, and in a run over an inventory a line for
@@ -49,8 +52,9 @@ use crate::value::{Kind, Value, json};
 /// How many lines of each output of a process a failure block shows.
 const OUTPUT_LINES: usize = 10;
 
-/// The width of the status column.
-const STATUS_WIDTH: usize = 8;
+/// The width of the status column: the longest status, `changed?`, and a
+/// space.
+const STATUS_WIDTH: usize = 9;
 
 /// The width of the column of the outcome of a host.
 const HOST_WIDTH: usize = 13;
@@ -87,6 +91,8 @@ impl Style {
 enum Status {
     Ok,
     Changed,
+    /// It succeeded, and nobody knows whether it changed something.
+    Maybe,
     Skipped,
     Failed,
     Planned,
@@ -98,6 +104,8 @@ impl Status {
         match self {
             Status::Ok => "ok",
             Status::Changed => "changed",
+            // As `runcil history` writes it.
+            Status::Maybe => "changed?",
             Status::Skipped => "skipped",
             Status::Failed => "failed",
             Status::Planned => StepState::Planned.as_str(),
@@ -108,7 +116,7 @@ impl Status {
     fn color(self) -> &'static str {
         match self {
             Status::Ok => "32",
-            Status::Changed => "33",
+            Status::Changed | Status::Maybe => "33",
             Status::Skipped => "36",
             Status::Failed => "1;31",
             Status::Planned => "33",
@@ -128,8 +136,9 @@ impl Status {
         match field("status").as_ref().and_then(Value::as_str) {
             Some("skipped") => Status::Skipped,
             Some("failed") => Status::Failed,
+            _ if field("changed") == Some(Value::FALSE) => Status::Ok,
             _ if field("changed") == Some(Value::TRUE) => Status::Changed,
-            _ => Status::Ok,
+            _ => Status::Maybe,
         }
     }
 }
@@ -165,7 +174,7 @@ pub struct Text<W: Write + Send> {
     style: Style,
     /// A running step is shown on the last line, without a line end.
     pending: bool,
-    counts: [u64; 6],
+    counts: [u64; 7],
     /// The failure that a block already showed: its code and position.
     shown: Option<(String, Position)>,
     /// The output of processes is shown.
@@ -250,7 +259,7 @@ impl<W: Write + Send> Text<W> {
             out,
             style,
             pending: false,
-            counts: [0; 6],
+            counts: [0; 7],
             shown: None,
             verbose: false,
             open_line: false,
@@ -554,7 +563,8 @@ impl<W: Write + Send> Text<W> {
             let word = self.paint(Status::Changed.color(), "pending");
             writeln!(self.out, "{word} handler {name} at {at} on {machine}")?;
         }
-        let [ok, changed, skipped, failed, planned, unknown] = self.counts;
+        let [ok, changed, maybe, skipped, failed, planned, unknown] = self.counts;
+        let changed = changed + maybe;
         let left = if planned + unknown > 0 {
             format!(", {planned} planned, {unknown} unknown")
         } else {
@@ -609,6 +619,12 @@ impl<W: Write + Send> Text<W> {
                     running.waits = true;
                 }
                 Ok(())
+            }
+            Event::Unwritten { message, .. } => {
+                self.clear()?;
+                let word = self.paint(Status::Failed.color(), "error");
+                writeln!(self.out, "{word}: {message}")?;
+                self.out.flush()
             }
             Event::Warning { message, .. } => {
                 self.clear()?;
