@@ -28,9 +28,10 @@ pub static FILE: File = File;
 /// The values of `state` of `file` and `directory`.
 pub(crate) const STATES: [&str; 2] = ["present", "absent"];
 
-/// An invocation that fails before the operation starts, at the operation
-/// (operations.md, section 4.2). The test belongs to the binding, so no
-/// other try is made (execution.md, section 3.2).
+/// Arguments that do not go together: the try fails when it starts, before
+/// any call of the machine, at the operation and with the outcome
+/// `notStarted` (operations.md, section 1.3). The failure is one of the
+/// binding, so no other try is made (execution.md, section 3.2).
 pub(crate) fn invalid(message: impl Into<String>) -> Outcome {
     failed(Failure::new(
         Code::INVALID_ARGUMENT,

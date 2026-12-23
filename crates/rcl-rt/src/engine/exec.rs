@@ -332,8 +332,8 @@ fn check_known(op: &dyn Operation, args: &Args) -> Result<(), ArgError> {
 /// (execution.md, section 3.2).
 fn retried(code: Code) -> bool {
     ![
-        // A combination of arguments that an operation refuses before it
-        // starts is a failure of the binding (operations.md, section 4.2).
+        // Arguments that do not go together are a failure of the binding
+        // (operations.md, section 1.3).
         Code::INVALID_ARGUMENT,
         Code::EXPLICIT_FAILURE,
         Code::TIMEOUT,
