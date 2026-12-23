@@ -16,6 +16,7 @@ use rcl_rt::engine::{
 };
 use rcl_rt::engine::{Changed, Planning};
 use rcl_rt::event::{Event, Position, Sink};
+use rcl_rt::host::Machine;
 use rcl_rt::host::scripted::Scripted;
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, EvalError, Pos};
@@ -434,13 +435,21 @@ pub fn execute(p: &Program) -> (RunResult, Vec<String>) {
 
 /// Runs `p` with `clock`.
 pub fn execute_on(p: &Program, clock: &dyn Clock) -> (RunResult, Vec<String>) {
-    let target = Scripted::new("web", vec![]);
+    execute_with(p, clock, &Scripted::new("web", vec![]))
+}
+
+/// Runs `p` with `clock` on `machine`.
+pub fn execute_with(
+    p: &Program,
+    clock: &dyn Clock,
+    machine: &dyn Machine,
+) -> (RunResult, Vec<String>) {
     let mut sink = Recorder::default();
     let mut env = Env {
         clock,
         sink: &mut sink,
         mode: &Run,
-        target: &target,
+        target: machine,
         provider: &rcl_rt::session::Direct::default(),
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,

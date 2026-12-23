@@ -51,7 +51,7 @@ impl Operation for Reboot {
         // Until the reboot starts, a failure changed nothing.
         let before = match session.boot_id() {
             Ok(id) => id,
-            Err(failure) => return Outcome::failure(failure, Some(false)),
+            Err(failure) => return Outcome::failure(failure.before_change(), Some(false)),
         };
         if let Err(failure) = session.restart() {
             let changed = (failure.progress == Progress::NotStarted).then_some(false);

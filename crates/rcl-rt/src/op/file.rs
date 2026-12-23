@@ -110,11 +110,14 @@ fn backup<'a>(
     let Some(backup) = backup else {
         return Ok(None);
     };
-    match cx.machine.stat(path)? {
+    // Both calls only read, and `write` is the first one that can change
+    // something.
+    let stat = |path| cx.machine.stat(path).map_err(Failure::before_change);
+    match stat(path)? {
         Some(found) if matches!(found.kind, FileKind::File | FileKind::Link) => {}
         _ => return Ok(None),
     }
-    match cx.machine.stat(backup)? {
+    match stat(backup)? {
         Some(found) if found.kind != FileKind::File => Err(Failure::new(
             Code::WRONG_FILE_KIND,
             Progress::Completed,
