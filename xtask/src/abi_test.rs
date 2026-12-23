@@ -178,7 +178,8 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         // No program here opens an ssh session, so none may hold the
         // client: its crates and their C code stay out of a program that
         // does not use them.
-        for path in [&program, &lean, &suite, &record, &functions, &cases] {
+        let all = [&program, &lean, &suite, &record, &functions, &cases];
+        for path in all.into_iter().chain(&world) {
             let client = symbols_matching(&bin, path, ssh_symbol)?;
             if !client.is_empty() {
                 return Err(format!(

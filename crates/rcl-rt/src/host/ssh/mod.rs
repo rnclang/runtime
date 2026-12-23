@@ -12,7 +12,9 @@
 //! the runtime that uses `tokio`: a [`Driver`] runs one single-thread
 //! runtime on a background thread, which starts when the first connection
 //! opens. The engine stays blocking. A call sends a task to that thread and
-//! waits for it, and a channel reads its messages from the calling thread.
+//! waits for it. A task of each channel keeps its output until the calling
+//! thread takes it, so one channel that nobody reads does not hold up the
+//! others.
 //!
 //! [`Driver::open`] opens a connection with up to three tries, with waits of
 //! one and three seconds between them. Only a machine that cannot be
@@ -277,6 +279,21 @@ impl Driver {
             }
         }
         Err(last.unwrap_or_else(|| timed_out(&target.label())))
+    }
+
+    /// One try of [`Driver::open`], for an engine that makes the tries
+    /// itself (design/runtime.md, section 4.4): within `connectTimeout` and
+    /// the deadline of `watch`, without a wait. `RCL5301` is the failure
+    /// that may be tried again.
+    pub fn open_once(
+        &self,
+        settings: &Settings,
+        via: Option<&Connection>,
+        watch: &Watch<'_>,
+    ) -> Result<Connection, Failure> {
+        let target = Arc::new(login::Target::new(settings, &self.known)?);
+        let background = self.background()?;
+        self.attempt(&background, &target, via, watch)
     }
 
     /// One try to open a connection, within `connectTimeout` and the

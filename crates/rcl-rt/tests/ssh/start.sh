@@ -4,7 +4,7 @@
 # rcl-ssh-target, which only the first one reaches, by the name target.
 # $1 is the directory of keys.sh. DOCKER is the docker command, such as
 # "docker --context name". Prints the lines that the tests read from the
-# environment.
+# environment. If it fails, it removes what it created.
 set -eu
 keys=$1
 docker=${DOCKER:-docker}
@@ -12,16 +12,31 @@ prefix=${RCL_TEST_SSH_PREFIX:-rcl-ssh}
 password=${RCL_TEST_SSH_PASSWORD:?the password of the user rcl}
 here=$(cd "$(dirname "$0")" && pwd)
 public=$(mktemp -d)
-trap 'rm -rf "$public"' EXIT
+network=false
+created=
+started=false
+cleanup() {
+    rm -rf "$public"
+    if [ "$started" = false ]; then
+        for name in $created; do
+            $docker rm -f "$prefix-$name" >/dev/null 2>&1 || true
+        done
+        if [ "$network" = true ]; then
+            $docker network rm "$prefix" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+trap cleanup EXIT
 cp "$keys"/*.pub "$public"/
 $docker network create "$prefix" >/dev/null
+network=true
 for name in target jump; do
-    publish=
-    [ "$name" = jump ] && publish='-p 127.0.0.1::22'
+    if [ "$name" = jump ]; then set -- -p 127.0.0.1::22; else set --; fi
     $docker create --name "$prefix-$name" --network "$prefix" \
-        --network-alias "$name" $publish \
+        --network-alias "$name" "$@" \
         -e RCL_TEST_SSH_PASSWORD="$password" \
         debian:12 sh /server.sh >/dev/null
+    created="$created $name"
     $docker cp "$here/server.sh" "$prefix-$name:/server.sh"
     $docker cp "$public/." "$prefix-$name:/keys"
     $docker start "$prefix-$name" >/dev/null
@@ -38,6 +53,14 @@ for name in target jump; do
         sleep 1
     done
 done
-port=$($docker port "$prefix-jump" 22/tcp | head -n 1 | sed 's/.*://')
+published=$($docker port "$prefix-jump" 22/tcp)
+port=$(printf '%s\n' "$published" | head -n 1 | sed 's/.*://')
+case $port in
+    '' | *[!0-9]*)
+        echo "the port of $prefix-jump is not known: $published" >&2
+        exit 1
+        ;;
+esac
+started=true
 echo "RCL_TEST_SSH_PORT=$port"
 echo "RCL_TEST_SSH_KEYS=$keys"

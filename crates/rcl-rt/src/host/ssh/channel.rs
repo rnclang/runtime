@@ -6,9 +6,12 @@
 //! single quotes. The bootstrap of `posix` holds no single quote, no `!`
 //! and no line feed, so the line means the same to every login shell.
 //!
-//! The thread that called [`Connection::start`] reads the messages of the
-//! channel itself, so a slow reader holds the data back on the machine
-//! instead of in memory. A thread of its own copies the input in pieces of
+//! `russh` reads the connection in one task and puts the messages of each
+//! channel into a short queue, and it waits when one queue is full: a
+//! channel whose reader is slow or gone would hold up every other channel
+//! of the connection. So a task of each channel moves its messages into a
+//! queue of its own as they come, up to [`HELD_MAX`] bytes of output, which
+//! the reader then takes. A thread of its own copies the input in pieces of
 //! 64 KiB and then sends the end of the input.
 
 use std::collections::VecDeque;
@@ -23,6 +26,7 @@ use std::time::{Duration, Instant};
 use russh::client::Msg;
 use russh::{ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf, Sig};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{Semaphore, mpsc};
 
 use super::{Background, Connection};
 use crate::diag::Code;
@@ -31,6 +35,10 @@ use crate::host::{Exit, Failure, Progress, Stream};
 
 /// The size of the pieces of the input.
 const PIECE: usize = 64 * 1024;
+
+/// The most output that a channel holds for its reader. Past it, the task
+/// of the channel waits, and so does the connection, as without the task.
+const HELD_MAX: usize = 16 * 1024 * 1024;
 
 /// The first wait before the machine is asked again for a channel that it
 /// refused because too many are open.
@@ -168,26 +176,37 @@ impl Transport for Connection {
             })
             .await
         });
-        match answered {
-            Ok(Ok(())) => {}
-            Ok(Err(failure)) => return Err(failure),
-            Err(_) => {
-                return Err(lost(
-                    machine,
-                    &format!(
-                        "it did not answer a request within {}s",
-                        open.limit.as_secs_f64()
-                    ),
-                ));
-            }
+        let failure = match answered {
+            Ok(Ok(())) => None,
+            Ok(Err(failure)) => Some(failure),
+            Err(_) => Some(lost(
+                machine,
+                &format!(
+                    "it did not answer a request within {}s",
+                    open.limit.as_secs_f64()
+                ),
+            )),
+        };
+        if let Some(failure) = failure {
+            // Without a close the machine would keep the channel, and a
+            // shell that started would wait for its input.
+            drop(read);
+            runtime.spawn(async move {
+                let _ = write.close().await;
+            });
+            return Err(failure);
         }
+        let room = Arc::new(Semaphore::new(HELD_MAX));
+        let (sender, held) = mpsc::unbounded_channel();
+        runtime.spawn(drain(read, sender, Arc::clone(&room)));
         let (stop, stopped) = tokio::sync::watch::channel(());
         let writer = write.make_writer();
         let feeder = Arc::clone(&open.background);
         thread::spawn(move || feed(&feeder.handle, writer, input, stopped));
         Ok(Box::new(SshChannel {
             background: Arc::clone(&open.background),
-            read: Some(read),
+            held: Some(held),
+            room,
             write: Some(write),
             early,
             exit: None,
@@ -195,6 +214,38 @@ impl Transport for Connection {
             stop: Some(stop),
             kernel: open.kernel.clone(),
         }))
+    }
+}
+
+/// The room in the queue of a channel that a message takes: the size of its
+/// output, at most [`HELD_MAX`].
+fn size(msg: &ChannelMsg) -> u32 {
+    let n = match msg {
+        ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => data.len(),
+        _ => 0,
+    };
+    u32::try_from(n.min(HELD_MAX)).unwrap_or(u32::MAX)
+}
+
+/// Moves the messages of a channel into its queue as the connection gives
+/// them. When the reader is gone, `room` is closed, and the task drops what
+/// comes until the channel ends.
+async fn drain(
+    mut read: ChannelReadHalf,
+    held: mpsc::UnboundedSender<ChannelMsg>,
+    room: Arc<Semaphore>,
+) {
+    while let Some(msg) = read.wait().await {
+        let n = size(&msg);
+        if n > 0 {
+            match room.acquire_many(n).await {
+                Ok(permit) => permit.forget(),
+                Err(_) => continue,
+            }
+        }
+        if held.send(msg).is_err() {
+            room.close();
+        }
     }
 }
 
@@ -241,7 +292,10 @@ struct SshChannel {
     /// The thread of the connections, kept running while the channel is
     /// used, also after the last clone of the connection is gone.
     background: Arc<Background>,
-    read: Option<ChannelReadHalf>,
+    /// The messages that the task of the channel took from the connection.
+    held: Option<mpsc::UnboundedReceiver<ChannelMsg>>,
+    /// The output that the queue may still take.
+    room: Arc<Semaphore>,
     write: Option<ChannelWriteHalf<Msg>>,
     /// Messages that came with the answer to the request.
     early: VecDeque<ChannelMsg>,
@@ -261,6 +315,7 @@ impl SshChannel {
     fn end(&mut self, closed: bool) -> Event {
         self.done = true;
         self.stop = None;
+        self.room.close();
         match self.exit {
             Some(exit) => Event::Exit(exit),
             None if closed => {
@@ -271,6 +326,28 @@ impl SshChannel {
     }
 }
 
+impl SshChannel {
+    /// The next message from the queue of the channel, `None` when the
+    /// channel has ended, or nothing when `until` passes first.
+    fn take(&mut self, until: Option<Instant>) -> Option<Option<ChannelMsg>> {
+        let held = self.held.as_mut()?;
+        let runtime = &self.background.handle;
+        let msg = match until {
+            None => runtime.block_on(held.recv()),
+            Some(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                runtime
+                    .block_on(async { tokio::time::timeout(left, held.recv()).await })
+                    .ok()?
+            }
+        };
+        if let Some(msg) = &msg {
+            self.room.add_permits(size(msg) as usize);
+        }
+        Some(msg)
+    }
+}
+
 impl Channel for SshChannel {
     fn next(&mut self, wait: Option<Duration>) -> Option<Event> {
         let until = wait.map(|w| Instant::now() + w);
@@ -278,25 +355,10 @@ impl Channel for SshChannel {
             if self.done {
                 return None;
             }
-            let msg =
-                match self.early.pop_front() {
-                    Some(msg) => Some(msg),
-                    None => {
-                        let read = self.read.as_mut()?;
-                        match until {
-                            None => self.background.handle.block_on(read.wait()),
-                            Some(until) => {
-                                let left = until.saturating_duration_since(Instant::now());
-                                match self.background.handle.block_on(async {
-                                    tokio::time::timeout(left, read.wait()).await
-                                }) {
-                                    Ok(msg) => msg,
-                                    Err(_) => return None,
-                                }
-                            }
-                        }
-                    }
-                };
+            let msg = match self.early.pop_front() {
+                Some(msg) => Some(msg),
+                None => self.take(until)?,
+            };
             match msg {
                 Some(ChannelMsg::Data { data }) => {
                     return Some(Event::Output(Stream::Stdout, data.to_vec()));
@@ -319,9 +381,10 @@ impl Channel for SshChannel {
 
     fn detach(mut self: Box<Self>) {
         // The channel stays open until the command ends. Without a reader,
-        // the client drops what the machine sends.
+        // its task drops what the machine sends.
         self.done = true;
         self.stop = None;
+        self.room.close();
     }
 }
 
@@ -331,7 +394,8 @@ impl Drop for SshChannel {
             return;
         }
         self.stop = None;
-        self.read = None;
+        self.room.close();
+        self.held = None;
         if let Some(write) = self.write.take() {
             self.background.handle.spawn(async move {
                 let _ = write.signal(Sig::KILL).await;

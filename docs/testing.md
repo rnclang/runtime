@@ -88,7 +88,9 @@ format, the agent, a password, a refused key followed by the password), a
 key that is unknown, changed, revoked, hashed or given as `hostKey`, a jump
 host, a connection cut or gone quiet during a command, a server that starts
 to listen after the first try, twenty first contacts at once that add
-twenty whole lines to `known_hosts`, and `posix` and `sudo` over ssh. A
+twenty whole lines to `known_hosts`, a command whose output nobody reads
+while another runs on the same connection, and `posix` and `sudo` over
+ssh. A
 test that cuts or holds a connection goes through a TCP forwarder of its
 own.
 
@@ -110,7 +112,8 @@ of Docker. With a remote host of Docker, forward that port first, for
 example with `ssh -N -L 2222:127.0.0.1:<port> <host>`, and set
 `RCL_TEST_SSH_PORT=2222`. `DOCKER` names the docker command, such as
 `docker --context <name>`, and `RCL_TEST_SSH_PREFIX` the names of the
-containers and the network (default `rcl-ssh`). Remove them afterwards:
+containers and the network (default `rcl-ssh`). If it fails, it removes
+what it created; after the tests, remove the servers yourself:
 
 ```sh
 docker rm -f rcl-ssh-jump rcl-ssh-target

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use rcl_rt::Code;
 use rcl_rt::clock::{Clock, SystemClock, Watch};
-use rcl_rt::host::posix::Posix;
+use rcl_rt::host::posix::{Posix, Transport};
 use rcl_rt::host::ssh::{Connection, Driver, Settings, Verify, known};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Progress, WriteRequest};
@@ -43,7 +43,10 @@ struct Server {
 }
 
 fn server() -> Option<Server> {
-    let port = std::env::var("RCL_TEST_SSH_PORT").ok()?.parse().ok()?;
+    let text = std::env::var("RCL_TEST_SSH_PORT").ok()?;
+    let port = text
+        .parse()
+        .unwrap_or_else(|_| panic!("RCL_TEST_SSH_PORT is {text:?}, not a port"));
     Some(Server {
         host: std::env::var("RCL_TEST_SSH_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned()),
         port,
@@ -312,6 +315,15 @@ fn real_each_way_to_log_in() {
     assert_failure(open(&encrypted), Code::AUTHENTICATION_FAILED, "encrypted");
     encrypted.passphrase = Some(Zeroizing::new(b"wrong".to_vec()));
     assert_failure(open(&encrypted), Code::AUTHENTICATION_FAILED, "passphrase");
+
+    // One try alone, as an engine that makes the tries calls it.
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: Some(clock.elapsed() + 30 * SECOND),
+    };
+    let once = Driver::new().open_once(&plain, None, &watch).unwrap();
+    assert_eq!(once.kernel(), "Linux");
 
     let mut rsa = base();
     rsa.identity = Some(server.key("id_rsa"));
@@ -718,6 +730,31 @@ fn real_twenty_first_contacts_leave_twenty_whole_lines() {
         .collect();
     want.sort();
     assert_eq!(names, want);
+}
+
+/// A command whose output nobody reads does not hold up the other
+/// channels of its connection: russh waits for the queue of each channel.
+#[test]
+fn real_an_unread_channel_does_not_hold_up_the_connection() {
+    let server = server_or_skip!();
+    let dir = Dir::new("unread");
+    let connection = open(&server.settings(server.port, &dir.join("known_hosts"))).unwrap();
+    let command: Vec<String> = ["sh", "-c", "head -c 8000000 /dev/zero; sleep 60"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let unread = connection
+        .start(&command, Box::new(std::io::empty()))
+        .unwrap();
+    thread::sleep(Duration::from_secs(2));
+    let start = Instant::now();
+    assert_eq!(output(&machine(&connection), &["echo", "ok"]), "ok\n");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    drop(unread);
 }
 
 #[test]
