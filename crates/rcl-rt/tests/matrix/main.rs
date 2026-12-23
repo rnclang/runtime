@@ -94,6 +94,7 @@ rules! {
         s4_2_an_absent_file
         s4_2_validate_checks_the_new_file
         s4_2_validate_runs_a_program_of_the_machine
+        s4_2_validate_that_is_ended_leaves_the_target
         s4_2_backup_keeps_the_content_before_the_change
         s4_2_backup_is_as_private_as_the_old_file
         s4_2_backup_that_cannot_be_written

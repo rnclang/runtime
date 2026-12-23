@@ -31,6 +31,7 @@ use crate::host::{
     CreateRequest, Created, DirectoryRequest, ExecRequest, Exit, Failure, FileInfo, FileKind,
     Machine, Progress, Removal, WriteRequest, Written,
 };
+use crate::say;
 
 /// The most symbolic links that `write` follows, as `SYMLOOP_MAX` of Linux.
 const LINKS: usize = 40;
@@ -918,10 +919,20 @@ fn validate(cmd: &[String], path: &Path, watch: &Watch<'_>) -> Result<(), Failur
         )
     })?;
     if let Some(code) = result.stopped {
-        return Err(fail(
-            code,
-            format!("{program} did not end before the deadline; the target is unchanged"),
-        ));
+        // The outcome of a deadline and of a cancellation is unknown, as on
+        // every other machine (operations.md, chapter 7).
+        let message = if code == Code::CANCELED {
+            say!(
+                "the run was canceled before {} ended; the target is unchanged",
+                program
+            )
+        } else {
+            say!(
+                "{} did not end before the deadline; the target is unchanged",
+                program
+            )
+        };
+        return Err(Failure::new(code, Progress::Unknown, message));
     }
     let how = match result.exit {
         Exit::Code(0) => return Ok(()),

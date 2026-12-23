@@ -2,6 +2,8 @@
 //! the operations through the engine, and a look at the entries that does
 //! not use the calls on files under test.
 
+use std::time::{Duration, Instant};
+
 use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{
@@ -252,6 +254,29 @@ impl On {
         let clock = ManualClock::new(SystemClock::new().now());
         let pass = || clock.advance(SECOND);
         self.perform(&Run, &clock, &pass, Some(SECOND), op, args)
+    }
+
+    /// Performs an operation, and calls `stop` when the entry `started`
+    /// is there, which the operation makes when it is under way.
+    pub fn run_and_stop(
+        &self,
+        started: &str,
+        clock: &dyn Clock,
+        timeout: Option<i64>,
+        stop: &(dyn Fn() + Sync),
+        op: &'static dyn Operation,
+        args: Args<'_>,
+    ) -> Ran {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(30);
+                while self.found(started).is_none() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                stop();
+            });
+            self.perform(&Run, clock, &|| {}, timeout, op, args)
+        })
     }
 
     fn perform(
