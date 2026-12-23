@@ -90,7 +90,8 @@ known by one of its two types of keys or by a type that it does not have, a
 jump host, a connection cut or gone quiet during a command, a server that
 starts to listen after the first try, twenty first contacts at once that add
 twenty whole lines to `known_hosts`, a command whose output nobody reads
-while another runs on the same connection, a copy of 64 MiB into a program
+while another runs on the same connection, the same for a command that takes
+64 MiB of input before its output, a copy of 64 MiB into a program
 that reads nothing for some seconds (over one connection, behind one jump
 host, and two in opposite directions), `posix` and `sudo` over ssh, a
 program with sessions of `ssh` and `sudo`, and a session with

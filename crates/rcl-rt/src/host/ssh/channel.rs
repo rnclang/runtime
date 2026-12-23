@@ -7,12 +7,15 @@
 //! and no line feed, so the line means the same to every login shell.
 //!
 //! `russh` reads the connection in one task and puts the messages of each
-//! channel into a short queue, and it waits when one queue is full: a
-//! channel whose reader is slow or gone would hold up every other channel
-//! of the connection. So a task of each channel moves its messages into a
-//! queue of its own as they come, up to [`HELD_MAX`] bytes of output, which
-//! the reader then takes. A thread of its own copies the input in pieces of
-//! 64 KiB and then sends the end of the input.
+//! channel into a queue of 100 messages, and it waits when one queue is
+//! full. Output alone cannot fill it: `russh` joins what comes, and the
+//! window of the channel limits it. But each new window for the input is a
+//! message too, so a command that takes much input while nobody reads its
+//! output would hold up every other channel of the connection. So a task of
+//! each channel moves its messages into a queue of its own as they come, up
+//! to [`HELD_MAX`] bytes of output, which the reader then takes. A thread of
+//! its own copies the input in pieces of 64 KiB and then sends the end of
+//! the input.
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -37,7 +40,8 @@ use crate::host::{Exit, Failure, Progress, Stream};
 const PIECE: usize = 64 * 1024;
 
 /// The most output that a channel holds for its reader. Past it, the task
-/// of the channel waits, and so does the connection, as without the task.
+/// of the channel waits, the machine gets no new window for the output, and
+/// the command waits. The other channels of the connection go on.
 const HELD_MAX: usize = 16 * 1024 * 1024;
 
 /// The first wait before the machine is asked again for a channel that it
