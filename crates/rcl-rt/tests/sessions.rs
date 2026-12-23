@@ -1,0 +1,1160 @@
+//! Sessions in the engine (design/runtime.md, sections 13.17 to 13.20):
+//! the target, the opening at the first need with up to three tries, one
+//! opening for operations that wait, a lost connection, the closing in the
+//! reverse order of the rows, the settings and `once: session`. A provider
+//! of the test opens the sessions: it names the machine of each try and
+//! fails the tries that a row of the test scripts.
+
+mod common;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use common::*;
+use rcl_rt::clock::{Clock, Waited, Watch};
+use rcl_rt::engine::mode::{DryRun, Mode, Run};
+use rcl_rt::engine::{
+    Args, Binding, Changed, Env, Expr, Invocation, Module, OpCx, OpInfo, Operation, Outcome,
+    Planning, Policy, Program, RunResult, Sensitive, Sequence, SessionAddr, SessionKind,
+    SessionRow, Settings, Step, Stop,
+};
+use rcl_rt::event::{Event, RunStatus, Sink};
+use rcl_rt::host::scripted::Scripted;
+use rcl_rt::host::{Failure, Machine, Progress};
+use rcl_rt::session::sudo::SUDO;
+use rcl_rt::session::{
+    Below, Connection, Constant, Opened, Profile, Provider, SessionInfo, SessionType, Setting,
+    SettingType, Settings as Bound,
+};
+use rcl_rt::value::Value;
+use rcl_rt::{Code, EvalError};
+
+/// A type that reaches its machine by the setting `host`, as `ssh` does.
+struct Remote(&'static SessionInfo);
+
+/// The settings of the types of the test.
+const SETTINGS: &[Setting] = &[
+    Setting {
+        name: "host",
+        ty: SettingType::String,
+        sensitive: Sensitive::Reject,
+        default: None,
+        minimum: None,
+        maximum: None,
+        choices: &[],
+    },
+    Setting {
+        name: "port",
+        ty: SettingType::Int,
+        sensitive: Sensitive::Reject,
+        default: Some(Constant::Int(22)),
+        minimum: Some(1),
+        maximum: Some(65535),
+        choices: &[],
+    },
+];
+
+static REMOTE_INFO: SessionInfo = SessionInfo {
+    contract: "test",
+    name: "remote",
+    settings: SETTINGS,
+    via: None,
+    // A session of the type names its profile with a setting, as `ssh`
+    // does: it is never the machine of the program.
+    profile: Profile::Argument(0),
+    reconnect: true,
+    concurrent: true,
+};
+
+/// A type without the capabilities `reconnect` and `concurrentOperations`.
+static SERIAL_INFO: SessionInfo = SessionInfo {
+    contract: "test",
+    name: "serial",
+    settings: SETTINGS,
+    via: None,
+    profile: Profile::Argument(0),
+    reconnect: false,
+    concurrent: false,
+};
+
+static REMOTE: Remote = Remote(&REMOTE_INFO);
+static SERIAL: Remote = Remote(&SERIAL_INFO);
+
+impl SessionType for Remote {
+    fn info(&self) -> &'static SessionInfo {
+        self.0
+    }
+
+    fn open(&self, _: &Bound, _: Below<'_>, _: &Watch<'_>) -> Opened {
+        unreachable!("the provider of the test opens every session")
+    }
+}
+
+/// What the provider does.
+#[derive(Default)]
+struct Lab {
+    /// The failures of the next tries, by machine, in their order.
+    script: Mutex<Vec<(&'static str, Code)>>,
+    /// How long a try takes.
+    takes: i64,
+    /// The tries and the closings, in their order.
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Lab {
+    fn failing(script: &[(&'static str, Code)]) -> Lab {
+        Lab {
+            script: Mutex::new(script.to_vec()),
+            ..Lab::default()
+        }
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Provider for Lab {
+    fn open(
+        &self,
+        ty: &'static dyn SessionType,
+        settings: &Bound,
+        below: Below<'_>,
+        watch: &Watch<'_>,
+    ) -> Opened {
+        let info = ty.info();
+        let machine = if info.name == "sudo" {
+            format!(
+                "{}@{}",
+                settings.text(1).unwrap_or("root"),
+                below.machine_name().unwrap_or("?")
+            )
+        } else {
+            settings.text(0).unwrap_or("?").to_owned()
+        };
+        if self.takes > 0 && watch.wait(self.takes) != Waited::Done {
+            return Opened::failed(
+                &machine,
+                Failure::new(Code::HOST_UNREACHABLE, Progress::NotStarted, "timed out"),
+            );
+        }
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        log.push(format!("open {machine}"));
+        drop(log);
+        let mut script = self.script.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = script.iter().position(|(m, _)| *m == machine) {
+            let (_, code) = script.remove(i);
+            return Opened::failed(
+                &machine,
+                Failure::new(code, Progress::NotStarted, "scripted"),
+            );
+        }
+        Opened {
+            machine: machine.clone(),
+            connection: Ok(Arc::new(Lane {
+                machine: Scripted::new(&machine, vec![]),
+                log: Arc::clone(&self.log),
+            })),
+        }
+    }
+}
+
+/// A connection of the provider of the test.
+struct Lane {
+    machine: Scripted,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Connection for Lane {
+    fn machine(&self) -> &dyn Machine {
+        &self.machine
+    }
+
+    fn close(&self) -> Result<(), String> {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("close {}", self.machine.name()));
+        Ok(())
+    }
+}
+
+rcl_rt::result_type!(WHERE_RESULT, "where", []);
+
+/// An operation of `host`: its output is the name of its machine. It fails
+/// with the code of its argument `fail`, after `time`.
+struct Where;
+
+static WHERE: Where = Where;
+
+static WHERE_INFO: OpInfo = OpInfo {
+    sensitive: &[],
+    changed: Changed::Computed,
+    planning: Planning::No,
+    application: false,
+    cancellation: false,
+    diff: false,
+    contract: "test",
+    name: "where",
+    args: &["fail", "time"],
+    host: true,
+    result: &WHERE_RESULT,
+    timeout: None,
+    reconciliation: false,
+    form_of: None,
+};
+
+impl Operation for Where {
+    fn info(&self) -> &'static OpInfo {
+        &WHERE_INFO
+    }
+
+    fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
+        if let Some(time) = args.get(1).as_duration() {
+            cx.watch().wait(time);
+        }
+        if let Some(code) = args.get(0).as_int() {
+            return Outcome::failure(
+                Failure::new(
+                    Code(u16::try_from(code).unwrap()),
+                    Progress::Unknown,
+                    "scripted",
+                ),
+                None,
+            );
+        }
+        let mut outcome = Outcome::success(Some(false), Vec::new());
+        outcome.output = Value::str(cx.machine.name());
+        outcome
+    }
+}
+
+/// An operation of `host` that only reads, so that a dry run performs it.
+/// Its output is the name of its machine.
+struct Look;
+
+static LOOK: Look = Look;
+
+static LOOK_INFO: OpInfo = OpInfo {
+    planning: Planning::Yes,
+    name: "look",
+    args: &[],
+    ..WHERE_INFO
+};
+
+impl Operation for Look {
+    fn info(&self) -> &'static OpInfo {
+        &LOOK_INFO
+    }
+
+    fn perform(&self, cx: &mut OpCx<'_>, _: &Args) -> Outcome {
+        let mut outcome = Outcome::success(Some(false), Vec::new());
+        outcome.output = Value::str(cx.machine.name());
+        outcome
+    }
+}
+
+/// `where` at `line`.
+fn here(line: u32) -> Invocation {
+    Invocation::new(&WHERE, at(line))
+}
+
+/// `where` at `line` that fails with `code`.
+fn failing(line: u32, code: Code) -> Invocation {
+    here(line)
+        .arg("fail", lit(at(line), Value::int(code.0.into())))
+        .unwrap()
+}
+
+/// A row of `sessions` named `name` that reaches `host`.
+fn remote(name: &str) -> SessionRow {
+    SessionRow::new(SessionKind::Managed, name, Some(&REMOTE))
+}
+
+/// The step that binds the row `row` with `host`.
+fn bind(row: usize, line: u32, host: &str) -> Step {
+    Step::Session(Binding {
+        row,
+        pos: at(line),
+        args: vec![(0, lit(at(line), Value::str(host)))],
+    })
+}
+
+/// A row of this sequence.
+fn row(index: usize) -> SessionAddr {
+    SessionAddr::Row { outward: 0, index }
+}
+
+/// A row of the sequence around this one.
+fn outer(index: usize) -> SessionAddr {
+    SessionAddr::Row { outward: 1, index }
+}
+
+/// A sequence with session rows and steps.
+fn steps(rows: Vec<SessionRow>, steps: Vec<Step>) -> Sequence {
+    let mut seq = Sequence::new(0, steps);
+    seq.sessions = rows;
+    seq
+}
+
+/// The events of sessions and the machines of steps, as short lines.
+#[derive(Default)]
+struct Lines(Vec<String>);
+
+impl Sink for Lines {
+    fn event(&mut self, event: &Event<'_>) {
+        let line = match event {
+            Event::Opening {
+                time,
+                at,
+                session,
+                machine,
+            } => format!("{}s opening {session} {machine} {at}", time.secs),
+            Event::Closed {
+                time,
+                session,
+                machine,
+                error,
+            } => format!(
+                "{}s closed {session} {machine}{}",
+                time.secs,
+                error.map(|e| format!(" {e}")).unwrap_or_default()
+            ),
+            Event::Waiting {
+                time,
+                session: Some(session),
+                wait,
+                ..
+            } => format!("{}s waiting {session} {}s", time.secs, wait / SECOND),
+            Event::Started { time, step, .. } => format!(
+                "{}s started {} {} {}",
+                time.secs,
+                step.operation,
+                step.at,
+                step.machine.unwrap_or("-")
+            ),
+            Event::Finished {
+                time, step, result, ..
+            } => {
+                let field = |name| {
+                    result
+                        .as_record()
+                        .and_then(|r| r.field(name))
+                        .map(rcl_rt::value::notation::write)
+                        .unwrap_or_default()
+                };
+                format!(
+                    "{}s finished {} {} {} {} {}",
+                    time.secs,
+                    step.operation,
+                    step.at,
+                    step.machine.unwrap_or("-"),
+                    field("status"),
+                    field("outcome"),
+                )
+            }
+            _ => return,
+        };
+        self.0.push(line);
+    }
+}
+
+/// Runs `p` with the provider `lab`, on the machine of the program
+/// `local`. Gives the result and the lines.
+fn go(p: &Program, lab: &Lab, clock: &dyn Clock) -> (RunResult, Vec<String>) {
+    go_in(p, lab, clock, &Run)
+}
+
+/// Runs `p` in the mode `mode`.
+fn go_in(p: &Program, lab: &Lab, clock: &dyn Clock, mode: &dyn Mode) -> (RunResult, Vec<String>) {
+    let target = Scripted::new("local", vec![]);
+    let mut sink = Lines::default();
+    let mut env = Env {
+        clock,
+        sink: &mut sink,
+        mode,
+        target: &target,
+        provider: lab,
+        settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
+    };
+    let result = rcl_rt::engine::run(p, &mut env, Vec::new());
+    (result, sink.0)
+}
+
+fn error(result: &RunResult) -> (Code, String) {
+    let e = result.error.as_ref().expect("the run failed");
+    (
+        e.code,
+        e.at.as_ref().map(ToString::to_string).unwrap_or_default(),
+    )
+}
+
+/// An operation works on the session before its head, and on the target
+/// without one. The session opens at its first need, once, and closes when
+/// the run of its sequence ends (sessions.md, sections 2.2 and 2.4).
+#[test]
+fn an_operation_works_on_the_session_before_its_head() {
+    let p = program(steps(
+        vec![remote("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(here(2)),
+            Step::Invoke(here(3).target(row(0))),
+            Step::Invoke(here(4).target(row(0))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(
+        lines,
+        [
+            "0s started where main.rcl:2:1 local",
+            "0s finished where main.rcl:2:1 local \"success\" \"completed\"",
+            "0s opening web web01 main.rcl:3:1",
+            "0s started where main.rcl:3:1 web01",
+            "0s finished where main.rcl:3:1 web01 \"success\" \"completed\"",
+            "0s started where main.rcl:4:1 web01",
+            "0s finished where main.rcl:4:1 web01 \"success\" \"completed\"",
+            "0s closed web web01",
+        ]
+    );
+    assert_eq!(lab.log(), ["open web01", "close web01"]);
+}
+
+/// A session that is never needed is never opened and never closed.
+#[test]
+fn a_session_that_no_step_needs_stays_idle() {
+    let p = program(steps(
+        vec![remote("web")],
+        vec![bind(0, 1, "web01"), Step::Invoke(here(2))],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success);
+    assert!(lines.iter().all(|l| !l.contains("web01")), "{lines:#?}");
+    assert!(lab.log().is_empty());
+}
+
+/// `sudo` works through the target without `via`, and through the row of
+/// `via` with it. The session below opens first, and the sessions close in
+/// the reverse order of the rows. The machine of `sudo` is the user and the
+/// machine below.
+#[test]
+fn a_session_opens_through_the_session_below_and_closes_before_it() {
+    let p = program(steps(
+        vec![
+            remote("web"),
+            SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(row(0)),
+            SessionRow::new(SessionKind::Undeclared, "sudo", Some(&SUDO)),
+        ],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Session(Binding {
+                row: 1,
+                pos: at(2),
+                args: vec![],
+            }),
+            Step::Invoke(here(3).target(row(1))),
+            Step::Invoke(here(4).target(row(2))),
+            Step::Invoke(here(5).target(row(0))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    let sessions: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("opening") || l.contains("closed"))
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            "0s opening web web01 main.rcl:3:1",
+            "0s opening root root@web01 main.rcl:3:1",
+            "0s opening sudo root@local main.rcl:4:1",
+            "0s closed sudo root@local",
+            "0s closed root root@web01",
+            "0s closed web web01",
+        ]
+    );
+}
+
+/// Only `RCL5301` leads to a further try to open, after one second and
+/// then three, each with a `waiting` event of the session. A try that
+/// opens nothing has no `started`; its failure has the outcome
+/// `notStarted` (sessions.md, sections 6.1 and 6.3).
+#[test]
+fn an_unreachable_machine_is_tried_three_times() {
+    let rows = [
+        (
+            vec![Code::HOST_UNREACHABLE, Code::HOST_UNREACHABLE],
+            Ok(4),
+            vec![
+                "0s opening web web01 main.rcl:2:1",
+                "0s waiting web 1s",
+                "1s opening web web01 main.rcl:2:1",
+                "1s waiting web 3s",
+                "4s opening web web01 main.rcl:2:1",
+                "4s started where main.rcl:2:1 web01",
+                "4s finished where main.rcl:2:1 web01 \"success\" \"completed\"",
+                "4s closed web web01",
+            ],
+        ),
+        (
+            vec![Code::HOST_UNREACHABLE; 3],
+            Err(Code::HOST_UNREACHABLE),
+            vec![
+                "0s opening web web01 main.rcl:2:1",
+                "0s waiting web 1s",
+                "1s opening web web01 main.rcl:2:1",
+                "1s waiting web 3s",
+                "4s opening web web01 main.rcl:2:1",
+                "4s finished where main.rcl:2:1 - \"failed\" \"notStarted\"",
+            ],
+        ),
+        (
+            vec![Code::AUTHENTICATION_FAILED],
+            Err(Code::AUTHENTICATION_FAILED),
+            vec![
+                "0s opening web web01 main.rcl:2:1",
+                "0s finished where main.rcl:2:1 - \"failed\" \"notStarted\"",
+            ],
+        ),
+    ];
+    for (script, want, lines_want) in rows {
+        let p = program(steps(
+            vec![remote("web")],
+            vec![bind(0, 1, "web01"), Step::Invoke(here(2).target(row(0)))],
+        ));
+        let script: Vec<(&str, Code)> = script.into_iter().map(|c| ("web01", c)).collect();
+        let lab = Lab::failing(&script);
+        let (result, lines) = go(&p, &lab, &Virtual::new());
+        assert_eq!(lines, lines_want, "{script:?}");
+        match want {
+            Ok(_) => assert_eq!(result.status, RunStatus::Success),
+            Err(code) => assert_eq!(error(&result), (code, "main.rcl:2:1".to_owned())),
+        }
+    }
+}
+
+/// A failed opening is a try of the operation: `attempts` tries it again,
+/// unless the code is never tried again (execution.md, section 3.2).
+#[test]
+fn a_failed_opening_is_a_try_of_the_operation() {
+    let rows = [
+        (Code::HOST_UNREACHABLE, 4, true),
+        (Code::HOST_KEY_REJECTED, 1, false),
+        (Code::AUTHENTICATION_FAILED, 1, false),
+        (Code::ELEVATION_FAILED, 1, false),
+    ];
+    for (code, opened, ok) in rows {
+        let p = program(steps(
+            vec![remote("web")],
+            vec![
+                bind(0, 1, "web01"),
+                Step::Invoke(
+                    here(2)
+                        .target(row(0))
+                        .policy(Policy::Attempts, lit(at(2), Value::int(2))),
+                ),
+            ],
+        ));
+        let lab = Lab::failing(&[("web01", code), ("web01", code), ("web01", code)]);
+        let (result, lines) = go(&p, &lab, &Virtual::new());
+        let tries = lab.log().iter().filter(|l| l.starts_with("open")).count();
+        assert_eq!(tries, opened, "{code:?}: {lines:#?}");
+        assert_eq!(result.status == RunStatus::Success, ok, "{code:?}");
+    }
+}
+
+/// A call that fails with `RCL5304` loses the connection: nothing closes
+/// it, and the next operation that needs the session opens it again. A
+/// session that works through it is lost with it.
+#[test]
+fn a_lost_connection_is_opened_again_at_the_next_need() {
+    let p = program(steps(
+        vec![
+            remote("web"),
+            SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(row(0)),
+        ],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Session(Binding {
+                row: 1,
+                pos: at(2),
+                args: vec![],
+            }),
+            Step::Invoke(here(3).target(row(1))),
+            Step::Invoke(
+                failing(4, Code::CONNECTION_LOST)
+                    .target(row(0))
+                    .policy(Policy::AllowFail, lit(at(4), Value::TRUE)),
+            ),
+            Step::Invoke(here(5).target(row(1))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(
+        lab.log(),
+        [
+            "open web01",
+            "open root@web01",
+            "open web01",
+            "open root@web01",
+            "close root@web01",
+            "close web01",
+        ]
+    );
+}
+
+/// A type without the capability `reconnect` does not open a lost session
+/// again: the next operation fails with `RCL5304` before it starts.
+#[test]
+fn a_lost_session_without_reconnect_stays_lost() {
+    let p = program(steps(
+        vec![SessionRow::new(SessionKind::Managed, "line", Some(&SERIAL))],
+        vec![
+            bind(0, 1, "tty0"),
+            Step::Invoke(
+                failing(2, Code::CONNECTION_LOST)
+                    .target(row(0))
+                    .policy(Policy::AllowFail, lit(at(2), Value::TRUE)),
+            ),
+            Step::Invoke(here(3).target(row(0))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(
+        error(&result),
+        (Code::CONNECTION_LOST, "main.rcl:3:1".to_owned())
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        "0s finished where main.rcl:3:1 - \"failed\" \"notStarted\""
+    );
+    assert_eq!(lab.log(), ["open tty0"]);
+}
+
+/// Operations on several threads that need one session wait for one
+/// opening (sessions.md, section 6.3).
+#[test]
+fn operations_at_the_same_time_wait_for_one_opening() {
+    let group = steps(
+        vec![],
+        (2..=4)
+            .map(|line| Step::Invoke(here(line).target(outer(0))))
+            .collect(),
+    );
+    let p = program(steps(
+        vec![remote("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(
+                Invocation::group(Arc::new(group), at(5)).concurrency(lit(at(5), Value::int(3))),
+            ),
+        ],
+    ));
+    let lab = Lab {
+        takes: 2 * SECOND,
+        ..Lab::default()
+    };
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(lab.log(), ["open web01", "close web01"]);
+    let started: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("started where"))
+        .collect();
+    assert_eq!(started.len(), 3);
+    assert!(started.iter().all(|l| l.starts_with("2s ")), "{started:#?}");
+}
+
+/// The deadline of an operation covers the tries to open its session. A
+/// stop ends the opening with the code of the control and the outcome
+/// `notStarted` (design/runtime.md, section 13.20).
+#[test]
+fn a_deadline_ends_the_opening() {
+    let p = program(steps(
+        vec![remote("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(
+                here(2)
+                    .target(row(0))
+                    .policy(Policy::Timeout, lit(at(2), Value::duration(SECOND))),
+            ),
+        ],
+    ));
+    let lab = Lab {
+        takes: 5 * SECOND,
+        ..Lab::default()
+    };
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(error(&result), (Code::TIMEOUT, "main.rcl:2:1".to_owned()));
+    assert_eq!(
+        lines,
+        [
+            "1s opening web web01 main.rcl:2:1",
+            "1s finished where main.rcl:2:1 - \"failed\" \"notStarted\"",
+        ]
+    );
+}
+
+/// The steps, the handlers and the hooks of a group with `on` work on its
+/// session. A managed session of the group closes after its hooks, an
+/// undeclared one when its steps end (sessions.md, section 2.4).
+#[test]
+fn a_group_runs_on_the_session_of_on() {
+    let hook = steps(vec![], vec![Step::Invoke(here(6))]);
+    let group = steps(
+        vec![
+            SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)),
+            SessionRow::new(SessionKind::Undeclared, "sudo", Some(&SUDO)),
+        ],
+        vec![
+            Step::Session(Binding {
+                row: 0,
+                pos: at(2),
+                args: vec![(1, lit(at(2), Value::str("admin")))],
+            }),
+            Step::Invoke(here(3)),
+            Step::Invoke(here(4).target(row(1))),
+        ],
+    );
+    let p = program(steps(
+        vec![remote("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(
+                Invocation::group(Arc::new(group), at(5))
+                    .on(SessionAddr::Own(0))
+                    .always(Arc::new(hook)),
+            ),
+            Step::Invoke(here(7)),
+        ],
+    ));
+    // The group works through the target around it: the machine of the
+    // program, not `web`.
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    let machines: Vec<&String> = lines
+        .iter()
+        .filter(|l| !l.contains("finished") || l.contains("group"))
+        .filter(|l| !l.contains("started group"))
+        .collect();
+    assert_eq!(
+        machines,
+        [
+            "0s opening root admin@local main.rcl:3:1",
+            "0s started where main.rcl:3:1 admin@local",
+            "0s opening sudo root@admin@local main.rcl:4:1",
+            "0s started where main.rcl:4:1 root@admin@local",
+            "0s closed sudo root@admin@local",
+            "0s started where main.rcl:6:1 admin@local",
+            "0s closed root admin@local",
+            "0s finished group main.rcl:5:1 - \"success\" \"completed\"",
+            "0s started where main.rcl:7:1 local",
+        ]
+    );
+}
+
+/// An operation that needs a session whose settings were not bound fails
+/// with `RCL5006` before it starts. A failure of the title of a group runs
+/// its hooks before its steps bind the session of `on` (rnclang#269).
+#[test]
+fn an_unbound_session_fails_with_5006() {
+    let hook = steps(vec![], vec![Step::Invoke(here(4))]);
+    let group = steps(
+        vec![remote("web")],
+        vec![bind(0, 2, "web01"), Step::Invoke(here(3))],
+    );
+    let broken = Expr::new(at(1), |_, _| {
+        Err(Stop::Error(EvalError::new(
+            Code::INVALID_ARGUMENT,
+            at(1),
+            "broken",
+        )))
+    });
+    let p = program(Sequence::new(
+        0,
+        vec![Step::Invoke(
+            Invocation::group(Arc::new(group), at(1))
+                .title(broken)
+                .on(SessionAddr::Own(0))
+                .always(Arc::new(hook)),
+        )],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(
+        error(&result),
+        (Code::INVALID_ARGUMENT, "main.rcl:1:1".to_owned())
+    );
+    assert_eq!(
+        lines[0],
+        "0s finished where main.rcl:4:1 - \"failed\" \"notStarted\""
+    );
+    assert!(lab.log().is_empty());
+}
+
+/// A setting outside the limits of the contract fails with `RCL4005` at
+/// its value. The group fails as with a failure of its binding, which
+/// `allowFail` does not cover and nothing tries again (sessions.md,
+/// section 2.1).
+#[test]
+fn a_failed_setting_fails_the_group_as_its_binding() {
+    let group = steps(
+        vec![remote("web")],
+        vec![
+            Step::Session(Binding {
+                row: 0,
+                pos: at(2),
+                args: vec![
+                    (0, lit(at(2), Value::str("web01"))),
+                    (1, lit(at(3), Value::int(0))),
+                ],
+            }),
+            Step::Invoke(here(4).target(row(0))),
+        ],
+    );
+    let p = program(Sequence::new(
+        0,
+        vec![Step::Invoke(
+            Invocation::group(Arc::new(group), at(1))
+                .policy(Policy::AllowFail, lit(at(1), Value::TRUE))
+                .policy(Policy::Timeout, lit(at(1), Value::duration(60 * SECOND))),
+        )],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(
+        error(&result),
+        (Code::INVALID_ARGUMENT, "main.rcl:3:1".to_owned())
+    );
+    assert!(lines.iter().all(|l| !l.contains("where")), "{lines:#?}");
+    assert!(lab.log().is_empty());
+}
+
+/// A module runs on the session of the `target` row of its invocation, and
+/// its required row is the session that `using` binds: the same session as
+/// the caller's, not a copy. The module closes neither.
+#[test]
+fn a_module_runs_on_its_target_and_borrows_its_required_sessions() {
+    let body = steps(
+        vec![SessionRow::new(SessionKind::Required, "backup", None)],
+        vec![
+            Step::Invoke(here(10)),
+            Step::Invoke(here(11).target(row(0))),
+        ],
+    );
+    let module = Arc::new(Module {
+        name: "archive".into(),
+        file: "archive.rcl".into(),
+        params: vec![],
+        seq: Arc::new(body),
+        operation: false,
+        timeout: None,
+        once: false,
+    });
+    let p = program(steps(
+        vec![remote("web"), remote("store")],
+        vec![
+            bind(0, 1, "web01"),
+            bind(1, 2, "backup01"),
+            Step::Invoke(
+                Invocation::module(Arc::clone(&module), at(3))
+                    .target(row(0))
+                    .using(row(1)),
+            ),
+            Step::Invoke(Invocation::module(module, at(4)).using(SessionAddr::Target)),
+            Step::Invoke(here(5).target(row(1))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    let started: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("started where") || l.contains("opening") || l.contains("closed"))
+        .collect();
+    assert_eq!(
+        started,
+        [
+            "0s opening web web01 main.rcl:10:1",
+            "0s started where main.rcl:10:1 web01",
+            "0s opening store backup01 main.rcl:11:1",
+            "0s started where main.rcl:11:1 backup01",
+            "0s started where main.rcl:10:1 local",
+            "0s started where main.rcl:11:1 local",
+            "0s started where main.rcl:5:1 backup01",
+            "0s closed store backup01",
+            "0s closed web web01",
+        ]
+    );
+}
+
+/// The connection of a session keeps the result of an invocation with
+/// `once: session`, and a session opened again starts without it.
+#[test]
+fn once_keeps_the_result_with_the_connection() {
+    let facts = Arc::new(Module {
+        name: "facts".into(),
+        file: "facts.rcl".into(),
+        params: vec![],
+        seq: Arc::new(Sequence::new(0, vec![Step::Invoke(here(10))])),
+        operation: true,
+        timeout: None,
+        once: true,
+    });
+    let p = program(steps(
+        vec![remote("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(Invocation::module(Arc::clone(&facts), at(2)).target(row(0))),
+            Step::Invoke(Invocation::module(Arc::clone(&facts), at(3)).target(row(0))),
+            Step::Invoke(
+                failing(4, Code::CONNECTION_LOST)
+                    .target(row(0))
+                    .policy(Policy::AllowFail, lit(at(4), Value::TRUE)),
+            ),
+            Step::Invoke(Invocation::module(Arc::clone(&facts), at(5)).target(row(0))),
+            Step::Invoke(Invocation::module(facts, at(6))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    // The steps inside an operation that is a module report nothing, so
+    // the openings show when its sequence ran on `web`.
+    assert_eq!(
+        lab.log(),
+        ["open web01", "open web01", "close web01"],
+        "{lines:#?}"
+    );
+    let openings: Vec<&String> = lines.iter().filter(|l| l.contains("opening")).collect();
+    assert_eq!(
+        openings,
+        [
+            "0s opening web web01 main.rcl:2:1",
+            "0s opening web web01 main.rcl:5:1",
+        ]
+    );
+}
+
+/// A type without the capability `concurrentOperations` lets one try at a
+/// time use the session; a type with it lets them run at the same time
+/// (sessions.md, section 2.3).
+#[test]
+fn a_session_without_concurrent_operations_runs_one_try_at_a_time() {
+    for (ty, ends) in [(&SERIAL, ["2s", "4s"]), (&REMOTE, ["2s", "2s"])] {
+        let slow = |line: u32| {
+            Step::Invoke(
+                here(line)
+                    .arg("time", lit(at(line), Value::duration(2 * SECOND)))
+                    .unwrap()
+                    .target(outer(0)),
+            )
+        };
+        let group = steps(vec![], vec![slow(2), slow(3)]);
+        let p = program(steps(
+            vec![SessionRow::new(SessionKind::Managed, "line", Some(ty))],
+            vec![
+                bind(0, 1, "tty0"),
+                Step::Invoke(
+                    Invocation::group(Arc::new(group), at(4))
+                        .concurrency(lit(at(4), Value::int(2))),
+                ),
+            ],
+        ));
+        let lab = Lab::default();
+        let (result, lines) = go(&p, &lab, &Virtual::new());
+        assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+        let finished: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.contains("finished where"))
+            .map(|l| l.split_once(' ').unwrap().0)
+            .collect();
+        assert_eq!(finished, ends, "{}", ty.0.name);
+    }
+}
+
+/// A dry run opens a session for an operation that it performs, and not
+/// for one that it leaves out (dry-run.md, section 8).
+#[test]
+fn a_dry_run_opens_a_session_only_for_an_operation_that_it_performs() {
+    let p = program(steps(
+        vec![remote("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(here(2).target(row(0))),
+            Step::Invoke(Invocation::new(&LOOK, at(3)).target(row(0))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go_in(&p, &lab, &Virtual::new(), &DryRun);
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(
+        lines,
+        [
+            "0s started where main.rcl:2:1 -",
+            "0s finished where main.rcl:2:1 - \"success\" \"completed\"",
+            "0s opening web web01 main.rcl:3:1",
+            "0s started look main.rcl:3:1 web01",
+            "0s finished look main.rcl:3:1 web01 \"success\" \"completed\"",
+            "0s closed web web01",
+        ]
+    );
+    assert_eq!(lab.log(), ["open web01", "close web01"]);
+}
+
+/// A dry run does not open a session whose setting is unknown, and leaves
+/// out the operations that name it or a session above it (dry-run.md,
+/// section 3.3).
+#[test]
+fn a_dry_run_leaves_out_an_operation_whose_session_has_an_unknown_setting() {
+    let p = program(steps(
+        vec![
+            remote("web"),
+            SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(row(0)),
+        ],
+        vec![
+            Step::Session(Binding {
+                row: 0,
+                pos: at(1),
+                args: vec![(0, lit(at(1), Value::UNKNOWN))],
+            }),
+            Step::Session(Binding {
+                row: 1,
+                pos: at(2),
+                args: Vec::new(),
+            }),
+            Step::Invoke(Invocation::new(&LOOK, at(3)).target(row(0))),
+            Step::Invoke(Invocation::new(&LOOK, at(4)).target(row(1))),
+            Step::Invoke(Invocation::new(&LOOK, at(5))),
+        ],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go_in(&p, &lab, &Virtual::new(), &DryRun);
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(
+        lines,
+        [
+            "0s started look main.rcl:3:1 -",
+            "0s finished look main.rcl:3:1 - \"success\" \"completed\"",
+            "0s started look main.rcl:4:1 -",
+            "0s finished look main.rcl:4:1 - \"success\" \"completed\"",
+            "0s started look main.rcl:5:1 local",
+            "0s finished look main.rcl:5:1 local \"success\" \"completed\"",
+        ]
+    );
+    assert!(lab.log().is_empty());
+}
+
+/// In a dry run, a session that cannot be opened for an operation after
+/// left-out work lets the run go on: the operation is tried once and
+/// carries the failure (dry-run.md, section 6).
+#[test]
+fn a_dry_run_lets_a_failed_opening_pass_after_left_out_work() {
+    let p = program(steps(
+        vec![remote("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(here(2)),
+            Step::Invoke(
+                Invocation::new(&LOOK, at(3))
+                    .target(row(0))
+                    .policy(Policy::Attempts, lit(at(3), Value::int(3))),
+            ),
+        ],
+    ));
+    let lab = Lab::failing(&[("web01", Code::AUTHENTICATION_FAILED)]);
+    let (result, lines) = go_in(&p, &lab, &Virtual::new(), &DryRun);
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(lab.log(), ["open web01"]);
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("0s finished look main.rcl:3:1 - \"success\" \"completed\""),
+        "{lines:#?}"
+    );
+}
+
+/// The session rows at the top of a module belong to the binding of its
+/// invocation: they run once, before `started`, with the `value` rows
+/// between them. A setting that fails is a failure of the binding: no
+/// `started`, no further try, and `allowFail` does not cover it
+/// (design/runtime.md, section 13.18).
+#[test]
+fn the_session_rows_of_a_module_belong_to_the_binding_of_its_invocation() {
+    let body = |port: i64| {
+        let mut seq = steps(
+            vec![remote("db")],
+            vec![
+                Step::Value {
+                    slot: 0,
+                    expr: lit(at(10), Value::str("db01")),
+                },
+                Step::Session(Binding {
+                    row: 0,
+                    pos: at(11),
+                    args: vec![(0, var(at(11), 0, 0)), (1, lit(at(12), Value::int(port)))],
+                }),
+                Step::Invoke(here(13).target(row(0))),
+            ],
+        );
+        seq.slots = 1;
+        Arc::new(Module {
+            name: "migrate".into(),
+            file: "migrate.rcl".into(),
+            params: vec![],
+            seq: Arc::new(seq),
+            operation: false,
+            timeout: None,
+            once: false,
+        })
+    };
+    let p = program(Sequence::new(
+        0,
+        vec![Step::Invoke(Invocation::module(body(5432), at(1)))],
+    ));
+    let lab = Lab::default();
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(
+        lines,
+        [
+            "0s started migrate main.rcl:1:1 -",
+            "0s opening db db01 main.rcl:13:1",
+            "0s started where main.rcl:13:1 db01",
+            "0s finished where main.rcl:13:1 db01 \"success\" \"completed\"",
+            "0s closed db db01",
+            "0s finished migrate main.rcl:1:1 - \"success\" \"completed\"",
+        ]
+    );
+
+    let p = program(Sequence::new(
+        0,
+        vec![Step::Invoke(
+            Invocation::module(body(0), at(1))
+                .policy(Policy::AllowFail, lit(at(1), Value::TRUE))
+                .policy(Policy::Attempts, lit(at(1), Value::int(3))),
+        )],
+    ));
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(
+        error(&result),
+        (Code::INVALID_ARGUMENT, "main.rcl:12:1".to_owned())
+    );
+    assert_eq!(
+        lines,
+        ["0s finished migrate main.rcl:1:1 - \"failed\" \"notStarted\""]
+    );
+}

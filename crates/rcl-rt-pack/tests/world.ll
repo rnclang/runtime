@@ -15,9 +15,9 @@
 %v = type { i64, i64 }
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
-%prop = type { i64, i64, ptr, ptr, i64 }
+%prop = type { i64, i64, ptr, ptr, i64, ptr }
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.cmd = private unnamed_addr constant [3 x i8] c"cmd"
@@ -44,8 +44,8 @@
 ; The keys come from `properties` of abi.json: policy.attempts = 4,
 ; policy.delay = 5.
 @props.exec = private constant [2 x %prop] [
-  %prop { i64 4, i64 2, ptr @policy.attempts, ptr null, i64 0 },
-  %prop { i64 5, i64 3, ptr @policy.delay, ptr null, i64 0 }
+  %prop { i64 4, i64 2, ptr @policy.attempts, ptr null, i64 0, ptr null },
+  %prop { i64 5, i64 3, ptr @policy.delay, ptr null, i64 0, ptr null }
 ]
 
 @steps = private constant [1 x %step] [
@@ -58,6 +58,7 @@
   i64 1,
   ptr @steps, i64 1,
   ptr @output,
+  ptr null, i64 0,
   ptr null, i64 0
 }
 

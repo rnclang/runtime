@@ -300,6 +300,7 @@ fn run(inv: Invocation, machine: &dyn Machine) -> Ran {
                 steps: vec![Step::Invoke(inv)],
                 handlers: Vec::new(),
                 output: None,
+                sessions: Vec::new(),
             },
         },
     };
@@ -312,6 +313,7 @@ fn run(inv: Invocation, machine: &dyn Machine) -> Ran {
             sink: &mut sink,
             mode: &Run,
             target: machine,
+            provider: &rcl_rt::session::Direct,
             settings: Settings::default(),
             terminal: &rcl_rt::terminal::NoTerminal,
             run: rcl_rt::engine::RunInfo::default(),

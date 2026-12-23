@@ -7,7 +7,8 @@
 //!
 //! The tests named `real_` need a real `sudo` and the users that
 //! `tests/sudo/setup.sh` makes. They run when `RCL_TEST_SUDO_PASSWORD` holds
-//! the password of the user that runs them, as in the containers of CI.
+//! the password of the user that runs them, as in the containers of CI. One
+//! of them runs sessions of the type `sudo` through the engine.
 
 use std::fs;
 use std::io::Read;
@@ -15,12 +16,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rcl_rt::Code;
 use rcl_rt::clock::{Clock, SystemClock, Watch};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::{
+    Binding, Env, Expr, Invocation, Policy, Program, Scenario, Sequence, SessionAddr, SessionKind,
+    SessionRow, Settings, Step, run,
+};
+use rcl_rt::event::{Event, Position, RunStatus, Sink};
+use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
 use rcl_rt::host::posix::{Channel, Input, Posix, Transport};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{ExecRequest, Exit, Failure, Machine, Progress, WriteRequest};
+use rcl_rt::op::EXEC;
+use rcl_rt::session::Direct;
+use rcl_rt::session::sudo::SUDO;
+use rcl_rt::value::Value;
+use rcl_rt::{Code, Pos};
 
 const SECOND: i64 = 1_000_000_000;
 
@@ -517,4 +529,150 @@ fn real_sudo_over_sudo_and_a_deadline() {
         std::thread::sleep(Duration::from_millis(50));
     }
     exec(&machine, &["rm", "-f", &pids], &[], b"");
+}
+
+/// The finished steps of a run: the machine and the standard output or the
+/// error code of each.
+#[derive(Default)]
+struct Finished(Vec<String>);
+
+impl Sink for Finished {
+    fn event(&mut self, event: &Event<'_>) {
+        let line = match event {
+            Event::Finished { step, result, .. } => {
+                let field = |name| result.as_record().and_then(|r| r.field(name));
+                let error = field("error")
+                    .and_then(|e| e.as_record())
+                    .and_then(|e| e.field("code"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let stdout = field("stdout")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                format!(
+                    "{} {}",
+                    step.machine.unwrap_or("-"),
+                    error.unwrap_or(stdout)
+                )
+            }
+            Event::Opening {
+                session, machine, ..
+            } => format!("opening {session} {machine}"),
+            Event::Closed {
+                session, machine, ..
+            } => format!("closed {session} {machine}"),
+            _ => return,
+        };
+        self.0.push(line);
+    }
+}
+
+/// Sessions of the type `sudo` in the engine, with the provider of a
+/// program: one without a password through the machine of the program, one
+/// with a password, one through another, and one that may not be used,
+/// which is never tried again (design/runtime.md, section 13.18).
+#[test]
+fn real_sessions_in_the_engine() {
+    let Some(password) = real() else {
+        eprintln!("skipped: RCL_TEST_SUDO_PASSWORD is not set");
+        return;
+    };
+    let at = |line: u32| Pos(line - 1);
+    let text = |line: u32, s: &str| {
+        let v = Value::str(s);
+        Expr::new(at(line), move |_, _| Ok(v.clone()))
+    };
+    let settings = |row: usize, line: u32, user: &str, password: Option<&str>| {
+        let mut args = vec![(1, text(line, user))];
+        if let Some(p) = password {
+            args.push((2, text(line, p)));
+        }
+        Step::Session(Binding {
+            row,
+            pos: at(line),
+            args,
+        })
+    };
+    let who = |line: u32, row: usize| {
+        let cmd = Value::list(vec![Value::str("id"), Value::str("-un")]);
+        Step::Invoke(
+            Invocation::new(&EXEC, at(line))
+                .arg("cmd", Expr::new(at(line), move |_, _| Ok(cmd.clone())))
+                .unwrap()
+                .target(SessionAddr::Row {
+                    outward: 0,
+                    index: row,
+                })
+                .policy(
+                    Policy::Attempts,
+                    Expr::new(at(line), |_, _| Ok(Value::int(3))),
+                )
+                .policy(
+                    Policy::AllowFail,
+                    Expr::new(at(line), |_, _| Ok(Value::TRUE)),
+                ),
+        )
+    };
+    let row = |name: &str| SessionRow::new(SessionKind::Managed, name, Some(&SUDO));
+    let mut seq = Sequence::new(
+        0,
+        vec![
+            settings(0, 1, "rcl-free", None),
+            settings(1, 2, "rcl-asks", Some(&password)),
+            settings(2, 3, "rcl-free", None),
+            settings(3, 4, "rcl-none", Some(&password)),
+            who(5, 0),
+            who(6, 1),
+            who(7, 2),
+            who(8, 3),
+        ],
+    );
+    seq.sessions = vec![
+        row("free"),
+        row("asks"),
+        row("hop").via(SessionAddr::Row {
+            outward: 0,
+            index: 1,
+        }),
+        row("none"),
+    ];
+    let program = Program {
+        positions: (1..=10).map(|l| Position::new("main.rcl", l, 1)).collect(),
+        scenario: Scenario {
+            params: vec![],
+            seq,
+        },
+    };
+    let clock = SystemClock::new();
+    let mut sink = Finished::default();
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &Run,
+        target: &Local::new(),
+        provider: &Direct,
+        settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
+    };
+    let result = run(&program, &mut env, vec![]);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        sink.0,
+        [
+            "opening free rcl-free@local",
+            "rcl-free@local rcl-free",
+            "opening asks rcl-asks@local",
+            "rcl-asks@local rcl-asks",
+            "opening hop rcl-free@rcl-asks@local",
+            "rcl-free@rcl-asks@local rcl-free",
+            "opening none rcl-none@local",
+            "- RCL5305",
+            "closed hop rcl-free@rcl-asks@local",
+            "closed asks rcl-asks@local",
+            "closed free rcl-free@local",
+        ]
+    );
 }

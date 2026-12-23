@@ -218,9 +218,15 @@ pub fn line(event: &Event<'_>) -> String {
             notation::write_to(o.key("result"), result);
             o.end()
         }
-        Event::Opening { time, at, session } => {
+        Event::Opening {
+            time,
+            at,
+            session,
+            machine,
+        } => {
             let mut o = head("opening", *time, Some(at));
             o.str("session", session);
+            o.str("machine", machine);
             o.end()
         }
         Event::Closed {

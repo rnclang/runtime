@@ -245,7 +245,7 @@ pub enum Event<'a> {
         /// The machine of the target of the scope of the handler.
         machine: &'a str,
     },
-    /// A session is being opened.
+    /// A try to open a session ended. It is reported for every try.
     Opening {
         /// When it happened.
         time: Timestamp,
@@ -253,6 +253,8 @@ pub enum Event<'a> {
         at: &'a Position,
         /// The name of the session.
         session: &'a str,
+        /// The machine that the try reached or tried to reach.
+        machine: &'a str,
     },
     /// A session was closed.
     Closed {

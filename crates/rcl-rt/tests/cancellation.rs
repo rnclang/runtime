@@ -150,6 +150,7 @@ fn a_cancellation_with_nested_hooks() {
         ]),
         operation: false,
         timeout: None,
+        once: false,
     });
     let invoke =
         Invocation::module(module, at(5)).on_failure(hook(vec![message(at(7), "invocation")]));
@@ -306,6 +307,7 @@ fn run_requested(p: &Program, requests: &[Duration]) -> (RunResult, Duration) {
         sink: &mut sink,
         mode: &Run,
         target: &Local,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),

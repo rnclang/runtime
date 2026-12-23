@@ -13,7 +13,7 @@
 ;
 ;   message greeting
 ;
-;   exec "sh -c 'printf \"%s %s\" \"$$GREETING\" \"$$*\"' sh $words three" as shown:
+;   local.exec "sh -c 'printf \"%s %s\" \"$$GREETING\" \"$$*\"' sh $words three" as shown:
 ;       when: not (count + 1 == 4) and count != 0
 ;       title: "Print $(name)"
 ;       env:
@@ -28,8 +28,10 @@
 ; The command line spreads `words` into two words, so `cmd` joins three
 ; lists: the plain words before it, `words`, and the plain word after it.
 ; Every result of `exec` has `output` after the common fields, so `text` is
-; the field 13 and `exitCode` the field 12. The guard, the title and
-; the policies are properties of the step. The expressions of the step
+; the field 13 and `exitCode` the field 12. The guard, the title, the
+; policies and the session before the head are properties of the step.
+; `local` is a session without a declaration: a row of the kind undeclared
+; with the symbol of its type, the machine of the program. The expressions of the step
 ; receive the frame of the step: the names of the scenario are one frame
 ; outward, and `failedWhen` reads the result of each try in the slot
 ; `result` (2) of the frame of the step, so the name `nobody` fails both
@@ -37,19 +39,20 @@
 ;
 ; The task puts the target triple and the data layout of the pack before it,
 ; and then abi.ll of the pack with the declarations of the functions and of
-; the operation symbols, as a generated module has them. The module declares
-; none of its own.
+; the operation and session type symbols, as a generated module has them.
+; The module declares none of its own.
 
 %v = type { i64, i64 }
 %field = type { ptr, i64 }
 %record = type { ptr, i64, ptr, i64 }
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
-%prop = type { i64, i64, ptr, ptr, i64 }
+%prop = type { i64, i64, ptr, ptr, i64, ptr }
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64 }
+%session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.name = private unnamed_addr constant [4 x i8] c"name"
@@ -75,6 +78,7 @@
 @s.word.three = private unnamed_addr constant [5 x i8] c"three"
 @s.nobody = private unnamed_addr constant [27 x i8] c"Hello, nobody one two three"
 
+@s.local = private unnamed_addr constant [5 x i8] c"local"
 @s.args = private unnamed_addr constant [4 x i8] c"Args"
 @s.label = private unnamed_addr constant [5 x i8] c"label"
 @s.map = private unnamed_addr constant [11 x i8] c"map[string]"
@@ -124,20 +128,27 @@
   %arg { ptr @s.readOnly, i64 8, i64 5, ptr @arg.readOnly, i64 0, ptr null, i64 0 }
 ]
 
+; The kinds come from `session_kinds` of abi.json: undeclared = 2. An
+; address names a row, so the table has no unnamed_addr.
+@sessions = private constant [1 x %session] [
+  %session { i64 2, ptr @s.local, i64 5, ptr @rcl_session_local, ptr null, ptr null, i64 0, ptr null, i64 0 }
+]
+
 ; The keys come from `properties` of abi.json: when = 0, title = 1,
-; policy.attempts = 4, policy.failedWhen = 8.
-@props.exec = private constant [4 x %prop] [
-  %prop { i64 0, i64 3, ptr @guard, ptr null, i64 0 },
-  %prop { i64 1, i64 2, ptr @title, ptr null, i64 0 },
-  %prop { i64 4, i64 10, ptr @policy.attempts, ptr null, i64 0 },
-  %prop { i64 8, i64 11, ptr @policy.failedWhen, ptr null, i64 0 }
+; policy.attempts = 4, policy.failedWhen = 8, target = 20.
+@props.exec = private constant [5 x %prop] [
+  %prop { i64 0, i64 3, ptr @guard, ptr null, i64 0, ptr null },
+  %prop { i64 1, i64 2, ptr @title, ptr null, i64 0, ptr null },
+  %prop { i64 4, i64 10, ptr @policy.attempts, ptr null, i64 0, ptr null },
+  %prop { i64 8, i64 11, ptr @policy.failedWhen, ptr null, i64 0, ptr null },
+  %prop { i64 20, i64 2, ptr null, ptr null, i64 0, ptr @sessions }
 ]
 
 @steps = private constant [4 x %step] [
   %step { i64 0, ptr null, i64 6, i64 2, ptr null, i64 0, ptr null, i64 0, ptr @value.greeting, ptr null, i64 0, ptr null, i64 0 },
   %step { i64 0, ptr null, i64 8, i64 3, ptr null, i64 0, ptr null, i64 0, ptr @value.words, ptr null, i64 0, ptr null, i64 0 },
   %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0 },
-  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 4, ptr null, ptr null, i64 0, ptr null, i64 0 }
+  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 5, ptr null, ptr null, i64 0, ptr null, i64 0 }
 ]
 
 @program = private constant %program {
@@ -146,7 +157,8 @@
   i64 6,
   ptr @steps, i64 4,
   ptr @output,
-  ptr null, i64 0
+  ptr null, i64 0,
+  ptr @sessions, i64 1
 }
 
 define i32 @main(i32 %argc, ptr %argv) {

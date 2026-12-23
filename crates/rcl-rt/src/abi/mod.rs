@@ -34,6 +34,7 @@ use crate::cli;
 use crate::diag::Pos;
 use crate::engine::{Cx, Frame, OpInfo, Operation};
 use crate::ops;
+use crate::session::{SessionInfo, SessionType};
 use crate::value::{RecordType, Value};
 
 pub use collect::{RclFragment, rcl_block_build, rcl_collect};
@@ -133,9 +134,32 @@ pub static rcl_op_prompt_secret: OpRef = &crate::op::PROMPT_SECRET;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_random_string: OpRef = &crate::op::RANDOM_STRING;
 
+/// A session type as a symbol of the runtime. A session row holds the
+/// address of such a symbol (design/runtime.md, section 13.15).
+pub type SessionRef = &'static dyn SessionType;
+
+/// The session type `local`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_session_local: SessionRef = &crate::session::local::LOCAL;
+
+/// The session type `sudo`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_session_sudo: SessionRef = &crate::session::sudo::SUDO;
+
+/// The symbols of the session types with their facts, for `abi.json` of a
+/// pack.
+pub fn sessions() -> [(&'static str, &'static SessionInfo); 2] {
+    [
+        ("rcl_session_local", rcl_session_local.info()),
+        ("rcl_session_sudo", rcl_session_sudo.info()),
+    ]
+}
+
 /// The symbols of the operations with their facts, for `abi.json` of a
 /// pack. `cargo xtask pack` checks that the bitcode defines these symbols
-/// and no other.
+/// and those of [`sessions`], and no other.
 pub fn operations() -> [(&'static str, &'static OpInfo); 15] {
     [
         ("rcl_op_message", rcl_op_message.info()),

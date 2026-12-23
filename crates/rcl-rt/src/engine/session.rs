@@ -1,0 +1,698 @@
+//! The sessions of a run (design/runtime.md, sections 13.17 to 13.20).
+//!
+//! A run of a sequence makes one [`Session`] for each row of its table: a
+//! managed and an undeclared row get a new session, and a required row
+//! gets the session that `using` of the invocation names. A step of the
+//! kind `session` binds the settings of a managed row; an undeclared row
+//! has the defaults of its type from the start.
+//!
+//! An operation needs its session before each try. [`Engine::ready`] makes
+//! the session below ready first, then opens the session with up to three
+//! tries through the provider of the run, and reports `opening` after each
+//! try. Only `RCL5301` leads to a further try. Operations on other threads
+//! that need the same session wait for that one opening. A session of a
+//! type with the profile `build` is the machine of the program: it is
+//! always ready, reports nothing and is never closed.
+//!
+//! A connection is lost when it says so, or when a call failed with
+//! `RCL5304`; a session that works through it is lost with it. Nothing
+//! happens at that moment: the next operation that needs the session opens
+//! it again. When the run of a sequence ends, its sessions are closed in
+//! the reverse order of the rows, and each one that was ready reports
+//! `closed`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use super::control::Control;
+use super::run::{Change, Engine, Scope};
+use super::{SessionAddr, SessionKind, SessionRow};
+use crate::clock::{Clock, Waited, Watch};
+use crate::diag::{Code, Pos};
+use crate::event::{Event, StepInfo};
+use crate::host::{Failure, Machine, Progress};
+use crate::session::{Below, Connection, SessionType, Settings};
+use crate::value::Value;
+
+/// The most tries of one opening (sessions.md, section 6.3).
+const TRIES: u32 = 3;
+
+/// The waits before the second and the third try, in nanoseconds.
+const WAITS: [i64; 2] = [1_000_000_000, 3_000_000_000];
+
+/// How often a thread that waits for the opening of another one looks at
+/// its limits.
+const POLL: Duration = Duration::from_millis(10);
+
+/// A result that the connection of a session keeps for `once: session`.
+#[derive(Clone, Debug)]
+pub(super) struct Kept {
+    pub output: Value,
+    pub changed: Change,
+}
+
+/// The results that a connection keeps, by the address of the sequence of
+/// the module.
+type KeptResults = Mutex<HashMap<usize, Kept>>;
+
+/// A session of a run.
+pub(crate) struct Session {
+    /// The name of the row that made it, for events.
+    pub name: String,
+    /// The type, or `None` for the machine of the program.
+    ty: Option<&'static dyn SessionType>,
+    /// The session that it works through.
+    below: Option<Arc<Session>>,
+    /// The name of the profile of the session, for messages.
+    #[allow(dead_code)] // The check of the system reads it (rnclang/runtime#134).
+    profile: Option<String>,
+    /// The kernel that the machine must report.
+    #[allow(dead_code)] // The check of the system reads it (rnclang/runtime#134).
+    kernel: Option<String>,
+    /// The bound settings, or `None` before the step that binds them.
+    settings: Mutex<Option<Settings>>,
+    state: Mutex<State>,
+    changed: Condvar,
+    /// The threads that wait for the opening in progress. The thread that
+    /// opens tells the clock that they go on, under the lock of `state`.
+    waiters: AtomicUsize,
+    /// Held by a try of an operation when the type cannot perform several
+    /// at the same time.
+    exclusive: Turn,
+    /// Held by an invocation with `once: session`, so that two of them run
+    /// one after the other.
+    once: Turn,
+    /// The results kept on the machine of the program, whose session is
+    /// never closed.
+    kept: KeptResults,
+}
+
+enum State {
+    /// Not open.
+    Idle,
+    /// An operation opens it. The number counts the openings.
+    Opening(u64),
+    /// Open.
+    Ready(Arc<Open>),
+    /// The opening with the number failed. A stop of the operation that
+    /// opened it ended it if `stopped` is true.
+    Failed {
+        round: u64,
+        failure: Failure,
+        stopped: bool,
+    },
+}
+
+/// The connection of a session that is open.
+pub(super) struct Open {
+    /// The number of the opening that gave the connection.
+    round: u64,
+    connection: Arc<dyn Connection>,
+    /// The number of the opening of the session below through which this
+    /// one was opened.
+    below: Option<u64>,
+    /// A call failed with `RCL5304`.
+    lost: AtomicBool,
+    /// The results of `once: session`.
+    kept: KeptResults,
+}
+
+/// A session that is ready, as an operation uses it.
+#[derive(Clone)]
+pub(super) enum Ready {
+    /// The machine of the program.
+    Program,
+    /// An open connection.
+    Open(Arc<Open>),
+}
+
+impl Ready {
+    /// The machine that the operations work on.
+    pub fn machine<'a>(&'a self, program: &'a dyn Machine) -> &'a dyn Machine {
+        match self {
+            Ready::Program => program,
+            Ready::Open(open) => open.connection.machine(),
+        }
+    }
+
+    fn round(&self) -> Option<u64> {
+        match self {
+            Ready::Program => None,
+            Ready::Open(open) => Some(open.round),
+        }
+    }
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("name", &self.name)
+            .field("type", &self.ty.map(|t| t.info().name))
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A lock that an operation can hold for a long time, given to the threads
+/// that wait for it in their order. A thread that waits tells the clock
+/// that it waits. The thread that gives the lock up tells the clock that
+/// the next one goes on, before it wakes it, so that a scripted clock
+/// never moves while a thread that can go on has not woken yet.
+#[derive(Default)]
+struct Turn {
+    line: Mutex<Line>,
+    next: Condvar,
+}
+
+/// The tickets of a [`Turn`]: the number handed out, and the ticket that
+/// holds the lock.
+#[derive(Default)]
+struct Line {
+    taken: u64,
+    served: u64,
+}
+
+/// A [`Turn`] that a thread holds until it drops it.
+pub(super) struct Held<'a> {
+    turn: &'a Turn,
+    clock: &'a dyn Clock,
+}
+
+impl Turn {
+    fn hold<'a>(&'a self, clock: &'a dyn Clock) -> Held<'a> {
+        let mut line = lock(&self.line);
+        let ticket = line.taken;
+        line.taken += 1;
+        if line.served != ticket {
+            clock.waiting(true);
+            while line.served != ticket {
+                line = self.next.wait(line).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        Held { turn: self, clock }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut line = lock(&self.turn.line);
+        line.served += 1;
+        if line.taken > line.served {
+            self.clock.waiting(false);
+        }
+        self.turn.next.notify_all();
+    }
+}
+
+impl Session {
+    /// The session of the machine of the program, with the name `name`.
+    pub fn program(name: &str) -> Arc<Session> {
+        Arc::new(Session::new(name, None, None, None, None))
+    }
+
+    fn new(
+        name: &str,
+        ty: Option<&'static dyn SessionType>,
+        below: Option<Arc<Session>>,
+        profile: Option<String>,
+        kernel: Option<String>,
+    ) -> Session {
+        Session {
+            name: name.to_owned(),
+            ty,
+            below,
+            profile,
+            kernel,
+            settings: Mutex::new(None),
+            state: Mutex::new(State::Idle),
+            changed: Condvar::new(),
+            waiters: AtomicUsize::new(0),
+            exclusive: Turn::default(),
+            once: Turn::default(),
+            kept: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether the session is the machine of the program.
+    pub fn is_program(&self) -> bool {
+        self.ty.is_none()
+    }
+
+    /// Binds the settings.
+    pub fn bind(&self, settings: Settings) {
+        *lock(&self.settings) = Some(settings);
+    }
+
+    /// Whether a dry run cannot open the session: a setting of it, or of a
+    /// session below it, is unknown (dry-run.md, section 3.3).
+    pub fn unknown(&self) -> bool {
+        let own = lock(&self.settings)
+            .as_ref()
+            .is_some_and(Settings::has_unknown);
+        own || self.below.as_ref().is_some_and(|b| b.unknown())
+    }
+
+    /// The type of the session, or `None` for the machine of the program.
+    pub fn ty(&self) -> Option<&'static dyn SessionType> {
+        self.ty
+    }
+
+    /// Holds the session for one try, if its type performs one operation at
+    /// a time.
+    pub fn exclusive<'a>(&'a self, clock: &'a dyn Clock) -> Option<Held<'a>> {
+        match self.ty {
+            Some(ty) if !ty.info().concurrent => Some(self.exclusive.hold(clock)),
+            _ => None,
+        }
+    }
+
+    /// Holds the session for an invocation with `once: session`.
+    pub fn once<'a>(&'a self, clock: &'a dyn Clock) -> Held<'a> {
+        self.once.hold(clock)
+    }
+
+    /// The connection of the session if it is ready now: open, not lost,
+    /// and opened through the connection that the session below has now.
+    /// Opens nothing.
+    pub fn current(&self) -> Option<Ready> {
+        if self.is_program() {
+            return Some(Ready::Program);
+        }
+        let below = match &self.below {
+            None => None,
+            Some(b) => Some(b.current()?),
+        };
+        match &*lock(&self.state) {
+            State::Ready(open) if fresh(open, below.as_ref()) => {
+                Some(Ready::Open(Arc::clone(open)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Marks the connection `ready` as lost, if the session still has it.
+    pub fn lose(&self, ready: &Ready) {
+        if let Ready::Open(open) = ready {
+            open.lost.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The results that the connection `ready` keeps.
+    pub fn kept<'a>(&'a self, ready: &'a Ready) -> &'a Mutex<HashMap<usize, Kept>> {
+        match ready {
+            Ready::Program => &self.kept,
+            Ready::Open(open) => &open.kept,
+        }
+    }
+
+    /// The name of the machine of the session if it is ready now.
+    pub fn machine_name(&self, program: &dyn Machine) -> Option<String> {
+        self.current()
+            .map(|ready| ready.machine(program).name().to_owned())
+    }
+}
+
+/// Whether `open` is still the connection of its session: not lost, and
+/// opened through the connection `below` that the session below has now.
+fn fresh(open: &Open, below: Option<&Ready>) -> bool {
+    !open.lost.load(Ordering::SeqCst)
+        && !open.connection.lost()
+        && open.below == below.and_then(Ready::round)
+}
+
+/// What an opening needs from the operation that needs the session.
+pub(super) struct Need<'a> {
+    /// The position of the operation, for `opening`.
+    pub at: Pos,
+    /// The limits of the try of the operation.
+    pub watch: Watch<'a>,
+    /// The control of the operation.
+    pub control: &'a Control,
+    /// The step, for the `waiting` events between two tries.
+    pub step: StepInfo<'a>,
+}
+
+/// Which rows a closing closes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Which {
+    /// Every row that is not required.
+    All,
+    /// The undeclared rows: at the end of the steps of a group.
+    Undeclared,
+    /// The managed rows: after the hooks of a group.
+    Managed,
+}
+
+/// What the undeclared rows of a table work through when their `via` is
+/// null: the target of the steps of their sequence.
+pub(super) enum Steps {
+    /// This session.
+    Session(Arc<Session>),
+    /// The managed row of the same table that `on` of the group names.
+    Own(usize),
+}
+
+impl Engine<'_, '_> {
+    /// Makes the sessions of the rows of a run of a sequence
+    /// (design/runtime.md, section 13.18). `parent` is the run of the
+    /// sequence around it, where an address with `outward` above 0 points.
+    /// A managed row whose type works through the target and whose `via` is
+    /// null works through `outer`, an undeclared one through `steps`. A
+    /// required row gets the next session of `using`.
+    pub(super) fn make_sessions(
+        &self,
+        rows: &[SessionRow],
+        parent: Option<&Scope<'_>>,
+        outer: &Arc<Session>,
+        steps: &Steps,
+        using: &[Arc<Session>],
+    ) -> Vec<Arc<Session>> {
+        let mut made: Vec<Arc<Session>> = Vec::with_capacity(rows.len());
+        let mut bound = using.iter();
+        for row in rows {
+            if row.kind == SessionKind::Required {
+                let session = bound
+                    .next()
+                    .expect("the loader matched the bindings of using with the required rows");
+                made.push(Arc::clone(session));
+                continue;
+            }
+            let ty = row.ty.expect("a managed or undeclared row has a type");
+            if ty.info().program() {
+                made.push(Session::program(&row.name));
+                continue;
+            }
+            let below = match row.via {
+                Some(SessionAddr::Row { outward: 0, index }) => Some(Arc::clone(&made[index])),
+                Some(SessionAddr::Row { outward, index }) => Some(Arc::clone(
+                    &parent
+                        .expect("a via outward has a sequence around")
+                        .session(outward - 1, index),
+                )),
+                Some(SessionAddr::Own(_)) => unreachable!("only on names a row of its own group"),
+                None | Some(SessionAddr::Target) if ty.info().through_target() => {
+                    Some(match (row.kind, steps) {
+                        (SessionKind::Undeclared, Steps::Session(s)) => Arc::clone(s),
+                        (SessionKind::Undeclared, Steps::Own(i)) => Arc::clone(&made[*i]),
+                        _ => Arc::clone(outer),
+                    })
+                }
+                None | Some(SessionAddr::Target) => None,
+            };
+            let session = Session::new(
+                &row.name,
+                Some(ty),
+                below,
+                row.profile.clone(),
+                row.kernel.clone(),
+            );
+            // An undeclared session has the defaults of its type.
+            if row.kind == SessionKind::Undeclared {
+                session.bind(Settings::defaults(ty.info()));
+            }
+            made.push(Arc::new(session));
+        }
+        made
+    }
+
+    /// Makes `session` ready for a try of an operation, and gives its
+    /// connection (design/runtime.md, section 13.18). A failure has the
+    /// outcome `notStarted`.
+    pub(super) fn ready(&self, session: &Arc<Session>, need: &Need<'_>) -> Result<Ready, Failure> {
+        let Some(ty) = session.ty else {
+            return Ok(Ready::Program);
+        };
+        if lock(&session.settings).is_none() {
+            return Err(Failure::new(
+                Code::OPERATION_FAILED,
+                Progress::NotStarted,
+                format!(
+                    "the session {} cannot be opened: its settings were not bound",
+                    session.name
+                ),
+            ));
+        }
+        // 1. The session below first. Its failure is the failure of this
+        // opening.
+        let below = match &session.below {
+            None => None,
+            Some(b) => Some(self.ready(b, need)?),
+        };
+        // 2. A session that is ready stays as it is. Another thread may be
+        // opening it: this one waits for that opening.
+        let round = {
+            let mut state = lock(&session.state);
+            loop {
+                match &*state {
+                    State::Ready(open) if fresh(open, below.as_ref()) => {
+                        return Ok(Ready::Open(Arc::clone(open)));
+                    }
+                    State::Ready(open)
+                        if !ty.info().reconnect
+                            && (open.lost.load(Ordering::SeqCst) || open.connection.lost()) =>
+                    {
+                        return Err(Failure::new(
+                            Code::CONNECTION_LOST,
+                            Progress::NotStarted,
+                            format!(
+                                "the connection of the session {} was lost, and its type cannot connect again",
+                                session.name
+                            ),
+                        ));
+                    }
+                    State::Opening(round) => {
+                        let round = *round;
+                        state = self.wait_opening(session, state, round, need)?;
+                        if let State::Failed {
+                            round: r,
+                            failure,
+                            stopped: false,
+                        } = &*state
+                            && *r == round
+                        {
+                            return Err(failure.clone());
+                        }
+                    }
+                    State::Idle | State::Ready(_) | State::Failed { .. } => {
+                        let round = match &*state {
+                            State::Ready(open) => open.round + 1,
+                            State::Failed { round, .. } => round + 1,
+                            _ => 1,
+                        };
+                        *state = State::Opening(round);
+                        break round;
+                    }
+                }
+            }
+        };
+        // 3 and 4. The tries, outside the lock.
+        let result = self.open(session, ty, round, below.as_ref(), need);
+        let mut state = lock(&session.state);
+        let ended = match result {
+            Ok(open) => {
+                *state = State::Ready(Arc::clone(&open));
+                Ok(Ready::Open(open))
+            }
+            Err((failure, stopped)) => {
+                *state = State::Failed {
+                    round,
+                    failure: failure.clone(),
+                    stopped,
+                };
+                Err(failure)
+            }
+        };
+        // The threads that waited for this opening go on.
+        for _ in 0..session.waiters.swap(0, Ordering::SeqCst) {
+            self.env.clock.waiting(false);
+        }
+        session.changed.notify_all();
+        ended
+    }
+
+    /// Waits until the opening `round` of another thread ends, within the
+    /// limits of the operation of this thread.
+    fn wait_opening<'s>(
+        &self,
+        session: &'s Session,
+        mut state: MutexGuard<'s, State>,
+        round: u64,
+        need: &Need<'_>,
+    ) -> Result<MutexGuard<'s, State>, Failure> {
+        let clock = self.env.clock;
+        clock.waiting(true);
+        session.waiters.fetch_add(1, Ordering::SeqCst);
+        loop {
+            // The thread that opened told the clock that this one goes on.
+            if !matches!(&*state, State::Opening(r) if *r == round) {
+                return Ok(state);
+            }
+            if need.watch.passed() || self.stop_of(need.control).is_some() {
+                session.waiters.fetch_sub(1, Ordering::SeqCst);
+                clock.waiting(false);
+                return Err(self.stopped(session, need));
+            }
+            state = session
+                .changed
+                .wait_timeout(state, POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The failure of an opening that a stop ended: `RCL5003` or `RCL5004`
+    /// by the control, whatever the try reported (design/runtime.md,
+    /// section 13.20). Nothing of the operation started.
+    fn stopped(&self, session: &Session, need: &Need<'_>) -> Failure {
+        let code = self.stop_of(need.control).unwrap_or(Code::TIMEOUT);
+        let message = if code == Code::TIMEOUT {
+            format!(
+                "the deadline passed while the session {} was opened",
+                session.name
+            )
+        } else {
+            format!(
+                "the run was canceled while the session {} was opened",
+                session.name
+            )
+        };
+        Failure::new(code, Progress::NotStarted, message)
+    }
+
+    /// The tries of one opening. Gives the connection, or the failure and
+    /// whether a stop caused it.
+    fn open(
+        &self,
+        session: &Session,
+        ty: &'static dyn SessionType,
+        round: u64,
+        below: Option<&Ready>,
+        need: &Need<'_>,
+    ) -> Result<Arc<Open>, (Failure, bool)> {
+        let settings = lock(&session.settings)
+            .clone()
+            .expect("the settings were bound before the opening");
+        let below_arg = match below {
+            None => Below::None,
+            Some(Ready::Program) => Below::Program(self.env.target),
+            Some(Ready::Open(open)) => Below::Open(&*open.connection),
+        };
+        let stop = |engine: &Self| need.watch.passed() || engine.stop_of(need.control).is_some();
+        for attempt in 1..=TRIES {
+            if attempt > 1 {
+                let wait = WAITS[attempt as usize - 2];
+                self.env.event(&Event::Waiting {
+                    time: self.env.clock.now(),
+                    step: need.step,
+                    attempt: attempt - 1,
+                    wait,
+                    session: Some(&session.name),
+                });
+                if need.watch.wait(wait) != Waited::Done {
+                    return Err((self.stopped(session, need), true));
+                }
+            }
+            // No try starts under a control that is stopped.
+            if stop(self) {
+                return Err((self.stopped(session, need), true));
+            }
+            let opened = self
+                .env
+                .provider
+                .open(ty, &settings, below_arg, &need.watch);
+            let at = self.position(need.at).clone();
+            self.env.event(&Event::Opening {
+                time: self.env.clock.now(),
+                at: &at,
+                session: &session.name,
+                machine: &opened.machine,
+            });
+            match opened.connection {
+                Ok(connection) => {
+                    return Ok(Arc::new(Open {
+                        round,
+                        connection,
+                        below: below.and_then(Ready::round),
+                        lost: AtomicBool::new(false),
+                        kept: Mutex::new(HashMap::new()),
+                    }));
+                }
+                Err(_) if stop(self) => return Err((self.stopped(session, need), true)),
+                Err(failure) if failure.code == Code::HOST_UNREACHABLE && attempt < TRIES => {}
+                Err(mut failure) => {
+                    // The failure of an opening has the outcome notStarted
+                    // (sessions.md, section 6.1).
+                    failure.progress = Progress::NotStarted;
+                    return Err((failure, false));
+                }
+            }
+        }
+        unreachable!("the last try ends the opening")
+    }
+
+    /// Closes the sessions of `rows` that `which` names, in the reverse
+    /// order of the rows (design/runtime.md, section 13.18). A session
+    /// that is ready is closed and reports `closed`; a session that is not
+    /// open, or whose connection was lost, reports nothing. A required row
+    /// is never closed: its owner closes it.
+    pub(super) fn close_sessions(
+        &self,
+        rows: &[SessionRow],
+        sessions: &[Arc<Session>],
+        which: Which,
+    ) {
+        for (row, session) in rows.iter().zip(sessions).rev() {
+            let wanted = match (which, row.kind) {
+                (_, SessionKind::Required) => false,
+                (Which::All, _) => true,
+                (Which::Undeclared, kind) => kind == SessionKind::Undeclared,
+                (Which::Managed, kind) => kind == SessionKind::Managed,
+            };
+            if !wanted || session.is_program() {
+                continue;
+            }
+            let current = session.current();
+            let mut state = lock(&session.state);
+            let open = match std::mem::replace(&mut *state, State::Idle) {
+                State::Ready(open) => open,
+                _ => continue,
+            };
+            drop(state);
+            let Some(Ready::Open(current)) = current else {
+                continue;
+            };
+            if !Arc::ptr_eq(&current, &open) {
+                continue;
+            }
+            let machine = open.connection.machine().name().to_owned();
+            let result = open.connection.close();
+            self.env.event(&Event::Closed {
+                time: self.env.clock.now(),
+                session: &session.name,
+                machine: &machine,
+                error: result.as_ref().err().map(String::as_str),
+            });
+        }
+    }
+
+    /// The session at `addr` for a step of the sequence whose run is
+    /// `scope`, under `control`.
+    pub(super) fn session_at(
+        &self,
+        addr: SessionAddr,
+        scope: &Scope<'_>,
+        control: &Control,
+    ) -> Arc<Session> {
+        match addr {
+            SessionAddr::Target => Arc::clone(control.target()),
+            SessionAddr::Row { outward, index } => scope.session(outward, index),
+            SessionAddr::Own(_) => unreachable!("only on names a row of its own group"),
+        }
+    }
+}

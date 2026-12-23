@@ -260,6 +260,7 @@ fn run_in(p: &Program, world: &World, mode: &dyn Mode) -> (RunResult, Vec<Call>)
         sink: &mut sink,
         mode,
         target: world,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),

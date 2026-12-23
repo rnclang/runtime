@@ -2,7 +2,7 @@
 {"version":1,"event":"started","time":"2026-12-19T11:28:58.304532Z","at":"site.rcl:3:9","depth":1,"operation":"exec","title":"Install","index":1,"key":"web","attempt":1,"machine":"local","args":{"cmd":["make","install"],"env":{"$redacted":true}}}
 {"version":1,"event":"started","time":"2026-12-19T11:28:58.304532Z","at":"site.rcl:3:9","depth":1,"operation":"systemd.unit","module":"std/systemd/unit.rcl","attempt":1,"args":{"name":"app"}}
 {"version":1,"event":"waiting","time":"2026-12-19T11:28:58.304532Z","at":"site.rcl:3:9","depth":1,"operation":"exec","title":"Install","index":1,"key":"web","attempt":1,"machine":"local","wait":"1s500ms","session":"web"}
-{"version":1,"event":"opening","time":"2026-12-19T11:28:58.304532Z","at":"site.rcl:3:9","session":"web"}
+{"version":1,"event":"opening","time":"2026-12-19T11:28:58.304532Z","at":"site.rcl:3:9","session":"web","machine":"web1"}
 {"version":1,"event":"closed","time":"2026-12-19T11:28:58.304532Z","session":"web","machine":"web1","error":{"message":"the connection was lost"}}
 {"version":1,"event":"finished","time":"2026-12-19T11:28:58.304532Z","at":"site.rcl:3:9","depth":1,"operation":"exec","index":1,"key":"web","machine":"local","result":null}
 {"version":1,"event":"handler","time":"2026-12-19T11:28:58.304532Z","at":"site.rcl:1:1","name":"restart","state":"pending","machine":"web1"}

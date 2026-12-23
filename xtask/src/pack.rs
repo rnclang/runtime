@@ -685,11 +685,12 @@ impl Module {
     }
 
     /// Fails unless the data symbols of the bitcode are the symbols of the
-    /// operations that `abi.json` lists.
+    /// operations and the session types that `abi.json` lists.
     fn check_operations(&self) -> Result<()> {
         let mut want: Vec<&str> = rcl_rt::abi::operations()
             .iter()
             .map(|(symbol, _)| *symbol)
+            .chain(rcl_rt::abi::sessions().iter().map(|(symbol, _)| *symbol))
             .collect();
         want.sort_unstable();
         let got: Vec<&str> = self.data.iter().map(|d| d.name.as_str()).collect();
@@ -697,7 +698,7 @@ impl Module {
             Ok(())
         } else {
             Err(format!(
-                "the bitcode defines the operations {got:?}, and rcl_rt::abi::operations() lists {want:?}"
+                "the bitcode defines the data symbols {got:?}, and rcl_rt::abi lists {want:?}"
             ))
         }
     }
@@ -721,7 +722,7 @@ impl Module {
     /// The text of `abi.ll`.
     fn declarations(&self, abi: u32) -> String {
         let mut text = format!(
-            "; The functions and the operations of the runtime, interface {abi}. Written by\n; `cargo xtask pack` from rt.bc.\n"
+            "; The functions, the operations and the session types of the runtime,\n; interface {abi}. Written by `cargo xtask pack` from rt.bc.\n"
         );
         for f in &self.functions {
             text += &format!(
@@ -752,6 +753,8 @@ impl Module {
             "properties": describe::kinds(&rcl_rt::abi::tables::PROPERTIES),
             "type_kinds": describe::kinds(rcl_rt::abi::TYPE_KINDS),
             "operations": describe::operations(&rcl_rt::abi::operations()),
+            "session_kinds": describe::kinds(&rcl_rt::abi::tables::SESSION_KINDS),
+            "sessions": describe::sessions(&rcl_rt::abi::sessions()),
             "results": describe::results(&[
                 ("sequence", rcl_rt::engine::sequence_result()),
                 ("repeated", rcl_rt::engine::repeated_result()),
@@ -805,10 +808,14 @@ fn function(line: &str) -> Result<Option<Function>> {
     }))
 }
 
-/// The data symbol of a line `@rcl_op_... = ... constant <type> ...` of IR
-/// text, if the line defines one.
+/// The data symbol of a line `@rcl_op_... = ... constant <type> ...` or
+/// `@rcl_session_... = ...` of IR text, if the line defines one.
 fn data_symbol(line: &str) -> Result<Option<Data>> {
-    let Some(rest) = line.strip_prefix("@rcl_op_") else {
+    let Some((prefix, rest)) = ["rcl_op_", "rcl_session_"].iter().find_map(|p| {
+        line.strip_prefix('@')
+            .and_then(|l| l.strip_prefix(p))
+            .map(|rest| (*p, rest))
+    }) else {
         return Ok(None);
     };
     let (name, rest) = rest
@@ -817,7 +824,7 @@ fn data_symbol(line: &str) -> Result<Option<Data>> {
     let mut words = rest.split(' ');
     let keyword = words
         .find(|w| matches!(*w, "constant" | "global"))
-        .ok_or_else(|| format!("rcl_op_{name} is neither a constant nor a global"))?;
+        .ok_or_else(|| format!("{prefix}{name} is neither a constant nor a global"))?;
     let after = &rest[rest.find(&format!(" {keyword} ")).unwrap_or(0) + keyword.len() + 2..];
     // The type ends at the first space outside brackets: `<{ ptr, ptr }>`.
     let mut depth = 0usize;
@@ -834,7 +841,7 @@ fn data_symbol(line: &str) -> Result<Option<Data>> {
         }
     }
     Ok(Some(Data {
-        name: format!("rcl_op_{name}"),
+        name: format!("{prefix}{name}"),
         keyword: keyword.to_owned(),
         ty: after[..end].to_owned(),
     }))

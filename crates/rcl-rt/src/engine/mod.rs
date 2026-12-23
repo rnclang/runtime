@@ -33,6 +33,7 @@ pub mod op;
 mod output;
 mod repeat;
 mod run;
+mod session;
 
 use std::fmt;
 use std::sync::Arc;
@@ -47,6 +48,7 @@ pub use run::{CLEANUP_LIMIT, Env, RunInfo, RunResult, Settings, run};
 
 use crate::diag::{EvalError, Pos};
 use crate::event::Position;
+use crate::session::SessionType;
 use crate::value::{RecordType, StrRef, Value};
 
 /// Format a template call chain only when reporting the error. The
@@ -223,18 +225,30 @@ pub struct Sequence {
     /// The output, evaluated with the frame of the sequence after its steps
     /// and its handlers.
     pub output: Option<Expr>,
+    /// The sessions of the sequence, in the order of their rows
+    /// (design/runtime.md, section 13.15). A run of the sequence has one
+    /// session for each row.
+    pub sessions: Vec<SessionRow>,
 }
 
 impl Sequence {
-    /// A sequence with `slots` slots and the steps, without handlers and
-    /// output.
+    /// A sequence with `slots` slots and the steps, without handlers,
+    /// output and sessions.
     pub fn new(slots: usize, steps: Vec<Step>) -> Sequence {
         Sequence {
             slots,
             steps,
             handlers: Vec::new(),
             output: None,
+            sessions: Vec::new(),
         }
+    }
+
+    /// Adds a session row, after the rows added before.
+    #[must_use]
+    pub fn session(mut self, row: SessionRow) -> Sequence {
+        self.sessions.push(row);
+        self
     }
 
     /// Sets the output.
@@ -254,6 +268,115 @@ impl Sequence {
         });
         self
     }
+}
+
+/// The kind of a session row (design/runtime.md, section 13.15).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionKind {
+    /// An entry of a `sessions` block. A step of the kind `session` binds
+    /// its settings.
+    Managed,
+    /// `session name: T` of a module. The invocation binds it with `using`.
+    Required,
+    /// The name of a session type that stands for a session, such as
+    /// `sudo` in `sudo.exec`. It has the defaults of its type.
+    Undeclared,
+}
+
+/// A session of a sequence: a row of its table of sessions.
+pub struct SessionRow {
+    /// The kind.
+    pub kind: SessionKind,
+    /// The name of the declaration, or of the type for an undeclared
+    /// session: the field `session` of events.
+    pub name: String,
+    /// The session type. A required row has none.
+    pub ty: Option<&'static dyn SessionType>,
+    /// The session that the setting `via` names. `None` when the setting
+    /// is not given: a type that works through the target then works
+    /// through it, and another type through nothing.
+    pub via: Option<SessionAddr>,
+    /// The name of the profile of the session, for the message of a
+    /// machine of another system.
+    pub profile: Option<String>,
+    /// The key `kernel` of that profile: the name that the machine of the
+    /// session must report.
+    pub kernel: Option<String>,
+}
+
+impl SessionRow {
+    /// A row of the kind `kind` with the name `name` and the type `ty`,
+    /// without `via`, profile and kernel.
+    pub fn new(kind: SessionKind, name: &str, ty: Option<&'static dyn SessionType>) -> SessionRow {
+        SessionRow {
+            kind,
+            name: name.to_owned(),
+            ty,
+            via: None,
+            profile: None,
+            kernel: None,
+        }
+    }
+
+    /// Sets the session that `via` names.
+    #[must_use]
+    pub fn via(mut self, addr: SessionAddr) -> SessionRow {
+        self.via = Some(addr);
+        self
+    }
+
+    /// Sets the profile and its kernel.
+    #[must_use]
+    pub fn profile(mut self, profile: &str, kernel: Option<&str>) -> SessionRow {
+        self.profile = Some(profile.to_owned());
+        self.kernel = kernel.map(str::to_owned);
+        self
+    }
+}
+
+impl fmt::Debug for SessionRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionRow")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("ty", &self.ty.map(|t| t.info().name))
+            .field("via", &self.via)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A session that a step or a row names, resolved when the program is
+/// loaded (design/runtime.md, section 13.15).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionAddr {
+    /// A null address: the target of the scope that holds the step
+    /// (design/runtime.md, section 13.17).
+    Target,
+    /// A row of the table of a sequence around the place: `outward` 0 is
+    /// the sequence that holds the step, or the table of the row itself
+    /// for `via`.
+    Row {
+        /// The number of sequences outward.
+        outward: usize,
+        /// The index of the row in that table.
+        index: usize,
+    },
+    /// A row of the table of the steps of the group itself. Only `on` of a
+    /// group names one.
+    Own(usize),
+}
+
+/// A step of the kind `session`: it binds the settings of a managed row of
+/// the table of its sequence.
+pub struct Binding {
+    /// The index of the row.
+    pub row: usize,
+    /// The position of the name of the session in its declaration.
+    pub pos: Pos,
+    /// The settings that the declaration gives: the index of the setting in
+    /// the order of the contract, and its expression, which receives the
+    /// frame of the sequence.
+    pub args: Vec<(usize, Expr)>,
 }
 
 /// A handler of a sequence (language.md, section 27).
@@ -283,6 +406,9 @@ pub struct Module {
     /// The default deadline of such an operation: the key `timeout` of the
     /// manifest. It reads no variable.
     pub timeout: Option<Expr>,
+    /// `once: session`: the result of an invocation is kept for the time of
+    /// the connection of its session (language.md, section 13.16).
+    pub once: bool,
 }
 
 impl Module {
@@ -426,6 +552,8 @@ pub enum Step {
     Invoke(Invocation),
     /// A `match` step.
     Match(Match),
+    /// The settings of a managed session.
+    Session(Binding),
 }
 
 /// What a try of an execution performs (design/runtime.md, section 13.6).
@@ -489,6 +617,15 @@ pub struct Invocation {
     /// 3): no piece of the output of a process is reported for such a
     /// field, and the event `finished` redacts it.
     pub sensitive: Vec<String>,
+    /// The key `target`: the session before the head. An operation works on
+    /// it, and a module has it as the target of its sequence.
+    pub target: Option<SessionAddr>,
+    /// The key `on` of a group: the target of its steps, its handlers and
+    /// its hooks.
+    pub on: Option<SessionAddr>,
+    /// The key `using` of a module invocation: one session for each
+    /// required row of the module, in the order of those rows.
+    pub using: Vec<SessionAddr>,
 }
 
 /// A policy of an invocation (execution.md, section 3.1).
@@ -623,6 +760,9 @@ impl Invocation {
             concurrency: None,
             max_failures: None,
             sensitive: Vec::new(),
+            target: None,
+            on: None,
+            using: Vec::new(),
         }
     }
 
@@ -737,6 +877,27 @@ impl Invocation {
     #[must_use]
     pub fn max_failures(mut self, expr: Expr) -> Invocation {
         self.max_failures = Some(expr);
+        self
+    }
+
+    /// Sets the session before the head.
+    #[must_use]
+    pub fn target(mut self, addr: SessionAddr) -> Invocation {
+        self.target = Some(addr);
+        self
+    }
+
+    /// Sets `on` of a group.
+    #[must_use]
+    pub fn on(mut self, addr: SessionAddr) -> Invocation {
+        self.on = Some(addr);
+        self
+    }
+
+    /// Adds a binding of `using`, after the bindings added before.
+    #[must_use]
+    pub fn using(mut self, addr: SessionAddr) -> Invocation {
+        self.using.push(addr);
         self
     }
 }

@@ -285,6 +285,7 @@ fn execute_with(p: &Program, settings: Settings) -> (RunResult, Vec<String>) {
         sink: &mut sink,
         mode: &Run,
         target: &target,
+        provider: &rcl_rt::session::Direct,
         settings,
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -721,6 +722,7 @@ fn the_text_sink_lists_the_pending_handlers() {
         sink: &mut sink,
         mode: &Run,
         target: &target,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -791,6 +793,7 @@ fn module_with(breaks: usize, operation: bool, who: Expr) -> Arc<Module> {
         seq: Arc::new(seq(3, steps).output(var(lib(6), 0, 1))),
         operation,
         timeout: None,
+        once: false,
     })
 }
 
@@ -943,6 +946,7 @@ fn the_text_sink_names_the_module_invocations_of_an_error() {
         sink: &mut sink,
         mode: &Run,
         target: &target,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),

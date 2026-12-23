@@ -7,6 +7,19 @@ pub const fn is_word<T>() -> bool {
     size_of::<T>() == size_of::<usize>() && align_of::<T>() == align_of::<usize>()
 }
 
+/// The name of a field as `abi.json` gives it: a raw identifier such as
+/// `r#type` without its prefix, so that a field can have the name of a
+/// keyword of Rust.
+pub const fn field_name(name: &'static str) -> &'static str {
+    match name.as_bytes() {
+        [b'r', b'#', ..] => match std::str::from_utf8(name.as_bytes().split_at(2).1) {
+            Ok(rest) => rest,
+            Err(_) => panic!("a field name is UTF-8"),
+        },
+        _ => name,
+    }
+}
+
 /// A table as `abi.json` of a pack describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Table {
@@ -44,11 +57,14 @@ pub struct Field {
 ///         pub count: usize,
 ///         /// Zero for none.
 ///         optional items: *const u8,
+///         /// A field with the name of a keyword of Rust.
+///         optional r#type: *const u8,
 ///     }
 /// }
-/// assert_eq!(Example::WORDS, 2);
+/// assert_eq!(Example::WORDS, 3);
 /// assert_eq!(Example::TABLE.name, "rcl_example");
 /// assert!(Example::TABLE.fields[1].optional);
+/// assert_eq!(Example::TABLE.fields[2].name, "type");
 /// ```
 #[macro_export]
 macro_rules! table {
@@ -98,7 +114,7 @@ macro_rules! table {
                 name: stringify!($table),
                 fields: &[$(
                     $crate::layout::Field {
-                        name: stringify!($field),
+                        name: $crate::layout::field_name(stringify!($field)),
                         optional: $crate::table!(@optional $kind),
                     },
                 )*],

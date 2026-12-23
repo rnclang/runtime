@@ -52,7 +52,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-129 functions, 15 operation symbols and 18 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+129 functions, 15 operation symbols, 2 session type symbols and 19 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -290,6 +290,15 @@ Pass the address of the operation symbol in a step. Each result starts with `sta
 | `rcl_op_prompt_secret` | `core/prompt.secret` | `text`, `default`, `confirm` | | Ask as `prompt` with the echo of the terminal off. With `confirm`, ask twice and ask both again if the answers differ. |
 | `rcl_op_random_string` | `core/random.string` | `length`, `alphabet`, `path`, `owner`, `group`, `mode` | | Give `length` characters of `alphabet` from the source of randomness of the system as `output`. With `path`, give the value of the file at the path, or create the file with the value and a line feed in one step through a new file and a hard link, with the mode `0o600` without `mode`. Fail with `RCL4005` at the operation for `owner`, `group` or `mode` without `path`. |
 
+### Session types
+
+Pass the address of the session type symbol in a session row. The setting under Via is the `via` field of the row, not an argument.
+
+| Symbol | Session type | Settings | Via | Meaning |
+|---|---|---|---|---|
+| `rcl_session_local` | `core/local` | | | The machine of the program. It is always ready, reports no event and is never closed. The target of the entry scenario is such a session, which no table names. |
+| `rcl_session_sudo` | `core/sudo` | `via`, `user`, `password`, `connectTimeout` | `via` | Runs every command of the session below as `user` through `sudo`, and tests the elevation once when it opens. Without `via` it works through the target. The machine is `user@<machine below>`. |
+
 ### Results without an operation
 
 These results start with the common fields. `abi.json` gives them under `results`.
@@ -308,13 +317,14 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_position` | Map a position index to a source file, line and column. | `file`, `file_len`, `line`, `column` |
 | `rcl_arg` | Pass a named argument and its expression to an invocation. | `name`, `name_len`, `pos`, `thunk`, `level?`, `parts?`, `part_count?` |
 | `rcl_part` | Name a part of an argument whose value is not public. | `index`, `key?`, `key_len?` |
-| `rcl_prop` | Give a step one of its optional parts, such as a guard or a policy, or one of its sequences. | `key`, `pos`, `thunk?`, `seq?`, `level?` |
+| `rcl_prop` | Give a step one of its optional parts, such as a guard or a policy, or one of its sequences. | `key`, `pos`, `thunk?`, `seq?`, `level?`, `session?` |
 | `rcl_step` | Evaluate a value, invoke an operation or a module, run a group or select a case, and store its result. | `kind`, `op?`, `pos`, `slot`, `args?`, `arg_count?`, `props?`, `prop_count?`, `expr?`, `module?`, `level?`, `sensitive?`, `sensitive_count?` |
 | `rcl_param` | Describe a parameter of the entry scenario or of a module, its type and its default. | `name`, `name_len`, `option?`, `option_len?`, `type_ref?`, `ty?`, `ty_len?`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?`, `reads?`, `read_count?`, `secret?` |
-| `rcl_program` | Locate the entry frame, its steps, parameters, output and handlers. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?`, `handlers?`, `handler_count?` |
-| `rcl_seq` | Hold the steps, handlers and output of a module, a group, a hook, a case or a handler. | `slots`, `steps?`, `step_count?`, `handlers?`, `handler_count?`, `output?`, `output_level?` |
+| `rcl_program` | Locate the entry frame, its steps, parameters, output, handlers and sessions. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?`, `handlers?`, `handler_count?`, `sessions?`, `session_count?` |
+| `rcl_seq` | Hold the steps, handlers, output and sessions of a module, a group, a hook, a case or a handler. | `slots`, `steps?`, `step_count?`, `handlers?`, `handler_count?`, `output?`, `output_level?`, `sessions?`, `session_count?` |
+| `rcl_session` | Declare a session of a sequence: managed, required or undeclared. | `kind`, `name`, `name_len`, `type?`, `via?`, `profile?`, `profile_len?`, `kernel?`, `kernel_len?` |
 | `rcl_handler` | Name a handler of a sequence and its steps. | `name`, `name_len`, `pos`, `seq` |
-| `rcl_module` | Name a module or an operation that is a module, with its parameters and its sequence. | `name`, `name_len`, `file`, `file_len`, `params?`, `param_count?`, `seq`, `operation?`, `timeout?` |
+| `rcl_module` | Name a module or an operation that is a module, with its parameters and its sequence. | `name`, `name_len`, `file`, `file_len`, `params?`, `param_count?`, `seq`, `operation?`, `timeout?`, `once?` |
 | `rcl_test` | Run one check of a test program. | `pos`, `name`, `name_len`, `check` |
 | `rcl_field` | Name a field of a record with a UTF-8 constant. | `ptr`, `len` |
 | `rcl_record` | Describe a record type with a name, field array and field names that live for the whole program. | `name`, `name_len`, `fields`, `count` |
@@ -324,11 +334,13 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_template` | Describe the frame and functions of a template independently of its caller. | `param_count`, `slots`, `bindings?`, `binding_count?`, `body` |
 | `rcl_fragment` | Describe one list insertion in a formatted block or external template. | `index`, `indent`, `indent_len`, `line_feed`, `separator` |
 
-Step kinds in `rcl_step.kind` are `group = 2`, `invocation = 1`, `match = 3`, `value = 0`.
+Step kinds in `rcl_step.kind` are `group = 2`, `invocation = 1`, `match = 3`, `session = 4`, `value = 0`.
 
-Property keys in `rcl_prop.key` are `always = 11`, `case = 13`, `concurrency = 17`, `each = 16`, `else = 14`, `maxFailures = 18`, `notify = 15`, `on failure = 10`, `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `steps = 9`, `subject = 12`, `title = 1`, `when = 0`.
+Property keys in `rcl_prop.key` are `always = 11`, `case = 13`, `concurrency = 17`, `each = 16`, `else = 14`, `maxFailures = 18`, `notify = 15`, `on = 19`, `on failure = 10`, `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `steps = 9`, `subject = 12`, `target = 20`, `title = 1`, `using = 21`, `when = 0`.
 
 Type kinds in `rcl_type.kind` are `any = 0`, `bool = 2`, `bytes = 8`, `datetime = 6`, `duration = 5`, `float = 4`, `int = 3`, `list = 9`, `map = 10`, `nullable = 1`, `record = 11`, `string = 7`.
+
+Session kinds in `rcl_session.kind` are `managed = 0`, `required = 1`, `undeclared = 2`.
 
 ### Frames
 

@@ -186,6 +186,7 @@ fn program(params: Vec<Param>, slots: usize, steps: Vec<Step>, output: Option<Ex
                 steps,
                 handlers: Vec::new(),
                 output,
+                sessions: Vec::new(),
             },
         },
     }
@@ -203,6 +204,7 @@ fn execute(
         sink: &mut sink,
         mode: &Run,
         target: &target,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -528,6 +530,7 @@ fn expressions_read_the_record_run() {
             sink: &mut sink,
             mode: &Run,
             target: &target,
+            provider: &rcl_rt::session::Direct,
             settings: Settings::default(),
             terminal: &rcl_rt::terminal::NoTerminal,
             run: rcl_rt::engine::RunInfo {

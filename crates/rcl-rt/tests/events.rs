@@ -78,6 +78,7 @@ fn scenario() -> Program {
                 steps: steps.into_iter().map(Step::Invoke).collect(),
                 handlers: Vec::new(),
                 output: None,
+                sessions: Vec::new(),
             },
         },
     }
@@ -113,6 +114,7 @@ fn the_stream_of_a_run() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                provider: &rcl_rt::session::Direct,
                 settings: Settings::default(),
                 terminal: &rcl_rt::terminal::NoTerminal,
                 run: rcl_rt::engine::RunInfo::default(),
@@ -191,6 +193,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
             time: EPOCH,
             at: &inner,
             session: "web",
+            machine: "web1",
         },
         Event::Closed {
             time: EPOCH,
@@ -329,6 +332,7 @@ fn verbose_shows_a_step_that_its_guard_skipped() {
                     )],
                     handlers: Vec::new(),
                     output: None,
+                    sessions: Vec::new(),
                 },
             },
         };
@@ -342,6 +346,7 @@ fn verbose_shows_a_step_that_its_guard_skipped() {
                 sink: &mut sink,
                 mode: &Run,
                 target: &machine,
+                provider: &rcl_rt::session::Direct,
                 settings: Settings::default(),
                 terminal: &rcl_rt::terminal::NoTerminal,
                 run: rcl_rt::engine::RunInfo::default(),

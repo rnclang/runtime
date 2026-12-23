@@ -98,6 +98,7 @@ fn exec(cmd: Value, more: Vec<(&str, Value)>, guard: Option<bool>) -> Program {
                 steps: vec![Step::Invoke(inv)],
                 handlers: Vec::new(),
                 output: Some(Expr::new(Pos(0), |_, f| Ok(f.get(0, 0).clone()))),
+                sessions: Vec::new(),
             },
         },
     }
@@ -111,6 +112,7 @@ fn execute(program: &Program, machine: &dyn Machine) -> (RunResult, Vec<String>)
         sink: &mut sink,
         mode: &Run,
         target: machine,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -377,6 +379,7 @@ fn stdout_has_one_index_with_and_without_an_output() {
                         ops::field(f.get(0, 1), OUTPUT),
                     ]))
                 })),
+                sessions: Vec::new(),
             },
         },
     };
@@ -426,6 +429,7 @@ fn an_output_that_is_its_own_result() {
                 output: Some(Expr::new(Pos(0), |_, f| {
                     Ok(ops::field(f.get(0, 0), OUTPUT))
                 })),
+                sessions: Vec::new(),
             },
         },
     };
@@ -727,6 +731,7 @@ fn result_on(program: &Program, machine: &dyn Machine) -> Value {
         sink: &mut sink,
         mode: &Run,
         target: machine,
+        provider: &rcl_rt::session::Direct,
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),
@@ -752,6 +757,7 @@ fn message_reports_its_text() {
                 steps: vec![Step::Invoke(inv)],
                 handlers: Vec::new(),
                 output: None,
+                sessions: Vec::new(),
             },
         },
     };
