@@ -1,5 +1,6 @@
 # write: replaces the regular file rcl_p, or creates it, with the rest of the
-# input, rcl_size bytes, through a new file next to it. rcl_old is 1 if a
+# input, rcl_size bytes, through a new file next to it. With rcl_new, the
+# script receive.sh made that file already, and the input is empty. rcl_old is 1 if a
 # file is replaced. The steps: the new file, which only the user of the
 # session can read; its content; the owner and group rcl_own, if any; the
 # mode rcl_mode; the SELinux label of the old file; the command of validate
@@ -16,9 +17,13 @@ trap 'exit 143' TERM HUP INT
 if [ -e /sys/fs/selinux ]; then rcl_se=1; else rcl_se=; fi
 rcl_parent "$rcl_p"
 rcl_dd=$rcl_d
-rcl_temp "$rcl_p" "$rcl_dd"
-rcl_nt=$rcl_t
-cat >"$rcl_nt" || rcl_fail 5204 'cannot get its content in a new file'
+if [ -n "$rcl_new" ]; then
+	rcl_nt=$rcl_new
+else
+	rcl_temp "$rcl_p" "$rcl_dd"
+	rcl_nt=$rcl_t
+	cat >"$rcl_nt" || rcl_fail 5204 'cannot get its content in a new file'
+fi
 rcl_info "$rcl_nt" || rcl_fail 5204 'cannot be examined'
 [ "$rcl_z" = "$rcl_size" ] || rcl_fail 5204 'did not get its whole content: the input ended early'
 if [ -n "$rcl_own" ]; then

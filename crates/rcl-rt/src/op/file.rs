@@ -7,15 +7,15 @@
 //! checks the arguments, makes the two `fs.stat` calls that decide whether
 //! a copy is made, and passes on the warnings of `write`.
 //!
-//! The content is a `string`, written as UTF-8, or `bytes`. A stream comes
-//! with the type `stream` (rnclang/runtime#36).
+//! The content is a `string`, written as UTF-8, `bytes`, or a stream, which
+//! `write_from` reads once in every try (network.md, section 10.4).
 
 use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, FileKind, Progress, Removal, WriteRequest};
 use crate::op::contract::{self, file};
-use crate::op::fs::{check_enum, check_path, check_range, failed, read};
+use crate::op::fs::{as_bytes, check_enum, check_path, check_range, check_stream, failed, read};
 use crate::value::Kind;
 
 /// The operation `file`.
@@ -57,11 +57,7 @@ pub(crate) fn absent(args: &Args, index: usize) -> bool {
 
 /// The content as bytes: a string as UTF-8, or bytes as they are.
 fn content(args: &Args) -> Option<Vec<u8>> {
-    let value = args.get(file::CONTENT);
-    value
-        .as_bytes()
-        .or_else(|| value.as_str().map(str::as_bytes))
-        .map(<[u8]>::to_vec)
+    as_bytes(args.get(file::CONTENT)).map(<[u8]>::to_vec)
 }
 
 /// The combinations of arguments that fail before the operation starts.
@@ -137,15 +133,7 @@ impl Operation for File {
         check_path(info, args, file::BACKUP)?;
         check_range(info, args, file::MODE, 0..=0o7777)?;
         check_enum(info, args, file::STATE, &STATES)?;
-        if !matches!(
-            args.get(file::CONTENT).kind(),
-            Kind::Missing | Kind::String | Kind::Bytes
-        ) {
-            return Err(ArgError {
-                index: file::CONTENT,
-                message: "content of file must be a string or bytes".to_owned(),
-            });
-        }
+        check_stream(info, args, file::CONTENT)?;
         if let Some(cmd) = args.get(file::VALIDATE).as_list() {
             let words: Vec<&str> = cmd.iter().map(|w| w.as_str().unwrap_or_default()).collect();
             if words.first().is_none_or(|w| w.is_empty()) || words.iter().any(|w| w.contains('\0'))
@@ -192,7 +180,14 @@ impl Operation for File {
             backup: backup.map(str::to_owned),
             compare: false,
         };
-        match cx.machine.write(&request, &cx.watch()) {
+        let written = match args.get(file::CONTENT).as_stream() {
+            None => cx.machine.write(&request, &cx.watch()),
+            Some(stream) => cx
+                .streams
+                .open(stream)
+                .and_then(|content| cx.machine.write_from(&request, content, &cx.watch())),
+        };
+        match written {
             Ok(written) => Outcome {
                 warnings: written.warnings,
                 ..Outcome::success(Some(written.changed), Vec::new())
@@ -219,6 +214,10 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
     }
     let path = text(args, file::PATH).unwrap_or_default();
     let changed = |c: Option<bool>| Outcome::success(c, Vec::new());
+    // A stream is not read, and only its bytes could tell.
+    if args.get(file::CONTENT).kind() == Kind::Stream {
+        return (changed(None), None);
+    }
     let found = match cx.machine.stat(path) {
         Ok(found) => found,
         Err(f) => return (failed(f), None),

@@ -4,7 +4,7 @@
 use super::{Got, Requests, check, unanswered};
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
-use crate::host::{Failure, Progress};
+use crate::host::Failure;
 use crate::net::Content;
 use crate::op::contract::{self, net_upload};
 use crate::op::fs::{check_enum, check_path};
@@ -33,10 +33,7 @@ fn upload(cx: &OpCx<'_>, args: &Args) -> Result<Got, Failure> {
     let path = args.get(net_upload::PATH).as_str().unwrap_or_default();
     // Nothing was sent yet, so a file that cannot be opened stops the
     // operation before it starts.
-    let (size, mut file) = cx.machine.open(path).map_err(|f| Failure {
-        progress: Progress::NotStarted,
-        ..f
-    })?;
+    let (size, mut file) = cx.machine.open(path).map_err(Failure::before_start)?;
     let mut requests = Requests::new(cx, &contract::NET_UPLOAD, args, "to")?;
     let mut url = requests.first.clone();
     url.complete(path.rsplit('/').next().unwrap_or_default());

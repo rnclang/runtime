@@ -16,7 +16,7 @@ use rcl_rt::clock::Watch;
 use rcl_rt::host::local::Local;
 use rcl_rt::host::{
     Connection, ExecRequest, ExecResult, Failure, FileInfo, Machine, NetSettings, Network, Route,
-    Stream, WriteRequest, Written,
+    Source, Stream, WriteRequest, Written,
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -81,7 +81,7 @@ impl Machine for TestMachine {
     fn write_from(
         &self,
         request: &WriteRequest,
-        content: &mut dyn Read,
+        content: Source<'_>,
         watch: &Watch<'_>,
     ) -> Result<Written, Failure> {
         Local.write_from(request, content, watch)

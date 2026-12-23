@@ -7,6 +7,7 @@ use data_encoding::BASE64;
 
 use super::url::Url;
 use super::{Content, Request, Wire};
+use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{Connection, Failure, Progress};
 
@@ -60,10 +61,11 @@ pub(super) fn exchange<'a>(
     connection: Box<dyn Connection + 'a>,
     request: Request<'_, '_>,
     proxy: Option<&Url>,
+    watch: &Watch<'_>,
 ) -> Result<Answer<'a>, Failure> {
     let mut connection = connection;
     let mut source = None;
-    let sent = write_request(&mut *connection, request, proxy, &mut source);
+    let sent = write_request(&mut *connection, request, proxy, watch, &mut source);
     if let Some(failure) = source {
         return Err(failure);
     }
@@ -98,6 +100,7 @@ fn write_request(
     to: &mut dyn Connection,
     request: Request<'_, '_>,
     proxy: Option<&Url>,
+    watch: &Watch<'_>,
     source: &mut Option<Failure>,
 ) -> io::Result<()> {
     let url = request.url;
@@ -176,6 +179,13 @@ fn write_request(
         let n = match read {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                *source = super::stopped(watch);
+                if source.is_some() {
+                    return Ok(());
+                }
+                continue;
+            }
             Err(e) => {
                 let failure = Failure::from_io(e).unwrap_or_else(|e| {
                     Failure::new(

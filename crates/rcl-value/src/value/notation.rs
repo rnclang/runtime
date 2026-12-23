@@ -17,6 +17,7 @@
 //! | Record | An object with the fields that are present |
 //! | Missing, on its own | `{"$missing": true}` |
 //! | Not kept | `{"$redacted": true}` |
+//! | Stream | `{"$stream": {"file": "…", "session": "…"}}` (network.md, section 10.5) |
 //! | Unknown | `{"$unknown": true}` |
 //!
 //! A marker is an object with exactly one key, which is one of the keys of
@@ -64,10 +65,6 @@ pub fn write(value: &Value) -> String {
 }
 
 /// Appends a value in the notation to `out`.
-///
-/// # Panics
-///
-/// For a stream, which this runtime cannot make yet.
 pub fn write_to(out: &mut String, value: &Value) {
     match value.kind() {
         Kind::Missing => out.push_str("{\"$missing\":true}"),
@@ -148,7 +145,16 @@ pub fn write_to(out: &mut String, value: &Value) {
         }
         Kind::Unknown => out.push_str("{\"$unknown\":true}"),
         Kind::NotKept => out.push_str("{\"$redacted\":true}"),
-        kind => panic!("the notation of the kind {kind:?} is not implemented yet"),
+        Kind::Stream => {
+            let stream = value.as_stream().expect("a stream");
+            out.push_str("{\"$stream\":{\"file\":");
+            json::write_str(out, stream.file());
+            if !stream.session().is_empty() {
+                out.push_str(",\"session\":");
+                json::write_str(out, stream.session());
+            }
+            out.push_str("}}");
+        }
     }
 }
 

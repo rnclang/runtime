@@ -8,7 +8,7 @@
 //! missing `setsid` fails the tests instead of skipping them.
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,7 +22,7 @@ use rcl_rt::host::posix::{COMMAND, Channel, Input, Posix, SCRIPTS, Stop, Transpo
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{
     CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileKind,
-    Machine, Progress, Removal, WriteRequest,
+    Machine, Progress, Removal, Source, WriteRequest,
 };
 
 const SECOND: i64 = 1_000_000_000;
@@ -910,6 +910,346 @@ fn create_makes_a_file_once() {
     }
 }
 
+/// Bytes without a short period, so that a piece that is lost, doubled or
+/// moved shows.
+fn content(len: usize) -> Vec<u8> {
+    let mut x = 1_u32;
+    (0..len)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            x.to_be_bytes()[0]
+        })
+        .collect()
+}
+
+/// A reader that gives odd pieces and has to wait between them. After its
+/// bytes it fails with `failure`, or waits for ever with `stalls`.
+struct Slow {
+    bytes: io::Cursor<Vec<u8>>,
+    failure: Option<Failure>,
+    stalls: bool,
+    waits: bool,
+}
+
+impl Slow {
+    fn new(bytes: Vec<u8>) -> Slow {
+        Slow {
+            bytes: io::Cursor::new(bytes),
+            failure: None,
+            stalls: false,
+            waits: false,
+        }
+    }
+
+    fn failing(bytes: &[u8], code: Code) -> Slow {
+        Slow {
+            failure: Some(Failure::new(code, Progress::Completed, "the source broke")),
+            ..Slow::new(bytes.to_vec())
+        }
+    }
+
+    fn stalling(bytes: &[u8]) -> Slow {
+        Slow {
+            stalls: true,
+            ..Slow::new(bytes.to_vec())
+        }
+    }
+}
+
+impl Read for Slow {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.waits = !self.waits;
+        if self.waits {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let max = buf.len().min(9_973);
+        let n = self.bytes.read(&mut buf[..max])?;
+        if n == 0 {
+            if let Some(failure) = &self.failure {
+                return Err(failure.clone().into());
+            }
+            if self.stalls {
+                std::thread::sleep(Duration::from_millis(1));
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn reader(slow: Slow) -> Source<'static> {
+    Source::Reader(Box::new(slow))
+}
+
+fn write_from(
+    machine: &dyn Machine,
+    path: &Path,
+    source: Source<'_>,
+    seconds: Option<i64>,
+) -> Result<bool, Failure> {
+    let clock = SystemClock::new();
+    let request = WriteRequest {
+        path: path.to_str().unwrap().to_owned(),
+        ..WriteRequest::default()
+    };
+    machine
+        .write_from(
+            &request,
+            source,
+            &watch(&clock, seconds.map(|s| s * SECOND)),
+        )
+        .map(|written| written.changed)
+}
+
+/// Reads a reader of `open` to its end, asking again while it has to wait.
+fn drain(mut from: Box<dyn Read + Send>) -> io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut buf = [0; 40_000];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => return Ok(all),
+            Ok(n) => all.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The content of a file from a source: it arrives whole, the same content
+/// keeps the file, a content of the same size does not, and nothing else
+/// stays in the directory.
+fn copies(name: &str, machine: &dyn Machine, dir: &Path) {
+    let (to, from) = (dir.join("to"), dir.join("a source"));
+    let bytes = content(300_000);
+    let mut other = bytes.clone();
+    other[299_999] ^= 1;
+    fs::write(&from, &bytes).unwrap();
+    let file = || Source::File(from.to_str().unwrap().to_owned());
+
+    assert!(write_from(machine, &to, reader(Slow::new(bytes.clone())), None).unwrap());
+    assert!(fs::read(&to).unwrap() == bytes, "{name}: the copy differs");
+    fs::set_permissions(&to, fs::Permissions::from_mode(0o640)).unwrap();
+    let inode = fs::metadata(&to).unwrap().ino();
+    for source in [reader(Slow::new(bytes.clone())), file()] {
+        assert!(
+            !write_from(machine, &to, source, None).unwrap(),
+            "{name}: the same content"
+        );
+        assert_eq!(fs::metadata(&to).unwrap().ino(), inode, "{name}");
+    }
+    assert!(write_from(machine, &to, reader(Slow::new(other.clone())), None).unwrap());
+    assert!(fs::read(&to).unwrap() == other, "{name}: one other byte");
+    assert_eq!(fs::metadata(&to).unwrap().mode() & 0o7777, 0o640, "{name}");
+    assert!(write_from(machine, &to, file(), None).unwrap());
+    assert!(fs::read(&to).unwrap() == bytes, "{name}: from a file");
+    assert!(write_from(machine, &to, reader(Slow::new(Vec::new())), None).unwrap());
+    assert_eq!(fs::read(&to).unwrap(), b"", "{name}: an empty source");
+
+    let (size, opened) = machine.open(from.to_str().unwrap()).unwrap();
+    assert_eq!(size, 300_000, "{name}");
+    assert!(drain(opened).unwrap() == bytes, "{name}: open");
+    let failure = machine.open(dir.join("none").to_str().unwrap()).err();
+    assert_eq!(failure.unwrap().code, Code::FILE_NOT_FOUND, "{name}");
+    assert_eq!(leftovers(dir), Vec::<String>::new(), "{name}");
+}
+
+/// A source that fails or stops, and one that cannot be read, leave the
+/// target and no new file.
+fn broken_copies(name: &str, machine: &dyn Machine, dir: &Path) {
+    let to = dir.join("to");
+    fs::write(&to, "old").unwrap();
+    let half = content(100_000);
+    let missing = dir.join("none").to_str().unwrap().to_owned();
+    let rows = [
+        (
+            reader(Slow::failing(&half, Code::FILE_ERROR)),
+            None,
+            Code::FILE_ERROR,
+        ),
+        (
+            reader(Slow::failing(b"", Code::CONNECTION_LOST)),
+            None,
+            Code::CONNECTION_LOST,
+        ),
+        (reader(Slow::stalling(&half)), Some(1), Code::TIMEOUT),
+        (Source::File(missing), None, Code::FILE_NOT_FOUND),
+        (
+            Source::File(dir.to_str().unwrap().to_owned()),
+            None,
+            Code::WRONG_FILE_KIND,
+        ),
+    ];
+    for (source, seconds, code) in rows {
+        let failure = write_from(machine, &to, source, seconds).unwrap_err();
+        assert_eq!(
+            (failure.code, failure.progress, failure.changed),
+            (code, Progress::Completed, false),
+            "{name}: {failure}"
+        );
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old", "{name}: {code}");
+        assert_eq!(leftovers(dir), Vec::<String>::new(), "{name}: {code}");
+    }
+}
+
+#[test]
+fn a_file_gets_its_content_from_a_source() {
+    each("sources", |name, machine| {
+        for check in [copies, broken_copies] {
+            let dir = scratch("sources-dir");
+            check(name, machine, &dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    });
+}
+
+/// A machine need not have `cmp`: the runtime compares the files then.
+#[test]
+fn a_machine_without_cmp_compares_all_the_same() {
+    for shell in shells("no-cmp") {
+        for tool in [
+            "cat", "chmod", "chown", "ln", "ls", "mkdir", "mv", "readlink", "rm", "rmdir", "sleep",
+            "stat", "sync",
+        ] {
+            symlink(which(tool).unwrap(), shell.dir.join(tool)).unwrap();
+        }
+        let transport = Spawn::new().env("PATH", shell.dir.to_str().unwrap());
+        let machine = Posix::new(shell.name, Arc::new(transport));
+        let found = exec(&machine, &request(&["sh", "-c", "command -v cmp"])).unwrap();
+        assert_ne!(found.exit, Exit::Code(0), "{}: cmp is there", shell.name);
+        let dir = scratch("no-cmp-dir");
+        copies(shell.name, &machine, &dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// A transport whose connection takes only the first bytes of an input and
+/// then ends it, as a server of SSH does when the connection breaks.
+struct Cut {
+    under: Spawn,
+    after: u64,
+}
+
+impl Transport for Cut {
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
+        self.under
+            .start(command, Box::new(input.take(self.after)), stop)
+    }
+}
+
+/// The end of the input is not the end of the content: a part of it never
+/// takes the place of the target.
+#[test]
+fn a_part_of_the_content_never_replaces_the_target() {
+    for shell in shells("cut") {
+        let dir = scratch("cut-dir");
+        let to = dir.join("to");
+        fs::write(&to, "old").unwrap();
+        let machine = Posix::new(
+            shell.name,
+            Arc::new(Cut {
+                under: Spawn::new().env("PATH", &shell.path()),
+                after: 200_000,
+            }),
+        );
+        let source = reader(Slow::new(content(5_000_000)));
+        let failure = write_from(&machine, &to, source, None).unwrap_err();
+        assert_eq!(
+            (failure.code, failure.changed),
+            (Code::FILE_ERROR, false),
+            "{}: {failure}",
+            shell.name
+        );
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old", "{}", shell.name);
+        assert_eq!(leftovers(&dir), Vec::<String>::new(), "{}", shell.name);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn exec_from(
+    machine: &dyn Machine,
+    script: &str,
+    source: Source<'static>,
+    seconds: Option<i64>,
+) -> Result<ExecResult, Failure> {
+    let clock = SystemClock::new();
+    machine.exec_from(
+        &request(&["sh", "-c", script]),
+        source,
+        &watch(&clock, seconds.map(|s| s * SECOND)),
+        &mut |_, _| {},
+    )
+}
+
+#[test]
+fn a_program_gets_its_input_from_a_source() {
+    let dir = scratch("inputs-dir");
+    let from = dir.join("a source");
+    let bytes = content(300_000);
+    fs::write(&from, &bytes).unwrap();
+    let path = |p: &Path| Source::File(p.to_str().unwrap().to_owned());
+    each("inputs", |name, machine| {
+        for source in [reader(Slow::new(bytes.clone())), path(&from)] {
+            let r = exec_from(machine, "cat", source, None).unwrap();
+            assert_eq!(r.exit, Exit::Code(0), "{name}");
+            assert!(r.stdout == bytes, "{name}: the input differs");
+        }
+        // A program that ends early does not wait for the rest.
+        let r = exec_from(machine, "exit 3", reader(Slow::stalling(b"a")), None).unwrap();
+        assert_eq!(r.exit, Exit::Code(3), "{name}");
+        // Without a source that can be read, no program starts.
+        let ran = dir.join("ran");
+        let script = format!(": > '{}'", ran.display());
+        for (source, code) in [
+            (path(&dir.join("none")), Code::FILE_NOT_FOUND),
+            (path(&dir), Code::WRONG_FILE_KIND),
+        ] {
+            let failure = exec_from(machine, &script, source, None).unwrap_err();
+            assert_eq!(
+                (failure.code, failure.progress),
+                (code, Progress::NotStarted),
+                "{name}: {failure}"
+            );
+            assert!(!ran.exists(), "{name}: the program ran");
+        }
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A program whose source fails or stops is ended before its input is
+/// closed, also if it ignores `TERM`: it never takes a part for the whole.
+#[test]
+fn a_program_never_sees_the_end_of_a_part() {
+    let dir = scratch("part-dir");
+    let check = |name: &str, machine: &dyn Machine, trap: &str| {
+        let whole = dir.join("whole");
+        let script = format!("{trap}cat > /dev/null; : > '{}'", whole.display());
+        let source = reader(Slow::failing(&content(100_000), Code::FILE_ERROR));
+        let failure = exec_from(machine, &script, source, None).unwrap_err();
+        assert_eq!(
+            (failure.code, failure.progress),
+            (Code::FILE_ERROR, Progress::Unknown),
+            "{name}: {failure}"
+        );
+        let r = exec_from(machine, &script, reader(Slow::stalling(b"half")), Some(1)).unwrap();
+        assert_eq!(r.stopped, Some(Code::TIMEOUT), "{name}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!whole.exists(), "{name}: the program saw an end");
+    };
+    for shell in shells("part") {
+        check(shell.name, &shell.machine(true), "");
+    }
+    // The signal KILL comes after five seconds, so one shell is enough.
+    if let Some(shell) = shells("part-stubborn").first() {
+        check("stubborn", &shell.machine(true), "trap '' TERM; ");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The words of a script that stand where a command stands.
 fn commands(script: &str) -> Vec<String> {
     const STARTS: [&str; 8] = ["then", "do", "else", "elif", "if", "while", "!", "{"];
@@ -1037,6 +1377,9 @@ fn the_scripts_use_only_the_programs_of_sessions_md() {
     // The tool that a machine can lack, which section 5.3 names below the
     // table.
     allowed.push("setsid".into());
+    // Used only where it is there: same.sh looks for it first, and the
+    // runtime compares the files itself on a machine without it.
+    allowed.push("cmp".into());
     // Built into every POSIX shell, and the words of its grammar.
     let builtins = [
         "[", "break", "case", "cd", "command", "continue", "esac", "eval", "exec", "exit",

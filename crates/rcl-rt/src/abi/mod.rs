@@ -94,6 +94,11 @@ pub static rcl_op_fs_read: OpRef = &crate::op::FS_READ;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_fs_bytes: OpRef = &crate::op::FS_BYTES;
 
+/// The operation `fs.stream`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_fs_stream: OpRef = &crate::op::FS_STREAM;
+
 /// The operation `fs.stat`.
 #[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 #[allow(non_upper_case_globals)] // The name of a C symbol.
@@ -206,7 +211,7 @@ pub fn sessions() -> [(&'static str, &'static SessionInfo); 3] {
 /// The symbols of the operations with their facts, for `abi.json` of a
 /// pack. `cargo xtask pack` checks that the bitcode defines these symbols
 /// and those of [`sessions`], and no other.
-pub fn operations() -> [(&'static str, &'static OpInfo); 23] {
+pub fn operations() -> [(&'static str, &'static OpInfo); 24] {
     [
         ("rcl_op_message", rcl_op_message.info()),
         ("rcl_op_exec", rcl_op_exec.info()),
@@ -215,6 +220,7 @@ pub fn operations() -> [(&'static str, &'static OpInfo); 23] {
         ("rcl_op_fail", rcl_op_fail.info()),
         ("rcl_op_fs_read", rcl_op_fs_read.info()),
         ("rcl_op_fs_bytes", rcl_op_fs_bytes.info()),
+        ("rcl_op_fs_stream", rcl_op_fs_stream.info()),
         ("rcl_op_fs_stat", rcl_op_fs_stat.info()),
         ("rcl_op_fs_list", rcl_op_fs_list.info()),
         ("rcl_op_file", rcl_op_file.info()),

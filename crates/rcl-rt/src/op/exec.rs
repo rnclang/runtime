@@ -2,8 +2,8 @@
 //!
 //! No shell is involved. The machine of the session starts the process; this
 //! operation checks the arguments, applies `okCodes` and `readOnly`, decodes
-//! the outputs and makes the result fields. The compiler encodes a text
-//! input as UTF-8 before the operation receives it. A process that the
+//! the outputs and makes the result fields. The input is a `string`, given
+//! as UTF-8, `bytes`, or a stream (network.md, section 10). A process that the
 //! machine ended at the deadline fails with `RCL5003`, and one that it ended
 //! at a cancellation with `RCL5004`; both keep what the process printed
 //! until then (operations.md, section 3.5).
@@ -18,6 +18,7 @@ use crate::op::contract::EXEC as EXEC_INFO;
 pub(crate) use crate::op::contract::exec::{
     CMD, CREATES, ENV, OK_CODES, READ_ONLY, REMOVES, STDIN, WORKDIR,
 };
+use crate::op::fs::{as_bytes, check_stream};
 use crate::value::{Kind, Value};
 
 /// The operation `exec`.
@@ -89,9 +90,7 @@ impl Operation for Exec {
         {
             return bad(WORKDIR, "workdir is empty or contains U+0000");
         }
-        if !matches!(args.get(STDIN).kind(), Kind::Missing | Kind::Bytes) {
-            return bad(STDIN, "stdin must be bytes");
-        }
+        check_stream(&EXEC_INFO, args, STDIN)?;
         for index in [CREATES, REMOVES] {
             let path = args.get(index);
             if !path.is_missing()
@@ -174,12 +173,20 @@ pub(crate) fn process(
             })
             .unwrap_or_default(),
         workdir: args.get(WORKDIR).as_str().map(str::to_owned),
-        stdin: args.get(STDIN).as_bytes().unwrap_or_default().to_vec(),
+        stdin: as_bytes(args.get(STDIN)).unwrap_or_default().to_vec(),
     };
     let changed = if read_only { Some(false) } else { None };
 
     let watch = cx.watch();
-    let result = match cx.machine.exec(&request, &watch, cx.output) {
+    let result = match args.get(STDIN).as_stream() {
+        None => cx.machine.exec(&request, &watch, cx.output),
+        Some(stream) => cx
+            .streams
+            .open(stream)
+            .map_err(Failure::before_start)
+            .and_then(|input| cx.machine.exec_from(&request, input, &watch, cx.output)),
+    };
+    let result = match result {
         Ok(result) => result,
         Err(failure) => {
             let changed = match failure.progress {

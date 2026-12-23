@@ -27,7 +27,7 @@ pub use directory::DIRECTORY;
 pub use exec::EXEC;
 pub use fail::FAIL;
 pub use file::FILE;
-pub use fs::{FS_BYTES, FS_LIST, FS_READ, FS_STAT};
+pub use fs::{FS_BYTES, FS_LIST, FS_READ, FS_STAT, FS_STREAM};
 pub use link::LINK;
 pub use message::MESSAGE;
 pub use net::{

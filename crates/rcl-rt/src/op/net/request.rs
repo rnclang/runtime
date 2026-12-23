@@ -7,10 +7,11 @@ use super::{Got, Requests, arg, check, redirects, unanswered};
 use crate::diag::Code;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
-use crate::host::{Failure, Progress};
+use crate::host::{Failure, Progress, Source};
 use crate::net::Content;
 use crate::op::contract;
-use crate::value::{Kind, Value};
+use crate::op::fs::{as_bytes, check_stream};
+use crate::value::Value;
 
 /// `maxBody` without the argument: 1 MiB.
 const MAX_BODY: i64 = 1 << 20;
@@ -71,19 +72,37 @@ impl Http {
     fn request(&self, cx: &OpCx<'_>, args: &Args) -> Result<Got, Failure> {
         #[cfg(feature = "world")]
         if let crate::host::Route::Answered(script) = cx.machine.network()? {
-            return super::scripted::request(script, self, args);
+            return super::scripted::request(script, self, cx, args);
         }
         let mut requests = Requests::new(cx, self.info, args, "url")?;
         let answer = if self.method == "GET" {
             requests.get(redirects(self.info, args))?
         } else {
+            // The program holds the client, so it reads a file of the
+            // machine too. Only the size of that one is known before
+            // (network.md, section 5).
             let body = arg(self.info, args, "body");
-            let body = match body.as_bytes().or(body.as_str().map(str::as_bytes)) {
-                Some(bytes) => Content::Bytes(bytes),
+            let mut reader: Box<dyn Read + Send>;
+            let body = match (body.as_stream(), as_bytes(body)) {
+                (Some(stream), _) => {
+                    match cx.streams.open(stream).map_err(Failure::before_start)? {
+                        Source::File(path) => {
+                            let (size, file) =
+                                cx.machine.open(&path).map_err(Failure::before_start)?;
+                            reader = file;
+                            Content::Sized(size, &mut *reader)
+                        }
+                        Source::Reader(from) => {
+                            reader = from;
+                            Content::Stream(&mut *reader)
+                        }
+                    }
+                }
+                (None, Some(bytes)) => Content::Bytes(bytes),
                 // A method that can have a body says that it has none
                 // (RFC 9110, section 8.6).
-                None if self.info.arg_index("body").is_some() => Content::Bytes(b""),
-                None => Content::None,
+                (None, None) if self.info.arg_index("body").is_some() => Content::Bytes(b""),
+                (None, None) => Content::None,
             };
             let url = requests.first.clone();
             requests.send(self.method, &url, body)?
@@ -120,18 +139,10 @@ impl Operation for Http {
 
     fn check(&self, args: &Args) -> Result<(), ArgError> {
         check(self.info, args, "url")?;
-        if let Some(index) = self.info.arg_index("body")
-            && !matches!(
-                args.get(index).kind(),
-                Kind::Missing | Kind::String | Kind::Bytes
-            )
-        {
-            return Err(ArgError {
-                index,
-                message: format!("body of {} must be a string or bytes", self.info.name),
-            });
+        match self.info.arg_index("body") {
+            Some(index) => check_stream(self.info, args, index),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn read_only(&self, args: &Args) -> bool {

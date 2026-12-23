@@ -51,7 +51,8 @@ pub enum Content<'a> {
     /// These bytes, with their length.
     Bytes(&'a [u8]),
     /// The bytes of a reader to its end, in chunks. An error of the reader
-    /// that was made from a [`Failure`] is the failure of the request.
+    /// that was made from a [`Failure`] is the failure of the request. After
+    /// `WouldBlock` the request looks at its limits and reads again.
     Stream(&'a mut dyn Read),
     /// This many bytes of a reader, with their length. A reader that ends
     /// earlier fails the request.
@@ -129,7 +130,7 @@ impl<'a> Client<'a> {
             Box::new(wire)
         };
         let through = proxy.filter(|_| !url.secure);
-        let answer = message::exchange(connection, request, through.as_ref())?;
+        let answer = message::exchange(connection, request, through.as_ref(), &self.watch)?;
         if through.is_some() && answer.status == 407 {
             return Err(unreachable(
                 "the proxy cannot be used: it asks for a user name and a password that it accepts",

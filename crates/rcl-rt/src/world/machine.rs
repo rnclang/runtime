@@ -9,11 +9,18 @@
 //! | `stat` | `fs.stat` with `path`, inside a scope or not: the checks of `creates` and `removes`, and the two checks of `backup` |
 //! | `read` | `fs.bytes` with the arguments of the scope if it is `fs.bytes`; otherwise `fs.read` with `path` |
 //! | `list` | `fs.list` with the arguments of the scope |
-//! | `exec` | `exec` with the arguments of the scope; a `probe` has the name `exec` |
-//! | `write` | `file` with the arguments of the scope |
+//! | `open` | `fs.open` with `path`: a stream that another machine reads |
+//! | `exec`, `exec_from` | `exec` with the arguments of the scope; a `probe` has the name `exec` |
+//! | `write`, `write_from` | `file` with the arguments of the scope |
 //! | `directory`, `link`, `remove` | The operation of the scope with its arguments: `file`, `directory` or `link` |
 //! | `create` | `random.string` with the arguments of the scope |
 //! | `network` | The network operation of the scope, with the arguments that reach a machine ([`Answers`](host::Answers)) |
+//!
+//! A stream among the arguments is `{$stream: {file: …}}` if its file is on
+//! the machine of the call, and otherwise the bytes that the engine read
+//! with `fs.open` before the call (conformance/README.md). An answer to
+//! `fs.open` can have `content` and a `failure`: the bytes that arrived, and
+//! then the failure of the read.
 //!
 //! Outside a scope only `stat` and `read` can be asked; every other call
 //! fails with `RCL5006`.
@@ -26,6 +33,7 @@
 //! gives each of its outputs as one piece, if it is not empty.
 
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 
 use super::World;
 use super::channel::{self, Request};
@@ -33,12 +41,12 @@ use crate::clock::{Waited, Watch};
 use crate::diag::Code;
 use crate::host::{
     self, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure,
-    FileInfo, FileKind, OpScope, Progress, Removal, Stream, WriteRequest, Written,
+    FileInfo, FileKind, OpScope, Progress, Removal, Source, Stream, WriteRequest, Written,
 };
 use crate::op::contract::FILE_INFO_TYPE;
 use crate::value::Field;
 use crate::value::json::Json;
-use crate::value::{Type, Value, notation};
+use crate::value::{self, Type, Value, notation};
 
 /// A machine of the case, by its name: `local`, or a machine that a
 /// session reached.
@@ -387,16 +395,71 @@ struct Scoped<'a> {
     op: OpScope<'a>,
 }
 
+/// A source as an argument of a call: `{$stream: {file: …}}` for a file of
+/// the machine of the call, which is known, so the marker names no session,
+/// and otherwise the bytes. If the source fails, the operation has the
+/// outcome `progress`.
+pub(crate) fn stream_argument(source: Source<'_>, progress: Progress) -> Result<Value, Failure> {
+    let mut reader = match source {
+        Source::File(path) => {
+            return Ok(Value::stream(value::Stream::new(&path, "", Arc::new(()))));
+        }
+        Source::Reader(reader) => reader,
+    };
+    let mut bytes = Vec::new();
+    match reader.read_to_end(&mut bytes) {
+        Ok(_) => Ok(Value::bytes(bytes)),
+        Err(e) => Err(Failure {
+            progress,
+            ..Failure::from_io(e).unwrap_or_else(|e| protocol(e.to_string()))
+        }),
+    }
+}
+
 impl Scoped<'_> {
     /// The arguments of the operation by name.
     fn args(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.op.names.iter().copied().zip(self.op.values)
     }
 
+    /// The call of the operation `name`, whose argument `arg` is a stream.
+    /// `progress` is the outcome of the operation if the source fails.
+    fn call_from(
+        &self,
+        name: &str,
+        arg: &str,
+        source: Source<'_>,
+        progress: Progress,
+    ) -> Result<Reply, Failure> {
+        let value = stream_argument(source, progress)?;
+        let args = self
+            .args()
+            .map(|(name, given)| (name, if name == arg { &value } else { given }));
+        self.machine.call(name, args)
+    }
+
+    /// The result of `file`.
+    fn written(&self, reply: Reply, watch: &Watch<'_>) -> Result<Written, Failure> {
+        let fields = self.machine.finish("file", reply, watch)?;
+        Ok(Written {
+            changed: fields.changed()?,
+            warnings: Vec::new(),
+        })
+    }
+
     /// The call of the operation of the scope, under `name`.
     fn fields(&self, name: &str) -> Result<Fields, Failure> {
         let reply = self.machine.call(name, self.args())?;
         self.machine.finish(name, reply, &self.op.watch)
+    }
+}
+
+/// The end of a stream: the failure of its read, or nothing.
+struct Cut(Option<Failure>);
+
+impl Read for Cut {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        self.0.take().map_or(Ok(0), |failure| Err(failure.into()))
     }
 }
 
@@ -436,6 +499,17 @@ impl host::Machine for Scoped<'_> {
         self.machine.process(reply, watch, output)
     }
 
+    fn exec_from(
+        &self,
+        _: &ExecRequest,
+        input: Source<'static>,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let reply = self.call_from("exec", "stdin", input, Progress::Unknown)?;
+        self.machine.process(reply, watch, output)
+    }
+
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
         self.machine.stat_in(path, &self.op.watch)
     }
@@ -465,13 +539,32 @@ impl host::Machine for Scoped<'_> {
         )))
     }
 
+    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        let mut reply = self
+            .machine
+            .call("fs.open", [("path", &Value::str(path))])?;
+        let begun = reply.result.is_some();
+        // A read that failed after it began gives what arrived first.
+        let failure = reply.failure.take_if(|_| begun);
+        let fields = self.machine.finish("fs.open", reply, &self.op.watch)?;
+        let bytes = fields.output("content")?;
+        let size = bytes.len() as u64;
+        let failure = failure.map(|(code, message)| self.machine.failure("fs.open", code, message));
+        Ok((size, Box::new(Cursor::new(bytes).chain(Cut(failure)))))
+    }
+
     fn write(&self, _: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
-        let reply = self.machine.call("file", self.args())?;
-        let fields = self.machine.finish("file", reply, watch)?;
-        Ok(Written {
-            changed: fields.changed()?,
-            warnings: Vec::new(),
-        })
+        self.written(self.machine.call("file", self.args())?, watch)
+    }
+
+    fn write_from(
+        &self,
+        _: &WriteRequest,
+        content: Source<'_>,
+        watch: &Watch<'_>,
+    ) -> Result<Written, Failure> {
+        let reply = self.call_from("file", "content", content, Progress::Completed)?;
+        self.written(reply, watch)
     }
 
     fn directory(&self, _: &DirectoryRequest) -> Result<bool, Failure> {

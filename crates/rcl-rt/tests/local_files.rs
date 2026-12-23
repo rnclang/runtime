@@ -14,8 +14,8 @@ use rcl_rt::Code;
 use rcl_rt::clock::{SystemClock, Watch};
 use rcl_rt::host::local::{Local, Os, Step, System, Traced};
 use rcl_rt::host::{
-    DirectoryRequest, Failure, FileInfo, FileKind, Machine, Progress, Removal, WriteRequest,
-    Written,
+    DirectoryRequest, Failure, FileInfo, FileKind, Machine, Progress, Removal, Source,
+    WriteRequest, Written,
 };
 
 /// A directory of its own for a test, removed at the end.
@@ -676,9 +676,19 @@ impl Read for Broken {
     }
 }
 
+/// A reader that always has to wait.
+struct Stalled;
+
+impl Read for Stalled {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
 fn write_from(
     request: &WriteRequest,
-    from: &mut dyn Read,
+    from: &mut (dyn Read + Send),
     deadline: Option<i64>,
 ) -> Result<Written, Failure> {
     let clock = SystemClock::new();
@@ -686,7 +696,7 @@ fn write_from(
         clock: &clock,
         deadline,
     };
-    Local.write_from(request, from, &watch)
+    Local.write_from(request, Source::Reader(Box::new(from)), &watch)
 }
 
 /// `write_from` keeps the rules of `write`, although it learns only from
@@ -768,6 +778,38 @@ fn write_from_replaces_a_file_only_when_the_content_differs() {
     assert!(!fs::exists(s.path("none")).unwrap());
 }
 
+/// A file of the same machine is a source by its path. One that cannot be
+/// read leaves the target.
+#[test]
+fn a_file_of_the_machine_is_the_content_of_another_one() {
+    let s = Scratch::new("copy");
+    let from = s.put("from", "text", 0o600);
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: None,
+    };
+    let request = WriteRequest {
+        path: s.path("to"),
+        ..WriteRequest::default()
+    };
+    let copy = |from: &str| Local.write_from(&request, Source::File(from.to_owned()), &watch);
+    assert!(copy(&from).unwrap().changed);
+    assert_eq!(fs::read_to_string(s.path("to")).unwrap(), "text");
+    assert!(!copy(&from).unwrap().changed);
+    for (path, code) in [
+        (s.path("none"), Code::FILE_NOT_FOUND),
+        (s.path("."), Code::WRONG_FILE_KIND),
+    ] {
+        let failure = copy(&path).unwrap_err();
+        assert_eq!(
+            (failure.code, failure.progress),
+            (code, Progress::Completed)
+        );
+    }
+    assert_eq!(fs::read_to_string(s.path("to")).unwrap(), "text");
+}
+
 #[test]
 fn a_reader_that_fails_leaves_the_target() {
     let s = Scratch::new("broken-reader");
@@ -817,7 +859,10 @@ fn a_reader_that_fails_leaves_the_target() {
         assert_eq!(s.leftovers(), Vec::<String>::new());
     }
 
-    // The deadline of the step ends a write whose content does not end.
+    // The deadline of the step ends a write whose content has to wait, and
+    // one whose content does not end.
+    let got = write_from(&request(file.clone()), &mut Stalled, Some(50_000_000)).unwrap_err();
+    assert_eq!((got.code, got.changed), (Code::TIMEOUT, false));
     let got = write_from(&request(file.clone()), &mut io::repeat(b'x'), Some(0)).unwrap_err();
     assert_eq!((got.code, got.changed), (Code::TIMEOUT, false));
     assert_eq!(fs::read_to_string(&file).unwrap(), "old");

@@ -33,7 +33,8 @@
 //! word; its instant is in the range of values.md, section 6. A map is an
 //! array of keys and values, sorted by key (module `map`).
 //!
-//! This module covers every kind except Stream, whose tag is reserved.
+//! A stream is a reference to a file on a machine (module `stream`). It
+//! holds no byte of the file.
 
 pub mod base64;
 mod datetime;
@@ -43,6 +44,7 @@ mod map;
 pub mod notation;
 mod number;
 mod record;
+mod stream;
 mod types;
 
 use std::fmt;
@@ -54,6 +56,7 @@ pub use duration::{format_duration, parse_duration};
 pub use map::Map;
 pub use number::{format_float, parse_float, parse_int};
 pub use record::{Record, RecordType, StrRef};
+pub use stream::Stream;
 pub use types::{Field, Type};
 
 /// The kind of a value: the low byte of its tag word.
@@ -310,6 +313,11 @@ impl Value {
         Value::heap(Kind::Record, Arc::into_raw(Arc::new(obj)))
     }
 
+    /// A stream.
+    pub fn stream(stream: Stream) -> Value {
+        Value::heap(Kind::Stream, Arc::into_raw(Arc::new(stream)))
+    }
+
     fn heap<T>(kind: Kind, ptr: *const T) -> Value {
         Value {
             tag: kind as u64,
@@ -436,6 +444,16 @@ impl Value {
         Some(Record::new(obj.ty, &obj.fields))
     }
 
+    /// The file that a stream refers to.
+    pub fn as_stream(&self) -> Option<&Stream> {
+        if self.kind() != Kind::Stream {
+            return None;
+        }
+        // SAFETY: a stream points to a `Stream` made by `Value::stream`, and
+        // this value holds a count of it.
+        Some(unsafe { &*self.ptr::<Stream>() })
+    }
+
     /// Lists, maps and records each own a nonempty Arc allocation, even
     /// when the array inside is empty. Clones have the same address.
     pub(crate) fn container_id(&self) -> Option<ContainerId<'_>> {
@@ -451,7 +469,7 @@ impl Value {
     fn counted(&self) -> bool {
         match self.kind() {
             Kind::String | Kind::Bytes => self.tag & STATIC == 0,
-            Kind::List | Kind::Map | Kind::Record => true,
+            Kind::List | Kind::Map | Kind::Record | Kind::Stream => true,
             _ => false,
         }
     }
@@ -470,6 +488,7 @@ impl Clone for Value {
                     Kind::List => Arc::increment_strong_count(self.ptr::<Vec<Value>>()),
                     Kind::Map => Arc::increment_strong_count(self.ptr::<Vec<(Value, Value)>>()),
                     Kind::Record => Arc::increment_strong_count(self.ptr::<RecordObj>()),
+                    Kind::Stream => Arc::increment_strong_count(self.ptr::<Stream>()),
                     _ => unreachable!(),
                 }
             }
@@ -492,6 +511,7 @@ impl Drop for Value {
                     Kind::List => Arc::decrement_strong_count(self.ptr::<Vec<Value>>()),
                     Kind::Map => Arc::decrement_strong_count(self.ptr::<Vec<(Value, Value)>>()),
                     Kind::Record => Arc::decrement_strong_count(self.ptr::<RecordObj>()),
+                    Kind::Stream => Arc::decrement_strong_count(self.ptr::<Stream>()),
                     _ => unreachable!(),
                 }
             }
@@ -511,6 +531,7 @@ impl Default for Value {
 /// name. A missing field equals a missing field and nothing else. Floats
 /// have no NaN and no negative zero, so equal floats have equal bits; a
 /// `datetime` keeps its nanoseconds in the tag word, which is compared too.
+/// The language compares no streams; here a stream equals its own copies.
 impl PartialEq for Value {
     fn eq(&self, other: &Value) -> bool {
         if self.kind() != other.kind() {
@@ -589,6 +610,7 @@ mod tests {
             (Value::bytes(vec![1]), 8),
             (Value::list(vec![]), 9),
             (Value::map(vec![]).unwrap(), 10),
+            (Value::stream(Stream::new("/a", "", Arc::new(()))), 12),
             (Value::UNKNOWN, 13),
             (Value::NOT_KEPT, 14),
         ];
