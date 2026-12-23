@@ -117,6 +117,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
     let lean = assemble(&bin, &pack, &manifest, &dir, "message")?;
     let suite = assemble(&bin, &pack, &manifest, &dir, "suite")?;
     let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
+    let inventory = assemble(&bin, &pack, &manifest, &dir, "inventory")?;
     let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
     let cases = assemble(&bin, &pack, &manifest, &dir, "cases")?;
     let net = assemble(&bin, &pack, &manifest, &dir, "net")?;
@@ -136,6 +137,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         let lean = link(&bin, &pack, &manifest, mode, &lean, &dir)?;
         let suite = link(&bin, &pack, &manifest, mode, &suite, &dir)?;
         let record = link(&bin, &pack, &manifest, mode, &record, &dir)?;
+        let inventory = link(&bin, &pack, &manifest, mode, &inventory, &dir)?;
         let functions = link(&bin, &pack, &manifest, mode, &functions, &dir)?;
         let cases = link(&bin, &pack, &manifest, mode, &cases, &dir)?;
         let net = link(&bin, &pack, &manifest, mode, &net, &dir)?;
@@ -200,10 +202,22 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 lean.display()
             ));
         }
+        // Only a program that takes an inventory holds the reader of its
+        // file.
+        let reader = |s: &str| s.contains("rcl_rt::cli::inventory::read");
+        let unused = symbols_matching(&bin, &lean, reader)?;
+        if !unused.is_empty() || symbols_matching(&bin, &inventory, reader)?.is_empty() {
+            return Err(format!(
+                "{mode}: only a program that calls rcl_run_inventory holds the reader of inventory files: {} holds {unused:?}",
+                lean.display()
+            ));
+        }
         // Only the program `net` sends a request, and none opens an ssh
         // session, so no other one may hold a client: their crates and C
         // code stay out of a program that does not use them.
-        let all = [&program, &lean, &suite, &record, &functions, &cases];
+        let all = [
+            &program, &lean, &suite, &record, &inventory, &functions, &cases,
+        ];
         for path in all.into_iter().chain(&world) {
             let (bytes, client) = client_code(&bin, path)?;
             if bytes >= CLIENT_CODE {
@@ -224,7 +238,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         );
         let remote = check_ssh(&bin, &pack, &manifest, mode, &ssh, &dir)?;
         programs.push((
-            mode, program, lean, suite, record, functions, cases, net, world, remote,
+            mode, program, lean, suite, record, inventory, functions, cases, net, world, remote,
         ));
     }
 
@@ -234,7 +248,9 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean, suite, record, functions, cases, net, world, remote) in &programs {
+    for (mode, program, lean, suite, record, inventory, functions, cases, net, world, remote) in
+        &programs
+    {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
@@ -254,6 +270,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         run_history(mode, program, &dir)?;
         run_suite(mode, suite)?;
         run_record(mode, record, &dir)?;
+        run_inventory(mode, inventory, &dir)?;
         run_functions(mode, functions)?;
         run_program_of_cases(mode, cases)?;
         run_net(mode, net, &dir)?;
@@ -347,6 +364,37 @@ fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `--inventory` gives a parameter its hosts, and `--limit` selects them. An
+/// error of the file has its place.
+fn run_inventory(mode: &str, program: &Path, dir: &Path) -> Result<()> {
+    let path = dir.join("hosts.yaml");
+    let run = |text: &str| {
+        fs::write(&path, text).map_err(|e| e.to_string())?;
+        start(program)
+            .arg0("inventory")
+            .arg("--inventory")
+            .arg(&path)
+            .arg("--limit=web")
+            .output()
+            .map_err(|e| e.to_string())
+    };
+    let hosts = "hosts:\n  db: {}\n  www: {groups: [web], vars: {weight: 2}}\n";
+    let want = serde_json::json!({"hosts": [
+        {"name": "www", "port": 22, "groups": ["web"], "vars": {"weight": 2}},
+    ]});
+    let out = run(hosts)?;
+    if !out.status.success() || serde_json::from_slice::<Value>(&out.stdout).ok() != Some(want) {
+        return Err(format!("{mode}: the hosts of an inventory: {out:?}"));
+    }
+    let out = run("hosts:\n  www: {port: x, groups: [web]}\n")?;
+    let place = "hosts.yaml:2:15: RCL6103";
+    if out.status.code() != Some(2) || !String::from_utf8_lossy(&out.stderr).contains(place) {
+        return Err(format!("{mode}: an invalid inventory: {out:?}"));
+    }
+    println!("ok   {mode}: bind the hosts of an inventory");
+    Ok(())
+}
+
 /// A program of cases runs the case that standard input names, binds the
 /// typed arguments, and writes the output in the typed notation: the
 /// standard input, the exit status, the standard output, and a text in the
@@ -383,10 +431,10 @@ const CASE_RUNS: [(&str, i32, &str, &str); 6] = [
         "cases: args: server: RCL6103 at /host",
     ),
     (
-        r#"{"case":0,"args":{"wait":"5s"}}"#,
+        r#"{"case":0,"args":{}}"#,
         2,
         "",
-        "cases: args: the parameter data is required",
+        "cases: the parameter data is required: give it with --data",
     ),
 ];
 
@@ -493,11 +541,12 @@ fn run_net(mode: &str, program: &Path, dir: &Path) -> Result<()> {
 
 /// The modules of the test, without the extension, in
 /// `crates/rcl-rt-pack/tests`.
-const MODULES: [&str; 9] = [
+const MODULES: [&str; 10] = [
     "abi",
     "message",
     "suite",
     "record",
+    "inventory",
     "functions",
     "cases",
     "net",

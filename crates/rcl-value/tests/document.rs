@@ -2,6 +2,7 @@
 //! and 13.2), and writing values as JSON (section 12.1).
 
 use rcl_value::Code;
+use rcl_value::func::document::{Located, Node, Placed};
 use rcl_value::func::{json, yaml};
 use rcl_value::value::{Field, RecordType, Type, Value, notation};
 
@@ -252,4 +253,69 @@ fn json_text_of_values() {
     for (value, want) in rows {
         assert_eq!(json::encode(&value), want);
     }
+}
+
+/// Every key and every scalar of a document as `text@line:column`, in order.
+fn places(document: &Placed) -> String {
+    fn walk(node: Located<'_>, out: &mut Vec<String>) {
+        if let Node::Str(text) | Node::Plain(text) = node.node {
+            let at = node.place();
+            out.push(format!("{text}@{}:{}", at.line, at.column));
+        }
+        for item in node.items() {
+            walk(item, out);
+        }
+        for (key, at, value) in node.members() {
+            out.push(format!("{key}@{}:{}", at.line, at.column));
+            walk(value, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(document.root(), &mut out);
+    out.join(" ")
+}
+
+#[test]
+fn every_value_has_its_place() {
+    let yaml_rows = [
+        (
+            "a: x\nb:\n  - y\n  - [z, w]\nc: v\n",
+            "a@1:1 x@1:4 b@2:1 y@3:5 z@4:6 w@4:9 c@5:1 v@5:4",
+        ),
+        // A column counts code points.
+        ("{é: ü, b: 'x'}", "é@1:2 ü@1:5 b@1:8 x@1:11"),
+        // An alias repeats the places of its anchor, also within another.
+        (
+            "a: &a [x, y]\nb: &b {k: *a}\nc: [*b, z]\n",
+            "a@1:1 x@1:8 y@1:11 b@2:1 k@2:8 x@1:8 y@1:11 c@3:1 k@2:8 x@1:8 y@1:11 z@3:9",
+        ),
+    ];
+    for (text, want) in yaml_rows {
+        assert_eq!(places(&yaml::parse_placed(text).unwrap()), want, "{text:?}");
+    }
+    let text =
+        "{\"a\": \"x\",\n \"é\": [\"ü\", {\"b\":\"y\"}, \"z\"],\r\n \"c\": {}, \"d\": \"w\"}";
+    let want = "a@1:2 x@1:7 é@2:2 ü@2:8 b@2:14 y@2:18 z@2:24 c@3:2 d@3:11 w@3:16";
+    assert_eq!(places(&json::parse_placed(text).unwrap()), want);
+}
+
+#[test]
+fn an_error_of_the_syntax_has_its_place() {
+    let place = |e: rcl_value::func::document::DecodeError| {
+        let at = e.place.expect("a place");
+        (e.code, at.line, at.column)
+    };
+    let rows = [
+        ("a: 1\na: 2\n", (Code(6102), 2, 1)),
+        ("a: 1\n---\nb: 2\n", (Code(6105), 2, 1)),
+    ];
+    for (text, want) in rows {
+        assert_eq!(
+            place(yaml::parse_placed(text).unwrap_err()),
+            want,
+            "{text:?}"
+        );
+    }
+    let error = json::parse_placed("{\"a\": 1,\n \"a\": 2}").unwrap_err();
+    assert_eq!(place(error), (Code(6102), 2, 2));
 }

@@ -18,7 +18,7 @@ pub use rcl_value::layout::{Field, Table, is_word};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::cli::Parameter;
+use crate::cli::{Origin, Parameter};
 use crate::engine::{
     self, Binding, Body, Cx, Expr, Frame, Invocation, Level, Match, Module, Notify, Part, Policy,
     Program, Scenario, Sequence, SessionAddr, SessionKind, SessionRow, Step, Stop,
@@ -619,6 +619,7 @@ pub unsafe fn load_with_machine(
                 doc: text(p.doc, p.doc_len).map(str::to_owned),
                 primary: p.primary != 0,
                 secret,
+                origin: Origin::Option,
             });
         }
         let mut loader = Loader::default();

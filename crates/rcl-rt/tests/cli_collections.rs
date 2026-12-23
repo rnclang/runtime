@@ -1,6 +1,6 @@
 //! Scalar and collection options of a compiled scenario (tool.md).
 
-use rcl_rt::cli::{Bound, Parameter, bind, help};
+use rcl_rt::cli::{Bound, Input, Parameter, bind, help};
 use rcl_rt::value::{Type, Value, notation};
 use std::ffi::OsString;
 
@@ -10,8 +10,8 @@ fn parameter(ty: &str) -> Parameter {
 
 fn parse(ty: &str, argv: &[&str]) -> Result<Value, String> {
     let args: Vec<_> = argv.iter().map(OsString::from).collect();
-    let read = |path: &str| {
-        assert_eq!(path, "labels.yaml");
+    let read = |input: Input<'_>| {
+        assert_eq!(input, Input::File("labels.yaml"));
         Ok("label: {file: old, env: dev}\n".to_owned())
     };
     match bind(&[parameter(ty)], &args, &read) {

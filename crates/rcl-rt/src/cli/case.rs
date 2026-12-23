@@ -3,8 +3,9 @@
 //!
 //! The conformance harness builds all cases of a file into one program, one
 //! entry scenario for each case, and starts the program once for each case.
-//! The command line holds options of the tool only, such as `--events json`.
-//! Standard input holds one JSON object and then ends:
+//! The command line holds options, such as `--events json` or
+//! `--inventory=hosts.yaml`. Standard input holds one JSON object and then
+//! ends:
 //!
 //! ```json
 //! {"case": 1, "args": {"data": {"$bytes": "AAE="}, "wait": {"$duration": "5s"}}}
@@ -12,6 +13,8 @@
 //!
 //! `case` is the number of the case, from 0. `args` holds the arguments by
 //! the names of the parameters, in the notation of values.md, section 16.
+//! An option of a parameter wins over them, as it does over an argument
+//! file.
 //! After a run that succeeded, standard output holds the output of the
 //! scenario in the same notation on one line. A request that cannot be
 //! read, a case that the program does not have, and arguments that do not
@@ -23,14 +26,13 @@
 //! line has `--history`: a harness starts hundreds of them, and none is a
 //! run that a person asked for.
 
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 
 use super::history::{Choice, History, Surroundings};
 use super::{
-    ArgError, Output, Parameter, Written, arguments, exit, run_bound, scrub_environment, secrets,
-    signals,
+    ArgError, Bound, Input, Output, Parameter, Written, bind, bind_over, exit, read_input,
+    run_bound, scrub_environment, secrets, settle, signals, with_inventory,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::engine::Program;
@@ -87,15 +89,14 @@ pub fn read_request(text: &str) -> Result<Request, ArgError> {
 }
 
 /// Binds the arguments of a request to the parameters by their types. Gives
-/// one entry for each parameter: its value, or `None` for its default. Every
-/// error is collected; with an error, nothing runs.
+/// one entry for each parameter: its value, or `None` if the request does
+/// not give it. Every error is collected; with an error, nothing runs.
 pub fn bind_args(
     params: &[Parameter],
     args: &[(String, Json)],
 ) -> Result<Vec<Option<Value>>, Vec<ArgError>> {
     let mut errors = Vec::new();
     let mut values: Vec<Option<Value>> = vec![None; params.len()];
-    let mut given = BTreeSet::new();
     for (name, doc) in args {
         let Some(index) = params.iter().position(|p| &p.name == name) else {
             errors.push(ArgError::new(format!(
@@ -103,7 +104,6 @@ pub fn bind_args(
             )));
             continue;
         };
-        given.insert(index);
         if params[index].secret {
             errors.push(ArgError::new(format!(
                 "args: {name} is a secret, which args never gives"
@@ -123,14 +123,6 @@ pub fn bind_args(
                 Err(e) => errors.push(ArgError::new(format!("args: {e}"))),
             },
             Err(e) => errors.push(ArgError::new(format!("args: {name}: {e}"))),
-        }
-    }
-    for (index, p) in params.iter().enumerate() {
-        if p.required() && !given.contains(&index) {
-            errors.push(ArgError::new(format!(
-                "args: the parameter {} is required",
-                p.name
-            )));
         }
     }
     if errors.is_empty() {
@@ -308,9 +300,9 @@ pub fn run_with(
     status
 }
 
-/// Reads the options and the request, binds the arguments, obtains the
-/// secrets, calls `bound`, and runs. The options come first, so that
-/// `--version` and `--help` need no input.
+/// Reads the request and the options, binds the arguments, obtains the
+/// secrets, calls `bound`, and runs. `--version` and `--help` need no
+/// input.
 #[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock and `bound`.
 fn run_on(
     clock: &dyn Clock,
@@ -323,9 +315,7 @@ fn run_on(
     outside: &dyn secrets::Outside,
     out: Output<'_>,
 ) -> i32 {
-    // The parameters come from standard input, so the command line has
-    // options of the tool only. A secret comes from its variable or the
-    // terminal: the options of its sources name a parameter.
+    // A secret comes from its variable or the terminal.
     if let Some(option) = argv.iter().find_map(|a| {
         let a = a.to_str()?;
         ["--secret-env", "--secret-file", "--secret-fd"]
@@ -339,10 +329,14 @@ fn run_on(
         );
         return exit::USAGE;
     }
-    let (_, options) = match arguments(program_name, &[], argv, out.stdout, out.stderr) {
-        Ok(bound) => bound,
-        Err(status) => return status,
+    let read = |input: Input<'_>| match input {
+        Input::Stdin => Err(std::io::Error::other("standard input holds the case")),
+        file => read_input(file),
     };
+    if let Ok(bound @ (Bound::Help | Bound::Version)) = bind(&[], argv, &read) {
+        let printed = settle(program_name, &[], Ok(bound), out.stdout, out.stderr);
+        return printed.err().unwrap_or(exit::SUCCESS);
+    }
     let usage = |stderr: &mut (dyn Write + Send), errors: &[ArgError]| {
         for e in errors {
             let _ = writeln!(stderr, "{program_name}: {e}");
@@ -366,9 +360,16 @@ fn run_on(
         return usage(out.stderr, &[e]);
     }
     let (sources, program, params) = load(request.case);
-    let mut args = match bind_args(&params, &request.args) {
-        Ok(args) => args,
+    let params = with_inventory(params);
+    let given = match bind_args(&params, &request.args) {
+        Ok(given) => given,
         Err(errors) => return usage(out.stderr, &errors),
+    };
+    let run = bind_over(&params, given, argv, &read);
+    let run = settle(program_name, &params, run, out.stdout, out.stderr);
+    let (mut args, options) = match run {
+        Ok(bound) => bound,
+        Err(status) => return status,
     };
     match secrets::obtain(&params, &[], outside) {
         Ok(values) => {

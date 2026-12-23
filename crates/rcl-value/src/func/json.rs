@@ -1,6 +1,6 @@
 //! JSON: `json(value)` and `json.decode[T]` (values.md, section 12).
 
-use super::document::{self, DecodeError, Node};
+use super::document::{self, DecodeError, Node, Place, Placed};
 use crate::diag::{Code, EvalError, Pos};
 use crate::value::json::{self as reader, write_str};
 use crate::value::{Kind, Type, Value};
@@ -68,6 +68,47 @@ pub fn parse(text: &str) -> Result<Node, DecodeError> {
     reader::parse(text)
         .map(Node::from)
         .map_err(|e| DecodeError::new(e.code, format!("byte {}", e.offset), e.message))
+}
+
+/// [`parse`] with the place of every value and key, also in the error.
+pub fn parse_placed(text: &str) -> Result<Placed, DecodeError> {
+    let mut places = Places::new(text);
+    match reader::parse_placed(text) {
+        Ok((doc, offsets)) => Ok(Placed {
+            node: doc.into(),
+            places: offsets.into_iter().map(|o| places.at(o)).collect(),
+        }),
+        Err(e) => Err(DecodeError::placed(e.code, places.at(e.offset), e.message)),
+    }
+}
+
+/// The places of offsets that only grow, so that the text is read once.
+struct Places<'a> {
+    rest: std::str::CharIndices<'a>,
+    place: Place,
+}
+
+impl<'a> Places<'a> {
+    fn new(text: &'a str) -> Places<'a> {
+        Places {
+            rest: text.char_indices(),
+            place: Place::START,
+        }
+    }
+
+    fn at(&mut self, offset: usize) -> Place {
+        while self.rest.offset() < offset
+            && let Some((_, c)) = self.rest.next()
+        {
+            if c == '\n' {
+                self.place.line = self.place.line.saturating_add(1);
+                self.place.column = 1;
+            } else {
+                self.place.column = self.place.column.saturating_add(1);
+            }
+        }
+        self.place
+    }
 }
 
 /// `json.decode[T](text)`: reads a document and converts it to `ty`.

@@ -30,7 +30,7 @@ mod types;
 use std::ffi::{CStr, OsString, c_char};
 use std::os::unix::ffi::OsStringExt;
 
-use crate::cli;
+use crate::cli::{self, Parameter};
 use crate::diag::Pos;
 use crate::engine::{Cx, Frame, OpInfo, Operation};
 use crate::host::Unused;
@@ -265,17 +265,49 @@ pub unsafe extern "C" fn rcl_run(
     argv: *const *const c_char,
     program: *const RclProgram,
 ) -> i32 {
+    // SAFETY: by the contract of the function.
+    unsafe { run(argc, argv, program, |params| params) }
+}
+
+/// [`rcl_run`] for a program whose entry scenario has a parameter of the
+/// type `Inventory`: `--inventory` names the file of its hosts. Only a
+/// program that calls this function holds the reader of these files.
+///
+/// # Safety
+///
+/// As for [`rcl_run`].
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_run_inventory(
+    argc: i32,
+    argv: *const *const c_char,
+    program: *const RclProgram,
+) -> i32 {
+    // SAFETY: by the contract of the function.
+    unsafe { run(argc, argv, program, cli::with_inventory) }
+}
+
+/// Runs a program whose parameters `params` completes.
+///
+/// # Safety
+///
+/// As for [`rcl_run`].
+unsafe fn run(
+    argc: i32,
+    argv: *const *const c_char,
+    program: *const RclProgram,
+    params: impl FnOnce(Vec<Parameter>) -> Vec<Parameter>,
+) -> i32 {
     // SAFETY: the caller passes `argc` valid C strings.
     let (name, args) = unsafe { command_line(argc, argv) };
     // SAFETY: the caller passes a valid program table.
-    let (sources, (program, params, machine)) = unsafe {
+    let (sources, (program, rows, machine)) = unsafe {
         (
             tables::sources(&*program),
             tables::load_with_machine(&*program),
         )
     };
     let machine = machine.unwrap_or(&Unused);
-    cli::main(&name, &program, &sources, &params, &args, machine)
+    cli::main(&name, &program, &sources, &params(rows), &args, machine)
 }
 
 /// Runs one case of a program of cases: reads `{"case": N, "args": {...}}`

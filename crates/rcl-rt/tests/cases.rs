@@ -346,7 +346,8 @@ fn a_required_parameter_needs_an_argument() {
     let rows: [(&str, &str); 7] = [
         (
             r#"{"case": 0, "args": {}}"#,
-            "cases: args: the parameter data is required\n",
+            "cases: the parameter data is required: give it with --data\n\
+             Run cases --help for the options.\n",
         ),
         (
             r#"{"case": 1, "args": {"server": {}}}"#,

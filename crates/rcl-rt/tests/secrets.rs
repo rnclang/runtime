@@ -7,7 +7,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use rcl_rt::cli::secrets::{self, Outside, Source};
-use rcl_rt::cli::{self, ArgError, Bound, Parameter};
+use rcl_rt::cli::{self, ArgError, Bound, Input, Parameter};
 use rcl_rt::clock::{ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
@@ -316,7 +316,7 @@ fn argv(words: &[&str]) -> Vec<OsString> {
 /// as text, or the errors.
 fn obtain(words: &[&str], outside: &Fake) -> Result<Vec<String>, Vec<String>> {
     let params = params();
-    let read = |_: &str| Err(io::Error::from(io::ErrorKind::NotFound));
+    let read = |_: Input<'_>| Err(io::Error::from(io::ErrorKind::NotFound));
     let mut all = vec!["--release=1".to_owned()];
     all.extend(words.iter().map(|w| (*w).to_owned()));
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
@@ -487,7 +487,7 @@ fn the_prompt_names_the_secret() {
 #[test]
 fn an_argument_file_gives_no_secret() {
     let params = params();
-    let read = |_: &str| Ok("release: \"1\"\ntoken: x\n".to_owned());
+    let read = |_: Input<'_>| Ok("release: \"1\"\ntoken: x\n".to_owned());
     let errors = cli::bind(&params, &argv(&["--args-file", "a.yaml"]), &read).unwrap_err();
     assert_eq!(
         errors[0].message,
@@ -548,7 +548,7 @@ fn a_secret_that_cannot_be_obtained_ends_the_program_with_status_2() {
 #[test]
 fn source_options_name_their_kind() {
     let params = params();
-    let read = |_: &str| Err(io::Error::from(io::ErrorKind::NotFound));
+    let read = |_: Input<'_>| Err(io::Error::from(io::ErrorKind::NotFound));
     let words = argv(&[
         "--release=1",
         "--secret-env=token=T",

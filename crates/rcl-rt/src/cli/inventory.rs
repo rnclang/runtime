@@ -1,0 +1,342 @@
+//! The hosts of a run (inventory.md, sections 2 to 4): `--inventory` names a
+//! file of hosts, `--limit` selects some of them, and a parameter of the
+//! type `Inventory` gets them.
+//!
+//! The file is YAML, or JSON if its name ends in `.json`. It is decoded as
+//! strictly as the language: a number where a string is expected is an
+//! error. Every error of the file is reported with its place, as
+//! `file:line:column`, and nothing runs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::ArgError;
+use crate::diag::Code;
+use crate::func::document::{Located, Node, Place, Resolved, resolve, to_value};
+use crate::func::{json, yaml};
+use crate::value::{Type, Value};
+
+/// The type `Inventory` of the prelude, by its name in a plan.
+const INVENTORY: &str = "core/Inventory";
+
+/// Whether `--inventory` and `--limit` bind a parameter of the type `ty`.
+pub(super) fn binds(ty: &Type) -> bool {
+    matches!(ty, Type::Record(record, _) if record.name() == INVENTORY)
+}
+
+/// The value of the type `ty`, `Inventory`: the hosts that `limit` selects
+/// from the file at `path` with the content `text`.
+pub(super) fn read(
+    ty: &Type,
+    path: &str,
+    text: &str,
+    limit: Option<&str>,
+) -> Result<Value, Vec<ArgError>> {
+    let mut file = File {
+        path,
+        errors: Vec::new(),
+    };
+    let document = if path.ends_with(".json") {
+        json::parse_placed(text)
+    } else {
+        yaml::parse_placed(text)
+    };
+    let document = match document {
+        Ok(document) => document,
+        Err(e) => {
+            file.coded(e.place.unwrap_or(Place::START), e.code, &e.message);
+            return Err(file.errors());
+        }
+    };
+    let (hosts, groups) = file.hosts(document.root());
+    if !file.errors.is_empty() {
+        return Err(file.errors());
+    }
+    let selected = select(path, limit, &hosts, &groups)?;
+    let Type::Record(inventory, fields) = ty else {
+        unreachable!("the parameter has the type Inventory");
+    };
+    let Type::List(host) = &fields[0].ty else {
+        unreachable!("an Inventory has the field hosts, a list");
+    };
+    let hosts = selected.into_iter().map(|h| h.value(host)).collect();
+    Ok(Value::record(inventory, vec![Value::list(hosts)]))
+}
+
+/// `vars` of a host or of a group.
+type Vars<'a> = BTreeMap<&'a str, Value>;
+
+/// A host of the file, with the values of `defaults` and of its groups.
+struct Host<'a> {
+    name: &'a str,
+    address: Option<Value>,
+    port: Value,
+    user: Option<Value>,
+    groups: BTreeSet<&'a str>,
+    vars: Vars<'a>,
+}
+
+impl Host<'_> {
+    /// The value of the type `ty`, `Host`.
+    fn value(&self, ty: &Type) -> Value {
+        let Type::Record(host, _) = ty else {
+            unreachable!("an Inventory holds records of the type Host");
+        };
+        let field = |name: &str| match name {
+            "name" => Value::str(self.name),
+            "address" => self.address.clone().unwrap_or(Value::MISSING),
+            "port" => self.port.clone(),
+            "user" => self.user.clone().unwrap_or(Value::MISSING),
+            "groups" => Value::list(self.groups.iter().map(|g| Value::str(g)).collect()),
+            "vars" => map(self.vars.iter().map(|(name, v)| (*name, v.clone()))),
+            _ => unreachable!("a Host has no field {name}"),
+        };
+        let fields = host.fields().iter().map(|f| field(f.as_str()));
+        Value::record(host, fields.collect())
+    }
+}
+
+/// A map from entries of an object, whose keys stand once.
+fn map<'a>(entries: impl Iterator<Item = (&'a str, Value)>) -> Value {
+    Value::map(entries.map(|(k, v)| (Value::str(k), v)).collect())
+        .expect("a reader refuses a key that stands twice")
+}
+
+/// The file of an inventory, and the errors that were found in it.
+struct File<'a> {
+    path: &'a str,
+    errors: Vec<(Place, String)>,
+}
+
+impl File<'_> {
+    fn error(&mut self, at: Place, message: &str) {
+        self.errors.push((at, message.to_owned()));
+    }
+
+    /// The errors in the order of their places. An error in a value that
+    /// aliases repeat is one error.
+    fn errors(mut self) -> Vec<ArgError> {
+        self.errors.sort_by_key(|(at, _)| (at.line, at.column));
+        self.errors.dedup();
+        let errors = self.errors.iter().map(|(at, message)| {
+            let Place { line, column } = at;
+            ArgError::new(format!("{}:{line}:{column}: {message}", self.path))
+        });
+        errors.collect()
+    }
+
+    fn coded(&mut self, at: Place, code: Code, message: &str) {
+        self.error(at, &format!("{code} {message}"));
+    }
+
+    /// The error of a value that does not fit.
+    fn unfit(&mut self, at: Place, message: &str) {
+        self.coded(at, Code::INVALID_EXTERNAL_DATA, message);
+    }
+
+    /// The hosts of the file in ascending order of their names, and the
+    /// names of all groups.
+    fn hosts<'a>(&mut self, root: Located<'a>) -> (Vec<Host<'a>>, BTreeSet<&'a str>) {
+        let parts = self.keys(root, &["hosts", "groups", "defaults"]);
+        if matches!(root.node, Node::Object(_)) && !parts.contains_key("hosts") {
+            self.unfit(root.place(), "the key hosts is missing");
+        }
+        let defaults = parts
+            .get("defaults")
+            .map(|d| self.keys(*d, &["port", "user"]))
+            .unwrap_or_default();
+        let port = defaults.get("port").map(|p| self.port(*p));
+        let user = defaults.get("user").map(|u| self.string(*u));
+        let hosts = self.mapping(parts.get("hosts"));
+        let names: BTreeSet<&str> = hosts.iter().map(|(name, ..)| *name).collect();
+        let mut groups = BTreeMap::new();
+        for (name, at, group) in self.mapping(parts.get("groups")) {
+            self.group(name, at, &names);
+            let group = self.keys(group, &["vars"]);
+            groups.insert(name, self.vars(group.get("vars")));
+        }
+        let mut decoded = BTreeMap::new();
+        for (name, at, host) in hosts {
+            self.name(name, at, "host");
+            let host = self.keys(host, &["address", "port", "user", "groups", "vars"]);
+            let own = self.groups(host.get("groups"), &names);
+            let mut vars = Vars::new();
+            for group in &own {
+                vars.extend(groups.entry(*group).or_default().clone());
+            }
+            vars.extend(self.vars(host.get("vars")));
+            let host = Host {
+                name,
+                address: host.get("address").map(|a| self.string(*a)),
+                port: (host.get("port").map(|p| self.port(*p)))
+                    .or_else(|| port.clone())
+                    .unwrap_or(Value::int(22)),
+                user: (host.get("user").map(|u| self.string(*u))).or_else(|| user.clone()),
+                groups: own,
+                vars,
+            };
+            decoded.insert(name, host);
+        }
+        (
+            decoded.into_values().collect(),
+            groups.into_keys().collect(),
+        )
+    }
+
+    /// The members of a mapping. Nothing for a value of another kind, which
+    /// is an error, and for a value that the file does not give.
+    fn mapping<'a>(&mut self, node: Option<&Located<'a>>) -> Vec<(&'a str, Place, Located<'a>)> {
+        let Some(node) = node else {
+            return Vec::new();
+        };
+        if !matches!(node.node, Node::Object(_)) {
+            self.value(*node, &Type::Map(Box::new(Type::Any)));
+        }
+        node.members().collect()
+    }
+
+    /// The members of a mapping with the keys `known`.
+    fn keys<'a>(&mut self, node: Located<'a>, known: &[&str]) -> BTreeMap<&'a str, Located<'a>> {
+        let mut members = BTreeMap::new();
+        for (key, at, value) in self.mapping(Some(&node)) {
+            if known.contains(&key) {
+                members.insert(key, value);
+            } else {
+                self.unfit(
+                    at,
+                    &format!("the key {key:?} is not one of {}", known.join(", ")),
+                );
+            }
+        }
+        members
+    }
+
+    /// The name of a host or of a group.
+    fn name(&mut self, name: &str, at: Place, what: &str) {
+        let fits = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+        if name.is_empty() || !name.bytes().all(fits) {
+            self.error(
+                at,
+                &format!(
+                    "{name:?} is no name of a {what}: a name holds ASCII letters, digits, \
+                     \".\", \"-\" and \"_\", and at least one of them"
+                ),
+            );
+        }
+    }
+
+    /// The name of a group, which is not the name of a host.
+    fn group(&mut self, name: &str, at: Place, hosts: &BTreeSet<&str>) {
+        self.name(name, at, "group");
+        if hosts.contains(name) {
+            self.error(at, &format!("{name} is the name of a host and of a group"));
+        }
+    }
+
+    /// The groups that a host names.
+    fn groups<'a>(
+        &mut self,
+        node: Option<&Located<'a>>,
+        hosts: &BTreeSet<&str>,
+    ) -> BTreeSet<&'a str> {
+        let mut groups = BTreeSet::new();
+        let Some(node) = node else {
+            return groups;
+        };
+        if !matches!(node.node, Node::Array(_)) {
+            self.value(*node, &Type::List(Box::new(Type::String)));
+        }
+        for item in node.items() {
+            let (Node::Str(name) | Node::Plain(name), false) =
+                (item.node, self.string(item).is_null())
+            else {
+                continue;
+            };
+            self.group(name, item.place(), hosts);
+            if !groups.insert(name.as_str()) {
+                self.error(item.place(), &format!("the host names {name} twice"));
+            }
+        }
+        groups
+    }
+
+    fn vars<'a>(&mut self, node: Option<&Located<'a>>) -> Vars<'a> {
+        let members = self.mapping(node).into_iter();
+        members.map(|(name, _, v)| (name, self.any(v))).collect()
+    }
+
+    /// A value of `vars`. Each error in it is reported.
+    fn any(&mut self, node: Located<'_>) -> Value {
+        match node.node {
+            Node::Array(_) => Value::list(node.items().map(|v| self.any(v)).collect()),
+            Node::Object(_) => map(node.members().map(|(k, _, v)| (k, self.any(v)))),
+            _ => self.value(node, &Type::Any),
+        }
+    }
+
+    fn port(&mut self, node: Located<'_>) -> Value {
+        let port = self.value(node, &Type::Int);
+        if port.as_int().is_some_and(|n| !(1..=65535).contains(&n)) {
+            self.unfit(node.place(), "a port is a number from 1 to 65535");
+        }
+        port
+    }
+
+    /// A string. A scalar of YAML that is a number or a truth value is none
+    /// (inventory.md, section 2.4).
+    fn string(&mut self, node: Located<'_>) -> Value {
+        if let Node::Plain(text) = node.node
+            && !matches!(resolve(text), Resolved::Null | Resolved::Str)
+        {
+            self.unfit(
+                node.place(),
+                &format!("expected string, found {text}: put the value in quotes, as {text:?}"),
+            );
+            return Value::NULL;
+        }
+        self.value(node, &Type::String)
+    }
+
+    /// A value of the type `ty`, or null after an error.
+    fn value(&mut self, node: Located<'_>, ty: &Type) -> Value {
+        to_value(node.node, ty, "").unwrap_or_else(|e| {
+            self.coded(node.place(), e.code, &e.message);
+            Value::NULL
+        })
+    }
+}
+
+/// The hosts that `limit` selects, in their order (inventory.md, section 3).
+fn select<'h, 'a>(
+    path: &str,
+    limit: Option<&str>,
+    hosts: &'h [Host<'a>],
+    groups: &BTreeSet<&str>,
+) -> Result<Vec<&'h Host<'a>>, Vec<ArgError>> {
+    let mut errors = Vec::new();
+    let mut selected = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
+    for entry in limit.iter().flat_map(|l| l.split(',')) {
+        let (name, names) = match entry.strip_prefix('!') {
+            Some(name) => (name, &mut excluded),
+            None => (entry, &mut selected),
+        };
+        if name.is_empty() {
+            errors.push(ArgError::new("--limit: an entry of the list has no name"));
+        } else if !groups.contains(name) && hosts.iter().all(|h| h.name != name) {
+            errors.push(ArgError::new(format!(
+                "--limit: {name:?} is no host and no group of {path}"
+            )));
+        }
+        names.insert(name);
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let named = |host: &Host<'_>, names: &BTreeSet<&str>| {
+        names.contains(host.name) || !host.groups.is_disjoint(names)
+    };
+    let chosen = hosts
+        .iter()
+        .filter(|h| (selected.is_empty() || named(h, &selected)) && !named(h, &excluded));
+    Ok(chosen.collect())
+}

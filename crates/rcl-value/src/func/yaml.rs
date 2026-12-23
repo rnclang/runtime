@@ -8,10 +8,11 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
-use saphyr_parser::{Event, Parser, ScalarStyle, ScanError, Span, Tag};
+use saphyr_parser::{Event, Marker, Parser, ScalarStyle, ScanError, Span, Tag};
 
-use super::document::{self, DecodeError, Node};
+use super::document::{self, DecodeError, Node, Place, Placed};
 use crate::diag::Code;
 use crate::value::json::{MAX_DEPTH, write_quoted};
 use crate::value::{Kind, Type, Value};
@@ -96,7 +97,6 @@ fn write(out: &mut String, value: &Value, depth: usize) {
 }
 
 fn malformed(e: &ScanError) -> DecodeError {
-    let m = e.marker();
     // The parser has a limit of nesting of its own, below MAX_DEPTH. It is a
     // limit, not a document that is not valid.
     let code = if e.info().contains("recursion limit") {
@@ -104,19 +104,21 @@ fn malformed(e: &ScanError) -> DecodeError {
     } else {
         Code::MALFORMED_DOCUMENT
     };
-    DecodeError::new(
-        code,
-        format!("line {}, column {}", m.line(), m.col() + 1),
-        e.info().to_owned(),
-    )
+    DecodeError::placed(code, place(e.marker()), e.info().to_owned())
 }
 
-fn at_span(span: &Span) -> String {
-    format!(
-        "line {}, column {}",
-        span.start.line(),
-        span.start.col() + 1
-    )
+/// The place of a marker, which counts characters and columns from 0.
+fn place(marker: &Marker) -> Place {
+    let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Place {
+        line: number(marker.line()),
+        column: number(marker.col()).saturating_add(1),
+    }
+}
+
+/// An error at the start of a node.
+fn error(code: Code, span: &Span, message: impl Into<String>) -> DecodeError {
+    DecodeError::placed(code, place(&span.start), message)
 }
 
 /// What a tag allows.
@@ -157,9 +159,9 @@ fn tag(tag: Option<&Cow<'_, Tag>>, span: &Span) -> Result<Tagged, DecodeError> {
             _ => {}
         }
     }
-    Err(DecodeError::new(
+    Err(error(
         Code::UNSUPPORTED_DOCUMENT,
-        at_span(span),
+        span,
         format!("the tag {tag} is not supported"),
     ))
 }
@@ -182,17 +184,20 @@ fn expanded_size(node: &Node, depth: usize) -> Option<usize> {
 }
 
 fn too_deep(span: &Span) -> DecodeError {
-    DecodeError::new(
+    error(
         Code::LIMIT_EXCEEDED,
-        at_span(span),
+        span,
         format!("the document is nested deeper than {MAX_DEPTH} levels"),
     )
 }
 
 struct Builder<'a> {
     parser: Parser<'a, saphyr_parser::StrInput<'a>>,
-    anchors: HashMap<usize, Node>,
+    /// The node of each anchor and the range of its places.
+    anchors: HashMap<usize, (Node, Range<usize>)>,
     nodes: usize,
+    /// The place of every node and key, as [`Placed`] holds them.
+    places: Vec<Place>,
 }
 
 impl<'a> Builder<'a> {
@@ -211,18 +216,20 @@ impl<'a> Builder<'a> {
     fn count(&mut self, n: usize, span: &Span) -> Result<(), DecodeError> {
         self.nodes += n;
         if self.nodes > MAX_NODES {
-            return Err(DecodeError::new(
+            return Err(error(
                 Code::LIMIT_EXCEEDED,
-                at_span(span),
+                span,
                 format!("the document has more than {MAX_NODES} nodes"),
             ));
         }
         Ok(())
     }
 
-    fn anchor(&mut self, id: usize, node: &Node) {
+    /// Keeps a node with an anchor. Its places start at `first`.
+    fn anchor(&mut self, id: usize, node: &Node, first: usize) {
         if id != 0 {
-            self.anchors.insert(id, node.clone());
+            self.anchors
+                .insert(id, (node.clone(), first..self.places.len()));
         }
     }
 
@@ -232,13 +239,15 @@ impl<'a> Builder<'a> {
             return Err(too_deep(&span));
         }
         self.count(1, &span)?;
+        let first = self.places.len();
+        self.places.push(place(&span.start));
         match event {
             Event::Scalar(text, style, anchor, t) => {
                 let tagged = tag(t.as_ref(), &span)?;
                 if matches!(tagged, Tagged::Seq | Tagged::Map) {
-                    return Err(DecodeError::new(
+                    return Err(error(
                         Code::UNSUPPORTED_DOCUMENT,
-                        at_span(&span),
+                        &span,
                         "a scalar has the tag of a collection",
                     ));
                 }
@@ -247,26 +256,26 @@ impl<'a> Builder<'a> {
                 } else {
                     Node::Str(text.into_owned())
                 };
-                self.anchor(anchor, &node);
+                self.anchor(anchor, &node, first);
                 Ok(node)
             }
             Event::Alias(id) => {
-                let node = self.anchors.get(&id).ok_or_else(|| {
-                    DecodeError::new(
-                        Code::MALFORMED_DOCUMENT,
-                        at_span(&span),
-                        "an alias to no anchor",
-                    )
+                let (node, _) = self.anchors.get(&id).ok_or_else(|| {
+                    error(Code::MALFORMED_DOCUMENT, &span, "an alias to no anchor")
                 })?;
                 let size = expanded_size(node, depth).ok_or_else(|| too_deep(&span))?;
                 self.count(size - 1, &span)?;
-                Ok(self.anchors[&id].clone())
+                let (node, places) = self.anchors[&id].clone();
+                // The copy itself stands at the alias, and what is in it
+                // where the document writes it.
+                self.places.extend_from_within(places.start + 1..places.end);
+                Ok(node)
             }
             Event::SequenceStart(anchor, t) => {
                 if !matches!(tag(t.as_ref(), &span)?, Tagged::None | Tagged::Seq) {
-                    return Err(DecodeError::new(
+                    return Err(error(
                         Code::UNSUPPORTED_DOCUMENT,
-                        at_span(&span),
+                        &span,
                         "a sequence has the tag of another kind",
                     ));
                 }
@@ -279,14 +288,14 @@ impl<'a> Builder<'a> {
                     items.push(self.node(event, span, depth + 1)?);
                 }
                 let node = Node::Array(items);
-                self.anchor(anchor, &node);
+                self.anchor(anchor, &node, first);
                 Ok(node)
             }
             Event::MappingStart(anchor, t) => {
                 if !matches!(tag(t.as_ref(), &span)?, Tagged::None | Tagged::Map) {
-                    return Err(DecodeError::new(
+                    return Err(error(
                         Code::UNSUPPORTED_DOCUMENT,
-                        at_span(&span),
+                        &span,
                         "a mapping has the tag of another kind",
                     ));
                 }
@@ -300,17 +309,17 @@ impl<'a> Builder<'a> {
                     let key = match self.node(event, key_span, depth + 1)? {
                         Node::Plain(text) | Node::Str(text) => text,
                         _ => {
-                            return Err(DecodeError::new(
+                            return Err(error(
                                 Code::UNSUPPORTED_DOCUMENT,
-                                at_span(&key_span),
+                                &key_span,
                                 "the key of a mapping is not a scalar",
                             ));
                         }
                     };
                     if !keys.insert(key.clone()) {
-                        return Err(DecodeError::new(
+                        return Err(error(
                             Code::DUPLICATE_DOCUMENT_KEY,
-                            at_span(&key_span),
+                            &key_span,
                             format!("the key {key:?} appears twice"),
                         ));
                     }
@@ -319,12 +328,12 @@ impl<'a> Builder<'a> {
                     members.push((key, value));
                 }
                 let node = Node::Object(members);
-                self.anchor(anchor, &node);
+                self.anchor(anchor, &node, first);
                 Ok(node)
             }
-            other => Err(DecodeError::new(
+            other => Err(error(
                 Code::MALFORMED_DOCUMENT,
-                at_span(&span),
+                &span,
                 format!("unexpected {other:?}"),
             )),
         }
@@ -334,10 +343,16 @@ impl<'a> Builder<'a> {
 /// Reads a YAML stream of one document into a node. An empty stream is
 /// null.
 pub fn parse(text: &str) -> Result<Node, DecodeError> {
+    Ok(parse_placed(text)?.node)
+}
+
+/// [`parse`] with the place of every node and key.
+pub fn parse_placed(text: &str) -> Result<Placed, DecodeError> {
     let mut b = Builder {
         parser: Parser::new_from_str(text),
         anchors: HashMap::new(),
         nodes: 0,
+        places: Vec::new(),
     };
     let mut doc = None;
     loop {
@@ -347,9 +362,9 @@ pub fn parse(text: &str) -> Result<Node, DecodeError> {
             Event::StreamEnd => break,
             Event::DocumentStart(_) => {
                 if doc.is_some() {
-                    return Err(DecodeError::new(
+                    return Err(error(
                         Code::UNSUPPORTED_DOCUMENT,
-                        at_span(&span),
+                        &span,
                         "the stream holds more than one document",
                     ));
                 }
@@ -357,15 +372,21 @@ pub fn parse(text: &str) -> Result<Node, DecodeError> {
                 doc = Some(b.node(event, span, 0)?);
             }
             other => {
-                return Err(DecodeError::new(
+                return Err(error(
                     Code::MALFORMED_DOCUMENT,
-                    at_span(&span),
+                    &span,
                     format!("unexpected {other:?}"),
                 ));
             }
         }
     }
-    Ok(doc.unwrap_or(Node::Null))
+    if b.places.is_empty() {
+        b.places.push(Place::START);
+    }
+    Ok(Placed {
+        node: doc.unwrap_or(Node::Null),
+        places: b.places,
+    })
 }
 
 /// `yaml.decode[T](text)`: reads a document and converts it to `ty`.
