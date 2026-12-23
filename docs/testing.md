@@ -77,21 +77,21 @@ that is the host, not the test.
 
 ## ssh
 
-`crates/rcl-rt/tests/ssh.rs` tests the session type `ssh` in two parts.
-The first runs on every host: a name that does not resolve, a port that
-refuses, a machine that takes the connection and says nothing, three tries
-with waits of one and three seconds, a deadline, a cancellation, and
-settings that cannot work. The tests whose names start with `real_` need two
-OpenSSH servers and run only when `RCL_TEST_SSH_PORT` is set. They cover
-each way to log in (a key, a key with a passphrase, a key in the RSA PEM
-format, the agent, a password, a refused key followed by the password), a
-key that is unknown, changed, revoked, hashed or given as `hostKey`, a jump
-host, a connection cut or gone quiet during a command, a server that starts
-to listen after the first try, twenty first contacts at once that add
+`crates/rcl-rt/tests/ssh.rs` tests the session type `ssh` in two parts. The
+first runs on every host: a name that does not resolve, a port that refuses,
+a machine that takes the connection and says nothing, three tries with waits
+of one and three seconds, a deadline, a cancellation, and settings that
+cannot work. The tests whose names start with `real_` need two OpenSSH
+servers and run only when `RCL_TEST_SSH_PORT` is set. They cover each way to
+log in (a key, a key with a passphrase, a key in the RSA PEM format, the
+agent, a password, a refused key followed by the password), a key that is
+unknown, changed, revoked, hashed or given as `hostKey`, a machine that is
+known by one of its two types of keys or by a type that it does not have, a
+jump host, a connection cut or gone quiet during a command, a server that
+starts to listen after the first try, twenty first contacts at once that add
 twenty whole lines to `known_hosts`, a command whose output nobody reads
-while another runs on the same connection, and `posix` and `sudo` over
-ssh. A
-test that cuts or holds a connection goes through a TCP forwarder of its
+while another runs on the same connection, and `posix` and `sudo` over ssh.
+A test that cuts or holds a connection goes through a TCP forwarder of its
 own.
 
 The job `ssh` of CI starts the servers in containers of Debian 12 and runs

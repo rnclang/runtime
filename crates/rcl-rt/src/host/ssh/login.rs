@@ -11,7 +11,7 @@ use std::time::Duration;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, client};
+use russh::{AlgorithmKind, ChannelMsg, client};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -128,17 +128,18 @@ impl Target {
     }
 
     /// The configuration of the client: keep-alive, and the types of host
-    /// keys that the check can confirm first.
+    /// keys. If the file or `hostKey` has keys for the machine, `kinds` are
+    /// their types, and the client asks for no other: a key of another type
+    /// is rejected anyway, and a machine without the types of `kinds` then
+    /// ends the exchange with the list of the types that it offers.
     fn config(&self, kinds: &[String]) -> client::Config {
         let mut preferred = russh::Preferred::default();
-        let mut algorithms = preferred.key.to_vec();
-        // A stable sort: the types that the file or hostKey has come first,
-        // in their order, and the others keep theirs.
-        algorithms.sort_by_key(|a| {
-            let kind = key_kind(a);
-            kinds.iter().position(|k| *k == kind).unwrap_or(kinds.len())
-        });
-        preferred.key = algorithms.into();
+        if !kinds.is_empty() {
+            preferred
+                .key
+                .to_mut()
+                .retain(|a| kinds.contains(&key_kind(a)));
+        }
         client::Config {
             preferred,
             keepalive_interval: (!self.keep_alive.is_zero()).then_some(self.keep_alive),
@@ -167,6 +168,39 @@ fn key_kind(algorithm: &Algorithm) -> String {
         Algorithm::Rsa { .. } => "ssh-rsa".to_owned(),
         other => other.as_str().to_owned(),
     }
+}
+
+/// The failure of a machine that offers no key of the types `kinds`, which
+/// the file or `hostKey` has for it. `offered` are the algorithms that it
+/// named. A machine that lost its known key is not a new machine, so
+/// `verify: "new"` does not accept it either.
+fn no_known_type(target: &Target, name: &str, kinds: &[String], offered: &[String]) -> Failure {
+    let mut types: Vec<&str> = Vec::new();
+    for algorithm in offered {
+        let kind = match algorithm.as_str() {
+            "rsa-sha2-256" | "rsa-sha2-512" => "ssh-rsa",
+            other => other,
+        };
+        // A name in the protocol is printable ASCII (RFC 4251, section 6).
+        // Anything else stays out of the message.
+        if kind.bytes().all(|b| b.is_ascii_graphic()) && !types.contains(&kind) {
+            types.push(kind);
+        }
+    }
+    let kinds = kinds.join(", ");
+    let known = match &target.check {
+        Check::Key(_) => format!("hostKey is {kinds}"),
+        Check::File { path, .. } => format!("{} has {kinds} for {name}", path.display()),
+    };
+    Failure::new(
+        Code::HOST_KEY_REJECTED,
+        Progress::NotStarted,
+        format!(
+            "the machine {} offers no key of a known type: {known}, the machine offers {}",
+            target.label(),
+            types.join(", ")
+        ),
+    )
 }
 
 /// The handler of `russh`: it checks the key of the machine and keeps the
@@ -304,7 +338,7 @@ pub(super) async fn attempt(
     let refused = Arc::new(Mutex::new(None));
     let client = Client {
         machine: machine.clone(),
-        name,
+        name: name.clone(),
         check: target.check.clone(),
         refused: Arc::clone(&refused),
     };
@@ -333,10 +367,15 @@ pub(super) async fn attempt(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-            .unwrap_or_else(|| {
-                unreachable(format!(
+            .unwrap_or_else(|| match &e {
+                russh::Error::NoCommonAlgo {
+                    kind: AlgorithmKind::Key,
+                    theirs,
+                    ..
+                } if !kinds.is_empty() => no_known_type(&target, &name, &kinds, theirs),
+                _ => unreachable(format!(
                     "the connection to the machine {machine} ended before the login: {e}"
-                ))
+                )),
             })
     })?;
     log_in(&mut handle, &target, &machine).await?;

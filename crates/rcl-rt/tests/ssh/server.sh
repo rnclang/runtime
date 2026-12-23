@@ -1,7 +1,8 @@
 #!/bin/sh
 # The command of a container of Debian 12 for crates/rcl-rt/tests/ssh.rs: an
 # OpenSSH server for the user rcl, who logs in with the keys in /keys or the
-# password in RCL_TEST_SSH_PASSWORD, and may use sudo with that password.
+# password in RCL_TEST_SSH_PASSWORD, and may use sudo with that password. The
+# server has two host keys, of the types ssh-ed25519 and ssh-rsa.
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -14,8 +15,12 @@ chown rcl:rcl /home/rcl/.ssh/authorized_keys
 chmod 600 /home/rcl/.ssh/authorized_keys
 echo 'rcl ALL=(ALL) ALL' >/etc/sudoers.d/rcl
 chmod 440 /etc/sudoers.d/rcl
-printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication no\n' \
-    >/etc/ssh/sshd_config.d/rcl.conf
+cat >/etc/ssh/sshd_config.d/rcl.conf <<'EOF'
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+EOF
 mkdir -p /run/sshd
 echo "rcl: sshd starts"
 exec /usr/sbin/sshd -D -e
