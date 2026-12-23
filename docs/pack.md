@@ -174,7 +174,7 @@ license files of every crate that the runtime links
 build, unless `CRATE_LICENSES` of `xtask/src/pack.rs` names the license of
 the repository that publishes it, kept in `xtask/licenses/`. `russh`,
 `russh-cryptovec` and `russh-util` publish none; their repository has
-`LICENSE.txt` (Apache-2.0), copied from the tag `v0.66.2` to
+`LICENSE.txt` (Apache-2.0), copied from the tag `v0.67.1` to
 `xtask/licenses/russh/`.
 
 ## The variant `test`
