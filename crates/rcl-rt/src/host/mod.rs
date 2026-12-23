@@ -30,6 +30,7 @@
 pub mod local;
 pub mod posix;
 pub mod scripted;
+pub mod ssh;
 pub mod sudo;
 
 use std::fmt;

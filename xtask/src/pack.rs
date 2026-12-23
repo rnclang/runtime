@@ -51,6 +51,14 @@ const MUSL_FILES: [&str; 5] = ["crt1.o", "crti.o", "crtn.o", "libc.a", "libunwin
 /// distribution does not carry it.
 const MUSL_COPYRIGHT: &str = "xtask/licenses/musl-1.2.5-COPYRIGHT";
 
+/// The license files for crates that publish none, by crate name: the
+/// license of the repository of the crate.
+const CRATE_LICENSES: [(&str, &str); 3] = [
+    ("russh", "xtask/licenses/russh/LICENSE.txt"),
+    ("russh-cryptovec", "xtask/licenses/russh/LICENSE.txt"),
+    ("russh-util", "xtask/licenses/russh/LICENSE.txt"),
+];
+
 impl Target {
     /// The target of a Rust target triple, or an error that lists them.
     pub fn find(triple: &str) -> Result<&'static Target> {
@@ -157,6 +165,7 @@ pub fn build(target: &Target, variant: Variant) -> Result<PathBuf> {
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     copy(&rt.bitcode, &dir.join("rt.bc"))?;
     copy(&rt.objects, &dir.join("rt.a"))?;
+    native(&bin, target, &rt.native, &dir)?;
     let lib = sysroot()?
         .join("lib/rustlib")
         .join(target.triple)
@@ -330,11 +339,13 @@ fn contains(data: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// The runtime of a target from one compilation: as bitcode, and as a
-/// static library of native objects.
+/// The runtime of a target from one compilation: as bitcode, as a static
+/// library of native objects, and the static libraries that build scripts
+/// compiled from C and assembly, such as the one of `ring`.
 struct Runtime {
     bitcode: PathBuf,
     objects: PathBuf,
+    native: Vec<PathBuf>,
 }
 
 /// Builds the runtime for `target` with the profile `pack` and gives the
@@ -351,12 +362,10 @@ fn compile(target: &Target, variant: Variant, remaps: &[(PathBuf, String)]) -> R
     let build =
         Path::new("target/packs/build").join(format!("{}{}", target.triple, variant.suffix()));
     let dir = root.join(&build);
-    let rt = Runtime {
-        bitcode: dir.join("rt.bc"),
-        objects: dir.join("rt.a"),
-    };
+    let bitcode = dir.join("rt.bc");
+    let objects = dir.join("rt.a");
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !rt.bitcode.exists() || !rt.objects.exists() {
+    if !bitcode.exists() || !objects.exists() {
         // Cargo does not know the file that `--emit` names. A build that
         // cargo finds fresh would not write it again.
         run(Command::new(env!("CARGO")).current_dir(&root).args([
@@ -376,25 +385,172 @@ fn compile(target: &Target, variant: Variant, remaps: &[(PathBuf, String)]) -> R
     emit.push(build.join("rt.a"));
     // The build runs in the workspace, so it gets the cargo home that the
     // remaps name, also when CARGO_HOME is relative to another directory.
-    run(Command::new(env!("CARGO"))
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
         .current_dir(&root)
         .env("CARGO_HOME", cargo_home()?)
         .env("CARGO_ENCODED_RUSTFLAGS", remap_flags(remaps)?)
         .env_remove("RUSTFLAGS")
+        .env(c_flags_name(target), c_flags(remaps)?);
+    if target.darwin() && std::env::var_os("MACOSX_DEPLOYMENT_TARGET").is_none() {
+        // rustc takes its own default, and the C compiler that `cc` runs
+        // takes the version of the SDK: the objects of C would ask for a
+        // newer system than the program.
+        cargo.env("MACOSX_DEPLOYMENT_TARGET", deployment_target(target)?);
+    }
+    let messages = run(cargo
         .args(["rustc", "--quiet", "--package", "rcl-rt-pack"])
         .args(match variant {
             Variant::Normal => &[][..],
             Variant::Test => &["--features", "world"][..],
         })
         .args(["--profile", "pack", "--crate-type", "staticlib"])
+        .args(["--message-format", "json-render-diagnostics"])
         .args(["--target", target.triple, "--"])
         .arg(emit))?;
-    for path in [&rt.bitcode, &rt.objects] {
+    for path in [&bitcode, &objects] {
         if !path.exists() {
             return Err(format!("cargo rustc wrote no {}", path.display()));
         }
     }
-    Ok(rt)
+    Ok(Runtime {
+        bitcode,
+        objects,
+        native: native_libraries(&messages)?,
+    })
+}
+
+/// Writes `rt-native.a` with the objects of the static libraries `libs`,
+/// and takes those objects out of `rt.a`, which holds them too. `rt.bc`
+/// needs them, and with one copy in the pack both link modes name the
+/// file. Without such libraries the archive is empty.
+fn native(bin: &Path, target: &Target, libs: &[PathBuf], dir: &Path) -> Result<()> {
+    let ar = bin.join("llvm-ar");
+    let format = if target.darwin() {
+        "--format=darwin"
+    } else {
+        "--format=gnu"
+    };
+    let archive = dir.join("rt-native.a");
+    // `L` adds the members of each archive in the place of the archive.
+    // llvm-ar writes the time 0 and the owner 0 by default.
+    run(Command::new(&ar)
+        .arg(format)
+        .arg("qcL")
+        .arg(&archive)
+        .args(libs))?;
+    let members = |path: &Path| -> Result<Vec<String>> {
+        Ok(run(Command::new(&ar).arg("t").arg(path))?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    };
+    let objects = dir.join("rt.a");
+    let held: BTreeSet<String> = members(&objects)?.into_iter().collect();
+    let native: BTreeSet<String> = members(&archive)?.into_iter().collect();
+    let twice: Vec<&String> = native.intersection(&held).collect();
+    if !twice.is_empty() {
+        run(Command::new(&ar)
+            .arg(format)
+            .arg("d")
+            .arg(&objects)
+            .args(&twice))?;
+    }
+    let left: Vec<String> = members(&objects)?
+        .into_iter()
+        .filter(|m| native.contains(m))
+        .collect();
+    if !left.is_empty() {
+        return Err(format!("rt.a still holds objects of rt-native.a: {left:?}"));
+    }
+    Ok(())
+}
+
+/// The variable of `cc` with the flags of the C compiler for `target`
+/// only, such as `CFLAGS_aarch64_apple_darwin`.
+fn c_flags_name(target: &Target) -> String {
+    format!("CFLAGS_{}", target.triple.replace('-', "_"))
+}
+
+/// The flags of the C compiler: no debug information, as for the Rust
+/// code of the profile `pack`, where `ring` asks for it (`cc` puts these
+/// flags last, so they win), and the paths of `remaps`. `cc` splits the
+/// variable at white space, so a path with a space cannot be remapped.
+fn c_flags(remaps: &[(PathBuf, String)]) -> Result<String> {
+    let mut flags = vec!["-g0".to_owned()];
+    for (from, to) in remaps {
+        let from = from
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", from.display()))?;
+        if from.contains(char::is_whitespace) {
+            return Err(format!(
+                "{from} holds white space, so the C compiler cannot be told to remap it"
+            ));
+        }
+        flags.push(format!("-ffile-prefix-map={from}={to}"));
+    }
+    Ok(flags.join(" "))
+}
+
+/// The default system version of rustc for a darwin target, such as `11.0`.
+fn deployment_target(target: &Target) -> Result<String> {
+    let text = run(Command::new("rustc")
+        .args(["--print", "deployment-target", "--target"])
+        .arg(target.triple))?;
+    text.trim()
+        .strip_prefix("MACOSX_DEPLOYMENT_TARGET=")
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!(
+                "rustc prints no deployment target for {}: {text}",
+                target.triple
+            )
+        })
+}
+
+/// The static libraries that build scripts link, from the messages of
+/// cargo: for `cargo:rustc-link-lib=static=NAME`, the file `libNAME.a` in
+/// one of the directories that the script names. `rt.a` holds their
+/// objects, `rt.bc` refers to them. A library of another kind cannot go
+/// into a pack and fails the build.
+fn native_libraries(messages: &str) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for line in messages.lines().filter(|l| l.starts_with('{')) {
+        let message: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        if message["reason"] != "build-script-executed" {
+            continue;
+        }
+        let package = message["package_id"].as_str().unwrap_or_default();
+        let strings = |key: &str| -> Vec<String> {
+            message[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+        let dirs: Vec<PathBuf> = strings("linked_paths")
+            .iter()
+            .map(|p| PathBuf::from(p.split_once('=').map_or(p.as_str(), |(_, path)| path)))
+            .collect();
+        for lib in strings("linked_libs") {
+            let (kind, name) = lib.split_once('=').unwrap_or(("", &lib));
+            let kind = kind.split(':').next().unwrap_or_default();
+            if kind != "static" {
+                return Err(format!(
+                    "{package} links the library {lib}, and a pack holds static libraries only"
+                ));
+            }
+            let file = format!("lib{name}.a");
+            let path = dirs
+                .iter()
+                .map(|d| d.join(&file))
+                .find(|p| p.is_file())
+                .ok_or_else(|| format!("{package} links {file}, which none of {dirs:?} holds"))?;
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 /// Fails if the runtime of a normal pack holds code of the module `world`,
@@ -748,6 +904,7 @@ fn tbd(bin: &Path, module: &Module, dir: &Path, work: &Path) -> Result<String> {
         .args(["-platform_version", "macos", version, version])
         .args(["-dylib", "-undefined", "dynamic_lookup"])
         .arg(dir.join("rt.bc"))
+        .arg(dir.join("rt-native.a"))
         .arg(dir.join("libcompiler_builtins.a"))
         .arg("-o")
         .arg(work))?;
@@ -767,8 +924,9 @@ fn tbd(bin: &Path, module: &Module, dir: &Path, work: &Path) -> Result<String> {
 
 /// The arguments of `rust-lld` for each link mode: `merged` with `rt.bc`,
 /// which the link optimizes together with the scenario, and `objects` with
-/// `rt.a`. `{pack}` stands for the directory of the pack, `{input}` for the
-/// bitcode of the scenario and `{output}` for the program.
+/// `rt.a`. Both take `rt-native.a`. `{pack}` stands for the directory of
+/// the pack, `{input}` for the bitcode of the scenario and `{output}` for
+/// the program.
 fn link(target: &Target, module: &Module) -> Result<Value> {
     let darwin = if target.darwin() {
         Some(darwin(&module.triple)?)
@@ -790,6 +948,7 @@ fn link(target: &Target, module: &Module) -> Result<Value> {
                 "-u", "_rust_eh_personality",
                 "{input}",
                 runtime,
+                "{pack}/rt-native.a",
                 "{pack}/libcompiler_builtins.a",
                 "{pack}/libSystem.tbd",
                 "-o", "{output}",
@@ -805,6 +964,7 @@ fn link(target: &Target, module: &Module) -> Result<Value> {
                 "{pack}/crti.o",
                 "{input}",
                 runtime,
+                "{pack}/rt-native.a",
                 "{pack}/libunwind.a",
                 "{pack}/libc.a",
                 "{pack}/libcompiler_builtins.a",
@@ -928,10 +1088,24 @@ fn licenses(target: &Target, root: &Path, dir: &Path) -> Result<()> {
             }
         }
         if !found {
-            return Err(format!(
-                "the crate {name} in {} has no license file",
-                dir.display()
-            ));
+            // The crate itself has no license file; the repository that
+            // publishes it has one, kept in xtask/licenses/.
+            let kept = CRATE_LICENSES
+                .iter()
+                .find(|(prefix, _)| {
+                    name.strip_prefix(prefix)
+                        .and_then(|rest| rest.strip_prefix('-'))
+                        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+                })
+                .map(|(_, file)| root.join(file));
+            let Some(kept) = kept else {
+                return Err(format!(
+                    "the crate {name} in {} has no license file",
+                    dir.display()
+                ));
+            };
+            let file = kept.file_name().unwrap_or_default();
+            copy(&kept, &out.join("crates").join(&name).join(file))?;
         }
     }
     Ok(())

@@ -74,3 +74,48 @@ runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD="$password" ./rcl-sudo-test
 On some hosts of Docker, PAM in a container of Ubuntu 25.10 or later cannot
 run `unix_chkpwd`, and every `sudo` fails with "account validation failure";
 that is the host, not the test.
+
+## ssh
+
+`crates/rcl-rt/tests/ssh.rs` tests the session type `ssh` in two parts.
+The first runs on every host: a name that does not resolve, a port that
+refuses, a machine that takes the connection and says nothing, three tries
+with waits of one and three seconds, a deadline, a cancellation, and
+settings that cannot work. The tests whose names start with `real_` need two
+OpenSSH servers and run only when `RCL_TEST_SSH_PORT` is set. They cover
+each way to log in (a key, a key with a passphrase, a key in the RSA PEM
+format, the agent, a password, a refused key followed by the password), a
+key that is unknown, changed, revoked, hashed or given as `hostKey`, a jump
+host, a connection cut or gone quiet during a command, a server that starts
+to listen after the first try, twenty first contacts at once that add
+twenty whole lines to `known_hosts`, a command whose output nobody reads
+while another runs on the same connection, and `posix` and `sudo` over
+ssh. A
+test that cuts or holds a connection goes through a TCP forwarder of its
+own.
+
+The job `ssh` of CI starts the servers in containers of Debian 12 and runs
+the tests on the runner. To run them by hand, with Docker and the OpenSSH
+client tools:
+
+```sh
+password=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
+sh crates/rcl-rt/tests/ssh/keys.sh /tmp/rcl-ssh-keys
+RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/start.sh /tmp/rcl-ssh-keys
+RCL_TEST_SSH_PORT=<port it printed> RCL_TEST_SSH_KEYS=/tmp/rcl-ssh-keys \
+  RCL_TEST_SSH_PASSWORD=$password cargo test -p rcl-rt --test ssh
+```
+
+`keys.sh` writes throwaway keys; the servers take only their public parts.
+`start.sh` publishes the port of the first server on 127.0.0.1 of the host
+of Docker. With a remote host of Docker, forward that port first, for
+example with `ssh -N -L 2222:127.0.0.1:<port> <host>`, and set
+`RCL_TEST_SSH_PORT=2222`. `DOCKER` names the docker command, such as
+`docker --context <name>`, and `RCL_TEST_SSH_PREFIX` the names of the
+containers and the network (default `rcl-ssh`). If it fails, it removes
+what it created; after the tests, remove the servers yourself:
+
+```sh
+docker rm -f rcl-ssh-jump rcl-ssh-target
+docker network rm rcl-ssh
+```

@@ -123,6 +123,40 @@ jobs:
             echo "::endgroup::"
           done
 
+  ssh:
+    name: ssh
+    # tests/ssh.rs needs OpenSSH servers: two containers, the second
+    # reachable only through the first. The tests run on the runner, which
+    # has ssh-agent and ssh-keygen.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch the pinned files of the specification
+        run: cargo xtask spec
+
+      - name: Build the tests
+        run: cargo test -p rcl-rt --test ssh --no-run
+
+      - name: Start the servers with throwaway keys
+        run: |
+          password=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
+          echo "::add-mask::$password"
+          echo "RCL_TEST_SSH_PASSWORD=$password" >> "$GITHUB_ENV"
+          sh crates/rcl-rt/tests/ssh/keys.sh "$RUNNER_TEMP/ssh-keys"
+          RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/start.sh "$RUNNER_TEMP/ssh-keys" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: cargo test -p rcl-rt --test ssh
+
   tsan:
     name: Thread sanitizer
     # The sanitizer needs a nightly toolchain, which can break on its own.
