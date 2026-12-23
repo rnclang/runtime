@@ -14,13 +14,13 @@ use std::sync::{Arc, OnceLock};
 
 use common::{Recorder, at, lit, program};
 use rcl_rt::Code;
-use rcl_rt::clock::{SystemClock, Watch};
+use rcl_rt::clock::{Clock, ManualClock, SystemClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     Binding, Env, Expr, Invocation, Policy, Program, RunInfo, RunResult, Sequence, SessionAddr,
     SessionKind, SessionRow, Settings, Step,
 };
-use rcl_rt::event::RunStatus;
+use rcl_rt::event::{Event, RunStatus, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::{ExecRequest, ExecResult, Failure, Machine, Progress, Stream};
 use rcl_rt::op::{EXEC, FILE, FS_STREAM};
@@ -28,7 +28,7 @@ use rcl_rt::session::{
     Below, Connection, Means, Opened, Profile, Provider, SessionInfo, SessionType,
     Settings as Bound,
 };
-use rcl_rt::value::Value;
+use rcl_rt::value::{Value, notation};
 
 /// A type of a session with the machine `far`.
 #[derive(Debug)]
@@ -70,6 +70,27 @@ struct Far {
     seen: Arc<Seen>,
     broken: usize,
     cut: u64,
+    stall: Option<Stall>,
+}
+
+/// When the machine stops answering: its clock then moves by a nanosecond
+/// for each question.
+#[derive(Clone)]
+enum Stall {
+    /// When a file is opened.
+    Open(Arc<ManualClock>),
+    /// After the bytes of the file.
+    End(Arc<ManualClock>),
+}
+
+/// A source that waits for bytes that never come.
+struct Silent(Arc<ManualClock>);
+
+impl Read for Silent {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        self.0.advance(1);
+        Err(io::ErrorKind::WouldBlock.into())
+    }
 }
 
 impl Machine for Far {
@@ -87,7 +108,15 @@ impl Machine for Far {
     }
 
     fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        if let Some(Stall::Open(clock)) = &self.stall {
+            clock.advance(1);
+            let code = watch.stop().expect("a stop after a nanosecond");
+            return Err(Failure::new(code, Progress::Unknown, "it does not answer"));
+        }
         let (size, file) = Local.open(path, watch)?;
+        if let Some(Stall::End(clock)) = &self.stall {
+            return Ok((size, Box::new(file.chain(Silent(Arc::clone(clock))))));
+        }
         if self.seen.files.fetch_add(1, Ordering::SeqCst) < self.broken {
             return Ok((size, Box::new(file.take(self.cut).chain(Lost))));
         }
@@ -190,10 +219,13 @@ fn shell(script: &str) -> Invocation {
 }
 
 fn run(p: &Program, far: &Far) -> RunResult {
-    let clock = SystemClock::new();
+    run_at(p, far, &SystemClock::new(), &mut Recorder::default())
+}
+
+fn run_at(p: &Program, far: &Far, clock: &dyn Clock, sink: &mut dyn Sink) -> RunResult {
     let mut env = Env {
-        clock: &clock,
-        sink: &mut Recorder::default(),
+        clock,
+        sink,
         mode: &Run,
         target: &Local,
         provider: far,
@@ -252,6 +284,7 @@ fn far(broken: usize, cut: u64) -> Far {
         seen: Arc::default(),
         broken,
         cut,
+        stall: None,
     }
 }
 
@@ -315,6 +348,54 @@ fn a_lost_source_leaves_the_target_and_the_next_try_starts_again() {
     assert_eq!(result.status, RunStatus::Success, "{result:?}");
     assert!(fs::read(&to).unwrap() == content(), "the copy differs");
     assert_eq!(opened(&twice), (2, 2));
+}
+
+/// The outcome, `changed` and the code of the last step that ended.
+#[derive(Default)]
+struct Last(String);
+
+impl Sink for Last {
+    fn event(&mut self, event: &Event<'_>) {
+        if let Event::Finished { result, error, .. } = event {
+            let field = |name| result.as_record().and_then(|r| r.field(name));
+            self.0 = ["outcome", "changed"]
+                .map(|name| field(name).map_or("-".to_owned(), notation::write))
+                .join(" ");
+            self.0 += &error.map_or(String::new(), |e| format!(" {}", e.code));
+        }
+    }
+}
+
+/// A deadline and a cancellation leave the outcome unknown at every moment
+/// of the step (operations.md, chapter 7). Nothing was changed for certain
+/// while the content still arrives, so `changed` is false.
+#[test]
+fn a_stop_while_the_content_arrives_has_the_outcome_unknown() {
+    let s = Scratch::new("stop");
+    let (from, to) = (s.0.join("from"), s.0.join("to"));
+    fs::write(&from, content()).unwrap();
+    fs::write(&to, "old").unwrap();
+    for stall in [Stall::Open, Stall::End] {
+        for (canceled, code) in [(false, Code::TIMEOUT), (true, Code::CANCELED)] {
+            let mut clock = ManualClock::new(Timestamp::default());
+            let mut copy = file(&to);
+            if canceled {
+                clock = clock.canceling_at(1);
+            } else {
+                copy = copy.policy(Policy::Timeout, lit(at(3), Value::duration(1)));
+            }
+            let clock = Arc::new(clock);
+            let far = Far {
+                stall: Some(stall(Arc::clone(&clock))),
+                ..far(0, 0)
+            };
+            let mut last = Last::default();
+            run_at(&copies(&from, copy), &far, &*clock, &mut last);
+            assert_eq!(last.0, format!("\"unknown\" false {code}"));
+            assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+            assert_eq!(s.names(), ["from", "to"]);
+        }
+    }
 }
 
 /// A program whose input is lost never sees an end of it: what it would do

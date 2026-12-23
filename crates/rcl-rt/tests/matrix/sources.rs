@@ -199,11 +199,14 @@ pub fn n10_4_a_source_that_fails_leaves_the_target(on: &On) {
             "a deadline",
             reader(&half, Then::Stall(Some(&stalled))),
             Code::TIMEOUT,
-            done,
+            Progress::Unknown,
         ),
     ];
     for (row, source, code, progress) in rows {
         let failure = write(on, "to", source, &stalled).expect_err(row);
+        // The machine says that nothing changed, though the outcome of a
+        // deadline is always unknown.
+        assert_eq!(failure.untouched, code == Code::TIMEOUT, "{row}");
         assert_eq!(
             (failure.code, failure.progress, failure.changed),
             (code, progress, false),

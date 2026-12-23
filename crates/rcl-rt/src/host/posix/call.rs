@@ -368,6 +368,15 @@ impl Call {
         self.end.is_some()
     }
 
+    /// Whether the script of `receive` left nothing behind. It removes its
+    /// new file at its end and after `TERM`, and it handles the signal before
+    /// it makes the file: so a shell that `TERM` ended had made none. Nobody
+    /// knows it after `KILL`, or when the end did not come.
+    pub(super) fn cleaned(&self) -> bool {
+        let term = Exit::Signal(libc::SIGTERM);
+        matches!(self.end, Some(End::Exit(exit)) if exit == term || matches!(exit, Exit::Code(_)))
+    }
+
     /// What a script of the kind `Plain` printed so far.
     pub(super) fn printed(&self) -> &[u8] {
         &self.out.body

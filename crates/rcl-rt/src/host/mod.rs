@@ -163,11 +163,22 @@ impl Failure {
         }
     }
 
+    /// Whether the deadline or the cancellation of the run ended the work.
+    /// The outcome is then unknown, also where the work itself is known
+    /// (operations.md, chapter 7).
+    pub(crate) fn is_stop(&self) -> bool {
+        matches!(self.code, Code::TIMEOUT | Code::CANCELED)
+    }
+
     /// The failure of a write whose content could not be read further. The
     /// target is as it was, however far the source got.
     pub(crate) fn of_content(error: std::io::Error) -> Failure {
         match Failure::from_io(error) {
-            Ok(f) if f.progress == Progress::Unknown && f.code != Code::CONNECTION_LOST => {
+            Ok(f)
+                if f.progress == Progress::Unknown
+                    && f.code != Code::CONNECTION_LOST
+                    && !f.is_stop() =>
+            {
                 Failure {
                     progress: Progress::Completed,
                     ..f
