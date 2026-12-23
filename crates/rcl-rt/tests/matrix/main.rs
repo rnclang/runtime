@@ -18,6 +18,7 @@
 //! docs/testing.md says how to start the servers.
 
 mod files;
+mod labels;
 mod machines;
 mod on;
 mod processes;
@@ -110,6 +111,12 @@ rules! {
         s4_7_an_absent_directory
         s4_8_link_makes_and_replaces_a_link
         s5_2_random_string_keeps_its_value_in_a_file
+    }
+    labels {
+        s4_2_a_new_file_gets_the_label_of_the_policy
+        s4_2_a_replaced_file_keeps_its_label
+        s4_2_backup_gets_the_label_of_its_own_path
+        s4_2_a_file_system_whose_files_have_one_label
     }
     sources {
         n10_4_a_file_gets_its_content_from_a_source

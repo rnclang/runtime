@@ -43,30 +43,18 @@ into this program, and not into a test of one machine.
 
 ## The SELinux label of a write
 
-`write` of the machine `local` gives a file that replaces another the
-SELinux label of that file, and runs `restorecon` for a path that had no
-file (design/runtime.md, section 6). The tests in
-`crates/rcl-rt/tests/local_files.rs` cover this step with a system that
-records its calls, so they run on any host. They check the order of the
-steps and what a failure does, but not that the kernel takes the label.
+A file that replaces another keeps the SELinux label of that file, and a new
+file gets the one that the policy has for its path (operations.md, section
+4.2). Two sets of tests cover this step:
 
-Before a release, run the ignored test on a host with SELinux in enforcing
-mode, such as Fedora, Rocky Linux or RHEL:
-
-1. Check that `getenforce` prints `Enforcing`, and that `chcon`,
-   `matchpathcon` and `restorecon` are installed (the package
-   `policycoreutils`).
-2. As a user that is not root, run:
-
-   ```sh
-   cargo test -p rcl-rt --test local_files -- --ignored selinux
-   ```
-
-The test writes in a directory under `$HOME`, because the policy has a label
-for files there and none for files under `/tmp`. It passes if a file that
-replaces another keeps the type `httpd_sys_content_t` that `chcon` gave the
-old file, and a new file gets the label that `matchpathcon` names for its
-path, without a warning.
+- `crates/rcl-rt/tests/local_files.rs` uses a system that records its calls,
+  so it runs on any host. It checks the order of the steps and what a failure
+  does, but not that the kernel takes the label.
+- `crates/rcl-rt/tests/matrix/labels.rs` holds the rules for a real system,
+  and one for a file system whose files all have one label: vfat, and a mount
+  with the option `context`. They say `skipped` on a machine without SELinux
+  in enforcing mode, and fail there if `RCL_TEST_SELINUX` is not empty. The
+  section "A real system in a virtual machine" says how to start one.
 
 ## The shells of `posix`
 
@@ -185,16 +173,21 @@ docker rm -f rcl-ssh-jump rcl-ssh-target rcl-ssh-alpine
 docker network rm rcl-ssh
 ```
 
-## A reboot of a real system
+## A real system in a virtual machine
 
-A container shares the boot id of its host, so no container can show that
-`reboot` restarts a system. The workflow `Virtual machine`
-(`.github/workflows/vm.yml`) starts Debian 13 in QEMU on a runner, runs the
-machines `ssh` and `ssh_sudo` of the matrix against it, and then the test
-`real_a_reboot_starts_the_system_again`. It runs every night, by hand
-(`gh workflow run vm.yml --ref <branch>`), and for a pull request with the
-label `vm`. Give that label to a change of `reboot` or of the scripts of
-`posix`.
+A container shares the kernel of its host. So no container can show that
+`reboot` restarts a system, and none has a SELinux of its own. The workflow
+`Virtual machine` (`.github/workflows/vm.yml`) starts two systems in QEMU,
+each on its own runner:
+
+| System | What it shows |
+|---|---|
+| Debian 13 | The machines `ssh` and `ssh_sudo` of the matrix, and `real_a_reboot_starts_the_system_again` |
+| AlmaLinux 10 | The same on a Red Hat system with SELinux in enforcing mode, whose `sh` is `bash`. The machines `local` and `sudo` run there too, with a test program that is copied to the machine |
+
+It runs every night, by hand (`gh workflow run vm.yml --ref <branch>`), and
+for a pull request with the label `vm`. Give that label to a change of
+`reboot`, of the scripts of `posix`, or of the label step.
 
 To run it by hand on Linux, with the packages `qemu-system-x86`,
 `qemu-utils`, `cloud-image-utils`, `curl` and the OpenSSH client:
@@ -202,18 +195,18 @@ To run it by hand on Linux, with the packages `qemu-system-x86`,
 ```sh
 password=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
 sh crates/rcl-rt/tests/ssh/keys.sh /tmp/rcl-ssh-keys
-RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/vm.sh /tmp/rcl-ssh-keys /tmp/rcl-vm
+RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/vm.sh /tmp/rcl-ssh-keys /tmp/rcl-vm almalinux
 export RCL_TEST_SSH_PORT=2222 RCL_TEST_SSH_KEYS=/tmp/rcl-ssh-keys RCL_TEST_SSH_PASSWORD=$password
-cargo test -p rcl-rt --test matrix ssh
+RCL_TEST_SELINUX=1 cargo test -p rcl-rt --test matrix ssh
 RCL_TEST_SSH_REBOOT=1 cargo test -p rcl-rt --test ssh real_a_reboot
 kill "$(cat /tmp/rcl-vm/qemu.pid)"
 ```
 
-`vm.sh` loads the image of a fixed release and checks its SHA-512. A user who
-may open `/dev/kvm` gets a machine in less than a minute; without KVM it
-takes some minutes.
-`RCL_TEST_SSH_REBOOT` is the consent to restart the machine at the port, so
-set it only for a machine that is there for this test.
+With `debian` instead of `almalinux`, leave out `RCL_TEST_SELINUX`. `vm.sh`
+loads the image of a fixed release and checks its digest. A user who may
+open `/dev/kvm` gets a machine in about a minute; without KVM it takes some
+minutes. `RCL_TEST_SSH_REBOOT` is the consent to restart the machine at the
+port, so set it only for a machine that is there for this test.
 
 ## The https client
 
