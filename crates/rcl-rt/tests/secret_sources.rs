@@ -11,10 +11,10 @@
 //! one thread.
 
 use std::ffi::OsString;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 
 use rcl_rt::Pos;
 use rcl_rt::cli::Parameter;
@@ -183,7 +183,7 @@ fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
     let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     std::fs::File::from(write).write_all_and_close(b"from-the-descriptor\n");
 
-    let read_fd = std::os::fd::AsRawFd::as_raw_fd(&read);
+    let read_fd = read.as_raw_fd();
     let mut command = command(&dir);
     command
         .args(["--secret-fd", "token=3"])
@@ -301,36 +301,7 @@ fn a_signal_at_the_question_leaves_the_terminal_as_it_was() {
     ];
     for (row, program, keys, want) in rows {
         let dir = scratch("tty");
-        let (mut master, slave) = terminal();
-        let mut shell = Command::new("sh");
-        shell
-            // The shell itself goes on after the signals of the terminal.
-            .args([
-                "-c",
-                "trap : INT QUIT; \"$@\"; echo \"ended $?\"; stty -a",
-                "sh",
-            ])
-            .arg(std::env::current_exe().unwrap())
-            .arg(program)
-            .arg(&dir)
-            .env("RUNCIL_HISTORY", "off")
-            .env_remove("RUNCIL_SECRET_token")
-            .stdin(slave.try_clone().unwrap())
-            .stdout(slave.try_clone().unwrap())
-            .stderr(slave);
-        // SAFETY: setsid(2) and ioctl(2) are async-signal-safe. The new
-        // session gets the terminal of its standard input.
-        unsafe {
-            shell.pre_exec(|| {
-                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = shell.spawn().unwrap();
-        // The ends of the terminal that the command holds.
-        drop(shell);
+        let (mut master, mut child) = shell(row, program, &dir);
 
         let mut shown = String::new();
         for (asked, key) in keys.iter().enumerate() {
@@ -349,6 +320,69 @@ fn a_signal_at_the_question_leaves_the_terminal_as_it_was() {
         assert!(words.contains(&"-echonl"), "{row}: {shown}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// Starts a shell that runs this binary with the option `program` on a new
+/// terminal. Gives the end of the person, and the shell.
+///
+/// The shell leads a new session, which gets the terminal. A kernel refuses
+/// that with EPERM if the terminal belongs to another session, so if another
+/// process took it first. Then the shell gets another terminal.
+fn shell(row: &str, program: &str, dir: &Path) -> (std::fs::File, Child) {
+    for _ in 0..10 {
+        let (master, slave) = terminal();
+        let (mut failed, report) = std::io::pipe().unwrap();
+        let mut shell = Command::new("sh");
+        shell
+            // The shell itself goes on after the signals of the terminal.
+            .args([
+                "-c",
+                "trap : INT QUIT; \"$@\"; echo \"ended $?\"; stty -a",
+                "sh",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg(program)
+            .arg(dir)
+            .env("RUNCIL_HISTORY", "off")
+            .env_remove("RUNCIL_SECRET_token")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap());
+        // SAFETY: setsid(2), ioctl(2) and write(2) are async-signal-safe.
+        // The new session gets the terminal of its standard input.
+        unsafe {
+            shell.pre_exec(move || {
+                let call = if libc::setsid() == -1 {
+                    "setsid"
+                } else if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    "TIOCSCTTY"
+                } else {
+                    return Ok(());
+                };
+                let error = std::io::Error::last_os_error();
+                libc::write(report.as_raw_fd(), call.as_ptr().cast(), call.len());
+                Err(error)
+            });
+        }
+        let started = shell.spawn();
+        // The ends of the terminal and of the pipe that the command holds.
+        drop(shell);
+        let error = match started {
+            Ok(child) => return (master, child),
+            Err(error) => error,
+        };
+        let mut call = String::new();
+        std::io::Read::read_to_string(&mut failed, &mut call).unwrap();
+        // SAFETY: tcgetsid(3) only asks for the session of the terminal.
+        let owner = unsafe { libc::tcgetsid(slave.as_raw_fd()) };
+        let what = format!("{row}: {call}: {error}; the session of the terminal is {owner}");
+        assert!(
+            call == "TIOCSCTTY" && error.raw_os_error() == Some(libc::EPERM),
+            "{what}"
+        );
+        println!("{what}");
+    }
+    panic!("{row}: every new terminal belongs to another session");
 }
 
 /// A new terminal: the end of the person, and the end of the program.

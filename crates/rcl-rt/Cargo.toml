@@ -53,6 +53,12 @@ harness = false
 name = "secret_sources"
 harness = false
 
+# The test runs itself as a program that closes its standard descriptors
+# while it has one thread.
+[[test]]
+name = "descriptors"
+harness = false
+
 # The test runs itself as a program that writes the record of its run.
 [[test]]
 name = "history"

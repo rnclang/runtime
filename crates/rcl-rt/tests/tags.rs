@@ -1316,10 +1316,10 @@ impl Outside for Token {
         (name == "RUNCIL_SECRET_token").then(|| "s3cret".into())
     }
     fn file(&self, path: &str) -> std::io::Result<Wiped> {
-        System.file(path)
+        System::default().file(path)
     }
     fn fd(&self, fd: i32) -> std::io::Result<Wiped> {
-        System.fd(fd)
+        System::default().fd(fd)
     }
     fn prompt(&self, _: &str) -> Option<std::io::Result<Wiped>> {
         None
@@ -1382,7 +1382,7 @@ fn the_report_of_a_dry_run_names_its_selection() {
             &[],
             &argv,
             &Scripted::new("local", Vec::new()),
-            &System,
+            &System::default(),
             &mut stdout,
             &mut stderr,
             Style::default(),

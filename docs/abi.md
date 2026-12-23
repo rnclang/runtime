@@ -66,6 +66,10 @@ writes to a frame. The section "Frames" says which frame it receives.
 `rcl_run_tests` for a test program, or `rcl_run_case` for a program of
 cases.
 
+Each of these functions first opens `/dev/null` for each of the descriptors
+0, 1 and 2 that is closed, so that no file of the program gets one of these
+numbers. `main` opens nothing before the call.
+
 A program of cases holds all evaluate or run cases of a conformance file,
 one entry scenario for each case (conformance/README.md, "Starting a
 case"). `rcl_run_case` takes an array of `count` pointers to `rcl_program`

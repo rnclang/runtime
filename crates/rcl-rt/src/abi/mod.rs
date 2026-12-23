@@ -389,6 +389,7 @@ pub unsafe extern "C" fn rcl_run_tests(
     tests: *const RclTest,
     test_count: i64,
 ) -> i32 {
+    cli::descriptors::fill();
     // SAFETY: the caller supplies valid tables, strings and functions.
     unsafe {
         let positions = slice(positions, position_count);

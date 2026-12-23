@@ -213,12 +213,40 @@ fn errors_of_options() {
         (
             "no short options",
             &["r", "-k", "3"],
-            "error: unknown option -k\nerror: unexpected argument \"3\": release takes one value",
+            "error: unknown option -k",
         ),
         (
             "a positional argument that starts with a hyphen",
             &["-r"],
             "error: unknown option -r\nerror: the parameter release is required: give it with --release or the positional argument",
+        ),
+        // An argument after an unknown option can be a secret, so no message
+        // shows it. It can be positional too, so nothing is missing.
+        (
+            "an unknown option with an argument after it",
+            &["--tokn", "hunter2", "hunter3"],
+            "error: unknown option --tokn",
+        ),
+        (
+            "an argument before an unknown option",
+            &["r", "s", "--tokn", "hunter2"],
+            r#"error: unknown option --tokn
+error: unexpected argument "s": release takes one value"#,
+        ),
+        (
+            "an argument with a hyphen after an unknown option",
+            &["r", "--tokn", "-hunter2", "--nope=1", "--wrong"],
+            "error: unknown option --tokn\nerror: the argument 3 is an unknown option\nerror: the argument 4 is an unknown option\nerror: unknown option --wrong",
+        ),
+        (
+            "a known option after an unknown one",
+            &["r", "--tokn", "--keep=x"],
+            "error: unknown option --tokn\nerror: --keep: \"x\" is not a value of the type int",
+        ),
+        (
+            "a value after one hyphen",
+            &["r", "-token=hunter2"],
+            "error: unknown option -token",
         ),
         (
             "an option without its value",
@@ -654,7 +682,7 @@ fn an_output_that_cannot_be_written_is_a_failure_of_the_program() {
                 &params,
                 &args,
                 &machine,
-                &rcl_rt::cli::secrets::System,
+                &rcl_rt::cli::secrets::System::default(),
                 &mut Failing(kind),
                 &mut err,
                 Style::default(),
@@ -701,7 +729,7 @@ fn a_change_that_nobody_knows_counts_as_a_change() {
         &params,
         &["deploy".into()],
         &machine,
-        &rcl_rt::cli::secrets::System,
+        &rcl_rt::cli::secrets::System::default(),
         &mut out,
         &mut err,
         Style::default(),
@@ -867,7 +895,7 @@ fn exit_statuses() {
             &params,
             &argv,
             &machine,
-            &rcl_rt::cli::secrets::System,
+            &rcl_rt::cli::secrets::System::default(),
             &mut out,
             &mut err,
             Style::default(),
@@ -962,7 +990,7 @@ fn the_stream_takes_the_place_of_the_progress() {
             &params,
             &argv,
             &machine,
-            &rcl_rt::cli::secrets::System,
+            &rcl_rt::cli::secrets::System::default(),
             &mut out,
             &mut err,
             Style::default(),

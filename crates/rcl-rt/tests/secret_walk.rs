@@ -623,7 +623,7 @@ fn printed(program: &Program, machine: &dyn Machine, dry_run: bool) -> String {
         &[],
         &argv,
         machine,
-        &secrets::System,
+        &secrets::System::default(),
         &mut out,
         &mut err,
         Style::detect(false, None),

@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
@@ -291,6 +291,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         }
         println!("ok   {mode}: the program without exec runs");
         run_history(mode, program, &dir)?;
+        run_closed(mode, program, cases, &dir)?;
         run_suite(mode, suite)?;
         run_record(mode, record, &dir)?;
         run_inventory(mode, inventory, &dir)?;
@@ -947,26 +948,9 @@ fn start(program: &Path) -> Command {
 /// Runs the program and looks in the record of its run for the files that
 /// the module says it was built from.
 fn run_history(mode: &str, program: &Path, dir: &Path) -> Result<()> {
-    let history = dir.join("history");
-    if history.exists() {
-        fs::remove_dir_all(&history).map_err(|e| format!("{}: {e}", history.display()))?;
-    }
-    let out = start(program)
-        .arg("--history")
-        .arg(&history)
-        .arg("Ann")
-        .output()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
-    let files: Vec<PathBuf> = fs::read_dir(&history)
-        .map_err(|e| format!("{}: {e}", history.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    let [file] = files.as_slice() else {
-        return Err(format!(
-            "{mode}: a run wrote the records {files:?}, want one"
-        ));
-    };
-    let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut command = start(program);
+    command.arg("Ann");
+    let (status, text) = recorded(&mut command, &dir.join("history"))?;
     let first = text.lines().next().unwrap_or_default();
     let start: Value = serde_json::from_str(first).map_err(|e| format!("{first}: {e}"))?;
     let digest: String = b"0123456789abcdef0123456789abcdef"
@@ -974,11 +958,79 @@ fn run_history(mode: &str, program: &Path, dir: &Path) -> Result<()> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let want = json!({"entry": "main.rcl", "files": {"main.rcl": digest}});
-    if !out.status.success() || start["program"] != want || start["args"] != json!({"name": "Ann"})
-    {
-        return Err(format!("{mode}: {}, the record {text}", out.status));
+    if !status.success() || start["program"] != want || start["args"] != json!({"name": "Ann"}) {
+        return Err(format!("{mode}: {status}, the record {text}"));
     }
     println!("ok   {mode}: a run writes its record");
+    Ok(())
+}
+
+/// Runs a program that writes the record of its run below `history`. Gives
+/// its exit status and the text of the record.
+fn recorded(command: &mut Command, history: &Path) -> Result<(ExitStatus, String)> {
+    if history.exists() {
+        fs::remove_dir_all(history).map_err(|e| format!("{}: {e}", history.display()))?;
+    }
+    let out = command
+        .arg("--history")
+        .arg(history)
+        .output()
+        .map_err(|e| format!("{command:?}: {e}"))?;
+    let files: Vec<PathBuf> = fs::read_dir(history)
+        .map_err(|e| format!("{}: {e}", history.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    let [file] = files.as_slice() else {
+        return Err(format!("{command:?} wrote the records {files:?}, want one"));
+    };
+    let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((out.status, text))
+}
+
+/// Starts a program with each set of its standard descriptors closed. The
+/// files that it opens would get their numbers, so its progress and its
+/// output would be in the record of its run. A program of cases reads its
+/// standard input, so only the other two are closed there.
+fn run_closed(mode: &str, program: &Path, cases: &Path, dir: &Path) -> Result<()> {
+    let input = dir.join("case.json");
+    fs::write(&input, CASE_RUNS[0].0).map_err(|e| format!("{}: {e}", input.display()))?;
+    let history = dir.join("history-closed");
+    for closed in 0..16_u8 {
+        let of_cases = closed & 8 != 0;
+        if of_cases && closed & 1 != 0 {
+            continue;
+        }
+        let mut command = start(if of_cases { cases } else { program });
+        if of_cases {
+            let file = fs::File::open(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+            command.stdin(file);
+        } else {
+            command.arg("Ann").stdin(Stdio::null());
+        }
+        // SAFETY: close(2) is async-signal-safe, and the command has put the
+        // three descriptors in their places already.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in (0..3).filter(|fd| closed & (1 << fd) != 0) {
+                    libc::close(fd);
+                }
+                Ok(())
+            });
+        }
+        let (status, text) = recorded(&mut command, &history)?;
+        let record = |line: &str| {
+            serde_json::from_str::<Value>(line).is_ok_and(|v| v.get("record").is_some())
+        };
+        if !status.success() || text.lines().count() < 2 || !text.lines().all(record) {
+            return Err(format!(
+                "{mode}: {command:?} with the closed descriptors {:?}: {status}, the record {text}",
+                (0..3)
+                    .filter(|fd| closed & (1 << fd) != 0)
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
+    println!("ok   {mode}: a closed standard descriptor damages no file of a program");
     Ok(())
 }
 
