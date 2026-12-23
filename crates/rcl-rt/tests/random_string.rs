@@ -102,7 +102,7 @@ fn run(machine: &dyn Machine, args: &[(&str, Value)]) -> Ran {
             sink: &mut sink,
             mode: &Run,
             target: machine,
-            provider: &rcl_rt::session::Direct,
+            provider: &rcl_rt::session::Direct::default(),
             settings: Settings::default(),
             terminal: &NoTerminal,
             run: RunInfo::default(),

@@ -189,7 +189,7 @@ fn run(inv: Invocation, machine: &dyn Machine, mode: &dyn Mode) -> Ran {
             sink: &mut sink,
             mode,
             target: machine,
-            provider: &rcl_rt::session::Direct,
+            provider: &rcl_rt::session::Direct::default(),
             settings: Settings::default(),
             terminal: &rcl_rt::terminal::NoTerminal,
             run: RunInfo::default(),

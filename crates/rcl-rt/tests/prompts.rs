@@ -137,7 +137,7 @@ fn ask(inv: Invocation, clock: &dyn Clock, terminal: &dyn Terminal) -> (Option<C
             sink: &mut sink,
             mode: &Run,
             target: &target,
-            provider: &rcl_rt::session::Direct,
+            provider: &rcl_rt::session::Direct::default(),
             settings: Settings::default(),
             terminal,
             run: RunInfo::default(),

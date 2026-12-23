@@ -315,7 +315,7 @@ fn a_run_writes_its_record() {
             sink,
             mode: &Run,
             target: &machine,
-            provider: &rcl_rt::session::Direct,
+            provider: &rcl_rt::session::Direct::default(),
             settings: Settings::default(),
             terminal: &rcl_rt::terminal::NoTerminal,
             run: info(),

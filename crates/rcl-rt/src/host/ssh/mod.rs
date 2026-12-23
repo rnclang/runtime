@@ -16,12 +16,13 @@
 //! thread takes it, so one channel that nobody reads does not hold up the
 //! others.
 //!
-//! [`Driver::open`] opens a connection with up to three tries, with waits of
-//! one and three seconds between them. Only a machine that cannot be
-//! reached, `RCL5301`, leads to another try: nothing was done before the
-//! login. Each try has the limit `connectTimeout` and covers the connection,
-//! the check of the key of the machine, the login, and the name of the
-//! kernel that `uname -s` prints (sessions.md, sections 4.2 and 6.3).
+//! [`Driver::open_once`] makes one try to open a connection. The engine makes
+//! the tries and the waits between them (design/runtime.md, section 13.18):
+//! only a machine that cannot be reached, `RCL5301`, leads to another try,
+//! because nothing was done before the login. A try has the limit
+//! `connectTimeout` and covers the connection, the check of the key of the
+//! machine, the login, and the name of the kernel that `uname -s` prints
+//! (sessions.md, sections 4.2 and 6.3).
 //!
 //! The key of the machine is checked against `hostKey`, or against the file
 //! of known hosts, which [`known`] reads and writes. The login tries the
@@ -43,7 +44,7 @@ use zeroize::Zeroizing;
 
 use super::posix::POLL;
 use super::{Failure, Progress};
-use crate::clock::{Waited, Watch};
+use crate::clock::Watch;
 use crate::diag::Code;
 
 /// How a machine that the file of known hosts does not name is treated
@@ -60,7 +61,7 @@ pub enum Verify {
 
 /// The settings of an `ssh` session (contracts/ssh.yaml), as the engine
 /// evaluated them. `via` is not here: it is an open connection, which
-/// [`Driver::open`] takes.
+/// [`Driver::open_once`] takes.
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// The name or the address of the machine.
@@ -133,10 +134,6 @@ pub fn agent_socket() -> Option<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
 }
-
-/// The waits before the second and the third try to open a connection
-/// (sessions.md, section 6.3).
-pub const WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 
 /// The background thread of `tokio`, for every connection of a run.
 ///
@@ -241,48 +238,11 @@ impl Driver {
         Ok(background)
     }
 
-    /// Opens a connection to the machine of `settings`, through the
-    /// connection `via` if it is given (sessions.md, sections 4.2 and 6.3).
-    ///
-    /// It makes up to three tries, and waits [`WAITS`] before the second and
-    /// the third. Only `RCL5301` leads to another try. `waiting` hears of
-    /// each wait before it starts, with the failure of the try before it.
-    /// The tries and the waits count toward the deadline of `watch`, and a
-    /// cancellation ends them.
-    pub fn open(
-        &self,
-        settings: &Settings,
-        via: Option<&Connection>,
-        watch: &Watch<'_>,
-        waiting: &mut dyn FnMut(&Failure, Duration),
-    ) -> Result<Connection, Failure> {
-        let target = Arc::new(login::Target::new(settings, &self.known)?);
-        let background = self.background()?;
-        let mut last = None;
-        for try_number in 0..=WAITS.len() {
-            if let Some(failure) = &last {
-                let wait = WAITS[try_number - 1];
-                waiting(failure, wait);
-                let nanos = i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX);
-                match watch.wait(nanos) {
-                    Waited::Done => {}
-                    Waited::Deadline => return Err(timed_out(&target.label())),
-                    Waited::Canceled => return Err(canceled(&target.label())),
-                }
-            }
-            match self.attempt(&background, &target, via, watch) {
-                Ok(connection) => return Ok(connection),
-                Err(failure) if failure.code == Code::HOST_UNREACHABLE => last = Some(failure),
-                Err(failure) => return Err(failure),
-            }
-        }
-        Err(last.unwrap_or_else(|| timed_out(&target.label())))
-    }
-
-    /// One try of [`Driver::open`], for an engine that makes the tries
-    /// itself (design/runtime.md, section 4.4): within `connectTimeout` and
-    /// the deadline of `watch`, without a wait. `RCL5301` is the failure
-    /// that may be tried again.
+    /// One try to open a connection to the machine of `settings`, through
+    /// the connection `via` if it is given (sessions.md, sections 4.2 and
+    /// 6.3; design/runtime.md, section 4.4): within `connectTimeout` and the
+    /// deadline of `watch`. `RCL5301` is the failure that the engine may try
+    /// again.
     pub fn open_once(
         &self,
         settings: &Settings,

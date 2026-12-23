@@ -158,7 +158,7 @@ fn render(program: impl FnOnce(&'static ManualClock) -> Program, style: Style) -
         sink: &mut sink as &mut dyn Sink,
         mode: &Run,
         target: &machine,
-        provider: &rcl_rt::session::Direct,
+        provider: &rcl_rt::session::Direct::default(),
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),

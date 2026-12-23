@@ -715,7 +715,7 @@ fn real_sessions_in_the_engine() {
         sink: &mut sink,
         mode: &Run,
         target: &Local::new(),
-        provider: &Direct,
+        provider: &Direct::default(),
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),

@@ -1,5 +1,5 @@
 //! The facts of the operations of `contracts/core.yaml` and
-//! `contracts/net.yaml`.
+//! `contracts/net.yaml`, and of the session type of `contracts/ssh.yaml`.
 //!
 //! The build script writes this module from the pinned contract files
 //! (design/runtime.md, section 3.3): the record types of the contract, such
@@ -16,3 +16,4 @@ use crate::value::{RecordType, StrRef};
 
 include!(concat!(env!("OUT_DIR"), "/core.rs"));
 include!(concat!(env!("OUT_DIR"), "/net.rs"));
+include!(concat!(env!("OUT_DIR"), "/ssh.rs"));
