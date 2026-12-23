@@ -18,7 +18,9 @@
 //! bind give the exit status 2 and a message on standard error.
 //!
 //! A secret is never an argument. The program obtains the secrets of the
-//! case as a run does, from its environment or the terminal.
+//! case as a run does, from its environment or the terminal. The run of a
+//! case writes no record (tool.md, "The record of a run"): a harness starts
+//! hundreds of them, and none is a run that a person asked for.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -224,6 +226,7 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
                     program_name,
                     target: &world.machine("local"),
                     terminal: &world.terminal(),
+                    history: None,
                     stdout: &mut std::io::stdout(),
                     stderr: &mut std::io::stderr(),
                     style: Style::for_stderr(),
@@ -249,6 +252,7 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
             program_name,
             target: &Local,
             terminal: &Tty::controlling(),
+            history: None,
             stdout: &mut std::io::stdout(),
             stderr: &mut std::io::stderr(),
             style: Style::for_stderr(),
@@ -288,6 +292,7 @@ pub fn run_with(
             program_name,
             target,
             terminal: &Tty::controlling(),
+            history: None,
             stdout,
             stderr,
             style,

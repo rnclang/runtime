@@ -19,6 +19,7 @@ use rcl_rt::Pos;
 use rcl_rt::cli::Parameter;
 use rcl_rt::engine::{Expr, Invocation, Level, Param, Part, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
+use rcl_rt::event::record::Sources;
 use rcl_rt::op::EXEC;
 use rcl_rt::value::{Type, Value};
 
@@ -61,7 +62,7 @@ fn program(dir: &OsString, argv: &[OsString]) -> i32 {
         },
     };
     let params = [Parameter::secret("token", Type::String)];
-    rcl_rt::cli::main("secrets", &program, &params, argv)
+    rcl_rt::cli::main("secrets", &program, &Sources::default(), &params, argv)
 }
 
 fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
@@ -79,6 +80,7 @@ fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
     let read_fd = std::os::fd::AsRawFd::as_raw_fd(&read);
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
+        .env("RUNCIL_HISTORY", "off")
         .arg("--program")
         .arg(&dir)
         .args(["--secret-fd", "token=3"])

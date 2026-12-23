@@ -242,6 +242,36 @@ fn errors_of_options() {
             "error: the option --limit is not supported yet",
         ),
         (
+            "--history without a value",
+            &["r", "--history"],
+            "error: the option --history needs a path",
+        ),
+        (
+            "--history with an empty value",
+            &["r", "--history="],
+            "error: the option --history needs a path",
+        ),
+        (
+            "--history twice",
+            &["r", "--history=a", "--history=b"],
+            "error: the option --history is given twice",
+        ),
+        (
+            "--no-history with a value",
+            &["r", "--no-history=true"],
+            "error: the option --no-history takes no value",
+        ),
+        (
+            "--no-history twice",
+            &["r", "--no-history", "--no-history"],
+            "error: the option --no-history is given twice",
+        ),
+        (
+            "--history and --no-history",
+            &["r", "--history=a", "--no-history"],
+            "error: the options --history and --no-history exclude each other",
+        ),
+        (
             "--exit-code without --dry-run",
             &["r", "--exit-code"],
             "error: the option --exit-code needs --dry-run",
@@ -551,6 +581,8 @@ Options:
   --events <format>   Report the run as text, or as JSON lines with json
   --exit-code         With --dry-run: end with 4 if work is left
   -h, --help          Print this help
+  --history <path>    Write the record of the run into this directory
+  --no-history        Write no record of the run
   --run-handlers      Make every handler of the run count as notified
   --verbose           Show the output of processes
   --version           Print the program name and runtime version

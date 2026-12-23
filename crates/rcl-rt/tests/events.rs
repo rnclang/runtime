@@ -234,6 +234,60 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
     golden("events-fields.jsonl", &got);
 }
 
+/// The error of the event `end` names the module invocations that led to
+/// the failure, from the innermost to the one in the entry file, and has no
+/// `frames` for a failure in the entry file (events.md, section 6). The
+/// field `failure` of a dry run never has them (section 3).
+#[test]
+fn only_the_end_of_a_run_has_the_frames_of_a_failure() {
+    let at = Position::new("lib/b.rcl", 4, 1);
+    let error = |frames: &[Position]| RunError {
+        code: Code::EXPLICIT_FAILURE,
+        message: "stop".to_owned(),
+        at: Some(at.clone()),
+        frames: frames.to_vec(),
+    };
+    let end = |error: &RunError| {
+        line(&Event::End {
+            time: EPOCH,
+            status: RunStatus::Failed,
+            duration: 0,
+            error: Some(error),
+        })
+    };
+    let fields = r#"{"code":"RCL5001","message":"stop","at":"lib/b.rcl:4:1""#;
+    let inside = error(&[
+        Position::new("lib/a.rcl", 7, 3),
+        Position::new("main.rcl", 2, 1),
+    ]);
+    for (error, want) in [
+        (&error(&[]), format!("{fields}}}")),
+        (
+            &inside,
+            format!(r#"{fields},"frames":["lib/a.rcl:7:3","main.rcl:2:1"]}}"#),
+        ),
+    ] {
+        let got = end(error);
+        assert!(got.contains(&format!(r#""error":{want}"#)), "{got}");
+    }
+
+    let finished = line(&Event::Finished {
+        time: EPOCH,
+        step: StepInfo::new(&at, "file.line", 0),
+        attempt: 1,
+        result: &Value::NULL,
+        error_at: None,
+        dry: DryEnd {
+            failure: Some(&inside),
+            ..DryEnd::default()
+        },
+    });
+    assert!(
+        finished.contains(&format!(r#""failure":{fields}}}"#)),
+        "{finished}"
+    );
+}
+
 /// Feeds a text sink the start of a try and the beats of a scripted clock
 /// for `seconds`, then a wait before the next try and two more minutes.
 fn minutes(style: Style, seconds: i64, wait: bool) -> String {

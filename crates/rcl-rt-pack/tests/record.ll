@@ -14,7 +14,7 @@
 %member = type { ptr, i64, ptr, i64 }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
 
 @server = private constant [6 x i8] c"server"
 @display = private constant [10 x i8] c"app.Server"
@@ -48,7 +48,7 @@
 }
 @program = private constant %program {
   ptr null, i64 0, ptr @param, i64 1, i64 1, ptr null, i64 0, ptr @output, ptr null, i64 0,
-  ptr null, i64 0
+  ptr null, i64 0, ptr null, i64 0, ptr null, i64 0
 }
 
 define i32 @main(i32 %argc, ptr %argv) {

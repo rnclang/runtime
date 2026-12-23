@@ -22,7 +22,7 @@
 %member = type { ptr, i64, ptr, i64 }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
 
 @main.rcl = private constant [8 x i8] c"main.rcl"
 @positions = private constant [1 x %position] [
@@ -49,7 +49,7 @@
 ]
 @program.0 = private constant %program {
   ptr @positions, i64 1, ptr @params.0, i64 2, i64 2, ptr null, i64 0, ptr @output.0, ptr null, i64 0,
-  ptr null, i64 0
+  ptr null, i64 0, ptr null, i64 0, ptr null, i64 0
 }
 
 @server = private constant [6 x i8] c"server"
@@ -82,7 +82,7 @@
 ]
 @program.1 = private constant %program {
   ptr @positions, i64 1, ptr @params.1, i64 1, i64 1, ptr null, i64 0, ptr @output.1, ptr null, i64 0,
-  ptr null, i64 0
+  ptr null, i64 0, ptr null, i64 0, ptr null, i64 0
 }
 
 @cases = private constant [2 x ptr] [ptr @program.0, ptr @program.1]

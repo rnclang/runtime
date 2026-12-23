@@ -21,6 +21,7 @@
 
 pub mod case;
 mod help;
+pub mod history;
 pub mod secrets;
 mod signals;
 
@@ -29,14 +30,16 @@ use std::ffi::OsString;
 use std::fmt;
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use crate::clock::{Clock, SystemClock};
+use crate::clock::{Clock, SystemClock, Timestamp};
 use crate::engine::mode::{DryRun, Mode, Run};
 use crate::engine::{self, Env, Program, RunInfo, Settings};
 use crate::event::json::Json;
+use crate::event::record::{Recorded, Sources, Start};
 use crate::event::report::Report;
 use crate::event::text::{Style, Text};
 use crate::event::{Both, Event, RunStatus, Sink};
@@ -48,6 +51,7 @@ use crate::terminal::{Terminal, Tty};
 use crate::value::{Type, Value, notation};
 
 pub use help::help;
+use history::{History, Surroundings};
 
 /// The exit statuses of a tool and of a built program.
 pub mod exit {
@@ -66,7 +70,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 13] = [
+pub const TOOL_OPTIONS: [&str; 15] = [
     "help",
     "version",
     "args-file",
@@ -76,6 +80,8 @@ pub const TOOL_OPTIONS: [&str; 13] = [
     "dry-run",
     "exit-code",
     "events",
+    "history",
+    "no-history",
     "verbose",
     "inventory",
     "limit",
@@ -197,6 +203,8 @@ pub struct Options {
     pub exit_code: bool,
     /// `--events`: what the run reports on standard error.
     pub events: Events,
+    /// `--history` and `--no-history`: where the record of the run goes.
+    pub history: history::Choice,
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
     /// give, by the index of the secret in the parameters.
     pub secrets: Vec<(usize, secrets::Source)>,
@@ -309,6 +317,8 @@ pub fn bind(
     let mut args_file: Option<String> = None;
     let mut options = Options::default();
     let mut events_given = false;
+    let mut history: Option<String> = None;
+    let mut no_history = false;
     let primary = params.iter().position(|p| p.primary);
 
     let args: Vec<String> = argv
@@ -359,8 +369,32 @@ pub fn bind(
                 "run-handlers" if inline.is_none() => options.run_handlers = true,
                 "dry-run" if inline.is_none() => options.dry_run = true,
                 "exit-code" if inline.is_none() => options.exit_code = true,
-                "help" | "version" | "verbose" | "run-handlers" | "dry-run" | "exit-code" => {
+                "no-history" if inline.is_none() => {
+                    if no_history {
+                        errors.push(ArgError::new("the option --no-history is given twice"));
+                    }
+                    no_history = true;
+                }
+                "help" | "version" | "verbose" | "run-handlers" | "dry-run" | "exit-code"
+                | "no-history" => {
                     errors.push(ArgError::new(format!("the option --{name} takes no value")))
+                }
+                "history" => {
+                    let value = match inline {
+                        Some(v) => Some(v),
+                        None if i < args.len() => {
+                            i += 1;
+                            Some(args[i - 1].clone())
+                        }
+                        None => None,
+                    };
+                    match value.filter(|v| !v.is_empty()) {
+                        None => errors.push(ArgError::new("the option --history needs a path")),
+                        Some(_) if history.is_some() => {
+                            errors.push(ArgError::new("the option --history is given twice"));
+                        }
+                        Some(path) => history = Some(path),
+                    }
                 }
                 "events" => {
                     let value = match inline {
@@ -442,6 +476,16 @@ pub fn bind(
         g.values.push(value);
     }
 
+    if history.is_some() && no_history {
+        errors.push(ArgError::new(
+            "the options --history and --no-history exclude each other",
+        ));
+    }
+    options.history = match history {
+        Some(dir) => history::Choice::Directory(dir),
+        None if no_history => history::Choice::Off,
+        None => history::Choice::Default,
+    };
     if options.exit_code && !options.dry_run {
         errors.push(ArgError::new("the option --exit-code needs --dry-run"));
     }
@@ -697,8 +741,15 @@ pub fn arguments(
 ///
 /// Every built program ends here. A signal cancels the run (tool.md,
 /// "Cancellation"), and the program exits when every process that it
-/// ended is gone.
-pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &[OsString]) -> i32 {
+/// ended is gone. The run writes its record, which names the files
+/// `sources`.
+pub fn main(
+    program_name: &str,
+    program: &Program,
+    sources: &Sources,
+    params: &[Parameter],
+    argv: &[OsString],
+) -> i32 {
     // A program of the test variant of a pack that a conformance harness
     // starts works on no real machine (conformance/README.md, "Built
     // programs").
@@ -716,6 +767,8 @@ pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &
                 argv,
                 &local,
                 &world.secrets(),
+                // The run of a case changes no machine, so it has no record.
+                None,
                 &mut std::io::stdout(),
                 &mut std::io::stderr(),
                 Style::for_stderr(),
@@ -739,6 +792,10 @@ pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &
         argv,
         &Local,
         &secrets::System,
+        Some(History {
+            surroundings: &Surroundings::system(),
+            sources,
+        }),
         &mut std::io::stdout(),
         &mut stderr,
         Style::for_stderr(),
@@ -768,7 +825,7 @@ fn scrub_environment() {
 
 /// [`main`] with the machine, the sources of secrets, the outputs and the
 /// style of the progress given, for tests and for hosts that embed a
-/// program.
+/// program. It writes no record of the run.
 #[allow(clippy::too_many_arguments)] // One parameter for each thing a host replaces.
 pub fn run_with(
     program_name: &str,
@@ -792,6 +849,7 @@ pub fn run_with(
         argv,
         target,
         outside,
+        None,
         stdout,
         stderr,
         style,
@@ -814,6 +872,7 @@ fn run_on(
     argv: &[OsString],
     target: &dyn Machine,
     outside: &dyn secrets::Outside,
+    history: Option<History<'_>>,
     stdout: &mut dyn Write,
     stderr: &mut (dyn Write + Send),
     style: Style,
@@ -840,6 +899,7 @@ fn run_on(
         program_name,
         target,
         terminal,
+        history,
         stdout,
         stderr,
         style,
@@ -859,12 +919,14 @@ enum Written {
 }
 
 /// Where a run goes after its arguments are bound: the name of the
-/// program for messages, the machine, the terminal, the outputs, the style
-/// of the progress and the form of the output.
+/// program for messages, the machine, the terminal, what the record of the
+/// run needs if it has one, the outputs, the style of the progress and the
+/// form of the output.
 struct Output<'a> {
     program_name: &'a str,
     target: &'a dyn Machine,
     terminal: &'a dyn Terminal,
+    history: Option<History<'a>>,
     stdout: &'a mut dyn Write,
     stderr: &'a mut (dyn Write + Send),
     style: Style,
@@ -884,6 +946,7 @@ fn run_bound(
         program_name,
         target,
         terminal,
+        history,
         stdout,
         stderr,
         style,
@@ -918,6 +981,29 @@ fn run_bound(
         both = Both(sink, report);
         sink = &mut both;
     }
+    let mut recorded;
+    if let Some(history) = history.filter(|_| !options.dry_run)
+        && let Some((dir, days)) = place(history.surroundings, &options.history, sink, run.started)
+    {
+        // A secret is not a value that the command line gave.
+        let given: Vec<(&str, &Value)> = program
+            .scenario
+            .params
+            .iter()
+            .zip(&args)
+            .filter(|(param, _)| !param.secret)
+            .filter_map(|(param, value)| Some((param.name.as_str(), value.as_ref()?)))
+            .collect();
+        let start = Start {
+            run: &run,
+            sources: history.sources,
+            args: &given,
+            user: &history.surroundings.user_name(),
+            machine: &history::machine_name(),
+        };
+        recorded = Recorded::start(sink, &dir, days, &start);
+        sink = &mut recorded;
+    }
     let settings = Settings {
         run_handlers: options.run_handlers,
         ..Settings::default()
@@ -951,6 +1037,33 @@ fn run_bound(
         }
         RunStatus::Failed => exit::FAILED,
     }
+}
+
+/// The directory of the record of a run and the days that old records are
+/// kept, or `None` for a run without a record. Reports what is wrong with
+/// the environment to `sink` as warnings.
+fn place(
+    surroundings: &Surroundings,
+    choice: &history::Choice,
+    sink: &mut dyn Sink,
+    time: Timestamp,
+) -> Option<(PathBuf, u64)> {
+    let mut warn = |message: String| {
+        let message = &message;
+        sink.event(&Event::Warning { time, message });
+    };
+    let dir = match surroundings.directory(choice) {
+        Ok(dir) => dir?,
+        Err(message) => {
+            warn(message);
+            return None;
+        }
+    };
+    let days = surroundings.days().unwrap_or_else(|message| {
+        warn(message);
+        0
+    });
+    Some((dir, days))
 }
 
 /// A sink behind the one lock of the events of a run (design/runtime.md,

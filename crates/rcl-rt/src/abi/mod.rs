@@ -50,8 +50,8 @@ pub use operator::{
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use selection::rcl_match;
 pub use tables::{
-    RclArg, RclHandler, RclModule, RclParam, RclPosition, RclProgram, RclProp, RclSeq, RclStep,
-    RclTest, Thunk,
+    RclArg, RclHandler, RclModule, RclParam, RclPosition, RclProgram, RclProp, RclSeq, RclSource,
+    RclStep, RclTest, Thunk,
 };
 pub use types::{RclMember, RclType, TYPE_KINDS};
 
@@ -201,8 +201,9 @@ pub unsafe extern "C" fn rcl_run(
     // SAFETY: the caller passes `argc` valid C strings.
     let (name, args) = unsafe { command_line(argc, argv) };
     // SAFETY: the caller passes a valid program table.
-    let (program, params) = unsafe { tables::load(&*program) };
-    cli::main(&name, &program, &params, &args)
+    let (sources, (program, params)) =
+        unsafe { (tables::sources(&*program), tables::load(&*program)) };
+    cli::main(&name, &program, &sources, &params, &args)
 }
 
 /// Runs one case of a program of cases: reads `{"case": N, "args": {...}}`

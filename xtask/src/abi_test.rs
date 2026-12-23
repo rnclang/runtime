@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::pack::{self, Target, Variant};
 use crate::{Result, host_target, llvm_bin, root, run, world};
@@ -202,7 +202,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
-        let lean_out = Command::new(lean)
+        let lean_out = start(lean)
             .arg0("message")
             .output()
             .map_err(|e| format!("{}: {e}", lean.display()))?;
@@ -215,6 +215,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
             ));
         }
         println!("ok   {mode}: the program without exec runs");
+        run_history(mode, program, &dir)?;
         run_suite(mode, suite)?;
         run_record(mode, record, &dir)?;
         run_functions(mode, functions)?;
@@ -239,7 +240,7 @@ const MODES: [&str; 2] = ["merged", "objects"];
 /// Check the type descriptor against real files and the display spelling
 /// against help. A missing field differs from an explicit null.
 fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
-    let help = Command::new(program)
+    let help = start(program)
         .arg("--help")
         .output()
         .map_err(|e| e.to_string())?;
@@ -272,7 +273,7 @@ fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
     for (name, data, expected) in cases {
         let path = dir.join(name);
         fs::write(&path, data).map_err(|e| e.to_string())?;
-        let out = Command::new(program)
+        let out = start(program)
             .arg("--args-file")
             .arg(&path)
             .output()
@@ -344,7 +345,7 @@ const CASE_RUNS: [(&str, i32, &str, &str); 6] = [
 fn run_program_of_cases(mode: &str, program: &Path) -> Result<()> {
     let mut failed = Vec::new();
     for (input, status, stdout, stderr) in CASE_RUNS {
-        let mut child = Command::new(program)
+        let mut child = start(program)
             .arg0("cases")
             .args(["--events", "json"])
             .stdin(Stdio::piped())
@@ -433,7 +434,7 @@ fn names(text: &str, symbol: &str) -> bool {
 /// Every standard function returns the expected value: the program runs
 /// its tests, prints nothing and exits with 0.
 fn run_functions(mode: &str, program: &Path) -> Result<()> {
-    let out = Command::new(program)
+    let out = start(program)
         .output()
         .map_err(|e| format!("{}: {e}", program.display()))?;
     if !out.status.success() || !out.stdout.is_empty() || !out.stderr.is_empty() {
@@ -451,7 +452,7 @@ fn run_functions(mode: &str, program: &Path) -> Result<()> {
 /// A test program has no arguments to bind and no scenario output.
 fn run_suite(mode: &str, program: &Path) -> Result<()> {
     for count in 0..=2 {
-        let out = Command::new(program)
+        let out = start(program)
             .args(&["first", "rest"][..count])
             .output()
             .map_err(|e| format!("{}: {e}", program.display()))?;
@@ -592,6 +593,52 @@ fn symbols_matching(
         .collect())
 }
 
+/// A command that starts a program, which writes no record of its run into
+/// the home directory of the user.
+fn start(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.env("RUNCIL_HISTORY", "off");
+    command
+}
+
+/// Runs the program and looks in the record of its run for the files that
+/// the module says it was built from.
+fn run_history(mode: &str, program: &Path, dir: &Path) -> Result<()> {
+    let history = dir.join("history");
+    if history.exists() {
+        fs::remove_dir_all(&history).map_err(|e| format!("{}: {e}", history.display()))?;
+    }
+    let out = start(program)
+        .arg("--history")
+        .arg(&history)
+        .arg("Ann")
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    let files: Vec<PathBuf> = fs::read_dir(&history)
+        .map_err(|e| format!("{}: {e}", history.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    let [file] = files.as_slice() else {
+        return Err(format!(
+            "{mode}: a run wrote the records {files:?}, want one"
+        ));
+    };
+    let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let first = text.lines().next().unwrap_or_default();
+    let start: Value = serde_json::from_str(first).map_err(|e| format!("{first}: {e}"))?;
+    let digest: String = b"0123456789abcdef0123456789abcdef"
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let want = json!({"entry": "main.rcl", "files": {"main.rcl": digest}});
+    if !out.status.success() || start["program"] != want || start["args"] != json!({"name": "Ann"})
+    {
+        return Err(format!("{mode}: {}, the record {text}", out.status));
+    }
+    println!("ok   {mode}: a run writes its record");
+    Ok(())
+}
+
 /// What a program printed for one case: the exit status, the standard
 /// output, and the standard error without the time of the run.
 type Printed = (Option<i32>, String, String);
@@ -603,7 +650,7 @@ fn run_cases(mode: &str, triple: &str, program: &Path) -> Result<Option<Vec<Prin
     let mut printed = Vec::new();
     for (args, status, stdout, stderr) in CASES {
         // The program names itself by its first argument as it is.
-        let out = match Command::new(program).arg0("abi-test").args(args).output() {
+        let out = match start(program).arg0("abi-test").args(args).output() {
             Ok(out) => out,
             Err(e) if e.raw_os_error() == Some(BAD_ARCH) => {
                 println!("skip this machine cannot run a program for {triple}: {e}");

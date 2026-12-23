@@ -24,6 +24,7 @@ use crate::engine::{
     Program, Scenario, Sequence, SessionAddr, SessionKind, SessionRow, Step, Stop,
 };
 use crate::event::Position;
+use crate::event::record::Sources;
 use crate::session::SettingType;
 use crate::value::{RecordType, StrRef, Value};
 
@@ -352,6 +353,28 @@ crate::table! {
         optional sessions: *const RclSession,
         /// The number of sessions.
         optional session_count: usize,
+        /// The bytes of the path of the entry file, from the root of the
+        /// project.
+        optional entry: *const u8,
+        /// The length of the path.
+        optional entry_len: usize,
+        /// The files of the project that the program was built from, for
+        /// the record of a run.
+        optional sources: *const RclSource,
+        /// The number of files.
+        optional source_count: usize,
+    }
+}
+
+crate::table! {
+    /// A file of the project that a program was built from.
+    pub struct RclSource as rcl_source {
+        /// The bytes of the path, from the root of the project.
+        pub file: *const u8,
+        /// The length of the path.
+        pub file_len: usize,
+        /// The 32 bytes of the SHA-256 of the file.
+        pub sha256: *const [u8; 32],
     }
 }
 
@@ -604,6 +627,32 @@ pub unsafe fn load(table: &RclProgram) -> (Program, Vec<Parameter>) {
             },
         };
         (program, cli)
+    }
+}
+
+/// The files that a program was built from, for the record of its run. A
+/// generator that does not know the fields leaves them zero, and the record
+/// then names no file.
+///
+/// # Safety
+///
+/// As for [`load`].
+pub unsafe fn sources(table: &RclProgram) -> Sources {
+    // SAFETY: by the contract of the function, for every read below.
+    unsafe {
+        Sources {
+            entry: text(table.entry, table.entry_len)
+                .unwrap_or_default()
+                .to_owned(),
+            files: items(table.sources, table.source_count)
+                .iter()
+                .map(|source| {
+                    let file = text(source.file, source.file_len).expect("a source has a path");
+                    assert!(!source.sha256.is_null(), "the source {file} has a digest");
+                    (file.to_owned(), *source.sha256)
+                })
+                .collect(),
+        }
     }
 }
 
@@ -1218,7 +1267,7 @@ unsafe fn binding(s: &RclStep, row: &SessionRow) -> Step {
 }
 
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 19] = [
+pub const TABLES: [Table; 20] = [
     RclPosition::TABLE,
     RclArg::TABLE,
     RclPart::TABLE,
@@ -1226,6 +1275,7 @@ pub const TABLES: [Table; 19] = [
     RclStep::TABLE,
     RclParam::TABLE,
     RclProgram::TABLE,
+    RclSource::TABLE,
     RclSeq::TABLE,
     RclSession::TABLE,
     RclHandler::TABLE,
@@ -1277,6 +1327,11 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclProgram::TABLE.name,
             RclProgram::WORDS,
             RclProgram::fields_not_words(),
+        ),
+        (
+            RclSource::TABLE.name,
+            RclSource::WORDS,
+            RclSource::fields_not_words(),
         ),
         (
             RclSeq::TABLE.name,

@@ -23,6 +23,14 @@ specification (`spec/events.md`) on standard error in place of the
 progress, one JSON object a line. Without a terminal, the progress shows
 one line each minute for a step that still runs.
 
+Every run writes a record: a file of JSON lines that says who ran the
+program with which arguments, what it changed and how it ended. It goes
+into `~/.local/state/runcil/history`, or a directory of root; `--history`
+or `RUNCIL_HISTORY` names another one, and `--no-history` or
+`RUNCIL_HISTORY=off` turns it off. Set the variable to `off` in a test that
+starts programs. The specification has the rules (`spec/tool.md`, "The
+record of a run").
+
 The [template text module](crates/rcl-value/src/text.rs) evaluates guarded
 sections and inserts their fragments. The caller supplies literal spans
 after margin removal and folding. A section evaluates its separator after
@@ -52,7 +60,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-129 functions, 15 operation symbols, 2 session type symbols and 19 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+129 functions, 15 operation symbols, 2 session type symbols and 20 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -320,7 +328,8 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_prop` | Give a step one of its optional parts, such as a guard or a policy, or one of its sequences. | `key`, `pos`, `thunk?`, `seq?`, `level?`, `session?` |
 | `rcl_step` | Evaluate a value, invoke an operation or a module, run a group or select a case, and store its result. | `kind`, `op?`, `pos`, `slot`, `args?`, `arg_count?`, `props?`, `prop_count?`, `expr?`, `module?`, `level?`, `sensitive?`, `sensitive_count?` |
 | `rcl_param` | Describe a parameter of the entry scenario or of a module, its type and its default. | `name`, `name_len`, `option?`, `option_len?`, `type_ref?`, `ty?`, `ty_len?`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?`, `reads?`, `read_count?`, `secret?` |
-| `rcl_program` | Locate the entry frame, its steps, parameters, output, handlers and sessions. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?`, `handlers?`, `handler_count?`, `sessions?`, `session_count?` |
+| `rcl_program` | Locate the entry frame, its steps, parameters, output, handlers and sessions. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?`, `handlers?`, `handler_count?`, `sessions?`, `session_count?`, `entry?`, `entry_len?`, `sources?`, `source_count?` |
+| `rcl_source` | Name a file of the project that the program was built from, with its digest. | `file`, `file_len`, `sha256` |
 | `rcl_seq` | Hold the steps, handlers, output and sessions of a module, a group, a hook, a case or a handler. | `slots`, `steps?`, `step_count?`, `handlers?`, `handler_count?`, `output?`, `output_level?`, `sessions?`, `session_count?` |
 | `rcl_session` | Declare a session of a sequence: managed, required or undeclared. | `kind`, `name`, `name_len`, `type?`, `via?`, `profile?`, `profile_len?`, `kernel?`, `kernel_len?` |
 | `rcl_handler` | Name a handler of a sequence and its steps. | `name`, `name_len`, `pos`, `seq` |

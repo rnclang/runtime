@@ -52,7 +52,8 @@
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
 %session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
+%source = type { ptr, i64, ptr }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.name = private unnamed_addr constant [4 x i8] c"name"
@@ -151,6 +152,12 @@
   %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 5, ptr null, ptr null, i64 0, ptr null, i64 0 }
 ]
 
+; The digest is that of no file; the task looks for it in the record.
+@digest = private constant [32 x i8] c"0123456789abcdef0123456789abcdef"
+@sources = private constant [1 x %source] [
+  %source { ptr @s.file, i64 8, ptr @digest }
+]
+
 @program = private constant %program {
   ptr @positions, i64 12,
   ptr @params, i64 3,
@@ -158,7 +165,8 @@
   ptr @steps, i64 4,
   ptr @output,
   ptr null, i64 0,
-  ptr @sessions, i64 1
+  ptr @sessions, i64 1,
+  ptr @s.file, i64 8, ptr @sources, i64 1
 }
 
 define i32 @main(i32 %argc, ptr %argv) {

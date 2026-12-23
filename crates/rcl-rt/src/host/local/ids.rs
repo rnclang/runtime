@@ -21,6 +21,15 @@ pub(super) fn group(name: &str) -> Result<u32, Failure> {
     resolve(name, Database::Groups)
 }
 
+/// The name of the user with the ID `id`, from the same places.
+pub(crate) fn user_name(id: u32) -> Option<String> {
+    let database = Database::Users;
+    fs::read_to_string(database.file())
+        .ok()
+        .and_then(|text| name_of(&text, id))
+        .or_else(|| service_name(id))
+}
+
 #[derive(Clone, Copy)]
 enum Database {
     Users,
@@ -79,13 +88,35 @@ fn find(text: &str, name: &str) -> Option<u32> {
     })
 }
 
+/// The name of `id` in lines of the form `name:password:id:...`.
+fn name_of(text: &str, id: u32) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        fields.next()?;
+        let found = fields.next()?.parse() == Ok(id);
+        (found && !name.is_empty()).then(|| name.to_owned())
+    })
+}
+
 #[cfg(not(target_vendor = "apple"))]
 fn service(database: Database, name: &str) -> Option<u32> {
-    use std::process::{Command, Stdio};
     let key = match database {
         Database::Users => "passwd",
         Database::Groups => "group",
     };
+    find(&getent(key, name)?, name)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn service_name(id: u32) -> Option<String> {
+    name_of(&getent("passwd", &id.to_string())?, id)
+}
+
+/// The entry of `name` in the database `key` of the name service.
+#[cfg(not(target_vendor = "apple"))]
+fn getent(key: &str, name: &str) -> Option<String> {
+    use std::process::{Command, Stdio};
     let getent = ["/usr/bin/getent", "/bin/getent", "/usr/sbin/getent"]
         .into_iter()
         .find(|p| std::path::Path::new(p).is_file())?;
@@ -99,7 +130,7 @@ fn service(database: Database, name: &str) -> Option<u32> {
     if !output.status.success() {
         return None;
     }
-    find(std::str::from_utf8(&output.stdout).ok()?, name)
+    String::from_utf8(output.stdout).ok()
 }
 
 #[cfg(target_vendor = "apple")]
@@ -144,9 +175,28 @@ fn service(database: Database, name: &str) -> Option<u32> {
     }
 }
 
+#[cfg(target_vendor = "apple")]
+fn service_name(id: u32) -> Option<String> {
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: an all-zero `passwd` is a valid value of the struct;
+    // getpwuid_r fills it.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and `buf` has the length
+    // that is given.
+    let rc = unsafe { libc::getpwuid_r(id, &mut entry, buf.as_mut_ptr(), buf.len(), &mut out) };
+    if rc != 0 || out.is_null() || entry.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: the call succeeded, so the name is a C string in `buf`.
+    let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) };
+    let name = name.to_str().ok()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::find;
+    use super::{find, name_of};
 
     #[test]
     fn a_line_gives_the_id_of_its_name() {
@@ -161,6 +211,9 @@ mod tests {
         ];
         for (name, want) in rows {
             assert_eq!(find(text, name), want, "{name}");
+        }
+        for (id, want) in [(0, Some("root")), (33, Some("web")), (1, None)] {
+            assert_eq!(name_of(text, id).as_deref(), want, "{id}");
         }
     }
 }

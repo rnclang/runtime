@@ -3,9 +3,11 @@
 //! The engine reports what happens to a sink. A sink for a person writes
 //! progress ([`text`]); a sink of JSON lines writes the event stream
 //! ([`json`]); the report of a dry run collects what a run would do
-//! ([`report`]); a test records the events. The engine knows none of them.
+//! ([`report`]); the record of a run keeps what a run changed ([`record`]);
+//! a test records the events. The engine knows none of them.
 
 pub mod json;
+pub mod record;
 pub mod report;
 pub mod text;
 mod unified;
