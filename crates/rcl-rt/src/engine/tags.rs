@@ -139,7 +139,7 @@ pub enum Why {
     OnRequest,
     /// It has no tag of `--tags`.
     NotNamed,
-    /// It holds no operation of the run.
+    /// The run performs nothing of what it holds.
     Empty,
 }
 
@@ -255,11 +255,33 @@ impl<'a> Place<'a> {
     }
 }
 
+/// What the steps of a sequence hold, at any depth. The steps of hooks and
+/// of handlers do not count.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    /// Whether they hold an operation.
+    operation: bool,
+    /// Whether the run performs or enters one of them.
+    selected: bool,
+}
+
+impl Held {
+    fn add(&mut self, other: Held) {
+        self.operation |= other.operation;
+        self.selected |= other.selected;
+    }
+
+    /// Whether the run enters what holds the steps, which stand in the state
+    /// `state`. Without an operation, the tags of the step itself decide.
+    fn entered(self, state: State) -> bool {
+        state.all() || self.selected || !self.operation && state == State::Wanted
+    }
+}
+
 /// The copy of a sequence.
-struct Copy {
+struct Copied {
     seq: Sequence,
-    /// Whether the run performs or enters one of its steps.
-    entered: bool,
+    held: Held,
     /// [`Place::output`].
     output: Option<Pos>,
 }
@@ -270,7 +292,8 @@ struct Known {
     of: *const Module,
     state: State,
     module: Arc<Module>,
-    entered: bool,
+    /// Whether the run enters the module, and whether it holds an operation.
+    held: Held,
     output: Option<Pos>,
 }
 
@@ -465,12 +488,12 @@ impl Walk<'_> {
     }
 
     /// The copy of a sequence at `place`.
-    fn sequence(&mut self, place: &Place<'_>) -> Copy {
+    fn sequence(&mut self, place: &Place<'_>) -> Copied {
         let seq = place.seq;
         let none = SelStep::default();
         let rows = seq.sel.as_ref().map_or(&[][..], |sel| &sel.steps);
         let mut steps = Vec::with_capacity(seq.steps.len());
-        let mut entered = place.state.all();
+        let mut held = Held::default();
         for (index, step) in seq.steps.iter().enumerate() {
             let row = rows.get(index).unwrap_or(&none);
             let broken = place.broken(&row.reads);
@@ -502,12 +525,14 @@ impl Walk<'_> {
                     continue;
                 }
                 Step::Match(m) => {
-                    let (m, end) = self.cases(m, place, state);
+                    let (m, inner, end) = self.cases(m, place, state);
+                    held.add(inner);
                     (Step::Match(m), step_pos(step), end)
                 }
                 Step::Invoke(inv) => {
                     let mut inv = inv.clone();
-                    let end = self.body(&mut inv.body, inv.on, place, state);
+                    let (inner, end) = self.body(&mut inv.body, inv.on, place, state);
+                    held.add(inner);
                     if end.is_some() {
                         for hook in [&mut inv.on_failure, &mut inv.always] {
                             *hook = hook
@@ -526,7 +551,6 @@ impl Walk<'_> {
             };
             let end = match end {
                 Some(end) => {
-                    entered = true;
                     self.refuse(&broken);
                     steps.push(step);
                     end
@@ -545,7 +569,7 @@ impl Walk<'_> {
             place.ends.borrow_mut().push(end);
         }
         let mut handlers = seq.handlers.clone();
-        if entered {
+        if held.entered(place.state) {
             if self.run_handlers {
                 (0..handlers.len()).for_each(|index| place.notify(index));
             }
@@ -562,7 +586,7 @@ impl Walk<'_> {
         let reads = seq.sel.as_ref().map_or(&[][..], |sel| &sel.output_reads);
         let output = place.broken(reads).first().map(|&(_, step)| step);
         place.output.set(output);
-        Copy {
+        Copied {
             seq: Sequence {
                 slots: seq.slots,
                 steps,
@@ -571,49 +595,66 @@ impl Walk<'_> {
                 sessions: seq.sessions.clone(),
                 sel: None,
             },
-            entered,
+            held,
             output,
         }
     }
 
     /// The copy of a sequence that a step at `place` holds.
-    fn inside(&mut self, seq: &Sequence, state: State, place: &Place<'_>) -> Copy {
+    fn inside(&mut self, seq: &Sequence, state: State, place: &Place<'_>) -> Copied {
         self.sequence(&Place::new(seq, state, Some(place)))
     }
 
     /// Puts the copy of its sequence into the body of an invocation or of a
-    /// group with the session `on`. Gives what a read of the step finds, or
-    /// `None` if the run leaves the step out.
+    /// group with the session `on`. Gives what the step holds, with itself,
+    /// and what a read of it finds, or `None` if the run leaves it out.
     fn body(
         &mut self,
         body: &mut Body,
         on: Option<SessionAddr>,
         place: &Place<'_>,
         state: State,
-    ) -> Option<End> {
-        let (entered, output) = match body {
+    ) -> (Held, Option<End>) {
+        let (held, output) = match body {
             Body::Group(seq) => {
                 let inner = Place::new(seq, state, Some(place));
                 let copy = self.sequence(&inner);
+                let selected = copy.held.entered(state);
                 if let Some(SessionAddr::Own(index)) = on
-                    && copy.entered
+                    && selected
                 {
                     self.uses(&inner, SessionAddr::Row { outward: 0, index });
                 }
                 *seq = Arc::new(copy.seq);
-                (copy.entered, copy.output)
+                let held = Held {
+                    selected,
+                    ..copy.held
+                };
+                (held, copy.output)
             }
             Body::Module(module) if !module.operation => {
                 let known = self.module(module, state);
                 *module = known.module;
-                (known.entered, known.output)
+                // The entry scenario starts a selection of its own below an
+                // invocation that is outside of it.
+                let selected = state.all() || known.held.selected;
+                let held = Held {
+                    selected,
+                    ..known.held
+                };
+                (held, known.output)
             }
             Body::Module(_) | Body::Op(_) => {
                 self.selected |= state == State::Wanted;
-                (state == State::Wanted, None)
+                let held = Held {
+                    operation: true,
+                    selected: state.all() || state == State::Wanted,
+                };
+                (held, None)
             }
         };
-        (entered || state.all()).then(|| output.map_or(End::Bound, End::NoOutput))
+        let end = output.map_or(End::Bound, End::NoOutput);
+        (held, held.selected.then_some(end))
     }
 
     /// The copy of a module that is no operation, for an invocation in the
@@ -633,14 +674,20 @@ impl Walk<'_> {
             of,
             state,
             module: Arc::clone(module),
-            entered: true,
+            held: Held {
+                operation: true,
+                selected: true,
+            },
             output: None,
         };
         // A module sees no name of its caller, so nothing in one that is
         // performed as a whole can read a step that is left out.
         if state != State::Whole {
             let copy = self.sequence(&Place::new(&module.seq, state, None));
-            known.entered = copy.entered;
+            known.held = Held {
+                selected: copy.held.entered(state),
+                ..copy.held
+            };
             known.output = copy.output;
             known.module = Arc::new(Module {
                 seq: Arc::new(copy.seq),
@@ -651,11 +698,11 @@ impl Walk<'_> {
         known
     }
 
-    /// The copy of a `match` step, and what a read of its result finds, or
-    /// `None` if the run leaves it out.
-    fn cases(&mut self, m: &Match, place: &Place<'_>, state: State) -> (Match, Option<End>) {
+    /// The copy of a `match` step, what the step holds, with itself, and what
+    /// a read of its result finds, or `None` if the run leaves it out.
+    fn cases(&mut self, m: &Match, place: &Place<'_>, state: State) -> (Match, Held, Option<End>) {
         let mut m = m.clone();
-        let mut entered = state.all();
+        let mut held = Held::default();
         let mut output = None;
         for seq in m
             .cases
@@ -665,11 +712,12 @@ impl Walk<'_> {
         {
             let copy = self.inside(seq, state, place);
             *seq = Arc::new(copy.seq);
-            entered |= copy.entered;
+            held.add(copy.held);
             output = output.or(copy.output);
         }
+        held.selected = held.entered(state);
         let end = output.map_or(End::Bound, End::NoOutput);
-        (m, entered.then_some(end))
+        (m, held, held.selected.then_some(end))
     }
 }
 

@@ -100,6 +100,18 @@ fn value(line: u32, slot: usize, f: fn(&Frame<'_>) -> Value) -> Row {
     Row::of(Step::Value { slot, expr })
 }
 
+/// A sequence with an entry of `values` and no operation.
+fn no_operation(line: u32) -> Sequence {
+    sequence(1, vec![value(line, 0, |_| Value::int(1))])
+}
+
+/// A hook of a step that performs `name`. It shows whether a run enters the
+/// step, and it is no operation of the step.
+fn shown(row: Row, name: &str) -> Row {
+    let hook = Arc::new(sequence(0, vec![op(20, name)]));
+    row.with(|inv| inv.always(hook))
+}
+
 /// An entry of `values` that nothing can evaluate.
 fn never_evaluated(line: u32, slot: usize) -> Row {
     value(line, slot, |_| panic!("a value that no step reads"))
@@ -413,6 +425,134 @@ fn a_module_that_is_shared_is_selected_for_each_invocation() {
             ("-config", "a a a"),
             ("-deploy", "a b a b"),
             ("rollback -config", "a"),
+        ],
+    );
+}
+
+/// A step that holds no operation is selected by its own tags. A run with
+/// only such steps is no selection.
+#[test]
+fn a_step_without_an_operation_is_selected_by_its_own_tags() {
+    // Five groups with `values` and a hook, and e.
+    let bare = |line, name| shown(group(line, no_operation(line)), name);
+    let p = program(sequence(
+        0,
+        vec![
+            bare(1, "a"),
+            bare(2, "b").tags(&["always"]),
+            bare(3, "c").tags(&["config"]),
+            bare(4, "d").tags(&["never", "rollback"]),
+            op(5, "e").tags(&["patch"]),
+        ],
+    ));
+    check(
+        &p,
+        &[
+            ("", "a b c e"),
+            ("patch", "b e"),
+            ("patch config", "b c e"),
+            ("patch rollback", "b d e"),
+            ("-config", "a b e"),
+            ("config", NOTHING),
+            ("-patch", NOTHING),
+        ],
+    );
+}
+
+/// A step is entered for a selected step in it that holds no operation,
+/// also if the operations beside it are left out.
+#[test]
+fn a_step_is_entered_for_a_step_without_an_operation() {
+    // group, always: a
+    //     @tags(config)
+    //     group with values, always: b
+    //     c
+    // @tags(patch)
+    // d
+    let inner = shown(group(2, no_operation(3)), "b").tags(&["config"]);
+    let p = program(sequence(
+        0,
+        vec![
+            shown(group(1, sequence(0, vec![inner, op(4, "c")])), "a"),
+            op(5, "d").tags(&["patch"]),
+        ],
+    ));
+    check(
+        &p,
+        &[
+            ("", "b c a d"),
+            ("patch", "d"),
+            ("patch config", "b a d"),
+            ("-config", "c a d"),
+        ],
+    );
+}
+
+/// The tags of its file count for a module without an operation, as they do
+/// for an operation in a module.
+#[test]
+fn the_tags_of_a_file_select_a_module_without_an_operation() {
+    let config = module(with_unit_tags(no_operation(11), &["config"]));
+    let rollback = module(with_unit_tags(no_operation(12), &["never", "rollback"]));
+    let p = program(sequence(
+        0,
+        vec![
+            shown(call(1, &config), "a"),
+            shown(call(2, &config), "b").tags(&["never", "deploy"]),
+            shown(call(3, &rollback), "c"),
+            op(4, "d").tags(&["patch"]),
+        ],
+    ));
+    check(
+        &p,
+        &[
+            ("", "a d"),
+            ("patch", "d"),
+            ("patch config", "a d"),
+            ("patch deploy", "b d"),
+            ("patch rollback", "c d"),
+            ("-config", "d"),
+        ],
+    );
+}
+
+/// The operations of all cases decide for a `match` step. It is selected by
+/// its own tags only if no case holds one.
+#[test]
+fn a_match_step_without_an_operation_is_selected_by_its_own_tags() {
+    let choose = |other: Sequence| {
+        let one = || lit(at(1), Value::int(1));
+        let m = Match {
+            pos: at(1),
+            subject: one(),
+            cases: vec![(one(), Arc::new(no_operation(2)))],
+            otherwise: Some(Arc::new(other)),
+            slot: Some(0),
+        };
+        // a, which reads the result of the step.
+        let a = op(5, "a").tags(&["patch"]).read(read(5, 0, 0));
+        program(sequence(1, vec![Row::of(Step::Match(m)), a]))
+    };
+    check(
+        &choose(no_operation(3)),
+        &[
+            ("", "a"),
+            ("-config", "a"),
+            (
+                "patch",
+                "! at main.rcl:1:1, which it leaves out: it has no tag of --tags",
+            ),
+        ],
+    );
+    let on_request = op(4, "b").tags(&["never", "config"]);
+    check(
+        &choose(sequence(0, vec![on_request])),
+        &[
+            (
+                "",
+                "! at main.rcl:1:1, which it leaves out: it holds no operation of the run",
+            ),
+            ("patch config", "a"),
         ],
     );
 }
@@ -967,6 +1107,7 @@ fn the_steps_that_are_left_out_are_listed_with_the_reason() {
             group(4, body),
             group(7, empty).tags(&["patch"]),
             op(9, "g").tags(&["patch"]),
+            group(10, no_operation(11)),
         ],
     ));
     let run = select(&p, &options("patch -config"), false)
@@ -983,6 +1124,7 @@ fn the_steps_that_are_left_out_are_listed_with_the_reason() {
         left_out(3, &[], Why::NotNamed),
         left_out(4, &[], Why::NotNamed),
         left_out(7, &["patch"], Why::Empty),
+        left_out(10, &[], Why::NotNamed),
     ];
     assert_eq!(run.left_out, want);
 }
@@ -1045,6 +1187,21 @@ fn the_selection_starts_at_the_entry_scenario() {
     };
     assert_eq!(output("config"), Some(Value::str("a")));
     assert_eq!(output("patch"), None);
+}
+
+/// The invocation of the entry scenario is outside the selection, so it has
+/// a result also if the run performs no step of the scenario.
+#[test]
+fn an_entry_scenario_without_a_step_of_the_run_has_a_result() {
+    // The entry scenario: @tags(never, rollback) before a.
+    let entry = module(sequence(0, vec![op(11, "a").tags(&["never", "rollback"])]));
+    // The wrapper: entry as done; end, which reads done.
+    let steps = vec![
+        call(1, &entry).with(|inv| inv.slot(0)),
+        op(2, "end").read(read(2, 0, 0)),
+    ];
+    let p = program_from(sequence(1, steps), Some(entry));
+    check(&p, &[("", "end"), ("rollback", "a end")]);
 }
 
 /// Panics when the program asks for a secret.
