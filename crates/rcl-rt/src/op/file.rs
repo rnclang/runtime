@@ -238,11 +238,7 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
     }
     let new = content(args);
     let diff = |before: Option<Vec<u8>>, new: &[u8]| {
-        Some(Diff {
-            path: path.to_owned(),
-            before,
-            after: new.to_vec(),
-        })
+        Some(Diff::new(path.to_owned(), before, new.to_vec()))
     };
     let created = |new: &[u8]| (changed(Some(true)), diff(None, new));
     let Some(found) = found else {
