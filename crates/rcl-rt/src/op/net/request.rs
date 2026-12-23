@@ -75,7 +75,7 @@ impl Http {
             return super::scripted::request(script, self, cx, args);
         }
         let mut requests = Requests::new(cx, self.info, args, "url")?;
-        let answer = if self.method == "GET" {
+        let (answer, stayed) = if self.method == "GET" {
             requests.get(redirects(self.info, args))?
         } else {
             // The program holds the client, so it reads a file of the
@@ -105,7 +105,7 @@ impl Http {
                 (None, None) => Content::None,
             };
             let url = requests.first.clone();
-            requests.send(self.method, &url, body)?
+            (requests.send(self.method, &url, body)?, None)
         };
         let mut body = Vec::new();
         if let Some(max) = self.max_body(args) {
@@ -128,6 +128,7 @@ impl Http {
             status: answer.status.into(),
             headers: answer.headers,
             body,
+            stayed,
         })
     }
 }

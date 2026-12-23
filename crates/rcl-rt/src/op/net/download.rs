@@ -124,9 +124,10 @@ impl Fetch<'_> {
         let body = match &mut self.body {
             Some(body) => body,
             None => {
-                let Answer { status, body, .. } = self.requests.get(self.redirects)?;
+                let (answer, stayed) = self.requests.get(self.redirects)?;
+                let Answer { status, body, .. } = answer;
                 if !(200..=299).contains(&status) {
-                    return Err(unaccepted(status.into()));
+                    return Err(unaccepted(status.into(), stayed));
                 }
                 self.body.insert(body)
             }

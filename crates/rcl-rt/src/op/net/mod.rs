@@ -243,25 +243,26 @@ impl<'a> Requests<'a> {
     }
 
     /// Sends a `GET` to the first URL and follows up to `most`
-    /// redirections. A redirection that is not followed, because there were
-    /// too many or because it names no URL that can be used, is the answer.
-    fn get(&mut self, most: i64) -> Result<Answer<'a>, Failure> {
+    /// redirections. A redirection that is not followed is the answer, and
+    /// the text beside it says why. The text quotes nothing of the answer.
+    fn get(&mut self, most: i64) -> Result<(Answer<'a>, Option<&'static str>), Failure> {
         let mut url = self.first.clone();
         let mut left = most;
         loop {
             let answer = self.send("GET", &url, Content::None)?;
-            if left <= 0 || !matches!(answer.status, 301 | 302 | 303 | 307 | 308) {
-                return Ok(answer);
+            if !matches!(answer.status, 301 | 302 | 303 | 307 | 308) {
+                return Ok((answer, None));
             }
-            let next = answer
-                .headers
-                .iter()
-                .find(|(name, _)| name == "location")
-                .and_then(|(_, to)| url.join(to).ok());
-            let Some(next) = next else {
-                return Ok(answer);
+            let location = answer.headers.iter().find(|(name, _)| name == "location");
+            let next = match location {
+                _ if left <= 0 => Err("it is one more than redirects allows"),
+                Some((_, to)) => url.join(to),
+                None => Err("it has no header Location"),
             };
-            url = next;
+            match next {
+                Ok(next) => url = next,
+                Err(why) => return Ok((answer, Some(why))),
+            }
             left -= 1;
         }
     }
@@ -275,6 +276,8 @@ struct Got {
     headers: Vec<(String, String)>,
     /// The body: at most one byte more than `maxBody`.
     body: Vec<u8>,
+    /// Why the answer is a redirection that was not followed.
+    stayed: Option<&'static str>,
 }
 
 impl Got {
@@ -304,17 +307,19 @@ impl Got {
             Some(expect) => self.status == expect,
             None => (200..=299).contains(&self.status),
         };
-        (!accepted).then(|| unaccepted(self.status))
+        (!accepted).then(|| unaccepted(self.status, self.stayed))
     }
 }
 
-/// An answer whose status is not accepted.
-fn unaccepted(status: i64) -> Failure {
-    Failure::new(
-        Code::UNACCEPTED_STATUS,
-        Progress::Completed,
-        format!("the server answered with the status {status}"),
-    )
+/// An answer whose status is not accepted. `stayed` says why the answer is a
+/// redirection that was not followed.
+fn unaccepted(status: i64, stayed: Option<&str>) -> Failure {
+    let mut message = format!("the server answered with the status {status}");
+    if let Some(why) = stayed {
+        message.push_str(", and the redirection was not followed: ");
+        message.push_str(why);
+    }
+    Failure::new(Code::UNACCEPTED_STATUS, Progress::Completed, message)
 }
 
 /// The end of a try that has no answer: `changed` as after a success,

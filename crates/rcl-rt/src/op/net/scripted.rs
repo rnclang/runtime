@@ -96,6 +96,8 @@ pub(super) fn request(
             .or(body.as_str().map(str::as_bytes))
             .unwrap_or_default()
             .to_vec(),
+        // The script gives the last answer and says nothing about it.
+        stayed: None,
     })
 }
 
