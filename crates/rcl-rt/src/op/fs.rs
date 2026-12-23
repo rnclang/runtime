@@ -1,6 +1,7 @@
 //! The operations that read files: `fs.read`, `fs.bytes`, `fs.stat` and
-//! `fs.list` (operations.md, sections 4.1, 4.3, 4.4 and 4.6), and what the
-//! operations on files share.
+//! `fs.list` (operations.md, sections 4.1, 4.3, 4.4 and 4.6), `fs.stream`,
+//! which only names one (network.md, section 10.1), and what the operations
+//! on files share.
 //!
 //! The machine checks the kind of the entry and fails with the codes of
 //! chapter 4. These operations check their arguments, decode what the
@@ -14,7 +15,27 @@ use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, FileInfo, FileKind, Progress};
 use crate::op::contract::{self, FILE_INFO_TYPE, fs_bytes, fs_list};
-use crate::value::Value;
+use crate::value::{Kind, Value};
+
+/// Checks an argument of the type `stream`: a string, bytes or a stream
+/// (network.md, section 10.2). A Missing argument is not checked.
+pub(crate) fn check_stream(info: &OpInfo, args: &Args, index: usize) -> Result<(), ArgError> {
+    match args.get(index).kind() {
+        Kind::Missing | Kind::String | Kind::Bytes | Kind::Stream => Ok(()),
+        _ => Err(ArgError {
+            index,
+            message: format!(
+                "{} of {} must be a string, bytes or a stream",
+                info.args[index], info.name
+            ),
+        }),
+    }
+}
+
+/// The bytes of a string, as UTF-8, or of a `bytes` value.
+pub(crate) fn as_bytes(value: &Value) -> Option<&[u8]> {
+    value.as_bytes().or(value.as_str().map(str::as_bytes))
+}
 
 /// Checks a path argument: text that is not empty and has no U+0000
 /// (operations.md, section 2). A Missing argument is not checked.
@@ -206,6 +227,36 @@ impl Operation for FsBytes {
             Ok(content) => Outcome::output(Value::bytes(content)),
             Err(f) => failed(f),
         }
+    }
+}
+
+/// The operation `fs.stream`: a reference to a file, for an operation that
+/// reads it. It touches no machine, so it does not need its session ready.
+#[derive(Debug)]
+pub struct FsStream;
+
+/// The operation `fs.stream`.
+pub static FS_STREAM: FsStream = FsStream;
+
+impl Operation for FsStream {
+    fn info(&self) -> &'static OpInfo {
+        &contract::FS_STREAM
+    }
+
+    fn check(&self, args: &Args) -> Result<(), ArgError> {
+        check_path(self.info(), args, contract::fs_stream::PATH)
+    }
+
+    fn needs_session(&self) -> bool {
+        false
+    }
+
+    fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
+        let path = args
+            .get(contract::fs_stream::PATH)
+            .as_str()
+            .unwrap_or_default();
+        Outcome::output(cx.streams.stream(path))
     }
 }
 

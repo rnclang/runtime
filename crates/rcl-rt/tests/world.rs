@@ -16,33 +16,51 @@ use std::thread::JoinHandle;
 use common::{Recorder, SECOND, at, lit, program, seq, strs, var};
 use rcl_rt::Code;
 use rcl_rt::cli::{Parameter, secrets};
-use rcl_rt::clock::{Cancellation, Clock};
+use rcl_rt::clock::{Cancellation, Clock, Watch};
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
+use rcl_rt::engine::{
+    Binding, Operation, Sensitive, Sequence, SessionAddr, SessionKind, SessionRow, Settings, Step,
+};
 use rcl_rt::engine::{ELEMENT_SLOT, Env, Expr, Invocation, Policy, Program, RunInfo, RunResult};
-use rcl_rt::engine::{Operation, Sequence, Settings, Step};
-use rcl_rt::event::RunStatus;
-use rcl_rt::host::Progress;
+use rcl_rt::event::{Event, RunStatus, Sink};
+use rcl_rt::host::{Machine, Progress};
 use rcl_rt::op::{
-    EXEC, FS_BYTES, FS_READ, HTTP_CHECK, HTTP_GET, HTTP_POST, HTTP_PUT, NET_DOWNLOAD, NET_UPLOAD,
-    PROMPT_SECRET, RANDOM_STRING,
+    EXEC, FILE, FS_BYTES, FS_READ, FS_STREAM, HTTP_CHECK, HTTP_GET, HTTP_POST, HTTP_PUT,
+    NET_DOWNLOAD, NET_UPLOAD, PROMPT_SECRET, RANDOM_STRING,
+};
+use rcl_rt::session::{
+    Below, Connection, Means, Opened, Profile, Provider, SessionInfo, SessionType, Setting,
+    SettingType, Settings as Bound,
 };
 use rcl_rt::value::json::{self, Json};
 use rcl_rt::value::{Type, Value, notation};
 use rcl_rt::world::World;
 
-/// An entry of `world`: the operation of a call on `local`, the arguments
-/// that it must have as a JSON object, and the answer of the harness.
+/// An entry of `world`: the machine and the operation of a call, the
+/// arguments that it must have as a JSON object, and the answer of the
+/// harness.
 struct Entry {
+    machine: &'static str,
     operation: &'static str,
     args: &'static str,
     answer: &'static str,
 }
 
+/// An entry for `local`.
 fn entry(operation: &'static str, args: &'static str, answer: &'static str) -> Entry {
     Entry {
+        machine: "local",
         operation,
         args,
         answer,
+    }
+}
+
+impl Entry {
+    /// The entry for another machine.
+    fn on(mut self, machine: &'static str) -> Entry {
+        self.machine = machine;
+        self
     }
 }
 
@@ -105,7 +123,7 @@ fn fits(entry: &Entry, request: &[(String, Json)]) -> bool {
     let Some(Json::Object(got)) = member(request, "args") else {
         return false;
     };
-    text(request, "machine") == "local"
+    text(request, "machine") == entry.machine
         && text(request, "operation") == entry.operation
         && want.iter().all(|(k, v)| member(got, k) == Some(v))
 }
@@ -213,15 +231,32 @@ fn run_on(p: &Program, world: &World) -> RunResult {
 
 /// Runs `p` as [`run_on`] in the mode `mode`.
 fn run_as(p: &Program, world: &World, mode: &dyn Mode) -> RunResult {
+    run_with(
+        p,
+        world,
+        mode,
+        &rcl_rt::session::Direct::default(),
+        &mut Recorder::default(),
+    )
+}
+
+/// Runs `p` as [`run_as`] with the provider `provider`, and records the
+/// events in `sink`.
+fn run_with(
+    p: &Program,
+    world: &World,
+    mode: &dyn Mode,
+    provider: &dyn Provider,
+    sink: &mut dyn Sink,
+) -> RunResult {
     let local = world.machine("local");
     let terminal = world.terminal();
-    let mut sink = Recorder::default();
     let mut env = Env {
         clock: world.clock(),
-        sink: &mut sink,
+        sink,
         mode,
         target: &local,
-        provider: &rcl_rt::session::Direct::default(),
+        provider,
         settings: Settings::default(),
         terminal: &terminal,
         run: RunInfo::default(),
@@ -887,6 +922,495 @@ fn a_prompt_reads_the_lines_of_the_harness() {
     let (result, _, t) = run(&prompt(false), Case::default());
     assert_eq!(error_code(&result), Some(Code::NO_TERMINAL));
     assert_eq!(t.requests, [typed]);
+}
+
+/// A type that reaches its machine by the setting `host`.
+#[derive(Debug)]
+struct Remote;
+
+static REMOTE: Remote = Remote;
+
+static REMOTE_INFO: SessionInfo = SessionInfo {
+    contract: "test",
+    name: "remote",
+    settings: &[Setting {
+        name: "host",
+        ty: SettingType::String,
+        sensitive: Sensitive::Reject,
+        default: None,
+        minimum: None,
+        maximum: None,
+        choices: &[],
+    }],
+    via: None,
+    profile: Profile::Argument(0),
+    reconnect: true,
+    concurrent: true,
+};
+
+impl SessionType for Remote {
+    fn info(&self) -> &'static SessionInfo {
+        &REMOTE_INFO
+    }
+
+    fn open(&self, _: &Bound, _: Below<'_>, _: &Watch<'_>, _: &Means) -> Opened {
+        unreachable!("the harness opens every session")
+    }
+}
+
+/// Opens sessions with the requests `open` and `close`. The provider of
+/// the runtime comes with rnclang/runtime#157.
+struct Harness(&'static World);
+
+struct Lent {
+    world: &'static World,
+    machine: rcl_rt::world::Machine<'static>,
+}
+
+impl Connection for Lent {
+    fn machine(&self) -> &dyn Machine {
+        &self.machine
+    }
+
+    fn close(&self) -> Result<(), String> {
+        self.world
+            .close(self.machine.name())
+            .map_err(|f| f.to_string())
+    }
+}
+
+impl Provider for Harness {
+    fn open(
+        &self,
+        ty: &'static dyn SessionType,
+        settings: &Bound,
+        _: Below<'_>,
+        _: &Watch<'_>,
+    ) -> Opened {
+        let host = settings.text(0).unwrap_or_default();
+        let sent = [("host", Value::str(host))];
+        match self.0.open(ty.info().name, &sent, "local") {
+            Ok(machine) => Opened {
+                machine: host.to_owned(),
+                connection: Ok(std::sync::Arc::new(Lent {
+                    world: self.0,
+                    machine,
+                })),
+            },
+            Err(failure) => Opened::failed(host, failure),
+        }
+    }
+}
+
+/// The events of steps and sessions as the `calls` of a case.
+#[derive(Default)]
+struct Calls(Vec<String>);
+
+impl Sink for Calls {
+    fn event(&mut self, event: &Event<'_>) {
+        self.0.push(match event {
+            Event::Started { step, args, .. } => {
+                let args: Vec<String> = args
+                    .iter()
+                    .map(|(name, value)| format!("{name}={}", notation::write(value)))
+                    .collect();
+                format!(
+                    "{} {} {}",
+                    step.machine.unwrap_or("-"),
+                    step.operation,
+                    args.join(" ")
+                )
+            }
+            Event::Opening { session, .. } => format!("open {session}"),
+            Event::Closed { session, .. } => format!("close {session}"),
+            _ => return,
+        });
+    }
+}
+
+/// `build.fs.stream "/src" as artifact` in the slot 0, and then a step that
+/// reads the stream, on the machine of the program, as `as` in the slot 1.
+fn reads(step: Invocation) -> Program {
+    let mut s = Sequence::new(
+        2,
+        vec![
+            Step::Session(Binding {
+                row: 0,
+                pos: at(1),
+                args: vec![(0, lit(at(1), Value::str("build01")))],
+            }),
+            Step::Invoke(
+                Invocation::new(&FS_STREAM, at(2))
+                    .arg("path", lit(at(2), Value::str("/src")))
+                    .unwrap()
+                    .target(SessionAddr::Row {
+                        outward: 0,
+                        index: 0,
+                    })
+                    .slot(0),
+            ),
+            Step::Invoke(step.slot(1)),
+        ],
+    );
+    s.sessions = vec![SessionRow::new(
+        SessionKind::Managed,
+        "build",
+        Some(&REMOTE),
+    )];
+    program(s.output(Expr::new(at(9), |_, f| {
+        let result = f.get(0, 1).as_record().unwrap();
+        let field = |name| result.field(name).cloned().unwrap_or(Value::MISSING);
+        Ok(Value::list(vec![
+            field("status"),
+            field("outcome"),
+            field("changed"),
+        ]))
+    })))
+}
+
+/// The output of the step in the slot 0, for an argument: the frame of the
+/// step that reads it lies inside the one of the sequence.
+fn artifact(line: u32) -> Expr {
+    Expr::new(at(line), |_, f| {
+        Ok(f.get(1, 0)
+            .as_record()
+            .and_then(|r| r.field("output").cloned())
+            .unwrap())
+    })
+}
+
+/// The cases of conformance/run/streams.yaml in which the stream comes
+/// from another machine: the reader gets the bytes, a source that fails
+/// decides the outcome by what the reader did with a part, a lost source is
+/// opened again, and a dry run reads nothing.
+#[test]
+fn a_stream_of_another_machine_is_read_with_fs_open() {
+    let copy = || {
+        Invocation::new(&FILE, at(3))
+            .arg("path", lit(at(3), Value::str("/dst")))
+            .unwrap()
+            .arg("content", artifact(3))
+            .unwrap()
+    };
+    let input = || exec(3, &["psql"]).arg("stdin", artifact(3)).unwrap();
+    let post = || {
+        Invocation::new(&HTTP_POST, at(3))
+            .arg("url", lit(at(3), Value::str("http://a/")))
+            .unwrap()
+            .arg("body", artifact(3))
+            .unwrap()
+    };
+    let tolerant = |i: Invocation| i.policy(Policy::AllowFail, lit(at(3), Value::TRUE));
+    let open = |answer| entry("fs.open", r#"{"path":"/src"}"#, answer).on("build01");
+    let whole = r#"{"result":{"content":{"$bytes":"AP8="}}}"#;
+    let written = |args, answer| entry("file", args, answer);
+    let bytes = r#"{"path":"/dst","content":{"$bytes":"AP8="}}"#;
+    let stream = r#"{"$stream":{"file":"/src","session":"build"}}"#;
+    let named = "- fs.stream path=\"/src\"".to_owned();
+    let starts = |step: &str| {
+        let more = match step {
+            "file" => format!("local file path=\"/dst\" content={stream}"),
+            "exec" => format!("local exec cmd=[\"psql\"] stdin={stream}"),
+            _ => format!("local http.post url=\"http://a/\" body={stream}"),
+        };
+        vec![named.clone(), more]
+    };
+    let then = |mut calls: Vec<String>, more: &[&str]| {
+        calls.extend(more.iter().map(|s| (*s).to_owned()));
+        calls
+    };
+    let opened = r#"{"machine":"build01"}"#;
+    let row = |name, step, world, opens, want, calls| (name, step, world, opens, want, calls);
+    let rows = [
+        row(
+            "a file",
+            copy(),
+            vec![
+                open(whole),
+                written(bytes, r#"{"result":{"changed":true}}"#),
+            ],
+            vec![opened],
+            Ok(r#"["success","completed",true]"#),
+            then(starts("file"), &["open build", "close build"]),
+        ),
+        row(
+            "a file whose source is lost",
+            tolerant(copy()),
+            vec![open(
+                r#"{"result":{"content":"the first part"},"failure":{"code":"RCL5304"}}"#,
+            )],
+            vec![opened],
+            Ok(r#"["failed","completed",false]"#),
+            then(starts("file"), &["open build"]),
+        ),
+        row(
+            "an input",
+            input(),
+            vec![
+                open(whole),
+                entry(
+                    "exec",
+                    r#"{"stdin":{"$bytes":"AP8="}}"#,
+                    r#"{"result":{"exitCode":0,"stdout":"","stderr":""}}"#,
+                ),
+            ],
+            vec![opened],
+            Ok(r#"["success","completed",null]"#),
+            then(starts("exec"), &["open build", "close build"]),
+        ),
+        row(
+            "an input whose source fails",
+            input(),
+            vec![open(
+                r#"{"result":{"content":"SELECT"},"failure":{"code":"RCL5204","message":"read error"}}"#,
+            )],
+            vec![opened],
+            Err(Code::FILE_ERROR),
+            then(starts("exec"), &["open build", "close build"]),
+        ),
+        row(
+            "the outcome of an input whose source is lost",
+            tolerant(input()),
+            vec![open(
+                r#"{"result":{"content":"SELECT"},"failure":{"code":"RCL5304"}}"#,
+            )],
+            vec![opened],
+            Ok(r#"["failed","unknown",null]"#),
+            then(starts("exec"), &["open build"]),
+        ),
+        row(
+            "a source that does not exist",
+            tolerant(input()),
+            vec![open(r#"{"failure":{"code":"RCL5201"}}"#)],
+            vec![opened],
+            Ok(r#"["failed","notStarted",false]"#),
+            then(starts("exec"), &["open build", "close build"]),
+        ),
+        row(
+            "a session that cannot be opened",
+            copy(),
+            vec![],
+            vec![r#"{"failure":{"code":"RCL5303"}}"#],
+            Err(Code::AUTHENTICATION_FAILED),
+            then(starts("file"), &["open build"]),
+        ),
+        row(
+            "a retry reads again",
+            copy().policy(Policy::Attempts, lit(at(3), Value::int(2))),
+            vec![
+                open(r#"{"result":{"content":"the first"},"failure":{"code":"RCL5204"}}"#),
+                open(whole),
+                written(bytes, r#"{"result":{"changed":true}}"#),
+            ],
+            vec![opened],
+            Ok(r#"["success","completed",true]"#),
+            then(
+                starts("file"),
+                &["open build", &starts("file")[1], "close build"],
+            ),
+        ),
+        row(
+            "a retry opens a lost session again",
+            copy().policy(Policy::Attempts, lit(at(3), Value::int(2))),
+            vec![
+                open(r#"{"result":{"content":"the first"},"failure":{"code":"RCL5304"}}"#),
+                open(whole),
+                written(bytes, r#"{"result":{"changed":false}}"#),
+            ],
+            vec![opened, opened],
+            Ok(r#"["success","completed",false]"#),
+            then(
+                starts("file"),
+                &[
+                    "open build",
+                    &starts("file")[1],
+                    "open build",
+                    "close build",
+                ],
+            ),
+        ),
+        row(
+            "a body",
+            post(),
+            vec![
+                open(whole),
+                entry(
+                    "http.post",
+                    r#"{"body":{"$bytes":"AP8="}}"#,
+                    r#"{"result":{"statusCode":200,"headers":{"$map":{}},"body":""}}"#,
+                ),
+            ],
+            vec![opened],
+            Ok(r#"["success","completed",null]"#),
+            then(starts("http.post"), &["open build", "close build"]),
+        ),
+        row(
+            "a body whose source fails",
+            tolerant(post()),
+            vec![open(
+                r#"{"result":{"content":"a"},"failure":{"code":"RCL5204"}}"#,
+            )],
+            vec![opened],
+            Ok(r#"["failed","unknown",null]"#),
+            then(starts("http.post"), &["open build", "close build"]),
+        ),
+    ];
+    for (name, step, world, opens, want, calls) in rows {
+        let entries = world.len();
+        let (world, harness) = start(Case {
+            world,
+            opens,
+            ..Case::default()
+        });
+        let world: &'static World = Box::leak(Box::new(world));
+        let mut sink = Calls::default();
+        let result = run_with(&reads(step), world, &Run, &Harness(world), &mut sink);
+        match want {
+            Ok(output) => {
+                assert_eq!(result.status, RunStatus::Success, "{name}: {result:?}");
+                let got = result.output.as_ref().map(notation::write);
+                assert_eq!(got.as_deref(), Some(output), "{name}");
+            }
+            Err(code) => assert_eq!(error_code(&result), Some(code), "{name}"),
+        }
+        assert_eq!(sink.0, calls, "{name}");
+        // SAFETY: the box was leaked above, and the run that borrowed the
+        // world has ended with its sessions.
+        drop(unsafe { Box::from_raw(std::ptr::from_ref(world).cast_mut()) });
+        let t = harness.join().unwrap();
+        assert_eq!((t.error, t.unused), (None, 0), "{name}: of {entries}");
+    }
+}
+
+/// A stream of a file on the machine of the reader reaches that machine as
+/// its path, and nothing opens it. The value names the session `local`; the
+/// call names none, since its machine is known. A choice between a stream
+/// and a string gives a value of either kind.
+#[test]
+fn a_stream_of_the_same_machine_stays_there() {
+    let stream = |line| {
+        Invocation::new(&FS_STREAM, at(line))
+            .arg("path", lit(at(line), Value::str("/src")))
+            .unwrap()
+            .slot(0)
+    };
+    let file = |line, content: Expr| {
+        Invocation::new(&FILE, at(line))
+            .arg("path", lit(at(line), Value::str("/dst")))
+            .unwrap()
+            .arg("content", content)
+            .unwrap()
+    };
+    let p = program(seq(
+        1,
+        vec![
+            stream(1),
+            file(2, artifact(2)),
+            exec(3, &["cat"]).arg("stdin", artifact(3)).unwrap(),
+            Invocation::new(&HTTP_PUT, at(4))
+                .arg("url", lit(at(4), Value::str("http://a/")))
+                .unwrap()
+                .arg("body", artifact(4))
+                .unwrap(),
+            file(5, lit(at(5), Value::str("text"))),
+            exec(6, &["cat"])
+                .arg("stdin", lit(at(6), Value::str("text")))
+                .unwrap(),
+        ],
+    ));
+    let done = r#"{"result":{"exitCode":0,"stdout":"","stderr":""}}"#;
+    let (world, harness) = start(Case {
+        world: vec![
+            entry(
+                "file",
+                r#"{"content":{"$stream":{"file":"/src"}}}"#,
+                r#"{"result":{"changed":true}}"#,
+            ),
+            entry("exec", r#"{"stdin":{"$stream":{"file":"/src"}}}"#, done),
+            entry(
+                "http.put",
+                r#"{"body":{"$stream":{"file":"/src"}}}"#,
+                r#"{"result":{"statusCode":200,"headers":{"$map":{}},"body":""}}"#,
+            ),
+            entry(
+                "file",
+                r#"{"content":"text"}"#,
+                r#"{"result":{"changed":false}}"#,
+            ),
+            entry("exec", r#"{"stdin":"text"}"#, done),
+        ],
+        ..Case::default()
+    });
+    let mut sink = Calls::default();
+    let result = run_with(
+        &p,
+        &world,
+        &Run,
+        &rcl_rt::session::Direct::default(),
+        &mut sink,
+    );
+    assert_eq!(result.status, RunStatus::Success, "{result:?}");
+    drop(world);
+    let t = harness.join().unwrap();
+    assert_eq!((t.error, t.unused), (None, 0));
+    let named = r#"{"$stream":{"file":"/src","session":"local"}}"#;
+    assert_eq!(
+        sink.0[..3],
+        [
+            r#"local fs.stream path="/src""#.to_owned(),
+            format!(r#"local file path="/dst" content={named}"#),
+            format!(r#"local exec cmd=["cat"] stdin={named}"#),
+        ]
+    );
+}
+
+/// A cancellation during the read of a source ends the reader with
+/// `RCL5004`, and the session of the source is closed. A dry run reads no
+/// stream: `changed` is unknown, and nothing is opened.
+#[test]
+fn a_stream_is_canceled_with_its_reader_and_left_alone_in_a_dry_run() {
+    let copy = || {
+        Invocation::new(&FILE, at(3))
+            .arg("path", lit(at(3), Value::str("/dst")))
+            .unwrap()
+            .arg("content", artifact(3))
+            .unwrap()
+    };
+    let late = r#"{"result":{"content":"late"},"duration":{"$duration":"10s"}}"#;
+    let rows: [(&dyn Mode, Case, &[&str]); 2] = [
+        (
+            &Run,
+            Case {
+                world: vec![entry("fs.open", r#"{"path":"/src"}"#, late).on("build01")],
+                opens: vec![r#"{"machine":"build01"}"#],
+                cancel_at: Some(3 * SECOND),
+                ..Case::default()
+            },
+            &["open build", "close build"],
+        ),
+        (&DryRun, Case::default(), &[]),
+    ];
+    for (i, (mode, case, sessions)) in rows.into_iter().enumerate() {
+        let (world, harness) = start(case);
+        let world: &'static World = Box::leak(Box::new(world));
+        let mut sink = Calls::default();
+        let result = run_with(&reads(copy()), world, mode, &Harness(world), &mut sink);
+        if i == 0 {
+            assert_eq!(error_code(&result), Some(Code::CANCELED));
+        } else {
+            let output = result.output.as_ref().map(notation::write);
+            assert_eq!(
+                output.as_deref(),
+                Some(r#"["success","completed",{"$unknown":true}]"#)
+            );
+        }
+        assert_eq!(sink.0[2..], *sessions, "{:?}", sink.0);
+        // SAFETY: the box was leaked above, and the run that borrowed the
+        // world has ended with its sessions.
+        drop(unsafe { Box::from_raw(std::ptr::from_ref(world).cast_mut()) });
+        let t = harness.join().unwrap();
+        assert_eq!((t.error, t.unused), (None, 0));
+    }
 }
 
 /// An opening gives the machine that the answer names, with the kernel of

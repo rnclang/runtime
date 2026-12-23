@@ -34,6 +34,7 @@ mod output;
 mod repeat;
 mod run;
 mod session;
+mod stream;
 
 use std::fmt;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ pub use op::{
     Progress, Sensitive,
 };
 pub use run::{CLEANUP_LIMIT, Env, RunInfo, RunResult, Settings, run};
+pub use stream::Streams;
 
 use crate::diag::{EvalError, Pos};
 use crate::event::Position;

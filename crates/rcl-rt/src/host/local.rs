@@ -17,22 +17,24 @@
 //! groups by name in `ids`, and the connections in `connect`.
 
 use std::ffi::{CString, OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::Duration;
 
 use super::{
     Connection, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure,
-    FileInfo, Machine, NetSettings, Network, Progress, Removal, Route, Stream, WriteRequest,
-    Written,
+    FileInfo, Machine, NetSettings, Network, Progress, Removal, Route, Source, Stream,
+    WriteRequest, Written,
 };
+
+use super::feed::Feed;
 
 mod connect;
 mod files;
@@ -78,6 +80,16 @@ impl Machine for Traced<'_> {
         Local.exec(request, watch, output)
     }
 
+    fn exec_from(
+        &self,
+        request: &ExecRequest,
+        input: Source<'static>,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        Local.exec_from(request, input, watch, output)
+    }
+
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
         Local.stat(path)
     }
@@ -101,10 +113,10 @@ impl Machine for Traced<'_> {
     fn write_from(
         &self,
         request: &WriteRequest,
-        content: &mut dyn Read,
+        content: Source<'_>,
         watch: &Watch<'_>,
     ) -> Result<Written, Failure> {
-        files::write(self.0, request, Some(content), watch)
+        files::write(self.0, request, Some(&mut *reader(content)?), watch)
     }
 
     fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
@@ -197,8 +209,15 @@ enum Report {
 const PIECE: usize = 64 * 1024;
 
 /// Reads an output to its end on a thread of its own, piece by piece, so
-/// that what was read is kept when the process is ended.
-fn read_pieces(stream: Stream, mut source: impl Read + Send + 'static, to: Sender<Report>) {
+/// that what was read is kept when the process is ended. With `room`, each
+/// piece takes a place there first, which the reader of the pieces gives
+/// back: a process that writes faster than its output is used then waits.
+fn read_pieces(
+    stream: Stream,
+    mut source: impl Read + Send + 'static,
+    to: Sender<Report>,
+    room: Option<SyncSender<()>>,
+) {
     thread::spawn(move || {
         let mut buf = vec![0; PIECE];
         loop {
@@ -209,6 +228,11 @@ fn read_pieces(stream: Stream, mut source: impl Read + Send + 'static, to: Sende
                 Err(e) => Report::End(stream, Err(e)),
             };
             let last = matches!(report, Report::End(..));
+            if let Some(room) = room.as_ref().filter(|_| !last)
+                && room.send(()).is_err()
+            {
+                return;
+            }
             if to.send(report).is_err() || last {
                 return;
             }
@@ -249,11 +273,30 @@ fn suppress_sigpipe(_pipe: &ChildStdin) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_input(mut pipe: ChildStdin, data: &[u8]) -> std::io::Result<()> {
+/// Copies `input` to the standard input of a process, piece by piece, and
+/// closes it. A process that reads only a part of its input is no error.
+fn write_input(mut pipe: ChildStdin, mut input: impl Read) -> std::io::Result<()> {
     suppress_sigpipe(&pipe)?;
-    match pipe.write_all(data) {
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        result => result,
+    let mut buf = vec![0; PIECE];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        match pipe.write_all(&buf[..n]) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            result => result?,
+        }
+    }
+}
+
+/// The reader of a source. A file is opened here, on this machine.
+fn reader(source: Source<'_>) -> Result<Box<dyn Read + Send + '_>, Failure> {
+    match source {
+        Source::Reader(reader) => Ok(reader),
+        Source::File(path) => Ok(Box::new(files::open(&path)?.1)),
     }
 }
 
@@ -265,6 +308,8 @@ struct Collected {
     ended: [bool; 2],
     status: Option<std::io::Result<ExitStatus>>,
     stopped: Option<Code>,
+    /// The failure of the source of the input, which ended the process.
+    unfed: Option<Failure>,
 }
 
 impl Collected {
@@ -348,11 +393,13 @@ fn end_group(group: &Group, clock: &dyn Clock) {
 
 /// Takes the reports of a process until it ended and both outputs reached
 /// their ends, and gives each piece to `output` as it arrives. If the run
-/// is canceled or the deadline of `watch` passes first, ends the process
-/// group and waits [`DRAIN`] at most for the rest.
+/// is canceled, the deadline of `watch` passes or the source of the input
+/// fails first, ends the process group and waits [`DRAIN`] at most for the
+/// rest.
 fn collect(
     group: &Group,
     reports: &Receiver<Report>,
+    feed: &Feed,
     watch: &Watch<'_>,
     output: &mut dyn FnMut(Stream, &[u8]),
 ) -> Collected {
@@ -362,6 +409,7 @@ fn collect(
         ended: [false, false],
         status: None,
         stopped: None,
+        unfed: None,
     };
     let mut killed = None;
     while !got.done() {
@@ -369,12 +417,16 @@ fn collect(
         // a cancellation wins over a deadline at the same moment. The stop
         // is checked before every receive: a process that writes without a
         // pause keeps the channel full.
-        if killed.is_none()
-            && let Some(stop) = watch.stop()
-        {
-            end_group(group, watch.clock);
-            got.stopped = Some(stop);
-            killed = Some(std::time::Instant::now());
+        if killed.is_none() {
+            got.stopped = watch.stop();
+            if got.stopped.is_none() {
+                got.unfed = feed.failure();
+            }
+            if got.stopped.is_some() || got.unfed.is_some() {
+                end_group(group, watch.clock);
+                feed.over(GRACE + DRAIN);
+                killed = Some(std::time::Instant::now());
+            }
         }
         let report = match (killed, watch.remaining()) {
             (Some(at), _) => {
@@ -441,10 +493,10 @@ impl Machine for Local {
     fn write_from(
         &self,
         request: &WriteRequest,
-        content: &mut dyn Read,
+        content: Source<'_>,
         watch: &Watch<'_>,
     ) -> Result<Written, Failure> {
-        files::write(&Os, request, Some(content), watch)
+        files::write(&Os, request, Some(&mut *reader(content)?), watch)
     }
 
     fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
@@ -470,6 +522,32 @@ impl Machine for Local {
     fn exec(
         &self,
         request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let input = (!request.stdin.is_empty())
+            .then(|| -> Box<dyn Read + Send> { Box::new(Cursor::new(request.stdin.clone())) });
+        Local::run(request, input, watch, output)
+    }
+
+    fn exec_from(
+        &self,
+        request: &ExecRequest,
+        input: Source<'static>,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let input = reader(input).map_err(Failure::before_start)?;
+        Local::run(request, Some(input), watch, output)
+    }
+}
+
+impl Local {
+    /// Runs a process with `input` as its standard input. Ends it when the
+    /// deadline passes, the run is canceled, or `input` fails.
+    fn run(
+        request: &ExecRequest,
+        input: Option<Box<dyn Read + Send>>,
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
@@ -510,19 +588,17 @@ impl Machine for Local {
             _ => start_failed(format!("{name} cannot be started: {e}")),
         })?;
 
-        let input = child.stdin.take().and_then(|pipe| {
-            if request.stdin.is_empty() {
-                return None;
-            }
-            let data = request.stdin.clone();
-            Some(thread::spawn(move || write_input(pipe, &data)))
+        let feed = Feed::default();
+        let input = child.stdin.take().zip(input).map(|(pipe, input)| {
+            let input = feed.input(input);
+            thread::spawn(move || write_input(pipe, input))
         });
         let (to, reports) = mpsc::channel();
         if let Some(pipe) = child.stdout.take() {
-            read_pieces(Stream::Stdout, pipe, to.clone());
+            read_pieces(Stream::Stdout, pipe, to.clone(), None);
         }
         if let Some(pipe) = child.stderr.take() {
-            read_pieces(Stream::Stderr, pipe, to.clone());
+            read_pieces(Stream::Stderr, pipe, to.clone(), None);
         }
         let group = Group::new(child.id());
         let waited = Arc::clone(&group.waited);
@@ -531,7 +607,12 @@ impl Machine for Local {
             waited.store(true, Ordering::Release);
             let _ = to.send(Report::Exited(status));
         });
-        let got = collect(&group, &reports, watch, output);
+        let got = collect(&group, &reports, &feed, watch, output);
+        // The process is gone, unless a stop ended it a moment ago.
+        feed.over(Duration::ZERO);
+        if let Some(failure) = got.unfed {
+            return Err(failure);
+        }
         let stopped = got.stopped;
         let (stdout, stderr) = (got.stdout, got.stderr);
         let status = match (got.status, stopped) {

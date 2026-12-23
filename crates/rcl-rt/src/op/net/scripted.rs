@@ -7,10 +7,11 @@ use super::download::wanted;
 use super::request::Http;
 use super::{CONNECT_TIMEOUT, Got, arg, redirects, upload};
 use crate::diag::Code;
-use crate::engine::{Args, OpInfo, Operation};
+use crate::engine::{Args, OpCx, OpInfo, Operation};
 use crate::host::{Answers, Failure, Progress};
 use crate::op::contract;
 use crate::value::{Type, Value};
+use crate::world::stream_argument;
 
 /// The arguments that every network operation has.
 fn common(info: &OpInfo, args: &Args, url: &'static str) -> Vec<(&'static str, Value)> {
@@ -48,13 +49,26 @@ fn status(value: &Value) -> Result<i64, Failure> {
 }
 
 /// A request, or `http.check`, whose result has the status alone.
-pub(super) fn request(script: &dyn Answers, op: &Http, args: &Args) -> Result<Got, Failure> {
+pub(super) fn request(
+    script: &dyn Answers,
+    op: &Http,
+    cx: &OpCx<'_>,
+    args: &Args,
+) -> Result<Got, Failure> {
     let info = op.info();
     let mut sent = common(info, args, "url");
     sent.push(("redirects", Value::int(redirects(info, args))));
     let mut fields = vec![("statusCode", Type::Int)];
     if let Some(max) = op.max_body(args) {
-        sent.push(("body", arg(info, args, "body").clone()));
+        let body = arg(info, args, "body");
+        let body = match body.as_stream() {
+            None => body.clone(),
+            Some(stream) => {
+                let source = cx.streams.open(stream).map_err(Failure::before_start)?;
+                stream_argument(source, Progress::Unknown)?
+            }
+        };
+        sent.push(("body", body));
         sent.push(("maxBody", Value::int(max)));
         fields.push(("headers", Type::Map(Box::new(Type::String))));
         fields.push(("body", Type::Any));

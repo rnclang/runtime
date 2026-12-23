@@ -32,6 +32,7 @@
 //! script has started.
 
 mod call;
+mod stream;
 
 use std::io::{Cursor, Read};
 use std::sync::Arc;
@@ -39,10 +40,12 @@ use std::time::Duration;
 
 pub(super) use call::not_started;
 use call::{Call, Done, Kind};
+use stream::Received;
 
+use super::feed::Feed;
 use super::{
     CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo,
-    FileKind, Machine, Progress, Removal, Stream, WriteRequest, Written,
+    FileKind, Machine, Progress, Removal, Source, Stream, WriteRequest, Written,
 };
 use crate::clock::Watch;
 use crate::diag::Code;
@@ -71,7 +74,7 @@ pub const BOOTSTRAP: &str = concat!(
 pub const COMMAND: [&str; 5] = ["sh", "-c", "eval \"$1\"", "rcl", BOOTSTRAP];
 
 /// The scripts, by name, for tests that read them.
-pub const SCRIPTS: [(&str, &str); 14] = [
+pub const SCRIPTS: [(&str, &str); 16] = [
     ("prelude.sh", PRELUDE),
     ("stat.sh", STAT),
     ("list.sh", LIST),
@@ -79,6 +82,8 @@ pub const SCRIPTS: [(&str, &str); 14] = [
     ("look.sh", LOOK),
     ("attrs.sh", ATTRS),
     ("write.sh", WRITE),
+    ("receive.sh", RECEIVE),
+    ("same.sh", SAME),
     ("mkdir.sh", MKDIR),
     ("remove.sh", REMOVE),
     ("link.sh", LINK),
@@ -95,6 +100,8 @@ const READ: &str = include_str!("read.sh");
 const LOOK: &str = include_str!("look.sh");
 const ATTRS: &str = include_str!("attrs.sh");
 const WRITE: &str = include_str!("write.sh");
+const RECEIVE: &str = include_str!("receive.sh");
+const SAME: &str = include_str!("same.sh");
 const MKDIR: &str = include_str!("mkdir.sh");
 const REMOVE: &str = include_str!("remove.sh");
 const LINK: &str = include_str!("link.sh");
@@ -272,6 +279,76 @@ impl Posix {
         call.finish(&*self.transport, watch)
     }
 
+    /// Starts the program of `request` with `input` as its standard input,
+    /// or with the file `from` of the machine. Gives its name for messages.
+    fn program<'r>(
+        &self,
+        request: &'r ExecRequest,
+        from: Option<&str>,
+        input: Input,
+        watch: &Watch<'_>,
+    ) -> Result<(&'r str, Call), Failure> {
+        let Some(name) = request.cmd.first() else {
+            return Err(Failure::new(
+                Code::PROGRAM_NOT_FOUND,
+                Progress::NotStarted,
+                "the command is empty",
+            ));
+        };
+        let mut script = Script::new();
+        script.var("rcl_prog", name);
+        if let Some(dir) = &request.workdir {
+            script.var("rcl_dir", &relative(dir));
+        }
+        let mut assignments = String::new();
+        for (key, value) in &request.env {
+            settable(key)?;
+            assignments.push_str(key);
+            assignments.push('=');
+            assignments.push_str(&quote(value));
+            assignments.push(' ');
+        }
+        if let Some((_, path)) = request.env.iter().rev().find(|(k, _)| k == "PATH") {
+            script.var("rcl_haspath", "1");
+            script.var("rcl_path", path);
+        }
+        script.var("rcl_env", &assignments);
+        script.args(&request.cmd[1..]);
+        for value in request.cmd.iter().chain(request.env.iter().map(|(_, v)| v)) {
+            no_nul(value)?;
+        }
+        if let Some(path) = from {
+            no_nul(path)?;
+            script.var("rcl_in", &operand(path));
+        }
+        let call = Call::start(
+            &*self.transport,
+            &script.finish(EXEC),
+            input,
+            Kind::Program,
+            &|| watch.stop(),
+        )?;
+        Ok((name, call))
+    }
+
+    /// Opens a regular file: its size, and a reader that waits for its
+    /// content, or with `polled` one that gives up after a moment.
+    fn content(&self, path: &str, polled: bool) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(path));
+        let call = Call::start(
+            &*self.transport,
+            &script.finish(READ),
+            empty(),
+            Kind::Content,
+            &|| None,
+        )?;
+        let (size, reader) = call
+            .reader(Arc::clone(&self.transport), polled)
+            .map_err(|f| about(f, path))?;
+        Ok((size.ok_or_else(|| unreadable(path))?, reader))
+    }
+
     /// Describes `path` as the script `stat.sh` gives it.
     fn entry(&self, path: &str) -> Result<Option<Entry>, Failure> {
         let mut script = Script::new();
@@ -303,44 +380,35 @@ impl Machine for Posix {
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
-        let Some(name) = request.cmd.first() else {
-            return Err(Failure::new(
-                Code::PROGRAM_NOT_FOUND,
-                Progress::NotStarted,
-                "the command is empty",
-            ));
-        };
-        let mut script = Script::new();
-        script.var("rcl_prog", name);
-        if let Some(dir) = &request.workdir {
-            script.var("rcl_dir", &relative(dir));
-        }
-        let mut assignments = String::new();
-        for (key, value) in &request.env {
-            settable(key)?;
-            assignments.push_str(key);
-            assignments.push('=');
-            assignments.push_str(&quote(value));
-            assignments.push(' ');
-        }
-        if let Some((_, path)) = request.env.iter().rev().find(|(k, _)| k == "PATH") {
-            script.var("rcl_haspath", "1");
-            script.var("rcl_path", path);
-        }
-        script.var("rcl_env", &assignments);
-        script.args(&request.cmd[1..]);
-        for value in request.cmd.iter().chain(request.env.iter().map(|(_, v)| v)) {
-            no_nul(value)?;
-        }
         let input: Input = Box::new(Cursor::new(request.stdin.clone()));
-        let call = Call::start(
-            &*self.transport,
-            &script.finish(EXEC),
-            input,
-            Kind::Program,
-            &|| watch.stop(),
-        )?;
-        call.exec(&*self.transport, name, watch, output)
+        let (name, call) = self.program(request, None, input, watch)?;
+        call.exec(&*self.transport, name, None, watch, output)
+    }
+
+    fn exec_from(
+        &self,
+        request: &ExecRequest,
+        input: Source<'static>,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        match input {
+            Source::File(path) => {
+                let (name, call) = self.program(request, Some(&path), empty(), watch)?;
+                call.exec(&*self.transport, name, None, watch, output)
+            }
+            Source::Reader(reader) => {
+                let feed = Feed::default();
+                let result = self
+                    .program(request, None, Box::new(feed.input(reader)), watch)
+                    .and_then(|(name, call)| {
+                        call.exec(&*self.transport, name, Some(&feed), watch, output)
+                    });
+                // The process is gone, or it cannot be waited for any longer.
+                feed.over(Duration::ZERO);
+                result
+            }
+        }
     }
 
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
@@ -392,21 +460,24 @@ impl Machine for Posix {
     }
 
     fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
-        let mut script = Script::new();
-        script.var("rcl_p", &operand(path));
-        let call = Call::start(
-            &*self.transport,
-            &script.finish(READ),
-            empty(),
-            Kind::Content,
-            &|| None,
-        )?;
-        call.reader(Arc::clone(&self.transport))
-            .map_err(|f| about(f, path))
+        Ok(self.content(path, false)?.1)
+    }
+
+    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        self.content(path, true)
     }
 
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
-        write(self, request, watch)
+        write(self, request, None, watch)
+    }
+
+    fn write_from(
+        &self,
+        request: &WriteRequest,
+        content: Source<'_>,
+        watch: &Watch<'_>,
+    ) -> Result<Written, Failure> {
+        write(self, request, Some(content), watch)
     }
 
     fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
@@ -530,13 +601,17 @@ impl Posix {
 }
 
 /// `write` (operations.md, section 4.2): look at the target, compare, and
-/// then set the attributes in place or replace the file.
-fn write(machine: &Posix, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+/// then set the attributes in place or replace the file. The content is
+/// that of `source`, if there is one, and otherwise that of the request.
+fn write(
+    machine: &Posix,
+    request: &WriteRequest,
+    source: Option<Source<'_>>,
+    watch: &Watch<'_>,
+) -> Result<Written, Failure> {
     let path = &request.path;
-    let size = request
-        .content
-        .as_ref()
-        .map_or_else(|| "-1".to_owned(), |c| c.len().to_string());
+    let given = request.content.as_ref().filter(|_| source.is_none());
+    let size = given.map_or_else(|| "-1".to_owned(), |c| c.len().to_string());
     let mut script = Script::new();
     script.var("rcl_p", &operand(path));
     script.var("rcl_size", &size);
@@ -545,21 +620,72 @@ fn write(machine: &Posix, request: &WriteRequest, watch: &Watch<'_>) -> Result<W
         .map_err(|f| about(f, path))?;
     let look = Look::parse(&done.stdout).ok_or_else(|| unreadable(path))?;
     let target = look.target.as_str();
-    let linked = target != operand(path);
-    let unchanged = Written::default();
-    let changed = Written {
-        changed: true,
-        warnings: Vec::new(),
-    };
-    let Some(old) = look.entry else {
-        if !look.directory {
+    match &look.entry {
+        None if !look.directory => {
             return Err(Failure::new(
                 Code::FILE_NOT_FOUND,
                 Progress::Completed,
                 format!("the directory of {target} does not exist"),
             ));
         }
-        let Some(content) = &request.content else {
+        Some(old) if old.kind != FileKind::File => {
+            return Err(wrong_kind(target, old.kind, "a regular file"));
+        }
+        _ => {}
+    }
+    let Some(source) = source else {
+        return replace(
+            machine,
+            request,
+            &look,
+            given.map(|c| Content::Bytes(c)),
+            watch,
+        );
+    };
+    if request.compare {
+        return Ok(Written {
+            changed: true,
+            warnings: Vec::new(),
+        });
+    }
+    let new = machine.receive(target, source, watch)?;
+    let written = replace(machine, request, &look, Some(Content::New(&new)), watch);
+    if written.is_err() {
+        // The call that takes the new file may not have started.
+        machine.discard(&new);
+    }
+    written
+}
+
+/// Where the file that takes the place of a target gets its content.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    /// From the call that writes it.
+    Bytes(&'a [u8]),
+    /// From the new file that an earlier call made.
+    New(&'a Received),
+}
+
+/// The part of `write` after the look at the target: gives it the
+/// attributes, or the content too if it has another one. Without a content
+/// only the attributes count.
+fn replace(
+    machine: &Posix,
+    request: &WriteRequest,
+    look: &Look,
+    content: Option<Content<'_>>,
+    watch: &Watch<'_>,
+) -> Result<Written, Failure> {
+    let path = &request.path;
+    let target = look.target.as_str();
+    let linked = target != operand(path);
+    let unchanged = Written::default();
+    let changed = Written {
+        changed: true,
+        warnings: Vec::new(),
+    };
+    let Some(old) = &look.entry else {
+        let Some(content) = content else {
             return Err(Failure::new(
                 Code::FILE_NOT_FOUND,
                 Progress::Completed,
@@ -580,16 +706,17 @@ fn write(machine: &Posix, request: &WriteRequest, watch: &Watch<'_>) -> Result<W
         };
         return new.write(machine, content, request, None, watch);
     };
-    if old.kind != FileKind::File {
-        return Err(wrong_kind(target, old.kind, "a regular file"));
-    }
-    let same = match &request.content {
+    let same = match content {
         None => true,
-        Some(content) => look.content.as_deref() == Some(content.as_slice()),
+        Some(Content::Bytes(bytes)) => look.content.as_deref() == Some(bytes),
+        Some(Content::New(new)) => new.size == old.size && machine.same(new, target, watch)?,
     };
     if same {
+        if let Some(Content::New(new)) = content {
+            machine.discard(new);
+        }
         let change = Change::of(
-            &old,
+            old,
             request.owner.as_deref(),
             request.group.as_deref(),
             request.mode,
@@ -610,7 +737,7 @@ fn write(machine: &Posix, request: &WriteRequest, watch: &Watch<'_>) -> Result<W
     let group = request.group.clone().unwrap_or_else(|| old.gid.to_string());
     let new = New {
         target,
-        old: Some(&old),
+        old: Some(old),
         owner: format!("{owner}:{group}"),
         mode: request.mode.unwrap_or(old.mode & 0o7777),
     };
@@ -618,7 +745,7 @@ fn write(machine: &Posix, request: &WriteRequest, watch: &Watch<'_>) -> Result<W
         path,
         mode: if linked { 0o600 } else { old.mode & 0o7777 },
     });
-    let content = request.content.as_deref().unwrap_or_default();
+    let content = content.unwrap_or(Content::Bytes(&[]));
     new.write(machine, content, request, backup, watch)
 }
 
@@ -641,7 +768,7 @@ impl New<'_> {
     fn write(
         &self,
         machine: &Posix,
-        content: &[u8],
+        content: Content<'_>,
         request: &WriteRequest,
         backup: Option<Backup<'_>>,
         watch: &Watch<'_>,
@@ -650,7 +777,17 @@ impl New<'_> {
         let mut script = Script::new();
         script.var("rcl_p", target);
         script.var("rcl_old", if self.old.is_some() { "1" } else { "0" });
-        script.var("rcl_size", &content.len().to_string());
+        let input = match content {
+            Content::Bytes(bytes) => {
+                script.var("rcl_size", &bytes.len().to_string());
+                Box::new(Cursor::new(bytes.to_vec()))
+            }
+            Content::New(new) => {
+                script.var("rcl_new", &new.path);
+                script.var("rcl_size", &new.size.to_string());
+                empty()
+            }
+        };
         script.var("rcl_own", &self.owner);
         script.var("rcl_mode", &format!("{:04o}", self.mode));
         if let Some(cmd) = &request.validate {
@@ -666,7 +803,6 @@ impl New<'_> {
             script.var("rcl_bkmode", &format!("{:04o}", backup.mode));
             script.var("rcl_osize", &old.size.to_string());
         }
-        let input: Input = Box::new(Cursor::new(content.to_vec()));
         let done = machine
             .run(WRITE, script, input, Some(watch))
             .map_err(|f| {

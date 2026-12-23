@@ -15,13 +15,13 @@ use rcl_rt::clock::{ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     Args, Diff, Env, Expr, Invocation, OpCx, Operation, Policy, Program, Scenario, Sequence,
-    Settings, Step,
+    Settings, Step, Streams,
 };
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::{
     DirectoryRequest, ExecRequest, ExecResult, Failure, FileInfo, FileKind, Machine, Progress,
-    Removal, Stream, WriteRequest, Written,
+    Removal, Source, Stream, WriteRequest, Written,
 };
 use rcl_rt::op::{DIRECTORY, FILE, FS_BYTES, FS_LIST, FS_READ, FS_STAT, LINK, RANDOM_STRING};
 use rcl_rt::value::{Type, Value, notation};
@@ -1137,6 +1137,19 @@ impl Default for CompareRow {
     }
 }
 
+/// The comparisons of this file have no stream among their arguments.
+struct NoStreams;
+
+impl Streams for NoStreams {
+    fn stream(&self, path: &str) -> Value {
+        panic!("a comparison made a stream of {path}")
+    }
+
+    fn open(&self, stream: &rcl_rt::value::Stream) -> Result<Source<'static>, Failure> {
+        panic!("a comparison opened {stream:?}")
+    }
+}
+
 fn compare(rows: Vec<CompareRow>) {
     for row in rows {
         let disk = Disk::new(&row.script);
@@ -1154,6 +1167,7 @@ fn compare(rows: Vec<CompareRow>) {
             output: &mut output,
             dry_run: true,
             terminal: &rcl_rt::terminal::NoTerminal,
+            streams: &NoStreams,
         };
         let (outcome, diff) = row.op.compare(&mut cx, &args);
         let calls: Vec<String> = row.script.iter().map(|(c, _)| (*c).to_owned()).collect();

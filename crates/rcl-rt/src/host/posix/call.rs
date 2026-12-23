@@ -19,12 +19,18 @@ use super::{
 };
 use crate::clock::Watch;
 use crate::diag::Code;
+use crate::host::feed::Feed;
 use crate::host::{ExecResult, Exit, Failure, Progress, Stream};
 
 /// How long the machine waits for the start of the script that ends a
 /// process. The deadline of the call has passed by then, or the run is
 /// canceled, so neither can limit this wait.
 const KILLER_START: Duration = Duration::from_secs(10);
+
+/// How long a call whose input is held open waits for the end of its
+/// process after the signals: the five seconds of `kill.sh`, and time for a
+/// slow connection.
+const GONE: Duration = Duration::from_secs(10);
 
 /// How much text before the report of the bootstrap a call keeps, for the
 /// message of a transport that refused.
@@ -289,6 +295,22 @@ impl Call {
         matches!(self.end, Some(End::Exit(Exit::Code(0)))) && self.record().is_none()
     }
 
+    /// Whether the process ended or the connection was lost.
+    pub(super) fn ended(&self) -> bool {
+        self.end.is_some()
+    }
+
+    /// What a script of the kind `Plain` printed so far.
+    pub(super) fn printed(&self) -> &[u8] {
+        &self.out.body
+    }
+
+    /// Takes what a script of the kind `Plain` printed, waiting at most
+    /// `wait`.
+    pub(super) fn poll(&mut self, wait: Duration) {
+        self.step(Some(wait), &mut |_, _| {});
+    }
+
     /// Runs a script of the kind `Plain` to its end, or ends it at the
     /// deadline of `watch`.
     pub(super) fn finish(
@@ -330,18 +352,34 @@ impl Call {
     }
 
     /// Runs the script of `exec` to its end, or ends its process at the
-    /// deadline of `watch` or at the cancellation.
+    /// deadline of `watch`, at the cancellation or when the source of its
+    /// input, `feed`, fails.
     pub(super) fn exec(
         mut self,
         transport: &dyn Transport,
         name: &str,
+        feed: Option<&Feed>,
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
         while self.end.is_none() {
+            if let Some(mut failure) = feed.and_then(Feed::failure) {
+                let alone = self.end(transport, (), output);
+                if !(self.out.go || self.err.go) && matches!(self.end, Some(End::Exit(_))) {
+                    failure.progress = Progress::NotStarted;
+                } else if alone {
+                    failure
+                        .message
+                        .push_str("; what the process started can go on");
+                }
+                return Err(failure);
+            }
             if let Some(code) = watch.stop() {
                 let started = self.out.go || self.err.go;
-                let alone = self.kill(transport) && started;
+                let alone = match feed {
+                    Some(_) => self.end(transport, (), output),
+                    None => self.kill(transport),
+                } && started;
                 return Ok(ExecResult {
                     exit: Exit::Unknown,
                     stdout: std::mem::take(&mut self.out.program),
@@ -378,12 +416,15 @@ impl Call {
         }
     }
 
-    /// Waits until the program of a `read` starts, and gives a reader of
-    /// its output.
+    /// Waits until the program of a `read` starts, and gives the size of the
+    /// file, if the script said it, and a reader of its content. With
+    /// `polled`, a read that has to wait fails with `WouldBlock` after a
+    /// moment.
     pub(super) fn reader(
         mut self,
         transport: Arc<dyn Transport>,
-    ) -> Result<Box<dyn Read + Send>, Failure> {
+        polled: bool,
+    ) -> Result<(Option<u64>, Box<dyn Read + Send>), Failure> {
         let mut first = Vec::new();
         while !self.out.go && self.end.is_none() {
             self.step(None, &mut |stream, bytes| {
@@ -395,21 +436,69 @@ impl Call {
         if !self.out.go {
             return Err(self.failure(&*transport));
         }
-        Ok(Box::new(Reader {
-            call: self,
-            transport,
-            buf: first,
-            pos: 0,
-        }))
+        let size = std::str::from_utf8(&self.out.body)
+            .ok()
+            .and_then(|line| line.trim_end().parse().ok());
+        Ok((
+            size,
+            Box::new(Reader {
+                call: self,
+                transport,
+                polled,
+                buf: first,
+                pos: 0,
+            }),
+        ))
     }
 
-    /// Ends the process of the call: starts the script that sends `TERM`
-    /// and `KILL`, and waits until it has started. Without the report of
-    /// the shell, it can only close the channel. Gives whether the signals
-    /// go to the process alone and not to a group.
+    /// Ends the process of the call as [`signal`](Call::signal) does, and
+    /// lets it go. Without a signal, it can only close the channel. Gives
+    /// whether the signals go to the process alone and not to a group.
     fn kill(&mut self, transport: &dyn Transport) -> bool {
+        let started = self.signal(transport);
+        match self.channel.take() {
+            Some(channel) if started => channel.detach(),
+            _ => {}
+        }
+        self.alone()
+    }
+
+    /// Ends the process of the call and waits until it is gone, [`GONE`] at
+    /// most. `input` keeps the input of the call open and is dropped right
+    /// after the signal. The script `receive.sh` needs that: a shell without
+    /// a group gets the signal alone, and it cleans up only when the `cat`
+    /// that it waits for sees the end. A program must not see the end of a
+    /// part, so its input is not given here and stays open. Gives what
+    /// [`kill`](Call::kill) gives.
+    pub(super) fn end<T>(
+        &mut self,
+        transport: &dyn Transport,
+        input: T,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> bool {
+        let signaled = self.signal(transport);
+        drop(input);
+        if signaled {
+            let until = Instant::now() + GONE;
+            while self.end.is_none() && Instant::now() < until {
+                self.step(Some(POLL), output);
+            }
+        }
+        self.channel = None;
+        self.alone()
+    }
+
+    /// Whether the shell of the call leads no group, so that a signal
+    /// reaches its process alone.
+    fn alone(&self) -> bool {
+        self.report.is_some_and(|(_, group)| !group)
+    }
+
+    /// Starts the script that sends `TERM` and `KILL` to the process of the
+    /// call, and waits until it has started. Gives whether it did; without
+    /// the report of the shell there is no process to name.
+    fn signal(&mut self, transport: &dyn Transport) -> bool {
         let Some((pid, group)) = self.report else {
-            self.channel = None;
             return false;
         };
         let target = if group {
@@ -422,7 +511,7 @@ impl Call {
         let until = Instant::now() + KILLER_START;
         let late = || (Instant::now() >= until).then_some(Code::TIMEOUT);
         let script = script.finish(KILL);
-        let started = match Call::start(transport, &script, empty(), Kind::Plain, &late) {
+        match Call::start(transport, &script, empty(), Kind::Plain, &late) {
             Ok(mut killer) => {
                 while killer.report.is_none() && killer.end.is_none() {
                     let left = until.saturating_duration_since(Instant::now());
@@ -438,12 +527,7 @@ impl Call {
                 started
             }
             Err(_) => false,
-        };
-        match self.channel.take() {
-            Some(channel) if started => channel.detach(),
-            _ => {}
         }
-        !group
     }
 }
 
@@ -490,6 +574,8 @@ fn poll(watch: Option<&Watch<'_>>) -> Option<Duration> {
 struct Reader {
     call: Call,
     transport: Arc<dyn Transport>,
+    /// Whether a read gives up after a moment without output.
+    polled: bool,
     buf: Vec<u8>,
     pos: usize,
 }
@@ -513,11 +599,16 @@ impl Read for Reader {
                 return Err(std::io::Error::other(failure));
             }
             let buf = &mut self.buf;
-            self.call.step(None, &mut |stream, bytes| {
-                if stream == Stream::Stdout {
-                    buf.extend_from_slice(bytes);
-                }
-            });
+            let came = self
+                .call
+                .step(self.polled.then_some(POLL), &mut |stream, bytes| {
+                    if stream == Stream::Stdout {
+                        buf.extend_from_slice(bytes);
+                    }
+                });
+            if !came {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
         }
     }
 }

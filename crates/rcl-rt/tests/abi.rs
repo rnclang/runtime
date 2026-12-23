@@ -824,7 +824,7 @@ fn the_tables_name_their_fields() {
 /// `output`.
 #[test]
 fn the_operations_name_their_arguments_and_results() {
-    let want: [(&str, &str, &[&str], &[&str]); 23] = [
+    let want: [(&str, &str, &[&str], &[&str]); 24] = [
         ("rcl_op_message", "core/message", &["text"], &[]),
         (
             "rcl_op_exec",
@@ -844,6 +844,7 @@ fn the_operations_name_their_arguments_and_results() {
         ("rcl_op_fail", "core/fail", &["text", "code"], &[]),
         ("rcl_op_fs_read", "core/fs.read", &["path"], &[]),
         ("rcl_op_fs_bytes", "core/fs.bytes", &["path", "limit"], &[]),
+        ("rcl_op_fs_stream", "core/fs.stream", &["path"], &[]),
         ("rcl_op_fs_stat", "core/fs.stat", &["path"], &[]),
         ("rcl_op_fs_list", "core/fs.list", &["path", "kind"], &[]),
         (

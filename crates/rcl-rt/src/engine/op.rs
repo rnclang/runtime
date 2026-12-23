@@ -1,6 +1,7 @@
 //! The interface of an operation, and the result record that the engine
 //! builds around what an operation does (operations.md, section 1).
 
+use super::stream::Streams;
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
 pub use crate::host::{Failure, Progress};
@@ -297,6 +298,8 @@ pub struct OpCx<'a> {
     pub dry_run: bool,
     /// The terminal that prompts ask on (operations.md, section 5.1).
     pub terminal: &'a dyn Terminal,
+    /// Makes and opens streams (network.md, section 10).
+    pub streams: &'a dyn Streams,
 }
 
 impl<'a> OpCx<'a> {
@@ -344,6 +347,8 @@ pub trait Operation: Send + Sync {
     /// `host` does (sessions.md, section 1.3). The engine makes the session
     /// ready before each try and gives the operation its machine. An
     /// operation that needs no session works on the machine of the program.
+    /// One of the interface `host` that touches no machine, `fs.stream`,
+    /// has the session of its step without opening it.
     fn needs_session(&self) -> bool {
         self.info().host
     }

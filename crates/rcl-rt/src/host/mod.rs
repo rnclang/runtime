@@ -7,10 +7,10 @@
 //!
 //! | Call | Does |
 //! |---|---|
-//! | `exec` | Starts a program with arguments, environment, working directory and input. Gives the exit code or the signal, and the two outputs. Ends the process when its deadline passes |
+//! | `exec`, `exec_from` | Start a program with arguments, environment, working directory and input. Give the exit code or the signal, and the two outputs. End the process when its deadline passes. The input of `exec_from` comes from a [`Source`] |
 //! | `stat`, `list` | Describe a path or the entries of a directory |
 //! | `read`, `open` | Open a file and give a reader; `open` also says how many bytes the file has |
-//! | `write`, `write_from` | Make a file have a content, owner, group and mode, replacing it in one step. Say whether they changed anything, and return warnings. `write` can only compare. The content of `write_from` comes from a reader |
+//! | `write`, `write_from` | Make a file have a content, owner, group and mode, replacing it in one step. Say whether they changed anything, and return warnings. `write` can only compare. The content of `write_from` comes from a [`Source`] |
 //! | `directory` | Makes a directory exist with an owner, group and mode |
 //! | `remove`, `link` | Remove a path; make a symbolic link |
 //! | `create` | Creates a file that nothing had the path of, through a new file and a hard link, or gives the content of the file that has the path |
@@ -28,6 +28,7 @@
 //! with its owner and mode in the order of operations.md, section 4.7. A
 //! machine that does not have a call fails with `RCL5006`.
 
+mod feed;
 pub mod local;
 pub mod posix;
 pub mod scripted;
@@ -110,6 +111,35 @@ impl Failure {
 }
 
 impl Failure {
+    /// The same failure, of something that has to succeed before the
+    /// operation starts.
+    #[must_use]
+    pub fn before_start(self) -> Failure {
+        Failure {
+            progress: Progress::NotStarted,
+            ..self
+        }
+    }
+
+    /// The failure of a write whose content could not be read further. The
+    /// target is as it was, however far the source got.
+    pub(crate) fn of_content(error: std::io::Error) -> Failure {
+        match Failure::from_io(error) {
+            Ok(f) if f.progress == Progress::Unknown && f.code != Code::CONNECTION_LOST => {
+                Failure {
+                    progress: Progress::Completed,
+                    ..f
+                }
+            }
+            Ok(f) => f,
+            Err(e) => Failure::new(
+                Code::FILE_ERROR,
+                Progress::Completed,
+                format!("the content cannot be read: {e}"),
+            ),
+        }
+    }
+
     /// The failure inside an error that was made from one, or the error
     /// itself.
     pub fn from_io(error: std::io::Error) -> Result<Failure, std::io::Error> {
@@ -149,6 +179,30 @@ pub struct ExecRequest {
     pub workdir: Option<String>,
     /// The bytes of the standard input. The input ends after them.
     pub stdin: Vec<u8>,
+}
+
+/// Where a call reads bytes that are no value of the scenario: the content
+/// of a file or the input of a process.
+pub enum Source<'a> {
+    /// The regular file at this path of the same machine. A machine behind
+    /// a session reads it there, so its bytes do not pass through the
+    /// program (network.md, section 10.4).
+    File(String),
+    /// A reader. An error that was made from a [`Failure`] is the failure
+    /// of the call. A reader that has to wait can fail with
+    /// [`WouldBlock`](std::io::ErrorKind::WouldBlock) after a few
+    /// milliseconds, as a [`Connection`] does; the call then looks at its
+    /// limits and reads again.
+    Reader(Box<dyn Read + Send + 'a>),
+}
+
+impl fmt::Debug for Source<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::File(path) => f.debug_tuple("File").field(path).finish(),
+            Source::Reader(_) => f.write_str("Reader"),
+        }
+    }
 }
 
 /// How a process ended.
@@ -500,6 +554,26 @@ pub trait Machine: Send + Sync {
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure>;
 
+    /// Starts a program like `exec`, with the bytes of `input` as its
+    /// standard input. The `stdin` of the request is not used.
+    ///
+    /// The input is read piece by piece while the process runs. When it
+    /// fails, the process is ended like at a deadline, and its input stays
+    /// open until it ended, so that it never takes a part for the whole.
+    /// The call then fails with the failure of the input and the progress
+    /// `Unknown`, or `NotStarted` if nothing started (network.md, section
+    /// 10.4).
+    fn exec_from(
+        &self,
+        request: &ExecRequest,
+        input: Source<'static>,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let _ = (request, input, watch, output);
+        Err(unsupported(self.name(), "an input from a stream"))
+    }
+
     /// Describes a path without following a link at its end, or gives
     /// `None` if nothing is there or the path passes through something that
     /// is not a directory.
@@ -522,7 +596,9 @@ pub trait Machine: Send + Sync {
     }
 
     /// Opens a regular file like `read`, and says how many bytes it has. The
-    /// file can change while it is read.
+    /// file can change while it is read. A read that has to wait can fail
+    /// with [`WouldBlock`](std::io::ErrorKind::WouldBlock), as that of a
+    /// [`Source`] can.
     fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
         let _ = path;
         Err(unsupported(self.name(), "open"))
@@ -536,26 +612,26 @@ pub trait Machine: Send + Sync {
         Err(unsupported(self.name(), "write"))
     }
 
-    /// Makes a file have the content of a reader, like `write` in
+    /// Makes a file have the content of a source, like `write` in
     /// everything else. The `content` of the request is not used. With
     /// `compare` nothing is read or written, and the content counts as
     /// another one.
     ///
-    /// The reader is read once, to its end, after the checks of the target.
+    /// The source is read once, to its end, after the checks of the target.
     /// The content goes into the new file, which is then compared with the
-    /// target. When the reader fails, the target is as it was, and the
-    /// failure is the one of the reader ([`Failure::from_io`]), with the
+    /// target. When the source fails, the target is as it was, and the
+    /// failure is the one of the source ([`Failure::from_io`]), with the
     /// progress `Completed` unless nothing started or the connection to the
     /// machine was lost (network.md, sections 7 and 10.4). The deadline and
     /// the cancellation of `watch` end the call between two pieces.
     fn write_from(
         &self,
         request: &WriteRequest,
-        content: &mut dyn Read,
+        content: Source<'_>,
         watch: &Watch<'_>,
     ) -> Result<Written, Failure> {
         let _ = (request, content, watch);
-        Err(unsupported(self.name(), "a write from a reader"))
+        Err(unsupported(self.name(), "a write from a stream"))
     }
 
     /// Makes a directory exist with an owner, group and mode, creating the

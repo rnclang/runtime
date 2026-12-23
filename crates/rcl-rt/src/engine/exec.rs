@@ -9,6 +9,7 @@
 //! the same code for all of them.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::clock::{Cancellation, Clock, InCleanup, Waited, Watch};
 use crate::diag::{Code, EvalError};
@@ -22,6 +23,7 @@ use crate::engine::output::Pieces;
 use crate::engine::repeat::{Limits, Place};
 use crate::engine::run::{Change, Engine, Fault, Inside, Scope, SeqEnd, Tally, aggregate};
 use crate::engine::session::{Kept, Need, Session, Steps, Which};
+use crate::engine::stream::TryStreams;
 use crate::engine::{
     Body, Frame, Invocation, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step, sequence_result,
 };
@@ -236,6 +238,9 @@ struct TryEnd {
     /// What the steps inside an operation that is a module have for its
     /// event.
     inside: Inside,
+    /// Whether the connection that the try lost is the one of a stream and
+    /// not the one of its target.
+    stream_lost: bool,
 }
 
 impl TryEnd {
@@ -251,6 +256,7 @@ impl TryEnd {
             diff: None,
             passed: None,
             inside: Inside::default(),
+            stream_lost: false,
         }
     }
 
@@ -463,7 +469,7 @@ impl Engine<'_, '_> {
         // operation if it is ready.
         if let Some(guard) = &inv.guard {
             let ready = |engine: &Engine<'_, '_>| match &inv.body {
-                Body::Op(op) if op.needs_session() => engine
+                Body::Op(op) if op.info().host => engine
                     .session_at(inv.target.unwrap_or(SessionAddr::Target), scope, control)
                     .machine_name(engine.env.target),
                 _ => None,
@@ -638,7 +644,9 @@ impl Engine<'_, '_> {
                         known,
                         ..
                     },
-                ) if *action != Action::LeaveOut || (*known && op.checks_machine(args)) => {
+                ) if op.needs_session()
+                    && (*action != Action::LeaveOut || (*known && op.checks_machine(args))) =>
+                {
                     // Inside an operation that is a module, the events of
                     // the session name the invocation of that operation.
                     let pos = control.operation().unwrap_or(inv.pos);
@@ -739,6 +747,7 @@ impl Engine<'_, '_> {
                     // the next operation that needs the session opens it
                     // again (design/runtime.md, section 13.18).
                     if let (Some(session), Some(ready)) = (&places.target, &ready)
+                        && !end.stream_lost
                         && end
                             .outcome
                             .failure
@@ -1493,19 +1502,35 @@ impl Engine<'_, '_> {
                 };
                 // A session whose type performs one operation at a time is
                 // held for the try (sessions.md, section 2.3).
-                let _held = places.target.as_ref().and_then(|s| s.exclusive(clock));
+                let _held = places
+                    .target
+                    .as_ref()
+                    .filter(|_| op.needs_session())
+                    .and_then(|s| s.exclusive(clock));
                 // A machine that answers per operation, such as the scripted
                 // host, gets the operation of the try.
                 let contract = op.info();
+                let watch = Watch {
+                    clock: try_clock,
+                    deadline: limit,
+                };
                 let scoped = target.scoped(OpScope {
                     name: contract.event_name(),
                     names: contract.args,
                     values: args.values(),
-                    watch: Watch {
-                        clock: try_clock,
-                        deadline: limit,
-                    },
+                    watch,
                 });
+                let streams = TryStreams {
+                    engine: &*self,
+                    target: places.target.as_ref(),
+                    need: Need {
+                        at: control.operation().unwrap_or(inv.pos),
+                        watch,
+                        control,
+                        step: info,
+                    },
+                    lost: Arc::new(AtomicBool::new(false)),
+                };
                 let mut cx = OpCx {
                     clock: try_clock,
                     machine: scoped.as_deref().unwrap_or(target),
@@ -1513,6 +1538,7 @@ impl Engine<'_, '_> {
                     output: &mut output,
                     dry_run: self.env.mode.dry_run(),
                     terminal: self.env.terminal,
+                    streams: &streams,
                 };
                 let (mut outcome, diff) = match action {
                     Action::Compare => op.compare(&mut cx, args),
@@ -1539,6 +1565,7 @@ impl Engine<'_, '_> {
                     f.code = code;
                 }
                 let mut end = TryEnd::of(outcome);
+                end.stream_lost = streams.lost.load(Ordering::SeqCst);
                 // A comparison that found a change, or cannot tell, leaves
                 // the change out (dry-run.md, section 5.2).
                 if *action == Action::Compare && end.outcome.failure.is_none() {
@@ -1668,7 +1695,7 @@ impl Engine<'_, '_> {
     fn places(&self, inv: &Invocation, scope: &Scope<'_>, control: &Control) -> Places {
         let at = |addr: SessionAddr| self.session_at(addr, scope, control);
         match &inv.body {
-            Body::Op(op) if op.needs_session() => Places {
+            Body::Op(op) if op.info().host => Places {
                 target: Some(at(inv.target.unwrap_or(SessionAddr::Target))),
                 ..Places::default()
             },

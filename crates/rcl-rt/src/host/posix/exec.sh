@@ -5,7 +5,14 @@
 # section 3.1. It gets the name rcl_prog as its first argument where the
 # shell would find the same file by that name, and its path otherwise. It
 # replaces the shell, so the transport reports its own exit code or signal,
-# and it reads the rest of the input.
+# and it reads the rest of the input, or the file rcl_in, if set. That path is
+# relative to the directory in which the shell started.
+if [ -n "$rcl_in" ]; then
+	[ -e "$rcl_in" ] || rcl_fail 5201 "cannot get its input: $rcl_in does not exist"
+	[ -f "$rcl_in" ] || rcl_fail 5203 "cannot get its input: $rcl_in is $(rcl_kind "$rcl_in"), not a regular file"
+	{ true <"$rcl_in"; } 2>/dev/null || rcl_fail 5202 "cannot get its input: $rcl_in cannot be read"
+	exec <"$rcl_in"
+fi
 if [ -n "$rcl_dir" ]; then
 	[ -d "$rcl_dir" ] || rcl_fail 5103 'cannot be used as the working directory: it does not exist or is not a directory'
 	cd "$rcl_dir" 2>/dev/null || rcl_fail 5103 'cannot be used as the working directory'

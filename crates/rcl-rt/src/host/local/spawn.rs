@@ -9,17 +9,19 @@
 //! of SSH starts a command; a transport can also leave it in the group of
 //! the program, as `sudo` does.
 
-use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use super::{PIECE, Report, read_pieces, suppress_sigpipe};
+use super::{Report, read_pieces, write_input};
 use crate::diag::Code;
 use crate::host::posix::{Channel, Event, Input, Stop, Transport};
 use crate::host::{Exit, Failure, Progress, Stream};
+
+/// How many pieces of its outputs a process can be ahead of the reader.
+const ROOM: usize = 16;
 
 /// Starts commands as processes of the machine of the program.
 #[derive(Clone, Debug)]
@@ -61,23 +63,6 @@ impl Spawn {
     }
 }
 
-fn copy_input(mut pipe: ChildStdin, mut input: Input) -> io::Result<()> {
-    suppress_sigpipe(&pipe)?;
-    let mut buf = vec![0; PIECE];
-    loop {
-        let n = match input.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        match pipe.write_all(&buf[..n]) {
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
-            result => result?,
-        }
-    }
-}
-
 impl Transport for Spawn {
     /// The start of a process waits for nothing, so `stop` is not asked.
     fn start(
@@ -113,15 +98,18 @@ impl Transport for Spawn {
                 format!("{program} cannot be started: {e}"),
             )
         })?;
+        // The end of the process does not wait for room: whoever drops the
+        // channel must learn of it before it sends a signal.
         let (to, reports) = mpsc::channel();
+        let (room, taken) = mpsc::sync_channel(ROOM);
         if let Some(pipe) = child.stdin.take() {
-            thread::spawn(move || copy_input(pipe, input));
+            thread::spawn(move || write_input(pipe, input));
         }
         if let Some(pipe) = child.stdout.take() {
-            read_pieces(Stream::Stdout, pipe, to.clone());
+            read_pieces(Stream::Stdout, pipe, to.clone(), Some(room.clone()));
         }
         if let Some(pipe) = child.stderr.take() {
-            read_pieces(Stream::Stderr, pipe, to.clone());
+            read_pieces(Stream::Stderr, pipe, to.clone(), Some(room));
         }
         let pid = libc::pid_t::try_from(child.id()).unwrap_or(libc::pid_t::MAX);
         thread::spawn(move || {
@@ -130,6 +118,7 @@ impl Transport for Spawn {
         Ok(Box::new(Process {
             pid,
             reports,
+            taken,
             ended: [false, false],
             exit: None,
             done: false,
@@ -141,6 +130,8 @@ impl Transport for Spawn {
 struct Process {
     pid: libc::pid_t,
     reports: Receiver<Report>,
+    /// A place for each piece among the reports.
+    taken: Receiver<()>,
     /// Which outputs reached their ends.
     ended: [bool; 2],
     /// How the process ended, once the waiting thread knows.
@@ -175,7 +166,10 @@ impl Channel for Process {
                     .recv_timeout(until.saturating_duration_since(std::time::Instant::now())),
             };
             match report {
-                Ok(Report::Piece(stream, bytes)) => return Some(Event::Output(stream, bytes)),
+                Ok(Report::Piece(stream, bytes)) => {
+                    let _ = self.taken.try_recv();
+                    return Some(Event::Output(stream, bytes));
+                }
                 Ok(Report::End(stream, _)) => {
                     self.ended[usize::from(stream == Stream::Stderr)] = true;
                 }

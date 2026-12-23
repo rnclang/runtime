@@ -47,6 +47,7 @@ use std::sync::Arc;
 
 pub use clock::Clock;
 pub use machine::Machine;
+pub(crate) use machine::stream_argument;
 
 use self::channel::{Channel, Request};
 use crate::cli::{self, secrets};

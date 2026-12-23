@@ -16,7 +16,7 @@ use crate::clock::Watch;
 use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
-use crate::host::{Failure, Machine, Progress, WriteRequest};
+use crate::host::{Failure, Machine, Progress, Source, WriteRequest};
 use crate::net::{Answer, Body};
 use crate::op::contract::{self, net_download};
 use crate::op::fs::{check_path, failed};
@@ -180,14 +180,15 @@ fn download(cx: &OpCx<'_>, args: &Args) -> Result<Outcome, Failure> {
         cx.machine.write(&request, &watch)?
     } else {
         let info = &contract::NET_DOWNLOAD;
-        let mut fetch = Fetch {
+        let fetch = Fetch {
             requests: Requests::new(cx, info, args, "url")?,
             redirects: redirects(info, args),
             body: None,
             digest: Context::new(&SHA256),
             wanted,
         };
-        cx.machine.write_from(&request, &mut fetch, &watch)?
+        cx.machine
+            .write_from(&request, Source::Reader(Box::new(fetch)), &watch)?
     };
     Ok(Outcome {
         warnings: written.warnings,

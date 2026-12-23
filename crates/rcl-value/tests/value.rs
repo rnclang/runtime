@@ -2,8 +2,9 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Arc;
 
-use rcl_value::value::{Kind, RecordType, StrRef, Type, Value, notation};
+use rcl_value::value::{Kind, RecordType, StrRef, Stream, Type, Value, notation};
 
 /// Counts the allocations of the current thread, so that a test can show
 /// that something allocates nothing.
@@ -463,4 +464,34 @@ fn the_reader_rejects_values_that_do_not_fit() {
         assert_eq!(err.code.0, code, "{text}: {err}");
         assert_eq!(err.pointer, pointer, "{text}: {err}");
     }
+}
+
+/// A stream is written with its file and its session, or without the
+/// session where a call names the machine. It equals its copies alone and
+/// frees what it carries with the last of them. The notation reads none.
+#[test]
+fn a_stream_names_a_file_and_carries_its_source() {
+    let source = Arc::new(7);
+    let stream = |session| Value::stream(Stream::new("/a \"b\"", session, source.clone()));
+    let v = stream("web");
+    assert_eq!(
+        notation::write(&v),
+        r#"{"$stream":{"file":"/a \"b\"","session":"web"}}"#
+    );
+    assert_eq!(
+        notation::write(&stream("")),
+        r#"{"$stream":{"file":"/a \"b\""}}"#
+    );
+    let copy = v.clone();
+    assert_eq!(copy, v);
+    assert_ne!(v, stream("web"));
+    let found = copy.as_stream().unwrap();
+    assert_eq!((found.file(), found.session()), ("/a \"b\"", "web"));
+    assert_eq!(found.source().downcast_ref::<i32>(), Some(&7));
+    drop(v);
+    assert_eq!(Arc::strong_count(&source), 2);
+    drop(copy);
+    assert_eq!(Arc::strong_count(&source), 1);
+    assert!(Value::str("a").as_stream().is_none());
+    assert!(notation::read(r#"{"$stream":{"file":"/a"}}"#, &Type::Any).is_err());
 }

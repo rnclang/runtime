@@ -596,20 +596,16 @@ fn pour(from: &mut dyn Read, to: &mut File, path: &Path, watch: &Watch<'_>) -> R
         let n = match from.read(&mut piece) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                return Err(match Failure::from_io(e) {
-                    // The target is as it was, however far the source got.
-                    Ok(f) if f.progress == Progress::Unknown && f.code != Code::CONNECTION_LOST => {
-                        Failure {
-                            progress: Progress::Completed,
-                            ..f
-                        }
-                    }
-                    Ok(f) => f,
-                    Err(e) => fail(Code::FILE_ERROR, format!("the content cannot be read: {e}")),
-                });
+            // A source that has to wait: look at the limits and ask again.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
             }
+            Err(e) => return Err(Failure::of_content(e)),
         };
         to.write_all(&piece[..n])
             .map_err(|e| system(&e, "write", path))?;
