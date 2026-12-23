@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use rcl_rt::clock::SystemClock;
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{
-    Env, Expr, Invocation, Level, Operation, Policy, Program, RESULT_SLOT, RunInfo, Scenario,
+    Env, Expr, Invocation, Level, Operation, Part, Policy, Program, RESULT_SLOT, RunInfo, Scenario,
     Sequence, Settings, Step,
 };
 use rcl_rt::event::{Event, Position, Sink, StepState};
@@ -112,6 +112,20 @@ impl Call {
             .map(|(n, v)| (Value::str(n), Value::str(v)))
             .collect();
         self.value("headers", Value::map(entries).unwrap(), Level::Public)
+    }
+
+    /// Says that only these keys of the last argument are not public.
+    fn parts(mut self, keys: &[&str]) -> Call {
+        let parts = keys.iter().map(|k| Part::Key((*k).to_owned())).collect();
+        self.inv = self.inv.parts(parts);
+        self
+    }
+
+    /// Marks these fields of the result as sensitive.
+    fn sensitive(mut self, fields: &[&str]) -> Call {
+        let fields = fields.iter().map(|f| (*f).to_owned()).collect();
+        self.inv = self.inv.sensitive(fields);
+        self
     }
 
     fn policy(mut self, policy: Policy, value: Value) -> Call {
@@ -423,6 +437,25 @@ fn only_a_get_follows_redirections_up_to_its_limit() {
         before = got;
     }
 
+    // A request with a body is never sent again, so the body stays at the
+    // first server.
+    let s = Scratch::new("bodies");
+    let file = s.put("file", "body", 0o600);
+    for status in [301, 302, 303, 307, 308] {
+        let server = chain(status);
+        let to = url(&server, "/1");
+        for request in [
+            call(&HTTP_POST).text("url", &to).text("body", "body"),
+            call(&HTTP_PUT).text("url", &to).text("body", "body"),
+            call(&HTTP_PATCH).text("url", &to).text("body", "body"),
+            call(&NET_UPLOAD).text("path", &file).text("to", &to),
+        ] {
+            let ran = request.run(&machine);
+            assert_eq!(ran.fields("statusCode"), status.to_string());
+        }
+        assert_eq!(lines(&server).len(), 4, "{status}");
+    }
+
     // A redirection that names no URL of a server is the answer.
     for headers in [&[][..], &[("Location", "ftp://127.0.0.1/")]] {
         let server = Server::new(None, |_| answer(302, headers, b""));
@@ -503,6 +536,113 @@ fn credentials_stay_at_the_first_server() {
         .map(|got| got.header("authorization").map(str::to_owned))
         .collect();
     assert_eq!(got, [some(basic), some("Basic eW91Og==")]);
+}
+
+/// A secret goes to the first server in the login and the query of the URL
+/// and in headers. A redirection takes none of them, and no cookie of the
+/// first server, to another one (network.md, sections 4.3 and 9.4).
+#[test]
+fn nothing_secret_goes_to_another_server() {
+    let machine = TestMachine::default();
+    for op in [&HTTP_GET as &'static dyn Operation, &NET_DOWNLOAD] {
+        // The parts of `headers` that are not public, or none for all of
+        // them, and the header `Accept` that the other server gets.
+        for (parts, accept) in [
+            (&["PRIVATE-TOKEN", "x-api-key"][..], "text/plain"),
+            (&[], "*/*"),
+        ] {
+            let name = format!("{} {parts:?}", op.info().name);
+            let s = Scratch::new("secrets");
+            let other = always(200, "one");
+            let to = url(&other, "/stored");
+            let first = Server::new(None, move |got| {
+                let to = if got.line.contains("/in") {
+                    "/home"
+                } else {
+                    &to
+                };
+                let headers = [("Location", to), ("Set-Cookie", "session=secret")];
+                answer(302, &headers, b"")
+            });
+            let headers = [
+                ("PRIVATE-TOKEN", "secret-1"),
+                ("Accept", "text/plain"),
+                ("x-api-key", "secret-2"),
+            ]
+            .map(|(name, value)| (Value::str(name), Value::str(value)));
+            let start = url(&first, "/in?key=secret").replace("//", "//me:secret@");
+            let mut call = call(op)
+                .value("url", Value::str(&start), Level::Sensitive)
+                .value(
+                    "headers",
+                    Value::map(headers.into()).unwrap(),
+                    Level::Sensitive,
+                )
+                .parts(parts);
+            if op.info().name == "net.download" {
+                call = call.text("to", s.path("file"));
+            }
+            assert_eq!(call.run(&machine).error, None, "{name}");
+
+            let got = first.got();
+            assert_eq!(got.len(), 2, "{name}");
+            for request in got {
+                assert_eq!(request.header("private-token"), Some("secret-1"), "{name}");
+                assert_eq!(request.header("x-api-key"), Some("secret-2"), "{name}");
+                assert_eq!(request.header("accept"), Some("text/plain"), "{name}");
+                assert_eq!(request.header("cookie"), None, "{name}");
+            }
+            let got = other.got();
+            assert_eq!(got.len(), 1, "{name}");
+            assert_eq!(got[0].line, "GET /stored HTTP/1.1", "{name}");
+            assert_eq!(got[0].header("accept"), Some(accept), "{name}");
+            for own in [
+                "private-token",
+                "x-api-key",
+                "cookie",
+                "authorization",
+                "referer",
+            ] {
+                assert_eq!(got[0].header(own), None, "{name}");
+            }
+            assert!(!got[0].headers.concat().contains("secret"), "{name}");
+        }
+    }
+}
+
+/// The address of a redirection comes from a header of an answer. A message
+/// does not name it if the result, or the first URL, is not public.
+#[test]
+fn a_message_names_another_server_only_if_it_is_public() {
+    let machine = TestMachine::default();
+    let closed = format!("http://localhost:{}/", closed_port());
+    let to = closed.clone();
+    let first = Server::new(None, move |_| answer(302, &[("Location", &to)], b""));
+    let first = url(&first, "/");
+    // The URL, its level, the sensitive fields, and whether the message
+    // names the server that was not reached.
+    let rows: [(&str, Level, &[&str], bool); 5] = [
+        (&first, Level::Public, &[], true),
+        (&first, Level::Public, &["output"], false),
+        (&first, Level::Sensitive, &[], false),
+        // The author wrote this address.
+        (&closed, Level::Public, &["output"], true),
+        (&closed, Level::Sensitive, &[], false),
+    ];
+    for op in [&HTTP_GET as &'static dyn Operation, &NET_DOWNLOAD] {
+        for (url, level, sensitive, named) in rows {
+            let s = Scratch::new("names");
+            let mut call = call(op)
+                .value("url", Value::str(url), level)
+                .sensitive(sensitive);
+            if op.info().name == "net.download" {
+                call = call.text("to", s.path("file"));
+            }
+            let (code, _, message) = call.run(&machine).error.unwrap();
+            assert_eq!(code, Code::SERVER_UNREACHABLE);
+            assert_eq!(message.contains("localhost"), named, "{url}: {message}");
+        }
+    }
 }
 
 #[test]

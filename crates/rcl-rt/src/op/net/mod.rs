@@ -113,13 +113,31 @@ fn check(info: &OpInfo, args: &Args, url: &str) -> Result<(), ArgError> {
     Ok(())
 }
 
+/// A header of the author.
+struct Header {
+    name: String,
+    value: String,
+    /// Whether it goes to the server of the first URL alone: the headers
+    /// [`OWN`], and every one whose value is not public.
+    own: bool,
+}
+
+/// The headers that belong to the server of the first URL whatever their
+/// level is: its credentials, and `Host`, which names it.
+const OWN: [&str; 3] = ["authorization", "cookie", "host"];
+
 /// The requests of one try: the client with the first URL, the headers and
 /// the credentials of the author.
 struct Requests<'a> {
     client: Client<'a>,
     first: Url,
-    headers: Vec<(String, String)>,
+    headers: Vec<Header>,
     login: Option<(String, String)>,
+    /// Whether the first URL is public.
+    public: bool,
+    /// Whether a message may name another server. Its address comes from an
+    /// answer, so a step with a sensitive result keeps it.
+    names_others: bool,
 }
 
 impl<'a> Requests<'a> {
@@ -147,14 +165,17 @@ impl<'a> Requests<'a> {
                 password.unwrap_or_default().to_owned(),
             )),
         };
+        let index = info.arg_index("headers");
         let headers = arg(info, args, "headers")
             .as_map()
             .map(|headers| {
                 headers
                     .iter()
-                    .map(|(name, value)| {
-                        let value = value.as_str().unwrap_or_default();
-                        (name.to_owned(), value.to_owned())
+                    .map(|(name, value)| Header {
+                        name: name.to_owned(),
+                        value: value.as_str().unwrap_or_default().to_owned(),
+                        own: OWN.iter().any(|own| name.eq_ignore_ascii_case(own))
+                            || !index.is_some_and(|i| args.public_key(i, name)),
                     })
                     .collect()
             })
@@ -174,21 +195,23 @@ impl<'a> Requests<'a> {
             first,
             headers,
             login,
+            public,
+            names_others: public && !cx.sensitive,
         })
     }
 
     /// Sends one request to `url`. What belongs to the server of the first
-    /// URL goes to no other place: the user, the password and the headers
-    /// `Authorization` and `Cookie` (network.md, section 4.2), and a `Host`
-    /// of the author, which names the first server.
+    /// URL goes to no other place: the user, the password, and the headers
+    /// that are its own (network.md, section 4.3).
     fn send(&mut self, method: &str, url: &Url, body: Content<'_>) -> Result<Answer<'a>, Failure> {
         let home = url.same_place(&self.first);
-        let own = ["authorization", "cookie", "host"];
+        self.client
+            .set_public(if home { self.public } else { self.names_others });
         let mut headers: Vec<(String, String)> = self
             .headers
             .iter()
-            .filter(|(name, _)| home || !own.iter().any(|o| name.eq_ignore_ascii_case(o)))
-            .cloned()
+            .filter(|header| home || !header.own)
+            .map(|header| (header.name.clone(), header.value.clone()))
             .collect();
         let login = url.login.as_ref().or(self.login.as_ref().filter(|_| home));
         if let Some((user, password)) = login
