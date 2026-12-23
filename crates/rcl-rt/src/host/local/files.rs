@@ -251,6 +251,14 @@ fn no_directory(path: &Path) -> Failure {
     )
 }
 
+/// Whether a path where nothing is asks for a place in a directory that does
+/// not exist: a slash at its end asks for a directory. The calls of macOS 15
+/// that make a link do not refuse such a path. They follow a link before the
+/// slash and make the entry that it names (rnclang/runtime#277).
+fn in_no_directory(path: &str) -> bool {
+    path.ends_with('/')
+}
+
 fn kind_of(metadata: &Metadata) -> FileKind {
     let t = metadata.file_type();
     if t.is_file() {
@@ -1100,6 +1108,9 @@ pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Create
     if let Some(content) = existing(path)? {
         return Ok(Created::Exists(content));
     }
+    if in_no_directory(&request.path) {
+        return Err(no_directory(path));
+    }
     let dir = parent(path);
     match fs::metadata(dir) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -1346,6 +1357,9 @@ pub(super) fn link(path: &str, to: &str) -> Result<bool, Failure> {
             Ok(true)
         }
         Ok(metadata) => Err(wrong_kind(p, &metadata, "a symbolic link")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && in_no_directory(path) => {
+            Err(no_directory(p))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             std::os::unix::fs::symlink(to, p).map_err(|e| {
                 if missing(&e) || !parent(p).is_dir() {
