@@ -97,6 +97,13 @@ program with sessions of `ssh` and `sudo`, and a session with
 A test that cuts or holds a connection goes through a TCP forwarder of its
 own.
 
+`crates/rcl-rt/tests/stream_memory.rs` copies files of 1 GiB between two
+machines and into a program, and checks that the program needs less than
+64 MiB more memory for it. It is a file of its own because the system counts
+the memory of the whole program. Its test `real_` sends the file to the
+machine of the server and back. The tests need 2 GiB of free space for
+temporary files.
+
 The job `ssh` of CI starts the servers in containers of Debian 12 and runs
 the tests on the runner. To run them by hand, with Docker and the OpenSSH
 client tools:
@@ -106,7 +113,7 @@ password=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
 sh crates/rcl-rt/tests/ssh/keys.sh /tmp/rcl-ssh-keys
 RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/start.sh /tmp/rcl-ssh-keys
 RCL_TEST_SSH_PORT=<port it printed> RCL_TEST_SSH_KEYS=/tmp/rcl-ssh-keys \
-  RCL_TEST_SSH_PASSWORD=$password cargo test -p rcl-rt --test ssh
+  RCL_TEST_SSH_PASSWORD=$password cargo test -p rcl-rt --test ssh --test stream_memory
 ```
 
 `keys.sh` writes throwaway keys; the servers take only their public parts.
