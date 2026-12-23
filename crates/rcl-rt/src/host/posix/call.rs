@@ -206,7 +206,10 @@ impl Call {
             Stream::Stdout => &mut self.out,
             Stream::Stderr => &mut self.err,
         };
-        if kind == Kind::Plain {
+        // The content of a file is the output of a program. What comes on the
+        // standard error meanwhile is the script's, such as its failure.
+        let own = kind == Kind::Content && stream == Stream::Stderr;
+        if kind == Kind::Plain || (own && side.go) {
             side.body.extend_from_slice(bytes);
             return;
         }
@@ -225,7 +228,9 @@ impl Call {
         };
         let program = side.body.split_off(at)[go.len()..].to_vec();
         side.go = true;
-        if !program.is_empty() {
+        if own {
+            side.body.extend_from_slice(&program);
+        } else if !program.is_empty() {
             sink(stream, &program);
             if kind == Kind::Program {
                 side.program = program;

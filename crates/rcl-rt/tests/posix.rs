@@ -559,6 +559,38 @@ fn a_deadline_before_the_process_ends_keeps_what_it_wrote() {
     });
 }
 
+#[test]
+fn a_read_that_fails_in_the_middle_says_why() {
+    for shell in shells("middle") {
+        let cat = shell.dir.join("cat");
+        let script = "#!/bin/sh\nprintf part\necho 'cat: the disk failed' >&2\nexit 1\n";
+        fs::write(&cat, script).unwrap();
+        fs::set_permissions(&cat, fs::Permissions::from_mode(0o755)).unwrap();
+        let file = shell.dir.join("file");
+        fs::write(&file, b"content").unwrap();
+        for leader in [true, false] {
+            let name = format!("{} leader={leader}", shell.name);
+            let machine = shell.machine(leader);
+            let mut content = Vec::new();
+            let error = machine
+                .read(file.to_str().unwrap())
+                .unwrap()
+                .read_to_end(&mut content)
+                .unwrap_err();
+            let failure = Failure::from_io(error).unwrap();
+            assert_eq!(content, b"part", "{name}");
+            assert_eq!(
+                (failure.code, failure.progress),
+                (Code::FILE_ERROR, Progress::Completed),
+                "{name}: {failure}"
+            );
+            for part in ["could not be read to its end", "the disk failed"] {
+                assert!(failure.message.contains(part), "{name}: {failure}");
+            }
+        }
+    }
+}
+
 /// The calls on files, on any machine, in the directory `dir`. The same
 /// checks run against `local`, so the two cannot drift for them.
 fn files(name: &str, machine: &dyn Machine, dir: &Path) {
