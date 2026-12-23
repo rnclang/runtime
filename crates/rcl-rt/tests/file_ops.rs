@@ -23,7 +23,7 @@ use rcl_rt::host::{
     DirectoryRequest, ExecRequest, ExecResult, Failure, FileInfo, FileKind, Machine, Progress,
     Removal, Stream, WriteRequest, Written,
 };
-use rcl_rt::op::{DIRECTORY, FILE, FS_BYTES, FS_LIST, FS_READ, FS_STAT, LINK};
+use rcl_rt::op::{DIRECTORY, FILE, FS_BYTES, FS_LIST, FS_READ, FS_STAT, LINK, RANDOM_STRING};
 use rcl_rt::value::{Type, Value, notation};
 use rcl_rt::{Code, Pos};
 
@@ -724,6 +724,109 @@ fn file_writes_removes_and_checks_its_arguments() {
             warnings: &["main.rcl:1:1: the directory /etc of /etc/app.conf was not flushed: EIO"],
             ..Row::default()
         },
+    ]);
+}
+
+/// Arguments that do not go together fail when the try starts, before any
+/// call of the machine (operations.md, section 1.3): `RCL4005` at the
+/// operation, `notStarted`, one try with its `started` event, and no
+/// further try whatever `attempts` says. One row for each pair that the
+/// sections of `file`, `directory` and `random.string` name.
+#[test]
+fn arguments_that_do_not_go_together() {
+    let pair = |name: &'static str,
+                op: &'static dyn Operation,
+                args: &'static [(&'static str, &'static str)]| Row {
+        name,
+        op,
+        args,
+        policies: &[(Policy::Attempts, "3")],
+        error: Some((Code::INVALID_ARGUMENT, 1)),
+        result: r#"status="failed" outcome="notStarted" changed=false attempts=1"#,
+        ..Row::default()
+    };
+    const LOCK: (&str, &str) = ("path", r#""/tmp/app.lock""#);
+    const ABSENT: (&str, &str) = ("state", r#""absent""#);
+    check(vec![
+        pair(
+            "file absent with content",
+            &FILE,
+            &[LOCK, ABSENT, ("content", r#""x""#)],
+        ),
+        pair(
+            "file absent with owner",
+            &FILE,
+            &[LOCK, ABSENT, ("owner", r#""app""#)],
+        ),
+        pair(
+            "file absent with group",
+            &FILE,
+            &[LOCK, ABSENT, ("group", r#""app""#)],
+        ),
+        pair(
+            "file absent with mode",
+            &FILE,
+            &[LOCK, ABSENT, ("mode", "420")],
+        ),
+        pair(
+            "file absent with validate",
+            &FILE,
+            &[LOCK, ABSENT, ("validate", r#"["visudo", "-cf"]"#)],
+        ),
+        pair(
+            "file absent with backup",
+            &FILE,
+            &[LOCK, ABSENT, ("backup", r#""/tmp/app.lock.old""#)],
+        ),
+        pair(
+            "file validate without content",
+            &FILE,
+            &[LOCK, ("validate", r#"["visudo", "-cf"]"#)],
+        ),
+        pair(
+            "file backup without content",
+            &FILE,
+            &[LOCK, ("backup", r#""/tmp/app.lock.old""#)],
+        ),
+        pair(
+            "file backup equal to path",
+            &FILE,
+            &[
+                LOCK,
+                ("content", r#""x""#),
+                ("backup", r#""/tmp/app.lock""#),
+            ],
+        ),
+        pair(
+            "directory absent with owner",
+            &DIRECTORY,
+            &[("path", r#""/opt/old""#), ABSENT, ("owner", r#""app""#)],
+        ),
+        pair(
+            "directory absent with group",
+            &DIRECTORY,
+            &[("path", r#""/opt/old""#), ABSENT, ("group", r#""app""#)],
+        ),
+        pair(
+            "directory absent with mode",
+            &DIRECTORY,
+            &[("path", r#""/opt/old""#), ABSENT, ("mode", "493")],
+        ),
+        pair(
+            "random.string owner without path",
+            &RANDOM_STRING,
+            &[("length", "16"), ("owner", r#""app""#)],
+        ),
+        pair(
+            "random.string group without path",
+            &RANDOM_STRING,
+            &[("length", "16"), ("group", r#""app""#)],
+        ),
+        pair(
+            "random.string mode without path",
+            &RANDOM_STRING,
+            &[("length", "16"), ("mode", "384")],
+        ),
     ]);
 }
 
