@@ -52,9 +52,9 @@ some:
 @int = private constant { i64, ptr, ptr, ptr } { i64 3, ptr null, ptr null, ptr null }
 @digits = private constant [5 x i8] c" 21\0D\0A"
 @raw = private constant [2 x i8] c"\00\FF"
-@bindings = private constant [2 x { i64, ptr }] [
-  { i64, ptr } { i64 0, ptr @default_text },
-  { i64, ptr } { i64 1, ptr @double_text }
+@bindings = private constant [2 x { i64, ptr, ptr, i64 }] [
+  { i64, ptr, ptr, i64 } { i64 0, ptr @default_text, ptr null, i64 0 },
+  { i64, ptr, ptr, i64 } { i64 1, ptr @double_text, ptr null, i64 0 }
 ]
 @template = private constant { i64, i64, ptr, i64, ptr } {
   i64 1, i64 2, ptr @bindings, i64 2, ptr @body

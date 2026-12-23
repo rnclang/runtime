@@ -745,6 +745,8 @@ Initialize one slot of a template from a generated expression.
 |---|---|---|---|
 | 0 | `slot` | | Index of the parameter or local in the frame |
 | 1 | `init` | | Expression function for a default, a value or a section |
+| 2 | `reads` | yes | The defaults that a default reads, as indexes of rows of the same array |
+| 3 | `read_count` | yes | Their number |
 
 ### `rcl_template`
 
@@ -760,7 +762,7 @@ or a negative number for the implicit call in a test.
 |---|---|---|---|
 | 0 | `param_count` | | The first slots of the frame hold this many arguments |
 | 1 | `slots` | | The total number of parameters, values and sections |
-| 2 | `bindings` | yes | Array of `rcl_binding` in dependency order, defaults before locals |
+| 2 | `bindings` | yes | Array of `rcl_binding`: the defaults in the order of their declaration, then the locals in dependency order. An omitted parameter gets its default after the omitted parameters that the default reads |
 | 3 | `binding_count` | yes | The number of initializers |
 | 4 | `body` | | Expression function for the result |
 

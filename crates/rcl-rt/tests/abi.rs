@@ -33,7 +33,7 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_record", 4),
         ("rcl_type", 4),
         ("rcl_member", 4),
-        ("rcl_binding", 2),
+        ("rcl_binding", 4),
         ("rcl_template", 5),
         ("rcl_fragment", 5),
     ];
@@ -717,7 +717,11 @@ fn the_tables_name_their_fields() {
             &["ty", "optional", "default_value", "default_len"],
             &["default_value", "default_len"],
         ),
-        ("rcl_binding", &["slot", "init"], &[]),
+        (
+            "rcl_binding",
+            &["slot", "init", "reads", "read_count"],
+            &["reads", "read_count"],
+        ),
         (
             "rcl_template",
             &["param_count", "slots", "bindings", "binding_count", "body"],
