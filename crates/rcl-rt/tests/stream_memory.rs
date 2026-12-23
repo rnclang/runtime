@@ -7,8 +7,13 @@
 //! needs a server of SSH, as those of `ssh.rs` do.
 
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rcl_rt::clock::{SystemClock, Watch};
 use rcl_rt::host::local::Local;
@@ -24,32 +29,76 @@ const LIMIT: u64 = 64 << 20;
 
 static ALONE: Mutex<()> = Mutex::new(());
 
-/// The most memory that the program had resident at once, in bytes.
-fn highest() -> u64 {
-    // SAFETY: an all-zero `rusage` is a valid value, and getrusage fills it.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: the pointer is valid for the call.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    assert_eq!(rc, 0);
-    let unit = if cfg!(target_vendor = "apple") {
-        1
-    } else {
-        1024
-    };
-    u64::try_from(usage.ru_maxrss).unwrap() * unit
+/// The memory that the program has resident now, in bytes.
+///
+/// `getrusage` gives the highest value of a program, but on Linux that one
+/// starts with the value of the program that started it, such as `cargo`,
+/// and hides a growth below it. So the tests look again and again.
+fn resident() -> u64 {
+    if cfg!(target_os = "linux") {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        let kib = line.split_whitespace().nth(1).unwrap();
+        return kib.parse::<u64>().unwrap() * 1024;
+    }
+    let pid = std::process::id().to_string();
+    let out = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .unwrap();
+    let kib = String::from_utf8(out.stdout).unwrap();
+    kib.trim().parse::<u64>().unwrap() * 1024
 }
 
-/// Runs `work` alone, and checks how far the highest value is above the one
-/// of the program before its first test. No test before this one hides a
-/// growth: each of them has the same limit.
-fn within_the_limit(work: impl FnOnce()) {
-    static START: OnceLock<u64> = OnceLock::new();
+/// Runs `work` alone. Gives how far the resident memory rose above its
+/// value at the start, how often it was looked at, and the time.
+fn growth(work: impl FnOnce()) -> (u64, u32, Duration) {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let start = *START.get_or_init(highest);
-    work();
-    let grown = highest() - start;
-    eprintln!("{} MiB more memory", grown >> 20);
+    let start = resident();
+    let began = Instant::now();
+    let done = AtomicBool::new(false);
+    let (highest, looks) = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let (mut highest, mut looks) = (start, 0);
+            while !done.load(Ordering::SeqCst) {
+                highest = highest.max(resident());
+                looks += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            (highest, looks)
+        });
+        // Also after a panic, or the scope would wait for ever.
+        let result = catch_unwind(AssertUnwindSafe(work));
+        done.store(true, Ordering::SeqCst);
+        let seen = watcher.join().unwrap();
+        if let Err(panic) = result {
+            resume_unwind(panic);
+        }
+        seen
+    });
+    (highest - start, looks, began.elapsed())
+}
+
+fn within_the_limit(work: impl FnOnce()) {
+    let (grown, looks, took) = growth(work);
+    println!(
+        "{} KiB more memory in {looks} looks, {:.1} s",
+        grown >> 10,
+        took.as_secs_f64()
+    );
+    assert!(looks >= 10, "the memory was looked at {looks} times");
     assert!(grown < LIMIT, "{grown} bytes more memory");
+}
+
+/// The other tests mean something only if this one passes.
+#[test]
+fn the_measure_sees_memory_that_grows() {
+    let (grown, ..) = growth(|| {
+        let block = vec![1_u8; usize::try_from(LIMIT).unwrap() + (8 << 20)];
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(std::hint::black_box(&block)[block.len() - 1], 1);
+    });
+    assert!(grown >= LIMIT, "only {grown} bytes more memory were seen");
 }
 
 /// A file that is removed at the end of a test.
@@ -161,10 +210,8 @@ fn real_a_gibibyte_through_ssh_and_back() {
     let (from, to) = (Temporary::new("ssh-from"), Temporary::new("ssh-to"));
     fs::File::create(&from.0).unwrap().set_len(SIZE).unwrap();
     let there = format!("/tmp/rcl-memory-{}", std::process::id());
-    within_the_limit(|| {
-        write(&ssh, &there, opened(&Local, from.path()));
-        write(&Local, to.path(), opened(&ssh, &there));
-    });
+    within_the_limit(|| write(&ssh, &there, opened(&Local, from.path())));
+    within_the_limit(|| write(&Local, to.path(), opened(&ssh, &there)));
     ssh.remove(&there, Removal::File).unwrap();
     assert_eq!(fs::metadata(&to.0).unwrap().len(), SIZE);
 }

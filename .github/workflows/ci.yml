@@ -155,7 +155,7 @@ jobs:
           RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/start.sh "$RUNNER_TEMP/ssh-keys" >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test -p rcl-rt --test ssh --test stream_memory
+        run: cargo test --no-fail-fast -p rcl-rt --test ssh --test stream_memory -- --show-output
 
   tsan:
     name: Thread sanitizer
