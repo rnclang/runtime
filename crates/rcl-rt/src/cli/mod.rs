@@ -325,10 +325,13 @@ pub struct Options {
     pub history: history::Choice,
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
     /// give, by the index of the secret in the parameters.
-    pub secrets: Vec<(usize, secrets::Source)>,
+    pub secrets: Vec<FromOption>,
     /// `--inventory` and `--limit`: the selected hosts.
     pub hosts: Option<Selection>,
 }
+
+/// A source that an option names for the secret with this index.
+pub type FromOption = (usize, secrets::Source);
 
 /// The value of `--events`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1048,7 +1051,7 @@ pub fn main(
 /// names in `given`, from the environment of the program once the secrets
 /// are loaded, so that no process inherits them (operations.md, section
 /// 3.2). The program has one thread here.
-fn scrub_environment(given: &[(usize, secrets::Source)]) {
+fn scrub_environment(given: &[FromOption]) {
     let gave = |name: &OsStr| {
         given
             .iter()
@@ -1115,7 +1118,7 @@ pub fn run_with(
 fn run_on(
     clock: &dyn Clock,
     terminal: &dyn Terminal,
-    bound: &dyn Fn(&[(usize, secrets::Source)]),
+    bound: &dyn Fn(&[FromOption]),
     program_name: &str,
     program: &Program,
     params: &[Parameter],

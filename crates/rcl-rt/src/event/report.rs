@@ -97,6 +97,9 @@ impl Report {
             for line in failure.message.lines() {
                 let _ = writeln!(out, "    {line}");
             }
+            if let Some(inside) = &failure.inside {
+                let _ = writeln!(out, "    inside the operation at {inside}");
+            }
         }
     }
 }

@@ -284,6 +284,9 @@ pub(super) struct Fault {
     /// The module invocations that the failure left, from the innermost
     /// outward.
     pub frames: Vec<Position>,
+    /// Where the failure happened inside an operation that is a module,
+    /// after it left the operation.
+    pub inside: Option<Position>,
     /// The outcome of the step that failed.
     pub progress: Progress,
     /// The end of the cleanup that ran on the way, if hooks ran under one.
@@ -312,6 +315,7 @@ impl Fault {
             message: self.message,
             at: self.at,
             frames: self.frames,
+            inside: self.inside,
         }
     }
 }
@@ -588,6 +592,7 @@ impl Engine<'_, '_> {
             at: self.env.program.position(e.pos).cloned(),
             message: e.message,
             frames: Vec::new(),
+            inside: None,
             progress,
             cleanup: None,
             binding: false,
@@ -607,6 +612,7 @@ impl Engine<'_, '_> {
             message: message.into(),
             at: Some(self.position(pos).clone()),
             frames: Vec::new(),
+            inside: None,
             progress,
             cleanup: None,
             binding: false,

@@ -43,6 +43,18 @@ planned main.rcl:19:1 file.line (changed: true)
   @@ -1 +1 @@
   -Port 22
   +in a group
+planned main.rcl:20:1 file.line (changed: true)
+  --- /dev/null
+  +++ /home/app/.profile
+  @@ -0,0 +1 @@
+  +PermitRootLogin no
+  --- /dev/null
+  +++ /home/app/.profile
+  @@ -0,0 +1 @@
+  +in a group
+  fails without the work that was left out: RCL5201 FileNotFound
+    no such file
+    inside the operation at main.rcl:21:1
 planned main.rcl:2:1 exec: Reload the server (changed: null)
 unknown main.rcl:3:1 handler restart: may run
-Dry run: 11 operations planned, 2 steps unknown
+Dry run: 12 operations planned, 2 steps unknown

@@ -189,6 +189,7 @@ fn the_record_of_the_example_of_the_specification() {
                 message: Message::from(message.to_owned()).shown(Level::Public),
                 at: Some(exec.clone()),
                 frames: Vec::new(),
+                inside: None,
             }),
         });
     });
@@ -208,6 +209,7 @@ fn the_outcome_of_a_host_has_a_line() {
         message: "db01 does not answer".into(),
         at: Some(Position::new("hosts.yaml", 2, 3)),
         frames: Vec::new(),
+        inside: None,
     };
     let dir = Dir::new("hosts");
     recorded(&dir.0, 90, &|sink| {

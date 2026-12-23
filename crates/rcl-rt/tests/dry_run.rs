@@ -1145,7 +1145,7 @@ fn an_operation_that_is_a_module_reports_a_failure_inside_it_that_passed() {
             want("file.line", "main.rcl:2", false, PLANNED),
         ],
     );
-    let failure = "no such file (at main.rcl:21:1)".to_owned();
+    let failure = "no such file".to_owned();
     assert_eq!(calls[1].failure, Some((Code::FILE_NOT_FOUND, failure)));
 }
 
@@ -1282,6 +1282,7 @@ fn deploy() -> (Program, World) {
         exec(16, &["notify", "done"]).guard(guard),
         Invocation::group(group, at(17)).title(lit(17, Value::str("Look at the version"))),
         invoke(&line, 19, "/etc/ssh/sshd_config"),
+        invoke(&line, 20, "/home/app/.profile"),
     ];
     let p = program(
         Sequence::new(1, steps.into_iter().map(Step::Invoke).collect())

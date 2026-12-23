@@ -1231,13 +1231,13 @@ impl Engine<'_, '_> {
                 message: f.message,
                 at: Some(here.clone()),
                 frames: Vec::new(),
+                inside: None,
             },
             None => inside?,
         };
-        if matches!(&inv.body, Body::Module(m) if m.operation)
-            && let Some(at) = error.at.replace(here.clone())
-        {
-            error.message = with_place(error.message, &at);
+        if matches!(&inv.body, Body::Module(m) if m.operation) {
+            let at = error.at.replace(here.clone());
+            error.inside = error.inside.or(at);
         }
         Some(error)
     }
@@ -1826,15 +1826,15 @@ impl Engine<'_, '_> {
     /// A failure that leaves the sequence of a module or of a group. An
     /// invocation of a module adds its position to the frames of the
     /// failure. An operation that is a module reports it at the invocation,
-    /// and the position inside the module becomes a detail of the message.
+    /// and keeps the innermost position inside the module as a detail of the
+    /// error. The message does not change: a scenario can read it
+    /// (language.md, section 13.16).
     fn leave(&self, inv: &Invocation, mut fault: Fault) -> Fault {
         let here = self.position(inv.pos).clone();
         match &inv.body {
             Body::Module(m) if m.operation => {
-                if let Some(at) = fault.at.take() {
-                    fault.message = with_place(fault.message, &at);
-                }
-                fault.at = Some(here);
+                let at = fault.at.replace(here);
+                fault.inside = fault.inside.or(at);
                 fault.frames.clear();
             }
             Body::Module(_) => fault.frames.push(here),
@@ -1936,12 +1936,6 @@ impl Engine<'_, '_> {
             dry,
         });
     }
-}
-
-/// The message of a failure inside an operation that is a module, with the
-/// position `at` inside the module as a detail.
-fn with_place(message: Shown, at: &Position) -> Shown {
-    say!("{} (at {})", message, public(at)).shown(Level::Public)
 }
 
 /// The result as the event `finished` shows it: each sensitive field that

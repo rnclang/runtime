@@ -209,6 +209,11 @@ pub struct RunError {
     /// it, from the innermost to the one in the entry file (events.md,
     /// section 6).
     pub frames: Vec<Position>,
+    /// For a failure inside an operation that is a module: where it
+    /// happened in the module (language.md, section 13.16). `at` is then the
+    /// invocation. The message stays as its author wrote it, and the events
+    /// have no field for this position, so only the text for people has it.
+    pub inside: Option<Position>,
 }
 
 impl fmt::Display for RunError {

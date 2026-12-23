@@ -187,7 +187,7 @@ struct Running {
     thread: ThreadId,
     at: Position,
     index: Option<usize>,
-    key: Option<String>,
+    key: Option<Value>,
     /// The command of a process, for the block of its failure.
     command: Option<Value>,
     indent: String,
@@ -203,7 +203,7 @@ impl Running {
         self.thread == thread::current().id()
             && self.at == *step.at
             && self.index == step.index
-            && self.key.as_deref() == step.key
+            && self.key.as_ref() == step.key
             && self.machine.as_deref() == step.machine
     }
 }
@@ -324,7 +324,7 @@ impl<W: Write + Send> Text<W> {
                 thread: thread::current().id(),
                 at: step.at.clone(),
                 index: step.index,
-                key: step.key.map(str::to_owned),
+                key: step.key.cloned(),
                 command: command.map(|(_, v)| v.clone()),
                 indent: indent.clone(),
                 label: step.title.unwrap_or(step.operation).to_owned(),
@@ -416,6 +416,9 @@ impl<W: Write + Send> Text<W> {
             let at = error.and_then(|e| e.at.as_ref()).unwrap_or(step.at);
             self.block(&indent, &code, &name, Some(at), &message, None)?;
             let inner = format!("{indent}  ");
+            if let Some(inside) = error.and_then(|e| e.inside.as_ref()) {
+                writeln!(self.out, "{inner}inside the operation at {inside}")?;
+            }
             if let Some(machine) = step.machine {
                 writeln!(self.out, "{inner}machine: {machine}")?;
             }
@@ -532,6 +535,9 @@ impl<W: Write + Send> Text<W> {
                 let word = self.paint(Status::Failed.color(), "error");
                 writeln!(self.out, "{word}")?;
                 self.block("", &code, e.code.name(), e.at.as_ref(), &e.message, None)?;
+                if let Some(inside) = &e.inside {
+                    writeln!(self.out, "  inside the operation at {inside}")?;
+                }
             }
             for frame in &e.frames {
                 writeln!(self.out, "  in the module invoked at {frame}")?;
