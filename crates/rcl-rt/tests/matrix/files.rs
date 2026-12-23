@@ -1,6 +1,8 @@
 //! The rules of operations.md, chapter 4, about files, and those of section
 //! 5.2 about the file of `random.string`.
 
+use std::sync::Barrier;
+
 use rcl_rt::Code;
 use rcl_rt::clock::SystemClock;
 use rcl_rt::engine::Operation;
@@ -1452,6 +1454,59 @@ pub fn s4_7_a_directory_that_exists(on: &On) {
             ),
         ],
     );
+}
+
+/// Steps that run at the same time, or two runs, can make the same directory
+/// between the look of `directory` and its `mkdir`. Each one goes on with the
+/// directory that it finds then.
+pub fn s4_7_a_directory_that_another_writer_makes(on: &On) {
+    // Without a shell the time between the two is short.
+    let rounds = if on.local { 100 } else { 8 };
+    for round in 0..rounds {
+        let top = format!("top{round}");
+        let below = format!("{top}/logs");
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for name in [&top, &top, &below] {
+                let start = &start;
+                scope.spawn(move || {
+                    let args = [("path", on.at(name)), mode(0o750)];
+                    start.wait();
+                    let ran = on.run(&DIRECTORY, &args);
+                    assert_eq!(
+                        ran.show(&["status", "outcome"]),
+                        "status=\"success\" outcome=\"completed\"",
+                        "{name}: {}",
+                        ran.message()
+                    );
+                });
+            }
+        });
+        for name in [&top, &below] {
+            assert_eq!(on.get(name).mode, 0o750, "{name}");
+        }
+    }
+}
+
+/// A directory on the way that was made is a change, also if the next one
+/// fails.
+pub fn s4_7_a_failure_after_a_directory_on_the_way(on: &On) {
+    let name = "n".repeat(300);
+    let path = |start: &str| ("path", on.at(&format!("{start}{name}/last")));
+    on.sh("mkdir have", &[]);
+    for (start, changed) in [("have/", false), ("one/two/", true)] {
+        let ran = on.run(&DIRECTORY, &[path(start)]);
+        assert_eq!(
+            format!("{} {}", ran.show(&["outcome", "changed"]), ran.code()),
+            format!(
+                "outcome=\"completed\" changed={changed} {}",
+                Code::FILE_ERROR
+            ),
+            "{start}: {}",
+            ran.message()
+        );
+        assert!(on.names(start).is_empty(), "{start}");
+    }
 }
 
 pub fn s4_7_an_absent_directory(on: &On) {
