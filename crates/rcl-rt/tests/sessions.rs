@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use common::*;
@@ -19,7 +20,8 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::{Event, RunStatus, Sink};
 use rcl_rt::host::scripted::Scripted;
-use rcl_rt::host::{Failure, Machine, Progress};
+use rcl_rt::host::{ExecRequest, ExecResult, Failure, Machine, Progress, Stream};
+use rcl_rt::op::{REBOOT, SLEEP};
 use rcl_rt::session::sudo::SUDO;
 use rcl_rt::session::{
     Below, Connection, Constant, Means, Opened, Profile, Provider, SessionInfo, SessionType,
@@ -92,8 +94,9 @@ impl SessionType for Remote {
 /// What the provider does.
 #[derive(Default)]
 struct Lab {
-    /// The failures of the next tries, by machine, in their order.
-    script: Mutex<Vec<(&'static str, Code)>>,
+    /// The failures of the next tries, by machine, in their order. `None`
+    /// lets a try succeed.
+    script: Mutex<Vec<(&'static str, Option<Code>)>>,
     /// The kernels that the next connections report, by machine, in
     /// their order. A connection without an entry reports none.
     kernels: Mutex<Vec<(&'static str, &'static str)>>,
@@ -101,12 +104,14 @@ struct Lab {
     takes: i64,
     /// The tries and the closings, in their order.
     log: Arc<Mutex<Vec<String>>>,
+    /// How often a machine was restarted: the boot id of all machines.
+    boots: Arc<AtomicUsize>,
 }
 
 impl Lab {
     fn failing(script: &[(&'static str, Code)]) -> Lab {
         Lab {
-            script: Mutex::new(script.to_vec()),
+            script: Mutex::new(script.iter().map(|(m, c)| (*m, Some(*c))).collect()),
             ..Lab::default()
         }
     }
@@ -149,10 +154,12 @@ impl Provider for Lab {
         let mut script = self.script.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = script.iter().position(|(m, _)| *m == machine) {
             let (_, code) = script.remove(i);
-            return Opened::failed(
-                &machine,
-                Failure::new(code, Progress::NotStarted, "scripted"),
-            );
+            if let Some(code) = code {
+                return Opened::failed(
+                    &machine,
+                    Failure::new(code, Progress::NotStarted, "scripted"),
+                );
+            }
         }
         drop(script);
         let mut kernels = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
@@ -163,16 +170,53 @@ impl Provider for Lab {
         Opened {
             machine: machine.clone(),
             connection: Ok(Arc::new(Lane {
-                machine: scripted,
+                machine: System {
+                    scripted,
+                    boots: Arc::clone(&self.boots),
+                },
                 log: Arc::clone(&self.log),
             })),
         }
     }
 }
 
+/// A scripted machine that can restart.
+struct System {
+    scripted: Scripted,
+    boots: Arc<AtomicUsize>,
+}
+
+impl Machine for System {
+    fn name(&self) -> &str {
+        self.scripted.name()
+    }
+
+    fn kernel(&self) -> Option<&str> {
+        self.scripted.kernel()
+    }
+
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        self.scripted.exec(request, watch, output)
+    }
+
+    fn boot_id(&self, _: &Watch<'_>) -> Result<String, Failure> {
+        Ok(self.boots.load(Ordering::SeqCst).to_string())
+    }
+
+    fn reboot(&self, _: &Watch<'_>) -> Result<(), Failure> {
+        self.boots.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 /// A connection of the provider of the test.
 struct Lane {
-    machine: Scripted,
+    machine: System,
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -806,6 +850,71 @@ fn operations_at_the_same_time_wait_for_one_opening() {
         .collect();
     assert_eq!(started.len(), 3);
     assert!(started.iter().all(|l| l.starts_with("2s ")), "{started:#?}");
+}
+
+/// `reboot` opens the session with one try at a time. An operation that
+/// waited for such a try opens the session with tries of its own: here the
+/// try of `reboot` takes the seconds 7 to 9 and fails, and the operation
+/// that needs the session at 8 opens it from 9 to 11.
+#[test]
+fn an_operation_does_not_fail_with_the_single_try_of_reboot() {
+    let sleep = Invocation::new(&SLEEP, at(3))
+        .arg("duration", lit(at(3), Value::duration(8 * SECOND)))
+        .unwrap();
+    let later = steps(
+        vec![],
+        vec![
+            Step::Invoke(sleep),
+            Step::Invoke(here(4).target(SessionAddr::Row {
+                outward: 2,
+                index: 0,
+            })),
+        ],
+    );
+    let group = steps(
+        vec![],
+        vec![
+            Step::Invoke(Invocation::new(&REBOOT, at(2)).target(outer(0))),
+            Step::Invoke(Invocation::group(Arc::new(later), at(5))),
+        ],
+    );
+    let p = program(steps(
+        vec![remote("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(
+                Invocation::group(Arc::new(group), at(6)).concurrency(lit(at(6), Value::int(2))),
+            ),
+        ],
+    ));
+    let lab = Lab {
+        takes: 2 * SECOND,
+        script: Mutex::new(vec![
+            ("web01", None),
+            ("web01", Some(Code::HOST_UNREACHABLE)),
+        ]),
+        ..Lab::default()
+    };
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    let of_web: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains(" web") && !l.contains("group"))
+        .collect();
+    assert_eq!(
+        of_web,
+        [
+            "2s opening web web01 main.rcl:2:1",
+            "2s started reboot main.rcl:2:1 web01",
+            "9s opening web web01 main.rcl:2:1",
+            "11s opening web web01 main.rcl:4:1",
+            "11s started where main.rcl:4:1 web01",
+            "11s finished where main.rcl:4:1 web01 \"success\" \"completed\"",
+            "12s finished reboot main.rcl:2:1 web01 \"success\" \"completed\"",
+            "12s closed web web01",
+        ],
+        "{lines:#?}"
+    );
 }
 
 /// The deadline of an operation covers the tries to open its session. A

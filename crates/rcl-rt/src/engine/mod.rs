@@ -32,6 +32,7 @@ pub mod mode;
 pub mod op;
 mod output;
 mod repeat;
+mod restart;
 mod run;
 mod session;
 mod stream;
@@ -43,7 +44,7 @@ pub use frame::Frame;
 pub use mode::Mode;
 pub use op::{
     Args, Changed, DEFAULT_TIMEOUT, Diff, Failure, OpCx, OpInfo, Operation, Outcome, Planning,
-    Progress, Sensitive,
+    Progress, Sensitive, SystemSession,
 };
 pub use run::{CLEANUP_LIMIT, Env, RunInfo, RunResult, Settings, run};
 pub use stream::Streams;

@@ -20,14 +20,15 @@
 //! A connection is lost when it says so, or when a call failed with
 //! `RCL5304`; a session that works through it is lost with it. Nothing
 //! happens at that moment: the next operation that needs the session opens
-//! it again. When the run of a sequence ends, its sessions are closed in
-//! the reverse order of the rows, and each one that was ready reports
-//! `closed`.
+//! it again. `reboot` ends the connections to its system and opens them
+//! again itself, with one try at a time ([`super::restart`]). When the run
+//! of a sequence ends, its sessions are closed in the reverse order of the
+//! rows, and each one that was ready reports `closed`.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use super::control::Control;
@@ -41,7 +42,7 @@ use crate::session::{Below, Connection, Profile, SessionType, Settings};
 use crate::value::Value;
 
 /// The most tries of one opening (sessions.md, section 6.3).
-const TRIES: u32 = 3;
+pub(super) const TRIES: u32 = 3;
 
 /// The waits before the second and the third try, in nanoseconds.
 const WAITS: [i64; 2] = [1_000_000_000, 3_000_000_000];
@@ -98,12 +99,14 @@ enum State {
     Opening(u64),
     /// Open.
     Ready(Arc<Open>),
-    /// The opening with the number failed. A stop of the operation that
-    /// opened it ended it if `stopped` is true.
+    /// The opening with the number failed. The failure is only one of the
+    /// operation that opened the session if `own` is true: a stop of that
+    /// operation ended the opening, or the opening had fewer tries than
+    /// others have. An operation that waited then opens the session itself.
     Failed {
         round: u64,
         failure: Failure,
-        stopped: bool,
+        own: bool,
     },
 }
 
@@ -119,6 +122,9 @@ pub(super) struct Open {
     lost: AtomicBool,
     /// The results of `once: session`.
     kept: KeptResults,
+    /// The sessions that were opened through this connection, in the order
+    /// of their openings.
+    through: Mutex<Vec<Weak<Session>>>,
 }
 
 /// A session that is ready, as an operation uses it.
@@ -145,6 +151,35 @@ impl Ready {
             Ready::Open(open) => Some(open.round),
         }
     }
+
+    /// The sessions that work through the connection and are open now, each
+    /// one before those that work through it.
+    pub fn through(&self) -> Vec<Arc<Session>> {
+        let mut all = Vec::new();
+        self.collect_through(&mut all);
+        all
+    }
+
+    fn collect_through(&self, all: &mut Vec<Arc<Session>>) {
+        let Ready::Open(open) = self else {
+            return;
+        };
+        let direct: Vec<_> = lock(&open.through)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for session in direct {
+            // A session that was opened twice through the connection stands
+            // there twice.
+            if all.iter().any(|s| Arc::ptr_eq(s, &session)) {
+                continue;
+            }
+            if let Some(ready) = session.current() {
+                all.push(session);
+                ready.collect_through(all);
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Session {
@@ -156,7 +191,7 @@ impl fmt::Debug for Session {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -245,6 +280,12 @@ impl Session {
         self.ty.is_none()
     }
 
+    /// Whether the session is the machine of the program or works through
+    /// it.
+    pub fn on_program(&self) -> bool {
+        self.is_program() || self.below.as_ref().is_some_and(|b| b.on_program())
+    }
+
     /// Binds the settings.
     pub fn bind(&self, settings: Settings) {
         *lock(&self.settings) = Some(settings);
@@ -301,6 +342,19 @@ impl Session {
     pub fn lose(&self, ready: &Ready) {
         if let Ready::Open(open) = ready {
             open.lost.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Marks the connection `ready` as lost with its system: the session
+    /// below a session of the type `sudo` is one of the same system. The
+    /// sessions that work through one of them are lost with it.
+    pub fn lose_system(&self, ready: &Ready) {
+        self.lose(ready);
+        if let (Some(ty), Some(below)) = (self.ty, &self.below)
+            && ty.info().through_target()
+            && let Some(ready) = below.current()
+        {
+            below.lose_system(&ready);
         }
     }
 
@@ -426,6 +480,17 @@ impl Engine<'_, '_> {
     /// connection (design/runtime.md, section 13.18). A failure has the
     /// outcome `notStarted`.
     pub(super) fn ready(&self, session: &Arc<Session>, need: &Need<'_>) -> Result<Ready, Failure> {
+        self.ready_in(session, need, TRIES)
+    }
+
+    /// Makes `session` ready as [`Engine::ready`] does, with at most `tries`
+    /// tries for each session that has to be opened.
+    pub(super) fn ready_in(
+        &self,
+        session: &Arc<Session>,
+        need: &Need<'_>,
+        tries: u32,
+    ) -> Result<Ready, Failure> {
         let Some(ty) = session.ty else {
             return Ok(Ready::Program);
         };
@@ -443,7 +508,7 @@ impl Engine<'_, '_> {
         // opening.
         let below = match &session.below {
             None => None,
-            Some(b) => Some(self.ready(b, need)?),
+            Some(b) => Some(self.ready_in(b, need, tries)?),
         };
         // 2. A session that is ready stays as it is. Another thread may be
         // opening it: this one waits for that opening.
@@ -473,7 +538,7 @@ impl Engine<'_, '_> {
                         if let State::Failed {
                             round: r,
                             failure,
-                            stopped: false,
+                            own: false,
                         } = &*state
                             && *r == round
                         {
@@ -493,18 +558,21 @@ impl Engine<'_, '_> {
             }
         };
         // 3 and 4. The tries, outside the lock.
-        let result = self.open(session, ty, round, below.as_ref(), need);
+        let result = self.open(session, ty, round, below.as_ref(), need, tries);
         let mut state = lock(&session.state);
         let ended = match result {
             Ok(open) => {
+                if let Some(Ready::Open(below)) = &below {
+                    lock(&below.through).push(Arc::downgrade(session));
+                }
                 *state = State::Ready(Arc::clone(&open));
                 Ok(Ready::Open(open))
             }
-            Err((failure, stopped)) => {
+            Err((failure, own)) => {
                 *state = State::Failed {
                     round,
                     failure: failure.clone(),
-                    stopped,
+                    own,
                 };
                 Err(failure)
             }
@@ -566,8 +634,8 @@ impl Engine<'_, '_> {
         Failure::new(code, Progress::NotStarted, message)
     }
 
-    /// The tries of one opening. Gives the connection, or the failure and
-    /// whether a stop caused it.
+    /// The tries of one opening, at most `tries`. Gives the connection, or
+    /// the failure and whether it is one of this operation only.
     fn open(
         &self,
         session: &Session,
@@ -575,6 +643,7 @@ impl Engine<'_, '_> {
         round: u64,
         below: Option<&Ready>,
         need: &Need<'_>,
+        tries: u32,
     ) -> Result<Arc<Open>, (Failure, bool)> {
         let settings = lock(&session.settings)
             .clone()
@@ -585,7 +654,7 @@ impl Engine<'_, '_> {
             Some(Ready::Open(open)) => Below::Open(&*open.connection),
         };
         let stop = |engine: &Self| need.watch.passed() || engine.stop_of(need.control).is_some();
-        for attempt in 1..=TRIES {
+        for attempt in 1..=tries {
             if attempt > 1 {
                 let wait = WAITS[attempt as usize - 2];
                 self.env.event(&Event::Waiting {
@@ -631,15 +700,17 @@ impl Engine<'_, '_> {
                         below: below.and_then(Ready::round),
                         lost: AtomicBool::new(false),
                         kept: Mutex::new(HashMap::new()),
+                        through: Mutex::new(Vec::new()),
                     }));
                 }
                 Err(_) if stop(self) => return Err((self.stopped(session, need), true)),
-                Err(failure) if failure.code == Code::HOST_UNREACHABLE && attempt < TRIES => {}
+                Err(failure) if failure.code == Code::HOST_UNREACHABLE && attempt < tries => {}
                 Err(mut failure) => {
+                    let own = failure.code == Code::HOST_UNREACHABLE && tries < TRIES;
                     // The failure of an opening has the outcome notStarted
                     // (sessions.md, section 6.1).
                     failure.progress = Progress::NotStarted;
-                    return Err((failure, false));
+                    return Err((failure, own));
                 }
             }
         }
