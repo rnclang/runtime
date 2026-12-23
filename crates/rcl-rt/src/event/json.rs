@@ -15,6 +15,7 @@ use std::io::{self, Write};
 use super::{DryEnd, Event, Position, RunError, Sink, StepInfo};
 use crate::clock::Timestamp;
 use crate::engine::Diff;
+use crate::engine::tags::TagOptions;
 use crate::value::{format_datetime, format_duration, json, notation};
 
 /// The version of the format of the stream.
@@ -25,6 +26,8 @@ pub struct Json<W: Write + Send> {
     out: W,
     /// The output of processes is reported as `output` events.
     verbose: bool,
+    /// The selection of the run, for the event `end`.
+    tags: TagOptions,
 }
 
 impl<W: Write + Send> Json<W> {
@@ -33,6 +36,7 @@ impl<W: Write + Send> Json<W> {
         Json {
             out,
             verbose: false,
+            tags: TagOptions::default(),
         }
     }
 
@@ -41,6 +45,14 @@ impl<W: Write + Send> Json<W> {
     #[must_use]
     pub fn verbose(mut self, on: bool) -> Json<W> {
         self.verbose = on;
+        self
+    }
+
+    /// The same sink for a run with the selection `tags`, which the event
+    /// `end` names.
+    #[must_use]
+    pub fn tags(mut self, tags: TagOptions) -> Json<W> {
+        self.tags = tags;
         self
     }
 
@@ -59,7 +71,7 @@ impl<W: Write + Send> Sink for Json<W> {
         ) {
             return;
         }
-        let mut text = line(event);
+        let mut text = line(event, &self.tags);
         text.push('\n');
         let _ = self
             .out
@@ -107,6 +119,22 @@ impl Object {
 
     pub(super) fn raw(&mut self, key: &str, value: &str) {
         self.key(key).push_str(value);
+    }
+
+    /// The fields `tags` and `skipTags` of a run with a selection.
+    pub(super) fn tags(&mut self, tags: &TagOptions) {
+        for (key, names) in [("tags", &tags.tags), ("skipTags", &tags.skip_tags)] {
+            if let [first, rest @ ..] = names.as_slice() {
+                let out = self.key(key);
+                out.push('[');
+                json::write_str(out, first);
+                for name in rest {
+                    out.push(',');
+                    json::write_str(out, name);
+                }
+                out.push(']');
+            }
+        }
     }
 
     pub(super) fn end(mut self) -> String {
@@ -231,7 +259,7 @@ pub(super) fn error(e: &RunError) -> String {
 }
 
 /// The line of one event, without its line feed.
-pub fn line(event: &Event<'_>) -> String {
+fn line(event: &Event<'_>, tags: &TagOptions) -> String {
     match event {
         Event::Started {
             time,
@@ -347,6 +375,7 @@ pub fn line(event: &Event<'_>) -> String {
             if let Some(e) = e {
                 o.raw("error", &error(e));
             }
+            o.tags(tags);
             o.end()
         }
     }

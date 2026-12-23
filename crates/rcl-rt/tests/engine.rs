@@ -189,6 +189,7 @@ fn program(params: Vec<Param>, slots: usize, steps: Vec<Step>, output: Option<Ex
                 handlers: Vec::new(),
                 output,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }

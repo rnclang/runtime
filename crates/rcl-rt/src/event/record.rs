@@ -18,6 +18,7 @@ use super::json::{Object, error, step, time};
 use super::{Event, RunStatus, Sink, StepInfo};
 use crate::clock::Timestamp;
 use crate::engine::RunInfo;
+use crate::engine::tags::TagOptions;
 use crate::message::{Shown, public};
 use crate::value::{Value, format_datetime, notation, parse_datetime};
 
@@ -47,6 +48,8 @@ pub struct Start<'a> {
     /// The values that the command line and the argument file gave, by the
     /// names of the parameters. A secret is not one of them.
     pub args: &'a [(&'a str, &'a Value)],
+    /// What `--tags` and `--skip-tags` gave.
+    pub tags: &'a TagOptions,
     /// The name or the id of the user that runs the program.
     pub user: &'a str,
     /// The host name of the machine that runs the program.
@@ -76,6 +79,7 @@ impl Start<'_> {
             notation::write_to(args.key(name), value);
         }
         o.raw("args", &args.end());
+        o.tags(self.tags);
         o.str("user", self.user);
         o.str("machine", self.machine);
         o.end()

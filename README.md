@@ -65,7 +65,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-131 functions, 25 operation symbols, 3 session type symbols and 20 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+131 functions, 25 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -346,13 +346,17 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_prop` | Give a step one of its optional parts, such as a guard or a policy, or one of its sequences. | `key`, `pos`, `thunk?`, `seq?`, `level?`, `session?` |
 | `rcl_step` | Evaluate a value, invoke an operation or a module, run a group or select a case, and store its result. | `kind`, `op?`, `pos`, `slot`, `args?`, `arg_count?`, `props?`, `prop_count?`, `expr?`, `module?`, `level?`, `sensitive?`, `sensitive_count?` |
 | `rcl_param` | Describe a parameter of the entry scenario or of a module, its type and its default. | `name`, `name_len`, `option?`, `option_len?`, `type_ref?`, `ty?`, `ty_len?`, `default_text?`, `default_len?`, `doc?`, `doc_len?`, `primary`, `slot`, `default?`, `reads?`, `read_count?`, `secret?`, `origin?`, `given?`, `given_count?` |
-| `rcl_program` | Locate the entry frame, its steps, parameters, output, handlers and sessions. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?`, `handlers?`, `handler_count?`, `sessions?`, `session_count?`, `entry?`, `entry_len?`, `sources?`, `source_count?` |
+| `rcl_program` | Locate the entry frame, its steps, parameters, output, handlers and sessions. | `positions`, `position_count`, `params?`, `param_count?`, `slots`, `steps?`, `step_count?`, `output?`, `handlers?`, `handler_count?`, `sessions?`, `session_count?`, `entry?`, `entry_len?`, `sources?`, `source_count?`, `sel?`, `tags?`, `tag_count?`, `select?`, `selection?` |
 | `rcl_source` | Name a file of the project that the program was built from, with its digest. | `file`, `file_len`, `sha256` |
-| `rcl_seq` | Hold the steps, handlers, output and sessions of a module, a group, a hook, a case or a handler. | `slots`, `steps?`, `step_count?`, `handlers?`, `handler_count?`, `output?`, `output_level?`, `sessions?`, `session_count?` |
+| `rcl_seq` | Hold the steps, handlers, output and sessions of a module, a group, a hook, a case or a handler. | `slots`, `steps?`, `step_count?`, `handlers?`, `handler_count?`, `output?`, `output_level?`, `sessions?`, `session_count?`, `sel?` |
 | `rcl_session` | Declare a session of a sequence: managed, required or undeclared. | `kind`, `name`, `name_len`, `type?`, `via?`, `profile?`, `profile_len?`, `kernel?`, `kernel_len?` |
 | `rcl_handler` | Name a handler of a sequence and its steps. | `name`, `name_len`, `pos`, `seq` |
 | `rcl_module` | Name a module or an operation that is a module, with its parameters and its sequence. | `name`, `name_len`, `file`, `file_len`, `params?`, `param_count?`, `seq`, `operation?`, `timeout?`, `once?` |
 | `rcl_test` | Run one check of a test program. | `pos`, `name`, `name_len`, `check` |
+| `rcl_tag` | Name a tag of a program with a UTF-8 constant. | `name`, `name_len` |
+| `rcl_sel` | Hold the tags and the reads of one sequence, for `--tags` and `--skip-tags`. | `steps?`, `unit_tags?`, `unit_tag_count?`, `output_reads?`, `output_read_count?` |
+| `rcl_sel_step` | Give the tags of a step and the names that its functions read. | `tags?`, `tag_count?`, `reads?`, `read_count?`, `read_only?` |
+| `rcl_read` | Name a step or a value that a function reads. | `step`, `pos`, `output?` |
 | `rcl_field` | Name a field of a record with a UTF-8 constant. | `ptr`, `len` |
 | `rcl_record` | Describe a record type with a name, field array and field names that live for the whole program. | `name`, `name_len`, `fields`, `count` |
 | `rcl_type` | Describe the type of a parameter or a nested value without parsing its display text. | `kind`, `inner?`, `record?`, `members?` |

@@ -22,6 +22,7 @@ use std::time::Duration;
 use rcl_rt::cli::{self, secrets};
 use rcl_rt::clock::{SystemClock, Timestamp, Watch};
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
+use rcl_rt::engine::tags::TagOptions;
 use rcl_rt::engine::{
     Binding, Env, Expr, Invocation, Level, Match, Module, Operation, Part, Policy, Program,
     RunInfo, Scenario, Sensitive, Sequence, SessionAddr, SessionKind, SessionRow, Settings, Step,
@@ -561,6 +562,7 @@ fn outputs(program: &Program, mode: &dyn Mode, world: &World<'_>, dir: &Path) ->
         run: &info,
         sources: &sources,
         args: &[],
+        tags: &TagOptions::default(),
         user: "u",
         machine: "m",
     };

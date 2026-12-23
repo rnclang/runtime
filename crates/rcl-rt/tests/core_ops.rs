@@ -97,6 +97,7 @@ fn perform(inv: Invocation, clock: &ManualClock, mode: &dyn Mode, machine: &dyn 
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     };

@@ -14,6 +14,7 @@ use common::{at, lit, strs};
 use rcl_rt::Code;
 use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::tags::TagOptions;
 use rcl_rt::engine::{
     Env, Expr, Invocation, Level, Module, Param, Policy, Program, RunInfo, Scenario, Sequence,
     Settings, Step,
@@ -96,6 +97,7 @@ fn recorded(dir: &Path, days: u64, events: &dyn Fn(&mut dyn Sink)) -> String {
             run: &run,
             sources: &sources(),
             args: &[("release", &release)],
+            tags: &TagOptions::default(),
             user: "deploy",
             machine: "build01",
         },

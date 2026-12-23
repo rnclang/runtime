@@ -10,7 +10,7 @@ use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     Env, Expr, Invocation, Policy, Program, Scenario, Sequence, Settings, Step, run,
 };
-use rcl_rt::event::json::{Json, line};
+use rcl_rt::event::json::Json;
 use rcl_rt::event::text::{Style, Text};
 use rcl_rt::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
@@ -79,6 +79,7 @@ fn scenario() -> Program {
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }
@@ -236,6 +237,14 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
     golden("events-fields.jsonl", &got);
 }
 
+/// The line of an event, without its line feed.
+fn line(event: &Event<'_>) -> String {
+    let mut sink = Json::new(Vec::new());
+    sink.event(event);
+    let text = String::from_utf8(sink.into_inner()).unwrap();
+    text.trim_end().to_owned()
+}
+
 /// The error of the event `end` names the module invocations that led to
 /// the failure, from the innermost to the one in the entry file, and has no
 /// `frames` for a failure in the entry file (events.md, section 6). The
@@ -390,6 +399,7 @@ fn verbose_shows_a_step_that_its_guard_skipped() {
                     handlers: Vec::new(),
                     output: None,
                     sessions: Vec::new(),
+                    sel: None,
                 },
             },
         };

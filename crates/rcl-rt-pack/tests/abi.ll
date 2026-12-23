@@ -11,8 +11,10 @@
 ;       greeting = "Hello, " + name
 ;       words = ["one", "two"]
 ;
+;   @tags(greet)
 ;   message greeting
 ;
+;   @tags(show)
 ;   local.exec "sh -c 'printf \"%s %s\" \"$$GREETING\" \"$$*\"' sh $words three" as shown:
 ;       when: not (count + 1 == 4) and count != 0
 ;       title: "Print $(name)"
@@ -53,7 +55,11 @@
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
 %source = type { ptr, i64, ptr }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
+%tag = type { ptr, i64 }
+%read = type { ptr, i64, i64 }
+%sel.step = type { ptr, i64, ptr, i64, i64 }
+%sel = type { ptr, ptr, i64, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.name = private unnamed_addr constant [4 x i8] c"name"
@@ -152,6 +158,34 @@
   %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 5, ptr null, ptr null, i64 0, ptr null, i64 0 }
 ]
 
+; The tags in the order of their bytes, and one row of the selection for
+; each step: what `@tags` names, and the steps and values that it reads.
+@s.greet = private unnamed_addr constant [5 x i8] c"greet"
+@s.show = private unnamed_addr constant [4 x i8] c"show"
+@tags = private constant [2 x %tag] [
+  %tag { ptr @s.greet, i64 5 },
+  %tag { ptr @s.show, i64 4 }
+]
+@tags.greet = private constant [1 x i64] [i64 0]
+@tags.show = private constant [1 x i64] [i64 1]
+@reads.message = private constant [1 x %read] [
+  %read { ptr @steps, i64 1, i64 0 }
+]
+@reads.exec = private constant [2 x %read] [
+  %read { ptr getelementptr inbounds ([4 x %step], ptr @steps, i64 0, i64 1), i64 4, i64 0 },
+  %read { ptr @steps, i64 9, i64 0 }
+]
+@reads.output = private constant [1 x %read] [
+  %read { ptr getelementptr inbounds ([4 x %step], ptr @steps, i64 0, i64 3), i64 7, i64 1 }
+]
+@sel.steps = private constant [4 x %sel.step] [
+  %sel.step zeroinitializer,
+  %sel.step zeroinitializer,
+  %sel.step { ptr @tags.greet, i64 1, ptr @reads.message, i64 1, i64 0 },
+  %sel.step { ptr @tags.show, i64 1, ptr @reads.exec, i64 2, i64 1 }
+]
+@sel = private constant %sel { ptr @sel.steps, ptr null, i64 0, ptr @reads.output, i64 1 }
+
 ; The digest is that of no file; the task looks for it in the record.
 @digest = private constant [32 x i8] c"0123456789abcdef0123456789abcdef"
 @sources = private constant [1 x %source] [
@@ -166,7 +200,8 @@
   ptr @output,
   ptr null, i64 0,
   ptr @sessions, i64 1,
-  ptr @s.file, i64 8, ptr @sources, i64 1
+  ptr @s.file, i64 8, ptr @sources, i64 1,
+  ptr @sel, ptr @tags, i64 2, ptr null, ptr @rcl_selection
 }
 
 define i32 @main(i32 %argc, ptr %argv) {

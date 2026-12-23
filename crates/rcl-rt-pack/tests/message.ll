@@ -11,7 +11,7 @@
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.text = private unnamed_addr constant [4 x i8] c"text"
@@ -37,7 +37,8 @@
   ptr @steps, i64 1,
   ptr null,
   ptr null, i64 0,
-  ptr null, i64 0, ptr null, i64 0, ptr null, i64 0
+  ptr null, i64 0, ptr null, i64 0, ptr null, i64 0,
+  ptr null, ptr null, i64 0, ptr null, ptr null
 }
 
 define i32 @main(i32 %argc, ptr %argv) {

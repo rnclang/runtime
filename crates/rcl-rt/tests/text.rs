@@ -110,6 +110,7 @@ fn every_status(clock: &'static ManualClock) -> Program {
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }
@@ -141,6 +142,7 @@ fn failing_value() -> Program {
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }
@@ -253,6 +255,7 @@ fn a_step_reports_an_expression_error_once_at_the_expression() {
                         handlers: Vec::new(),
                         output: None,
                         sessions: Vec::new(),
+                        sel: None,
                     },
                 },
             },

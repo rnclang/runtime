@@ -36,6 +36,7 @@ mod restart;
 mod run;
 mod session;
 mod stream;
+pub mod tags;
 
 use std::fmt;
 use std::sync::Arc;
@@ -135,7 +136,7 @@ impl Cx {
 /// The function of one expression: a guard, a title, a policy, an
 /// argument, an output, a default, or an entry of `values`. It reads variables from the
 /// frame and gives a value, an error, or Unknown.
-pub type Thunk = Box<dyn Fn(&mut Cx, &Frame<'_>) -> Result<Value, Stop> + Send + Sync>;
+pub type Thunk = Arc<dyn Fn(&mut Cx, &Frame<'_>) -> Result<Value, Stop> + Send + Sync>;
 
 /// The slots of the frame of a step by name, the key `step_frame` of
 /// `abi.json` (design/runtime.md, section 13.3).
@@ -232,6 +233,9 @@ pub struct Sequence {
     /// (design/runtime.md, section 13.15). A run of the sequence has one
     /// session for each row.
     pub sessions: Vec<SessionRow>,
+    /// The tags of its steps and what they read, for a program with tags.
+    /// Only [`tags::select`] reads it.
+    pub sel: Option<tags::Sel>,
 }
 
 impl Sequence {
@@ -244,6 +248,7 @@ impl Sequence {
             handlers: Vec::new(),
             output: None,
             sessions: Vec::new(),
+            sel: None,
         }
     }
 
@@ -287,6 +292,7 @@ pub enum SessionKind {
 }
 
 /// A session of a sequence: a row of its table of sessions.
+#[derive(Clone)]
 pub struct SessionRow {
     /// The kind.
     pub kind: SessionKind,
@@ -383,6 +389,7 @@ pub struct Binding {
 }
 
 /// A handler of a sequence (language.md, section 27).
+#[derive(Clone)]
 pub struct Handler {
     /// The name, for the event `handler`.
     pub name: String,
@@ -394,6 +401,7 @@ pub struct Handler {
 }
 
 /// A module, as the head of an invocation names it.
+#[derive(Clone)]
 pub struct Module {
     /// The head of the invocation, or the name of the operation that the
     /// module is: the field `operation` of events.
@@ -422,6 +430,7 @@ impl Module {
 }
 
 /// A parameter, as the engine binds it.
+#[derive(Clone)]
 pub struct Param {
     /// The name, for messages and events.
     pub name: String,
@@ -468,6 +477,7 @@ impl Param {
 }
 
 /// An expression with its position.
+#[derive(Clone)]
 pub struct Expr {
     /// The position of the expression.
     pub pos: Pos,
@@ -518,7 +528,7 @@ impl Expr {
         Expr {
             pos,
             level: Level::Public,
-            thunk: Box::new(thunk),
+            thunk: Arc::new(thunk),
         }
     }
 
@@ -583,6 +593,7 @@ pub struct Notify {
 }
 
 /// An invocation of an operation or of a module, or a group.
+#[derive(Clone)]
 pub struct Invocation {
     /// What a try performs.
     pub body: Body,
@@ -649,6 +660,7 @@ pub enum Policy {
 }
 
 /// An argument of an invocation.
+#[derive(Clone)]
 pub struct Arg {
     /// The index of the argument in the order of the contract, or of the
     /// parameter in the table of the module.
@@ -928,6 +940,7 @@ impl Invocation {
 }
 
 /// A `match` step (execution.md, section 7).
+#[derive(Clone)]
 pub struct Match {
     /// The position of the word `match`.
     pub pos: Pos,

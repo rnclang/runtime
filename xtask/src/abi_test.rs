@@ -20,7 +20,7 @@ use crate::{Result, host_target, llvm_bin, root, run, world};
 
 /// What the test program must do for each command line: the arguments,
 /// the exit status, the standard output, and a text in the standard error.
-const CASES: [(&[&str], i32, &str, &str); 10] = [
+const CASES: [(&[&str], i32, &str, &str); 13] = [
     (
         &[],
         0,
@@ -69,6 +69,20 @@ const CASES: [(&[&str], i32, &str, &str); 10] = [
         "",
         "--count: \"x\" is not a value of the type int",
     ),
+    // The step that the output reads runs, and the greeting does not.
+    (
+        &["--tags=show"],
+        0,
+        "[\"Hello, world one two three\",0,3,true,true,{}]\n",
+        "ok      Print world",
+    ),
+    (
+        &["--tags=greet"],
+        0,
+        "",
+        "the run writes no output: the output reads the result of the step at main.rcl:10:1",
+    ),
+    (&["--list-tags"], 0, "greet\nshow\n", ""),
     (
         &["--version"],
         0,
@@ -209,6 +223,15 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         if !unused.is_empty() || symbols_matching(&bin, &inventory, hosts)?.is_empty() {
             return Err(format!(
                 "{mode}: only a program that calls rcl_run_inventory holds the code of a run over hosts: {} holds {unused:?}",
+                lean.display()
+            ));
+        }
+        // Only a program with tags holds the pass that selects its steps.
+        let pass = |s: &str| s.contains("rcl_rt::engine::tags::Walk");
+        let unused = symbols_matching(&bin, &lean, pass)?;
+        if !unused.is_empty() || symbols_matching(&bin, &program, pass)?.is_empty() {
+            return Err(format!(
+                "{mode}: only a program with tags holds the pass of the selection: {} holds {unused:?}",
                 lean.display()
             ));
         }
@@ -558,7 +581,7 @@ const MODULES: [&str; 10] = [
 /// limit is a little above the size when it was set, on `linux/amd64`, whose
 /// program is the largest, so that a change that makes every program larger
 /// shows. The limit of the design is higher (design/runtime.md, section 10).
-const MESSAGE_LIMIT: u64 = 950_000;
+const MESSAGE_LIMIT: u64 = 965_000;
 
 /// The largest program with `ssh` and `sudo`, linked as runcil links it:
 /// 3.5 MB (design/runtime.md, section 10).
