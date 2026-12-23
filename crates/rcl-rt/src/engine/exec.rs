@@ -1090,6 +1090,9 @@ impl Engine<'_, '_> {
             f.cleanup = cleanup;
             f
         });
+        if end.is_err() {
+            tally.fail(&r);
+        }
         (r, end)
     }
 
