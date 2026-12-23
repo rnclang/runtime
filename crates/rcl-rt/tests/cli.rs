@@ -592,7 +592,8 @@ Options:
   --skip-tags <list>  Leave out the steps with one of these tags
   --tags <list>       Perform only the steps with one of these tags, separated by
                       commas, and the steps with the tag always
-  --verbose           Show the output of processes
+  --verbose           Show the output of processes, and in the report of a dry
+                      run every element of a long list
   --version           Print the program name and runtime version
 ";
     assert_eq!(cli::help("deploy", &params()), want);

@@ -65,6 +65,9 @@ pub struct StepInfo<'a> {
     pub module: Option<&'a str>,
     /// Whether the step is a group.
     pub group: bool,
+    /// Whether the step is an operation that is a module (language.md,
+    /// section 13.16), such as `package`. No event has a field for it.
+    pub composed: bool,
     /// The number of groups, module invocations and hooks around the step.
     pub depth: usize,
     /// The title of the step, if it has one.
@@ -90,6 +93,7 @@ impl<'a> StepInfo<'a> {
             operation,
             module: None,
             group: false,
+            composed: false,
             depth,
             title: None,
             index: None,

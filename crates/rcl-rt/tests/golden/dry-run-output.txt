@@ -1,0 +1,48 @@
+planned main.rcl:1:1 package.upgrade (changed: null)
+  upgraded:
+    {name: "package-1", version: "1:2.1-5+deb12u4", oldVersion: "1:2.1-5+b1"}
+    {name: "package-2", version: "1:2.2-5+deb12u4", oldVersion: "1:2.2-5+b1"}
+    {name: "package-3", version: "1:2.3-5+deb12u4", oldVersion: "1:2.3-5+b1"}
+    {name: "package-4", version: "1:2.4-5+deb12u4", oldVersion: "1:2.4-5+b1"}
+    {name: "package-5", version: "1:2.5-5+deb12u4", oldVersion: "1:2.5-5+b1"}
+    {name: "package-6", version: "1:2.6-5+deb12u4", oldVersion: "1:2.6-5+b1"}
+    {name: "package-7", version: "1:2.7-5+deb12u4", oldVersion: "1:2.7-5+b1"}
+    {name: "package-8", version: "1:2.8-5+deb12u4", oldVersion: "1:2.8-5+b1"}
+    {name: "package-9", version: "1:2.9-5+deb12u4", oldVersion: "1:2.9-5+b1"}
+    {name: "package-10", version: "1:2.10-5+deb12u4", oldVersion: "1:2.10-5+b1"}
+    {name: "package-11", version: "1:2.11-5+deb12u4", oldVersion: "1:2.11-5+b1"}
+    {name: "package-12", version: "1:2.12-5+deb12u4", oldVersion: "1:2.12-5+b1"}
+    {name: "package-13", version: "1:2.13-5+deb12u4", oldVersion: "1:2.13-5+b1"}
+    {name: "package-14", version: "1:2.14-5+deb12u4", oldVersion: "1:2.14-5+b1"}
+    {name: "package-15", version: "1:2.15-5+deb12u4", oldVersion: "1:2.15-5+b1"}
+    {name: "package-16", version: "1:2.16-5+deb12u4", oldVersion: "1:2.16-5+b1"}
+    {name: "package-17", version: "1:2.17-5+deb12u4", oldVersion: "1:2.17-5+b1"}
+    {name: "package-18", version: "1:2.18-5+deb12u4", oldVersion: "1:2.18-5+b1"}
+    {name: "package-19", version: "1:2.19-5+deb12u4", oldVersion: "1:2.19-5+b1"}
+    {name: "package-20", version: "1:2.20-5+deb12u4", oldVersion: "1:2.20-5+b1"}
+    and 3 more, which --verbose shows
+  installed: [{name: "linux-image-6.1.0-37-amd64", version: "6.1.140-1"}]
+  rebootRequired: unknown
+planned main.rcl:2:1 package.upgrade (changed: null)
+  upgraded:
+    {name: "package-1", version: "1:2.1-5+deb12u4", oldVersion: "1:2.1-5+b1"}
+    {name: "package-2", version: "1:2.2-5+deb12u4", oldVersion: "1:2.2-5+b1"}
+planned main.rcl:3:1 service (changed: null)
+  actions: ["enable", "start"]
+planned main.rcl:4:1 apt.key (changed: null)
+  note: "two\nlines \u001b[31m"
+  wait: 1m30s
+  ratio: 1.5
+  restart: false
+  labels: {"app": "web"}
+  token: <redacted>
+planned main.rcl:5:1 facts.key (changed: null)
+  output: <redacted>
+planned main.rcl:6:1 package.upgrade (changed: null)
+  output: <redacted>
+planned main.rcl:7:1 user (changed: null)
+  output: unknown
+planned main.rcl:8:1 user.group (changed: null)
+planned main.rcl:30:1 exec (changed: null)
+planned main.rcl:9:1 release (changed: null)
+Dry run: 9 operations planned, 0 steps unknown

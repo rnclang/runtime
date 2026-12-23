@@ -26,7 +26,7 @@ use rcl_rt::host::{
     ExecRequest, ExecResult, Failure, FileInfo, FileKind, Machine, Progress, Stream,
 };
 use rcl_rt::op::{EXEC, FILE, FS_READ, MESSAGE};
-use rcl_rt::value::{Kind, Value, notation};
+use rcl_rt::value::{Kind, RecordType, Value, notation};
 use rcl_rt::{Code, Pos};
 
 /// A file of the world: its mode and its content, or the failure of every
@@ -1329,6 +1329,129 @@ fn the_report_shows_what_a_run_would_do() {
     assert!(!out.contains("s3cr3t"), "{out}");
     assert!(err.contains("planned Configure the server\n"), "{err}");
     assert!(err.contains("0 changed"), "{err}");
+}
+
+/// A record with these fields, in this order.
+fn record(fields: Vec<(&str, Value)>) -> Value {
+    let (names, values): (Vec<&str>, Vec<Value>) = fields.into_iter().unzip();
+    Value::record(RecordType::leak("Output", &names), values)
+}
+
+/// An operation that is a module: it leaves out one process and has the
+/// output `output`.
+fn changing(name: &str, output: Expr) -> Module {
+    let steps = vec![Step::Invoke(exec(30, &["change"]))];
+    Module {
+        name: name.to_owned(),
+        file: format!("std/prelude/{name}.rcl"),
+        params: vec![],
+        seq: Arc::new(Sequence::new(0, steps).output(output)),
+        operation: true,
+        timeout: None,
+        once: false,
+    }
+}
+
+#[test]
+fn the_report_shows_the_output_of_a_planned_operation_that_is_a_module() {
+    use rcl_rt::cli::{self, secrets};
+    use rcl_rt::event::text::Style;
+
+    let upgraded = |n: usize| {
+        let package = |i| {
+            record(vec![
+                ("name", Value::str(&format!("package-{i}"))),
+                ("version", Value::str(&format!("1:2.{i}-5+deb12u4"))),
+                ("oldVersion", Value::str(&format!("1:2.{i}-5+b1"))),
+            ])
+        };
+        Value::list((1..=n).map(package).collect())
+    };
+    let kernel = record(vec![
+        ("name", Value::str("linux-image-6.1.0-37-amd64")),
+        ("version", Value::str("6.1.140-1")),
+    ]);
+    let upgrade = record(vec![
+        ("upgraded", upgraded(23)),
+        ("installed", Value::list(vec![kernel])),
+        ("removed", Value::list(vec![])),
+        ("rebootRequired", Value::UNKNOWN),
+    ]);
+    let few = record(vec![
+        ("upgraded", upgraded(2)),
+        ("rebootRequired", Value::NULL),
+    ]);
+    let labels = Value::map(vec![(Value::str("app"), Value::str("web"))]).unwrap();
+    let kinds = record(vec![
+        ("note", Value::str("two\nlines \u{1b}[31m")),
+        ("empty", Value::str("")),
+        ("wait", Value::duration(90_000_000_000)),
+        ("ratio", Value::float(1.5).unwrap()),
+        ("restart", Value::FALSE),
+        ("labels", labels),
+        ("token", Value::NOT_KEPT),
+        ("missing", Value::MISSING),
+    ]);
+    let secret = lit(30, Value::str("s3cr3t")).level(Level::Sensitive);
+    let of = |line, name: &str, output: Expr| {
+        Invocation::module(Arc::new(changing(name, output)), at(line))
+    };
+    let module = Module {
+        operation: false,
+        ..changing("release", lit(30, strs(&["not", "an", "operation"])))
+    };
+    let steps = vec![
+        of(1, "package.upgrade", lit(30, upgrade.clone())),
+        of(2, "package.upgrade", lit(30, few)),
+        of(
+            3,
+            "service",
+            lit(30, record(vec![("actions", strs(&["enable", "start"]))])),
+        ),
+        of(4, "apt.key", lit(30, kinds)),
+        of(5, "facts.key", secret),
+        of(6, "package.upgrade", lit(30, upgrade)).sensitive(vec!["output".to_owned()]),
+        of(7, "user", lit(30, Value::UNKNOWN)),
+        of(8, "user.group", lit(30, Value::MISSING)),
+        Invocation::module(Arc::new(module), at(9)),
+    ];
+    let p = program(Sequence::new(
+        0,
+        steps.into_iter().map(Step::Invoke).collect(),
+    ));
+    let report = |argv: &[&str]| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let argv: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+        let status = cli::run_with(
+            "deploy",
+            &p,
+            &[],
+            &argv,
+            &World::new(vec![]),
+            &secrets::System,
+            &mut out,
+            &mut err,
+            Style::default(),
+        );
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+        String::from_utf8(out).unwrap()
+    };
+    let short = report(&["--dry-run"]);
+    golden("dry-run-output.txt", &short);
+    assert!(!short.contains("s3cr3t"), "{short}");
+    // With `--verbose`, the elements that were left out stand in the place
+    // of their number.
+    let rest: String = (21..=23)
+        .map(|i| {
+            format!(
+                "    {{name: \"package-{i}\", version: \"1:2.{i}-5+deb12u4\", oldVersion: \"1:2.{i}-5+b1\"}}\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        report(&["--dry-run", "--verbose"]),
+        short.replace("    and 3 more, which --verbose shows\n", &rest)
+    );
 }
 
 #[test]

@@ -314,7 +314,8 @@ impl fmt::Display for ArgError {
 /// The options of the tool that a run uses (tool.md).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
-    /// `--verbose`: show the output of processes.
+    /// `--verbose`: show the output of processes, and long lists whole in the
+    /// report of a dry run.
     pub verbose: bool,
     /// `--run-handlers`: every handler of the run counts as notified.
     pub run_handlers: bool,
@@ -1332,8 +1333,8 @@ fn run_bound(
     // A dry run of a tool reports on standard output what a run would do
     // (tool.md, section "Dry run"). A program of cases writes the output of
     // the scenario there, for the case to compare.
-    let mut report =
-        (options.dry_run && written == Written::Json).then(|| Report::new(&options.tags));
+    let mut report = (options.dry_run && written == Written::Json)
+        .then(|| Report::new(&options.tags).verbose(options.verbose));
     let mut both;
     if let Some(report) = &mut report {
         both = Both(sink, report);
