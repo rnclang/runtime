@@ -90,19 +90,22 @@ known by one of its two types of keys or by a type that it does not have, a
 jump host, a connection cut or gone quiet during a command, a server that
 starts to listen after the first try, twenty first contacts at once that add
 twenty whole lines to `known_hosts`, a command whose output nobody reads
-while another runs on the same connection, `posix` and `sudo` over ssh, a
+while another runs on the same connection, a copy of 64 MiB into a program
+that reads nothing for some seconds (over one connection, behind one jump
+host, and two in opposite directions), `posix` and `sudo` over ssh, a
 program with sessions of `ssh` and `sudo`, and a session with
 `os: "darwin"` to the Linux machine of the server, which fails with
 `RCL5307` before any process runs there.
 A test that cuts or holds a connection goes through a TCP forwarder of its
-own.
+own. The copies guard against a stall that russh 0.66 had: a channel that
+nobody read stopped its whole connection.
 
 `crates/rcl-rt/tests/stream_memory.rs` copies files of 1 GiB between two
-machines and into a program, and checks that the program needs less than
-64 MiB more memory for it. It is a file of its own because the system counts
-the memory of the whole program. Its test `real_` sends the file to the
-machine of the server and back. The tests need 2 GiB of free space for
-temporary files.
+machines and into a program, and checks that the program needs less than 64
+MiB more memory for it. It looks at the resident memory of the whole program
+again and again, so it is a file of its own. Its test `real_` sends the file
+to the machine of the server and back. The tests need 2 GiB of free space
+for temporary files.
 
 The job `ssh` of CI starts the servers in containers of Debian 12 and runs
 the tests on the runner. To run them by hand, with Docker and the OpenSSH

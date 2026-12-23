@@ -39,7 +39,9 @@ use rcl_rt::event::{Event, RunStatus, Sink};
 use rcl_rt::host::posix::{Posix, Transport};
 use rcl_rt::host::ssh::{Connection, Driver, Settings, Verify, known};
 use rcl_rt::host::sudo::Sudo;
-use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Progress, WriteRequest};
+use rcl_rt::host::{
+    ExecRequest, ExecResult, Exit, Failure, Machine, Progress, Removal, Source, WriteRequest,
+};
 use rcl_rt::op::EXEC;
 use rcl_rt::op::contract::{session_ssh, session_sudo};
 use rcl_rt::session::Direct;
@@ -1244,4 +1246,119 @@ fn real_posix_and_sudo_over_ssh() {
     let root = Posix::new("sudo", Arc::new(sudo));
     assert_eq!(output(&root, &["id", "-u"]), "0\n");
     assert!(posix.remove(&path, rcl_rt::host::Removal::File).unwrap());
+}
+
+// The copies to slow programs guard against a stall that russh 0.66 had
+// (rnclang/runtime#181). It gave a channel new window as data came, and
+// stopped reading the connection when nobody took the data of one channel.
+// The target of a copy could then wait for ever for a message that came
+// through the same connection. Since version 0.67 russh gives new window
+// when the data is read, so a slow reader holds up only its own channel. If
+// one of these tests stops at its deadline after an update of russh, the
+// update brought the stall back.
+
+/// The size of the file of a copy to a slow program: more than a channel
+/// holds for its reader, and more than all the windows on the way.
+const LARGE: usize = 64 << 20;
+
+/// A file of [`LARGE`] bytes on `machine`, whose content is not one byte
+/// again and again. Gives its path and its checksum.
+fn large_file(machine: &dyn Machine, name: &str) -> (String, String) {
+    let path = format!("/tmp/rcl-ssh-{name}-{}", std::process::id());
+    let script = format!("yes {name} | head -c {LARGE} > '{path}' && cksum < '{path}'");
+    let sum = output(machine, &["sh", "-c", &script]);
+    (path, sum)
+}
+
+/// Copies the file at `path` of `from` into a program on `to` that reads
+/// nothing for `wait` seconds, and checks what it got. The wait must be long
+/// enough for everything on the way to fill up.
+fn copy_to_a_slow_program(from: &dyn Machine, path: &str, sum: &str, to: &dyn Machine, wait: u32) {
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: Some(clock.elapsed() + 40 * SECOND),
+    };
+    let request = ExecRequest {
+        cmd: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("sleep {wait}; cksum"),
+        ],
+        ..ExecRequest::default()
+    };
+    // A full disk would make the file shorter, and the test would then show
+    // nothing.
+    let (size, content) = from.open(path).unwrap();
+    assert_eq!(size, LARGE as u64);
+    let result = to
+        .exec_from(&request, Source::Reader(content), &watch, &mut |_, _| {})
+        .unwrap();
+    assert_eq!((result.stopped, result.exit), (None, Exit::Code(0)));
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), sum);
+}
+
+/// A copy between a user and root of one machine goes through one
+/// connection, in both directions (rnclang/runtime#181).
+#[test]
+fn real_a_copy_to_a_slow_program_of_the_same_connection() {
+    let server = server_or_skip!();
+    let dir = Dir::new("same");
+    let connection = open(&server.settings(server.port, &dir.join("known_hosts"))).unwrap();
+    let user = machine(&connection);
+    let sudo = Sudo::new(
+        Arc::new(connection.clone()),
+        "root",
+        Some(server.password.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let root = Posix::new("sudo", Arc::new(sudo));
+    let (path, sum) = large_file(&user, "same");
+    copy_to_a_slow_program(&user, &path, &sum, &root, 3);
+    copy_to_a_slow_program(&root, &path, &sum, &user, 3);
+    user.remove(&path, Removal::File).unwrap();
+}
+
+/// Two machines behind one jump host share its connection. This copy did not
+/// stop with russh 0.66 either: what could still come from a machine whose
+/// connection waited was the window of its channel, and that fitted into the
+/// queue of the jump host.
+#[test]
+fn real_a_copy_to_a_slow_program_behind_the_same_jump_host() {
+    let server = server_or_skip!();
+    let dir = Dir::new("behind");
+    let known = dir.join("known_hosts");
+    let driver = Driver::new();
+    let jump = open_with(&driver, &server.settings(server.port, &known), None).unwrap();
+    let mut settings = server.settings(22, &known);
+    settings.host = "target".to_owned();
+    let one = machine(&open_with(&driver, &settings, Some(&jump)).unwrap());
+    let other = machine(&open_with(&driver, &settings, Some(&jump)).unwrap());
+    let (path, sum) = large_file(&one, "behind");
+    copy_to_a_slow_program(&one, &path, &sum, &other, 3);
+    one.remove(&path, Removal::File).unwrap();
+}
+
+/// Two copies in opposite directions at the same time: the target of each
+/// one needs the connection of the source of the other one.
+#[test]
+fn real_two_copies_to_slow_programs_in_opposite_directions() {
+    let server = server_or_skip!();
+    let dir = Dir::new("opposite");
+    let settings = server.settings(server.port, &dir.join("known_hosts"));
+    let one = machine(&open(&settings).unwrap());
+    let other = machine(&open(&settings).unwrap());
+    let (path, sum) = large_file(&one, "opposite");
+    let both = Barrier::new(2);
+    thread::scope(|scope| {
+        for (from, to) in [(&one, &other), (&other, &one)] {
+            let (path, sum, both) = (&path, &sum, &both);
+            scope.spawn(move || {
+                both.wait();
+                copy_to_a_slow_program(from, path, sum, to, 3);
+            });
+        }
+    });
+    one.remove(&path, Removal::File).unwrap();
 }
