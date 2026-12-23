@@ -77,7 +77,7 @@ notation on one line, and nothing for a scenario without an output. With
 `end`. A request that cannot be read, a case outside the table, an unknown
 parameter, a missing required argument and a value that does not fit its
 type give status 2 and a message on standard error, and nothing runs. The
-run of a case writes no record.
+run of a case writes a record only if the command line has `--history`.
 
 For a standard function the module supplies an array of `rcl_type` rows
 in type parameter order and an array of `count` values in argument order.
@@ -681,8 +681,8 @@ The entry scenario stays in the program table. The loader reads it like an
 (tool.md, section "The record of a run"), which says which files belong to
 it. The record of a program without them has no `entry` and an empty
 `files`, which the schema of the record does not allow, so the generator of
-a scenario writes both. `rcl_run_case` writes no record and does not read
-them.
+a scenario writes both. For `rcl_run_case` they matter only in a run with
+`--history`, the only one that has a record.
 
 ### `rcl_source`
 

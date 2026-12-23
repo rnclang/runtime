@@ -906,13 +906,12 @@ fn run_on(
         target,
         provider,
         terminal,
-        history,
         stdout,
         stderr,
         style,
         written: Written::Json,
     };
-    run_bound(clock, program, args, options, output)
+    run_bound(clock, program, args, options, history, output)
 }
 
 /// How a run writes the output of the entry scenario on standard output.
@@ -927,14 +926,13 @@ enum Written {
 
 /// Where a run goes after its arguments are bound: the name of the
 /// program for messages, the machine, the provider of sessions, the
-/// terminal, what the record of the run needs if it has one, the outputs,
-/// the style of the progress and the form of the output.
+/// terminal, the outputs, the style of the progress and the form of the
+/// output.
 struct Output<'a> {
     program_name: &'a str,
     target: &'a dyn Machine,
     provider: &'a dyn Provider,
     terminal: &'a dyn Terminal,
-    history: Option<History<'a>>,
     stdout: &'a mut dyn Write,
     stderr: &'a mut (dyn Write + Send),
     style: Style,
@@ -942,12 +940,14 @@ struct Output<'a> {
 }
 
 /// Runs the entry scenario with bound arguments, reports it on standard
-/// error, and writes its output. Gives the exit status.
+/// error, and writes its output. `history` is what the record of the run
+/// needs, if the run can have one. Gives the exit status.
 fn run_bound(
     clock: &dyn Clock,
     program: &Program,
     args: Vec<Option<Value>>,
     options: Options,
+    history: Option<History<'_>>,
     out: Output<'_>,
 ) -> i32 {
     let Output {
@@ -955,7 +955,6 @@ fn run_bound(
         target,
         provider,
         terminal,
-        history,
         stdout,
         stderr,
         style,

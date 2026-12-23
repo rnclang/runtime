@@ -296,7 +296,11 @@ pub unsafe extern "C" fn rcl_run_case(
     let load = |case: usize| {
         assert!(case < count, "the case {case} is outside the table");
         // SAFETY: the caller passes `count` valid program tables.
-        unsafe { tables::load(&**programs.add(case)) }
+        unsafe {
+            let table = &**programs.add(case);
+            let (program, params) = tables::load(table);
+            (tables::sources(table), program, params)
+        }
     };
     cli::case::main(&name, count, &load, &args)
 }
