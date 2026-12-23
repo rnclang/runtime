@@ -491,15 +491,16 @@ mod tests {
         let clock = SystemClock::new();
         let canceler = clock.canceler();
         let mut held = canceler.lock();
+        let hour = 3_600_000_000_000;
         let waiter = {
             let canceler = Arc::clone(&canceler);
-            std::thread::spawn(move || canceler.wait(10_000_000, |requests| requests.cancel))
+            std::thread::spawn(move || canceler.wait(1, |requests| requests.cancel))
         };
-        std::thread::sleep(Duration::from_millis(200));
-        held.cancel = Some(clock.elapsed());
+        // After the end of the wait, also if its thread starts late.
+        held.cancel = Some(clock.elapsed() + hour);
         drop(held);
         assert!(waiter.join().unwrap());
         // A request before the end stops a wait.
-        assert!(!canceler.wait(10_000_000_000, |requests| requests.cancel));
+        assert!(!canceler.wait(2 * hour, |requests| requests.cancel));
     }
 }

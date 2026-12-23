@@ -10,9 +10,10 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rcl_rt::clock::SystemClock;
+use rcl_rt::clock::{Clock, ManualClock, SystemClock, Timestamp};
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{
     Env, Expr, Invocation, Level, Operation, Part, Policy, Program, RESULT_SLOT, RunInfo, Scenario,
@@ -187,6 +188,10 @@ impl Sink for Recorder {
 }
 
 fn run(inv: Invocation, machine: &dyn Machine, mode: &dyn Mode) -> Ran {
+    run_at(inv, machine, mode, &SystemClock::new())
+}
+
+fn run_at(inv: Invocation, machine: &dyn Machine, mode: &dyn Mode, clock: &dyn Clock) -> Ran {
     let program = Program {
         positions: (1..=12).map(|l| Position::new("main.rcl", l, 1)).collect(),
         scenario: Scenario {
@@ -194,12 +199,11 @@ fn run(inv: Invocation, machine: &dyn Machine, mode: &dyn Mode) -> Ran {
             seq: Sequence::new(0, vec![Step::Invoke(inv)]),
         },
     };
-    let clock = SystemClock::new();
     let mut sink = Recorder::default();
     let result = rcl_rt::engine::run(
         &program,
         &mut Env {
-            clock: &clock,
+            clock,
             sink: &mut sink,
             mode,
             target: machine,
@@ -1031,14 +1035,16 @@ fn the_message_of_a_secret_url_names_no_server() {
 #[test]
 fn a_deadline_ends_a_request_that_gets_no_answer() {
     let machine = TestMachine::default();
-    let port = listen(|mut stream| {
+    let hang = Duration::from_secs(60);
+    let (has, mut requests) = mpsc::channel();
+    let port = listen(move |mut stream| {
         let _ = stream.read(&mut [0; 1024]);
-        std::thread::sleep(Duration::from_secs(20));
+        let _ = has.send(());
+        std::thread::sleep(3 * hang);
     });
     let s = Scratch::new("deadline");
     let file = s.put("file", "one", 0o644);
     let url = format!("http://127.0.0.1:{port}/");
-    let started = Instant::now();
     for (call, outcome) in [
         (call(&HTTP_GET).text("url", &url), "\"unknown\" false"),
         (call(&HTTP_POST).text("url", &url), "\"unknown\" null"),
@@ -1051,14 +1057,27 @@ fn a_deadline_ends_a_request_that_gets_no_answer() {
             "\"unknown\" null",
         ),
     ] {
-        let ran = call
-            .attempts(3)
-            .policy(Policy::Timeout, Value::duration(200_000_000))
-            .run(&machine);
+        let call = call.attempts(3).policy(Policy::Timeout, Value::duration(1));
+        let clock = ManualClock::new(Timestamp::default());
+        let (clock, requests) = (&clock, &mut requests);
+        let (ran, took) = std::thread::scope(|scope| {
+            // The deadline passes when the server has the request.
+            let stopper = scope.spawn(move || {
+                let _ = requests.recv_timeout(hang);
+                clock.advance(1);
+                Instant::now()
+            });
+            let ran = run_at(call.inv, &machine, &Run, clock);
+            let ended = Instant::now();
+            (
+                ran,
+                ended.saturating_duration_since(stopper.join().unwrap()),
+            )
+        });
+        assert!(took < hang, "{took:?}");
         assert_eq!(ran.code(), Some(Code::TIMEOUT), "{outcome}");
         assert_eq!(ran.fields("outcome changed"), outcome);
     }
-    assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(s.names(), ["file"]);
 }
 

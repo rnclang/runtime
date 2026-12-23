@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,10 @@ use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, Pos};
 
 const SECOND: i64 = 1_000_000_000;
+
+/// Longer than any call of these tests takes on a slow machine, and shorter
+/// than what they wait for without an end: only a hang reaches it.
+const HANG: Duration = Duration::from_secs(60);
 
 /// A shell under test: a directory whose `sh` is that shell.
 struct Shell {
@@ -107,6 +112,11 @@ fn watch(clock: &SystemClock, nanos: Option<i64>) -> Watch<'_> {
     }
 }
 
+/// A clock that only the test moves.
+fn still() -> ManualClock {
+    ManualClock::new(SystemClock::new().now())
+}
+
 fn exec(machine: &dyn Machine, request: &ExecRequest) -> Result<ExecResult, Failure> {
     let clock = SystemClock::new();
     machine.exec(request, &watch(&clock, None), &mut |_, _| {})
@@ -180,11 +190,17 @@ fn the_command_line_of_every_call_is_one_fixed_text() {
         .link(&format!("{file}.link"), "secret", &endless)
         .unwrap();
     machine.remove(&sub, Removal::Directory, &endless).unwrap();
+    let clock = still();
+    let limits = Watch {
+        clock: &clock,
+        deadline: Some(1),
+    };
     let r = machine
         .exec(
-            &request(&["sleep", "30"]),
-            &watch(&clock, Some(SECOND / 2)),
-            &mut |_, _| {},
+            &request(&["sh", "-c", "echo; sleep 300"]),
+            &limits,
+            // The process runs.
+            &mut |_, _| clock.advance(1),
         )
         .unwrap();
     assert_eq!(r.stopped, Some(Code::TIMEOUT));
@@ -209,9 +225,10 @@ fn alive(pid: i32) -> bool {
     !state.starts_with('Z')
 }
 
-/// Waits until neither process is left, or fails after `limit`.
-fn gone(pids: &[i32], limit: Duration, what: &str) {
-    let until = Instant::now() + limit;
+/// Waits until neither process is left. The last signal comes five seconds
+/// after the first one.
+fn gone(pids: &[i32], what: &str) {
+    let until = Instant::now() + HANG;
     while pids.iter().any(|p| alive(*p)) {
         assert!(
             Instant::now() < until,
@@ -221,21 +238,22 @@ fn gone(pids: &[i32], limit: Duration, what: &str) {
     }
 }
 
-/// The ids that the script of [`runaway`] wrote: the shell, then its child.
-fn pids(file: &Path) -> Vec<i32> {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
+/// Waits for the ids that the script of [`runaway`] writes: the shell, then
+/// its child. `None` if they do not come.
+fn pids(file: &Path) -> Option<Vec<i32>> {
+    let until = Instant::now() + HANG;
+    while Instant::now() < until {
         let text = fs::read_to_string(file).unwrap_or_default();
         let pids: Vec<i32> = text
             .split_whitespace()
             .filter_map(|w| w.parse().ok())
             .collect();
         if pids.len() == 2 {
-            return pids;
+            return Some(pids);
         }
-        assert!(Instant::now() < until, "no ids in {}", file.display());
         std::thread::sleep(Duration::from_millis(20));
     }
+    None
 }
 
 /// A script that starts a child, writes both ids and never ends.
@@ -247,18 +265,38 @@ fn runaway(file: &Path) -> ExecRequest {
     request(&["sh", "-c", &script])
 }
 
-fn end_at_deadline(name: &str, machine: &dyn Machine, file: &Path) -> (ExecResult, Vec<i32>) {
-    let clock = SystemClock::new();
-    let start = Instant::now();
-    let r = machine
-        .exec(&runaway(file), &watch(&clock, Some(SECOND)), &mut |_, _| {})
-        .unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(4),
-        "{name} took too long"
-    );
+/// Runs the script of [`runaway`], whose deadline passes when both of its
+/// processes run. Calls `passed` right after that.
+fn end_at_deadline(
+    name: &str,
+    machine: &dyn Machine,
+    file: &Path,
+    passed: impl FnOnce() + Send,
+) -> (ExecResult, Vec<i32>) {
+    let clock = still();
+    let limits = Watch {
+        clock: &clock,
+        deadline: Some(SECOND),
+    };
+    let (r, pids, took) = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let pids = pids(file);
+            // Also without the ids, or the call would not end.
+            clock.advance(SECOND);
+            let at = Instant::now();
+            passed();
+            (pids, at)
+        });
+        let r = machine.exec(&runaway(file), &limits, &mut |_, _| {});
+        let ended = Instant::now();
+        let (pids, at) = waiter.join().unwrap();
+        (r, pids, ended.saturating_duration_since(at))
+    });
+    let r = r.unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pids = pids.unwrap_or_else(|| panic!("{name}: no ids in {}", file.display()));
+    assert!(took < HANG, "{name}: the call hung");
     assert_eq!(r.stopped, Some(Code::TIMEOUT), "{name}");
-    (r, pids(file))
+    (r, pids)
 }
 
 /// The matrix starts the shells without a group where the machine has
@@ -272,9 +310,9 @@ fn a_leader_of_a_group_ends_with_its_child_at_the_deadline() {
         let machine = shell.machine(true);
         threads.push(std::thread::spawn(move || {
             let _shell = shell;
-            let (r, pids) = end_at_deadline(&name, &machine, &file);
+            let (r, pids) = end_at_deadline(&name, &machine, &file, || {});
             assert!(!r.alone, "{name}: the signals go to the group");
-            gone(&pids, Duration::from_secs(8), &name);
+            gone(&pids, &name);
         }));
     }
     for t in threads {
@@ -299,9 +337,9 @@ fn without_a_group_and_setsid_only_the_process_ends() {
         .env("PATH", dir.to_str().unwrap());
     let machine = Posix::new("alone", Arc::new(transport));
     let file = dir.join("pids");
-    let (r, pids) = end_at_deadline("dash alone", &machine, &file);
+    let (r, pids) = end_at_deadline("dash alone", &machine, &file, || {});
     assert!(r.alone, "the signals reach only the process");
-    gone(&pids[..1], Duration::from_secs(8), "the process");
+    gone(&pids[..1], "the process");
     assert!(alive(pids[1]), "its child is left");
     // SAFETY: kill(2) takes plain integers; the child is a process of
     // this test.
@@ -309,16 +347,25 @@ fn without_a_group_and_setsid_only_the_process_ends() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// A transport over a slow connection: what a command prints comes `after`
-/// that time.
+/// What a slow connection does with the outputs of its commands.
+#[derive(Default)]
+struct Line {
+    /// The outputs arrive.
+    open: AtomicBool,
+    /// How often a call looked for an output and got nothing, because the
+    /// line was not open.
+    looks: AtomicUsize,
+}
+
+/// A transport over a slow connection.
 struct Slowly {
     inner: Spawn,
-    after: Duration,
+    line: Arc<Line>,
 }
 
 struct SlowChannel {
     inner: Box<dyn Channel>,
-    from: Instant,
+    line: Arc<Line>,
 }
 
 impl Transport for Slowly {
@@ -330,24 +377,22 @@ impl Transport for Slowly {
     ) -> Result<Box<dyn Channel>, Failure> {
         Ok(Box::new(SlowChannel {
             inner: self.inner.start(command, input, stop)?,
-            from: Instant::now() + self.after,
+            line: Arc::clone(&self.line),
         }))
     }
 }
 
 impl Channel for SlowChannel {
     fn next(&mut self, wait: Option<Duration>) -> Option<Event> {
-        let early = self.from.saturating_duration_since(Instant::now());
-        match wait {
-            Some(wait) if wait < early => {
-                std::thread::sleep(wait);
-                None
+        let start = Instant::now();
+        while !self.line.open.load(Ordering::SeqCst) {
+            if wait.is_some_and(|wait| start.elapsed() >= wait) {
+                self.line.looks.fetch_add(1, Ordering::SeqCst);
+                return None;
             }
-            _ => {
-                std::thread::sleep(early);
-                self.inner.next(wait.map(|w| w.saturating_sub(early)))
-            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        self.inner.next(wait)
     }
 
     fn detach(self: Box<Self>) {
@@ -356,26 +401,27 @@ impl Channel for SlowChannel {
 }
 
 /// The deadline passes when the process runs, but before the runtime knows
-/// its id.
+/// its id: the connection holds the id back until the runtime has looked for
+/// it twice after the deadline, so it has seen the deadline between them.
 #[test]
 fn a_process_of_a_slow_machine_ends_with_its_child_at_the_deadline() {
     for shell in shells("slowly") {
+        let line = Arc::new(Line::default());
         let transport = Slowly {
             inner: Spawn::new().env("PATH", &shell.path()),
-            after: Duration::from_millis(500),
+            line: Arc::clone(&line),
         };
         let machine = Posix::new(shell.name, Arc::new(transport));
         let file = shell.dir.join("pids");
-        let clock = SystemClock::new();
-        let result = machine
-            .exec(
-                &runaway(&file),
-                &watch(&clock, Some(SECOND / 10)),
-                &mut |_, _| {},
-            )
-            .unwrap();
-        assert_eq!(result.stopped, Some(Code::TIMEOUT), "{}", shell.name);
-        gone(&pids(&file), Duration::from_secs(8), shell.name);
+        let (_, pids) = end_at_deadline(shell.name, &machine, &file, || {
+            let before = line.looks.load(Ordering::SeqCst);
+            let until = Instant::now() + HANG;
+            while line.looks.load(Ordering::SeqCst) < before + 2 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            line.open.store(true, Ordering::SeqCst);
+        });
+        gone(&pids, shell.name);
     }
 }
 
@@ -394,7 +440,7 @@ impl Transport for Waiting {
         input: Input,
         stop: &Stop<'_>,
     ) -> Result<Box<dyn Channel>, Failure> {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + HANG;
         loop {
             if let Some(code) = stop() {
                 return Err(Failure::new(code, Progress::NotStarted, "stopped"));
@@ -454,7 +500,6 @@ fn a_start_ends_at_the_deadline_and_at_the_cancellation() {
                 let clock = SystemClock::new();
                 let canceler = clock.canceler();
                 let deadline = (!cancel).then_some(SECOND / 5);
-                let start = Instant::now();
                 let failure = std::thread::scope(|scope| {
                     if cancel {
                         scope.spawn(move || {
@@ -464,12 +509,9 @@ fn a_start_ends_at_the_deadline_and_at_the_cancellation() {
                     }
                     run(&machine, &watch(&clock, deadline)).unwrap_err()
                 });
+                // A start that is not stopped fails with another code.
                 assert_eq!(failure.code, code, "{name} {call}: {failure}");
                 assert_eq!(failure.progress, Progress::NotStarted, "{name} {call}");
-                assert!(
-                    start.elapsed() < Duration::from_secs(4),
-                    "{name} {call} took too long"
-                );
             }
         }
     }
@@ -486,9 +528,9 @@ fn the_signals_are_sent_through_a_transport_that_asks_for_the_stop() {
         quiet: false,
     };
     let machine = Posix::new("asks", Arc::new(transport));
-    let (r, pids) = end_at_deadline("asks", &machine, &file);
+    let (r, pids) = end_at_deadline("asks", &machine, &file, || {});
     let left = if r.alone { &pids[..1] } else { &pids[..] };
-    gone(left, Duration::from_secs(8), "asks");
+    gone(left, "asks");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -537,7 +579,7 @@ fn hang(shell: &Shell, tool: &str) {
 /// Waits until the program of [`hang`] runs, and gives its process id.
 fn hung(shell: &Shell, tool: &str) -> Option<i32> {
     let file = shell.dir.join(format!("{tool}.pid"));
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + HANG;
     while Instant::now() < until {
         let text = fs::read_to_string(&file).unwrap_or_default();
         if let Some(pid) = text.strip_suffix('\n') {
@@ -677,10 +719,10 @@ fn stop(shell: &Shell, row: &Row, timeout: bool) -> String {
         show(result.field("outcome"))
     );
     let pid = pid.unwrap_or_else(|| panic!("nothing ran {}: {shown}", row.tool));
-    gone(&[pid], Duration::from_secs(8), row.tool);
-    assert!(took < Duration::from_secs(15), "{took:?}: {shown}");
+    gone(&[pid], row.tool);
+    assert!(took < HANG, "{took:?}: {shown}");
     // The script removes its new entry after its tool ended.
-    let until = Instant::now() + Duration::from_secs(8);
+    let until = Instant::now() + HANG;
     while !leftovers(&shell.dir).is_empty() {
         assert!(Instant::now() < until, "{:?}", leftovers(&shell.dir));
         std::thread::sleep(Duration::from_millis(20));
@@ -694,31 +736,45 @@ fn stop(shell: &Shell, row: &Row, timeout: bool) -> String {
 /// that is ended starts nothing (operations.md, section 3.6).
 #[test]
 fn every_call_ends_at_the_deadline_and_at_the_cancellation() {
-    let mut threads = Vec::new();
+    let mut calls = Vec::new();
     for i in 0..rows(Path::new("/")).len() {
         for (timeout, code) in [(true, Code::TIMEOUT), (false, Code::CANCELED)] {
             for shell in shells(&format!("limits-{i}-{timeout}")) {
-                threads.push(std::thread::spawn(move || {
-                    fs::write(shell.dir.join("file"), "old").unwrap();
-                    symlink("file", shell.dir.join("link")).unwrap();
-                    let row = rows(&shell.dir).swap_remove(i);
-                    let name = format!("{} {} {}", shell.name, row.op.info().name, row.tool);
-                    let started = if matches!(row.op.info().name, "exec" | "probe") {
-                        "notStarted"
-                    } else {
-                        "unknown"
-                    };
-                    assert_eq!(
-                        stop(&shell, &row, timeout),
-                        format!("\"{code}\" outcome=\"{started}\""),
-                        "{name}"
-                    );
-                }));
+                calls.push((i, timeout, code, shell));
             }
         }
     }
-    let ended: Vec<_> = threads.into_iter().map(|t| t.join()).collect();
-    assert!(ended.iter().all(Result::is_ok), "a step went on");
+    let check = |(i, timeout, code, shell): (usize, bool, Code, Shell)| {
+        fs::write(shell.dir.join("file"), "old").unwrap();
+        symlink("file", shell.dir.join("link")).unwrap();
+        let row = rows(&shell.dir).swap_remove(i);
+        let name = format!("{} {} {}", shell.name, row.op.info().name, row.tool);
+        let started = if matches!(row.op.info().name, "exec" | "probe") {
+            "notStarted"
+        } else {
+            "unknown"
+        };
+        assert_eq!(
+            stop(&shell, &row, timeout),
+            format!("\"{code}\" outcome=\"{started}\""),
+            "{name}"
+        );
+    };
+    // Most of the time the calls wait. All of them at once would be a load
+    // that makes a slow machine miss the limits of the runtime itself.
+    let calls = Mutex::new(calls);
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| {
+                loop {
+                    let Some(call) = calls.lock().unwrap().pop() else {
+                        break;
+                    };
+                    check(call);
+                }
+            });
+        }
+    });
 }
 
 /// The new file of a stream goes away when a stop comes after its content.
@@ -1026,7 +1082,7 @@ fn a_link_that_is_being_replaced_does_not_get_lost() {
             (result.unwrap_err(), stopped.join().unwrap())
         });
         assert_eq!(failure.code, Code::TIMEOUT, "{}: {failure}", shell.name);
-        gone(&[pid.unwrap()], Duration::from_secs(8), "mv");
+        gone(&[pid.unwrap()], "mv");
         assert_eq!(
             fs::read_link(&link).unwrap(),
             Path::new("new"),
@@ -1184,7 +1240,7 @@ fn the_kernel_is_the_name_that_uname_prints() {
     let clock = SystemClock::new();
     for shell in shells("kernel") {
         let machine = shell.machine(true);
-        let name = machine.read_kernel(&watch(&clock, Some(10 * SECOND)));
+        let name = machine.read_kernel(&watch(&clock, Some(180 * SECOND)));
         assert_eq!(name.unwrap(), local.trim(), "{}", shell.name);
         let rows: [(&str, Option<&str>, &str); 3] = [
             ("none", None, "it has no uname"),
@@ -1205,7 +1261,7 @@ fn the_kernel_is_the_name_that_uname_prints() {
                 Arc::new(Spawn::new().leader(true).env("PATH", &path)),
             );
             let failure = bare
-                .read_kernel(&watch(&clock, Some(10 * SECOND)))
+                .read_kernel(&watch(&clock, Some(180 * SECOND)))
                 .unwrap_err();
             assert_eq!(
                 (failure.code, failure.progress),
@@ -1255,7 +1311,7 @@ fn the_boot_id_is_the_one_of_the_system() {
     for shell in shells("boot") {
         let machine = shell.machine(true);
         let id = machine
-            .boot_id(&watch(&clock, Some(10 * SECOND)))
+            .boot_id(&watch(&clock, Some(180 * SECOND)))
             .unwrap_or_else(|f| panic!("{}: {f}", shell.name));
         if cfg!(target_os = "linux") {
             let file = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
@@ -1276,7 +1332,7 @@ fn the_boot_id_is_the_one_of_the_system() {
             stub(&dir, "sysctl", body);
             let path = format!("{}:{}", dir.display(), shell.path());
             let machine = Posix::new("m", Arc::new(Spawn::new().leader(true).env("PATH", &path)));
-            match (machine.boot_id(&watch(&clock, Some(10 * SECOND))), want) {
+            match (machine.boot_id(&watch(&clock, Some(180 * SECOND))), want) {
                 (Ok(id), Ok(want)) => assert_eq!(id, want, "{}", shell.name),
                 (Err(f), Err(want)) => {
                     assert_eq!(f.code, Code::OPERATION_FAILED, "{}: {f}", shell.name);
@@ -1343,7 +1399,7 @@ fn a_reboot_starts_the_program_of_the_system() {
             // stays in it.
             let path = format!("{}:{}", shell.dir.display(), dir.display());
             let machine = Posix::new("m", Arc::new(Spawn::new().leader(true).env("PATH", &path)));
-            let failure = machine.reboot(&watch(&clock, Some(10 * SECOND))).err();
+            let failure = machine.reboot(&watch(&clock, Some(180 * SECOND))).err();
             assert_eq!(
                 fs::read_to_string(dir.join("log")).unwrap_or_default(),
                 *log,

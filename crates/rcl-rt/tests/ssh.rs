@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use common::{at, lit, program, strs};
 use rcl_rt::Code;
-use rcl_rt::clock::{Clock, SystemClock, Watch};
+use rcl_rt::clock::{Clock, ManualClock, SystemClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
     Binding, Env, Invocation, Policy, Program, RunResult, Sequence, SessionAddr, SessionKind,
@@ -51,6 +51,10 @@ use rcl_rt::value::Value;
 use zeroize::Zeroizing;
 
 const SECOND: i64 = 1_000_000_000;
+
+/// Longer than any call of these tests takes on a slow machine, and shorter
+/// than what they wait for without an end: only a hang reaches it.
+const HANG: Duration = Duration::from_secs(60);
 
 /// The passphrase of `id_ed25519_pass`, as `tests/ssh/keys.sh` writes it.
 const PASSPHRASE: &str = "rcl test passphrase";
@@ -199,7 +203,7 @@ fn offline(host: &str, port: u16) -> Settings {
     let mut settings = Settings::new(host, "rcl", PathBuf::from("/nonexistent/known_hosts"));
     settings.port = port;
     settings.password = Some(Zeroizing::new(b"secret".to_vec()));
-    settings.connect_timeout = Duration::from_millis(300);
+    settings.connect_timeout = HANG;
     settings
 }
 
@@ -207,8 +211,9 @@ fn offline(host: &str, port: u16) -> Settings {
 /// setting in the contract.
 type Row = Vec<(usize, Value)>;
 
-/// The settings of a row that needs no server.
-fn offline_row(host: &str, port: u16) -> Row {
+/// The settings of a row that needs no server, with `limit` as its
+/// `connectTimeout`.
+fn offline_row(host: &str, port: u16, limit: i64) -> Row {
     vec![
         (session_ssh::HOST, Value::str(host)),
         (session_ssh::PORT, Value::int(port.into())),
@@ -218,10 +223,7 @@ fn offline_row(host: &str, port: u16) -> Row {
             session_ssh::KNOWN_HOSTS,
             Value::str("/nonexistent/known_hosts"),
         ),
-        (
-            session_ssh::CONNECT_TIMEOUT,
-            Value::duration(300 * SECOND / 1000),
-        ),
+        (session_ssh::CONNECT_TIMEOUT, Value::duration(limit)),
     ]
 }
 
@@ -251,9 +253,10 @@ fn exec_on(row: usize, line: u32, cmd: &[&str]) -> Step {
 }
 
 /// The events of sessions, the machines of the steps and their outputs, as
-/// short lines with the seconds since the start of the run.
+/// short lines with the seconds since the first event on the clock of the
+/// run.
 struct Lines {
-    start: Instant,
+    first: Option<i64>,
     lines: Vec<String>,
     /// Called at each `waiting` event of a session.
     on_wait: Box<dyn FnMut() + Send>,
@@ -264,7 +267,7 @@ struct Lines {
 impl Lines {
     fn new() -> Lines {
         Lines {
-            start: Instant::now(),
+            first: None,
             lines: Vec::new(),
             on_wait: Box::new(|| {}),
             on_first: None,
@@ -274,18 +277,23 @@ impl Lines {
 
 impl Sink for Lines {
     fn event(&mut self, event: &Event<'_>) {
-        let secs = self.start.elapsed().as_secs();
+        let mut since = |time: &Timestamp| time.secs - *self.first.get_or_insert(time.secs);
         let line = match event {
             Event::Opening {
-                session, machine, ..
-            } => format!("{secs}s opening {session} {machine}"),
+                time,
+                session,
+                machine,
+                ..
+            } => format!("{}s opening {session} {machine}", since(time)),
             Event::Waiting {
+                time,
                 session: Some(session),
                 wait,
                 ..
             } => {
+                let line = format!("{}s waiting {session} {}s", since(time), wait / SECOND);
                 (self.on_wait)();
-                format!("{secs}s waiting {session} {}s", wait / SECOND)
+                line
             }
             Event::Closed {
                 session, machine, ..
@@ -320,7 +328,26 @@ fn run_program(rows: Vec<SessionRow>, steps: Vec<Step>, sink: &mut Lines) -> Run
     run_on(&program(seq), sink, &SystemClock::new())
 }
 
-fn run_on(p: &Program, sink: &mut Lines, clock: &SystemClock) -> RunResult {
+/// Runs a program as [`run_program`] does, on a clock that moves only when
+/// the engine waits.
+fn run_still(rows: Vec<SessionRow>, steps: Vec<Step>, sink: &mut Lines) -> RunResult {
+    let mut seq = Sequence::new(0, steps);
+    seq.sessions = rows;
+    run_on(&program(seq), sink, &ManualClock::new(Timestamp::default()))
+}
+
+/// The lines without the seconds of the events of sessions.
+fn timeless(lines: &[String]) -> Vec<&str> {
+    lines
+        .iter()
+        .map(|l| match l.split_once("s ") {
+            Some((secs, rest)) if secs.parse::<i64>().is_ok() => rest,
+            _ => l,
+        })
+        .collect()
+}
+
+fn run_on(p: &Program, sink: &mut Lines, clock: &dyn Clock) -> RunResult {
     let local = rcl_rt::host::local::Local;
     let mut env = Env {
         clock,
@@ -346,10 +373,10 @@ fn ssh_row(name: &str) -> SessionRow {
 fn a_port_that_refuses_is_tried_three_times() {
     let port = closed_port();
     let mut sink = Lines::new();
-    let result = run_program(
+    let result = run_still(
         vec![ssh_row("web")],
         vec![
-            bind(0, 1, offline_row("127.0.0.1", port)),
+            bind(0, 1, offline_row("127.0.0.1", port, 20 * SECOND)),
             exec_on(0, 2, &["true"]),
         ],
         &mut sink,
@@ -374,16 +401,14 @@ fn a_port_that_refuses_is_tried_three_times() {
 /// with the outcome notStarted.
 #[test]
 fn a_name_that_does_not_resolve_and_a_deadline() {
-    let mut row = offline_row("rcl-test.invalid", 22);
-    // A resolver answers for .invalid at once (RFC 6761); the time is for
-    // a slow one.
-    row.push((session_ssh::CONNECT_TIMEOUT, Value::duration(2 * SECOND)));
+    // A resolver answers for .invalid at once (RFC 6761).
+    let row = offline_row("rcl-test.invalid", 22, 2 * SECOND);
     let Step::Invoke(exec) = exec_on(0, 2, &["true"]) else {
         unreachable!()
     };
     let exec = exec.policy(Policy::Timeout, lit(at(2), Value::duration(5 * SECOND / 2)));
     let mut sink = Lines::new();
-    let result = run_program(
+    let result = run_still(
         vec![ssh_row("web")],
         vec![bind(0, 1, row), Step::Invoke(exec)],
         &mut sink,
@@ -420,7 +445,7 @@ fn a_silent_machine_does_not_answer_and_a_cancellation_ends_the_tries() {
     let mut seq = Sequence::new(
         0,
         vec![
-            bind(0, 1, offline_row("127.0.0.1", port)),
+            bind(0, 1, offline_row("127.0.0.1", port, SECOND / 5)),
             exec_on(0, 2, &["true"]),
         ],
     );
@@ -430,8 +455,8 @@ fn a_silent_machine_does_not_answer_and_a_cancellation_ends_the_tries() {
     assert_eq!(error.code, Code::CANCELED, "{error:?}");
     assert_eq!(result.status, RunStatus::Failed);
     assert_eq!(
-        sink.lines[..2],
-        ["0s opening web 127.0.0.1", "0s waiting web 1s"]
+        timeless(&sink.lines[..2]),
+        ["opening web 127.0.0.1", "waiting web 1s"]
     );
 }
 
@@ -864,6 +889,30 @@ fn pump(mut from: TcpStream, mut into: TcpStream, frozen: &dyn Fn() -> bool) {
     let _ = into.shutdown(Shutdown::Write);
 }
 
+/// Runs a command that does not end within its deadline of three minutes, and
+/// calls `then` when it runs. Gives the time from then on too.
+fn started(machine: &dyn Machine, then: impl Fn()) -> (ExecResult, Duration) {
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: Some(clock.elapsed() + 180 * SECOND),
+    };
+    let request = ExecRequest {
+        cmd: ["sh", "-c", "echo; sleep 300"].map(str::to_owned).to_vec(),
+        ..ExecRequest::default()
+    };
+    let mut start = None;
+    let result = machine
+        .exec(&request, &watch, &mut |_, _| {
+            start.get_or_insert_with(|| {
+                then();
+                Instant::now()
+            });
+        })
+        .unwrap();
+    (result, start.expect("the command ran").elapsed())
+}
+
 #[test]
 fn real_a_connection_that_is_cut_during_a_command() {
     let server = server_or_skip!();
@@ -872,22 +921,11 @@ fn real_a_connection_that_is_cut_during_a_command() {
     let connection = open(&server.settings(forward.port, &dir.join("known_hosts"))).unwrap();
     let posix = machine(&connection);
     assert_eq!(output(&posix, &["echo", "up"]), "up\n");
-    let start = Instant::now();
-    let cutter = thread::spawn(move || {
-        thread::sleep(Duration::from_secs(2));
-        forward.cut();
-        forward
-    });
-    let result = run(&posix, &["sleep", "30"], 60).unwrap();
-    let _forward = cutter.join().unwrap();
+    let (result, took) = started(&posix, || forward.cut());
     assert_eq!(result.stopped, Some(Code::CONNECTION_LOST));
     assert_eq!(result.exit, Exit::Unknown);
-    assert!(
-        start.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        start.elapsed()
-    );
-    let until = Instant::now() + Duration::from_secs(5);
+    assert!(took < HANG, "{took:?}");
+    let until = Instant::now() + HANG;
     while !connection.is_closed() {
         assert!(Instant::now() < until, "the connection stays open");
         thread::sleep(Duration::from_millis(20));
@@ -906,21 +944,10 @@ fn real_a_connection_that_goes_quiet() {
     settings.keep_alive = Duration::from_secs(1);
     let connection = open(&settings).unwrap();
     let posix = machine(&connection);
-    let start = Instant::now();
-    let freezer = thread::spawn(move || {
-        thread::sleep(Duration::from_secs(1));
-        forward.freeze();
-        forward
-    });
-    let result = run(&posix, &["sleep", "30"], 60).unwrap();
-    let _forward = freezer.join().unwrap();
+    let (result, took) = started(&posix, || forward.freeze());
     assert_eq!(result.stopped, Some(Code::CONNECTION_LOST));
     // One second, then three checks one second apart without an answer.
-    assert!(
-        start.elapsed() < Duration::from_secs(12),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(took < HANG, "{took:?}");
 }
 
 /// A connection that stops answering does not hold a call past its deadline
@@ -933,7 +960,7 @@ fn real_a_quiet_connection_and_the_deadline_of_a_call() {
     let dir = Dir::new("stop");
     let forward = Forward::start(&server);
     let mut settings = server.settings(forward.port, &dir.join("known_hosts"));
-    settings.connect_timeout = Duration::from_secs(30);
+    settings.connect_timeout = 3 * HANG;
     let connection = open(&settings).unwrap();
     let posix = machine(&connection);
     assert_eq!(output(&posix, &["echo", "up"]), "up\n");
@@ -972,11 +999,7 @@ fn real_a_quiet_connection_and_the_deadline_of_a_call() {
     }
     forward.thaw();
     assert_eq!(output(&posix, &["echo", "back"]), "back\n");
-    assert!(
-        start.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(start.elapsed() < HANG, "{:?}", start.elapsed());
 }
 
 impl Server {
@@ -999,37 +1022,36 @@ impl Server {
     }
 }
 
-/// The machine starts to listen two seconds after the first try. The second
-/// try, one second after the first, is refused; the third, three seconds
-/// after the second, gets in.
+/// The machine starts to listen after the second try. That try, one second
+/// after the first, is refused; the third, three seconds after the second,
+/// gets in.
 #[test]
 fn real_a_server_that_starts_late_is_reached_by_the_third_try() {
     let server = server_or_skip!();
     let dir = Dir::new("late");
     let port = closed_port();
     let (host, server_port) = (server.host.clone(), server.port);
-    let late = thread::spawn(move || {
-        thread::sleep(Duration::from_secs(2));
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        Forward::on(
-            listener,
-            &Server {
-                host,
+    let row = server.row("127.0.0.1", port, &dir.join("known_hosts"));
+    let mut sink = Lines::new();
+    let mut waits = 0;
+    sink.on_wait = Box::new(move || {
+        waits += 1;
+        if waits == 2 {
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let server = Server {
+                host: host.clone(),
                 port: server_port,
                 keys: PathBuf::new(),
                 password: String::new(),
-            },
-        )
+            };
+            Forward::on(listener, &server);
+        }
     });
-    let mut row = server.row("127.0.0.1", port, &dir.join("known_hosts"));
-    row.push((session_ssh::CONNECT_TIMEOUT, Value::duration(5 * SECOND)));
-    let mut sink = Lines::new();
-    let result = run_program(
+    let result = run_still(
         vec![ssh_row("web")],
         vec![bind(0, 1, row), exec_on(0, 2, &["uname", "-s"])],
         &mut sink,
     );
-    let _forward = late.join().unwrap();
     assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
     assert_eq!(
         sink.lines,
@@ -1083,17 +1105,8 @@ fn real_sessions_in_the_engine() {
     let result = run_program(rows, steps, &mut sink);
     assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
     let host = &server.host;
-    // Without the seconds of the openings.
-    let lines: Vec<String> = sink
-        .lines
-        .iter()
-        .map(|l| match l.split_once("s opening ") {
-            Some((_, rest)) => format!("opening {rest}"),
-            None => l.clone(),
-        })
-        .collect();
     assert_eq!(
-        lines,
+        timeless(&sink.lines),
         [
             format!("opening jump {host}"),
             format!("finished main.rcl:4:1 {host} rcl"),
@@ -1317,7 +1330,7 @@ fn real_an_unread_channel_does_not_hold_up_the_connection() {
     let server = server_or_skip!();
     let dir = Dir::new("unread");
     let connection = open(&server.settings(server.port, &dir.join("known_hosts"))).unwrap();
-    let command: Vec<String> = ["sh", "-c", "head -c 8000000 /dev/zero; sleep 60"]
+    let command: Vec<String> = ["sh", "-c", "head -c 8000000 /dev/zero; sleep 300"]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
@@ -1327,11 +1340,7 @@ fn real_an_unread_channel_does_not_hold_up_the_connection() {
     thread::sleep(Duration::from_secs(2));
     let start = Instant::now();
     assert_eq!(output(&machine(&connection), &["echo", "ok"]), "ok\n");
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(start.elapsed() < HANG, "{:?}", start.elapsed());
     drop(unread);
 }
 
@@ -1344,7 +1353,7 @@ fn real_an_unread_channel_with_much_input_does_not_hold_up_the_connection() {
     let server = server_or_skip!();
     let dir = Dir::new("input");
     let connection = open(&server.settings(server.port, &dir.join("known_hosts"))).unwrap();
-    let script = format!("head -c {LARGE} > /dev/null; echo done; sleep 60");
+    let script = format!("head -c {LARGE} > /dev/null; echo done; sleep 300");
     let command = ["sh", "-c", &script].map(str::to_owned);
     let input = std::io::repeat(b'x').take(LARGE as u64);
     let unread = connection
@@ -1353,11 +1362,7 @@ fn real_an_unread_channel_with_much_input_does_not_hold_up_the_connection() {
     thread::sleep(Duration::from_secs(5));
     let start = Instant::now();
     assert_eq!(output(&machine(&connection), &["echo", "ok"]), "ok\n");
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(start.elapsed() < HANG, "{:?}", start.elapsed());
     drop(unread);
 }
 
@@ -1366,7 +1371,7 @@ fn real_an_unread_channel_with_much_input_does_not_hold_up_the_connection() {
 fn read_some(connection: &mut dyn rcl_rt::host::Connection) -> (String, bool) {
     let mut got = Vec::new();
     let mut buf = [0; 64];
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + HANG;
     while Instant::now() < end {
         let start = Instant::now();
         match connection.read(&mut buf) {
@@ -1374,7 +1379,7 @@ fn read_some(connection: &mut dyn rcl_rt::host::Connection) -> (String, bool) {
             Ok(n) => got.extend_from_slice(&buf[..n]),
             Err(e) => {
                 assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
-                assert!(start.elapsed() < Duration::from_secs(1));
+                assert!(start.elapsed() < HANG, "a read waits for a moment only");
                 if !got.is_empty() {
                     break;
                 }

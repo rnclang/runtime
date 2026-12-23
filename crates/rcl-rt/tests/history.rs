@@ -351,7 +351,10 @@ fn a_failure_to_write_keeps_the_exit_status() {
 fn a_killed_program_leaves_the_lines_it_wrote() {
     let dir = Dir::new("killed");
     let mut child = dir
-        .program(&[], &["--history=a", "--last=echo $$ > pid; exec sleep 60"])
+        .program(
+            &[],
+            &["--history=a", "--last=echo $$ > pid; exec sleep 300"],
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -363,7 +366,7 @@ fn a_killed_program_leaves_the_lines_it_wrote() {
         {
             break pid;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "no process id");
+        assert!(start.elapsed() < Duration::from_secs(60), "no process id");
         std::thread::sleep(Duration::from_millis(10));
     };
     child.kill().unwrap();

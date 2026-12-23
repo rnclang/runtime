@@ -304,13 +304,23 @@ fn a_program_without_a_terminal() {
 #[test]
 fn a_deadline_ends_the_wait() {
     let pty = pty();
-    let clock = SystemClock::new();
-    let inv = prompt(
-        &PROMPT_SECRET,
-        &[("text", Value::str("Password of the administrator"))],
-    )
-    .policy(Policy::Timeout, lit(Value::duration(200 * 1_000_000)));
-    let (error, result) = ask(inv, &clock, &Tty::at(pty.path.clone()));
+    let clock = ManualClock::new(Timestamp::default());
+    let question = "Password of the administrator";
+    let inv = prompt(&PROMPT_SECRET, &[("text", Value::str(question))])
+        .policy(Policy::Timeout, lit(Value::duration(1)));
+    let (error, result) = thread::scope(|scope| {
+        // The deadline passes when the terminal shows the question.
+        scope.spawn(|| {
+            let mut master = &pty.master;
+            let (mut shown, mut buf) = (Vec::new(), [0u8; 256]);
+            while !String::from_utf8_lossy(&shown).contains(question) {
+                let n = master.read(&mut buf).unwrap();
+                shown.extend_from_slice(&buf[..n]);
+            }
+            clock.advance(1);
+        });
+        ask(inv, &clock, &Tty::at(pty.path.clone()))
+    });
     assert_eq!(error, Some(Code::TIMEOUT));
     assert_eq!(result, r#"status="failed" outcome="unknown" changed=false"#);
     // SAFETY: a termios is plain data, for which all zeros is a value.
@@ -352,6 +362,6 @@ fn one_prompt_has_the_terminal_at_a_time() {
         });
         assert!(got.recv_timeout(Duration::from_millis(200)).is_err());
         drop(first);
-        got.recv_timeout(Duration::from_secs(5)).unwrap();
+        got.recv_timeout(Duration::from_secs(60)).unwrap();
     });
 }

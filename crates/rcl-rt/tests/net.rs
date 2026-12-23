@@ -6,6 +6,7 @@ mod servers;
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use servers::{
     Authority, NAMED, Proxy, Server, TestMachine, answer, closed_port, listen, through_ssh,
 };
 
-const LIMIT: Duration = Duration::from_secs(20);
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// What a request gave: the status, the headers and the body.
 type Result = std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), Failure>;
@@ -548,7 +549,7 @@ fn the_machine_itself_is_reached_without_a_proxy() {
 #[test]
 fn a_server_that_is_not_reached_did_not_get_the_request() {
     let silent = listen(|stream| {
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(3 * LIMIT);
         drop(stream);
     });
     let closing = listen(drop);
@@ -590,35 +591,46 @@ fn a_server_that_is_not_reached_did_not_get_the_request() {
             "{url}"
         );
         assert!(message.contains(why), "{url}: {message}");
-        assert!(start.elapsed() < Duration::from_secs(4), "{url}");
+        assert!(start.elapsed() < LIMIT, "{url}");
     }
 }
 
 #[test]
 fn a_deadline_and_a_cancellation_end_a_request() {
-    let silent = listen(|stream| {
-        thread::sleep(Duration::from_secs(20));
-        drop(stream);
-    });
-    let half = listen(|mut stream| {
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf");
-        thread::sleep(Duration::from_secs(20));
-    });
+    // Each server says when it has a request, and then never ends.
+    let (has, mut requests) = mpsc::channel();
+    let server = |start: &'static [u8]| {
+        let has = has.clone();
+        listen(move |mut stream| {
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(start);
+            let _ = has.send(());
+            thread::sleep(3 * LIMIT);
+        })
+    };
+    let silent = server(b"");
+    let half = server(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf");
     for (port, cancel) in [(silent, false), (silent, true), (half, false), (half, true)] {
-        let clock = SystemClock::new();
-        let start = Instant::now();
-        let canceler = clock.canceler();
+        let mut clock = ManualClock::new(Timestamp::default());
         if cancel {
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(200));
-                canceler.request();
+            clock = clock.canceling_at(1);
+        }
+        let (clock, requests) = (&clock, &mut requests);
+        let (result, took) = thread::scope(|scope| {
+            let stopper = scope.spawn(move || {
+                let _ = requests.recv_timeout(LIMIT);
+                clock.advance(1);
+                Instant::now()
             });
-        }
-        let result = Try {
-            deadline: (!cancel).then_some(Duration::from_millis(200)),
-            ..Try::get(&TestMachine::default(), format!("http://127.0.0.1:{port}/"))
-        }
-        .send_at(&clock, Content::None);
+            let result = Try {
+                deadline: (!cancel).then_some(Duration::from_nanos(1)),
+                ..Try::get(&TestMachine::default(), format!("http://127.0.0.1:{port}/"))
+            }
+            .send_at(clock, Content::None);
+            let ended = Instant::now();
+            let stopped = stopper.join().unwrap();
+            (result, ended.saturating_duration_since(stopped))
+        });
         let code = if cancel {
             Code::CANCELED
         } else {
@@ -626,7 +638,7 @@ fn a_deadline_and_a_cancellation_end_a_request() {
         };
         let (got, progress, _) = failed(result);
         assert_eq!((got, progress), (code, Progress::Unknown));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(took < LIMIT, "{took:?}");
     }
 }
 

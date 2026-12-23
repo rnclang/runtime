@@ -11,6 +11,10 @@ use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Source};
 
+/// Longer than any call of these tests takes on a slow machine, and shorter
+/// than what they wait for without an end: only a hang reaches it.
+const HANG: Duration = Duration::from_secs(60);
+
 /// Runs the request on the machine `local` without a deadline.
 fn run(request: &ExecRequest) -> Result<ExecResult, Failure> {
     let clock = SystemClock::new();
@@ -40,103 +44,123 @@ fn the_process_leads_a_new_group() {
     assert_eq!(lines.next(), lines.next(), "the group id is the process id");
 }
 
+/// The clock moves when a script prints, so the deadline 1 passes at the
+/// moment that the script chose.
 #[test]
 fn the_deadline_ends_the_group_and_keeps_what_was_read() {
-    const SECOND: i64 = 1_000_000_000;
     /// A script, its deadline, and what the call gives: the failure, the
     /// exit, the standard output.
     type Row = (&'static str, i64, Option<Code>, Exit, &'static [u8]);
     let rows: [Row; 4] = [
         // The group gets SIGTERM first (design/runtime.md, section 5).
         (
-            "printf early; sleep 30 & wait",
-            SECOND / 3,
+            "printf early; sleep 300 & wait",
+            1,
             Some(Code::TIMEOUT),
             Exit::Signal(15),
             b"early",
         ),
         // The shell ended, and its child holds the pipe.
         (
-            "printf early; sleep 30 &",
-            SECOND / 3,
+            "(while kill -0 $$ 2>/dev/null; do sleep 0.1; done; printf early; sleep 300) &",
+            1,
             Some(Code::TIMEOUT),
             Exit::Code(0),
             b"early",
         ),
         // A child that left the group holds the pipe: the call waits a
-        // limited time after the signal and keeps what it read.
+        // limited time after the signal and keeps what it read. The child
+        // ends when nobody reads its outputs.
         (
-            "printf early; perl -e 'use POSIX; setsid(); sleep 5' &",
-            SECOND / 3,
+            "perl -e 'use POSIX; setsid(); $p = shift; \
+             select(undef, undef, undef, 0.1) while kill 0, $p; \
+             $| = 1; print \"early\"; \
+             for (1..300) { print STDERR \".\" or last; sleep 1 }' $$ &",
+            1,
             Some(Code::TIMEOUT),
             Exit::Code(0),
             b"early",
         ),
-        ("printf done", 30 * SECOND, None, Exit::Code(0), b"done"),
+        ("printf done", 1000, None, Exit::Code(0), b"done"),
     ];
-    for (script, nanos, stopped, exit, stdout) in rows {
-        let clock = SystemClock::new();
+    for (script, deadline, stopped, exit, stdout) in rows {
+        let clock = ManualClock::new(SystemClock::new().now());
         let watch = Watch {
             clock: &clock,
-            deadline: Some(clock.elapsed() + nanos),
+            deadline: Some(deadline),
         };
+        let mut printed = None;
         let r = Local
-            .exec(&request(&["sh", "-c", script]), &watch, &mut |_, _| {})
+            .exec(&request(&["sh", "-c", script]), &watch, &mut |_, _| {
+                printed.get_or_insert_with(Instant::now);
+                clock.advance(1);
+            })
             .unwrap();
+        let took = printed.expect("the script printed").elapsed();
+        assert!(took < HANG, "{script}: the call hung");
         assert_eq!(r.stopped, stopped, "{script}");
         assert_eq!(r.exit, exit, "{script}");
         assert_eq!(r.stdout, stdout, "{script}");
-        assert!(clock.elapsed() < 3 * SECOND, "{script} took too long");
     }
 }
 
 /// A process that writes without a pause, to a sink that is slower than
 /// the process, still ends at its deadline: the call checks the deadline
-/// before it takes each piece.
+/// before it takes each piece. Otherwise it would take all of them, and the
+/// process would end by itself.
 #[test]
 fn the_deadline_ends_a_process_that_writes_without_a_pause() {
-    const SECOND: i64 = 1_000_000_000;
-    let clock = SystemClock::new();
+    let clock = ManualClock::new(SystemClock::new().now());
     let watch = Watch {
         clock: &clock,
-        deadline: Some(clock.elapsed() + SECOND / 3),
+        deadline: Some(10),
     };
     let r = Local
         .exec(
             &request(&["head", "-c", "100000000", "/dev/zero"]),
             &watch,
-            &mut |_, _| std::thread::sleep(std::time::Duration::from_millis(5)),
+            &mut |_, _| {
+                clock.advance(1);
+                std::thread::sleep(Duration::from_millis(5));
+            },
         )
         .unwrap();
     assert_eq!(r.stopped, Some(Code::TIMEOUT));
-    assert!(clock.elapsed() < 3 * SECOND, "the call took too long");
-    clock.finish();
+    assert!(r.stdout.len() < 100_000_000, "{}", r.stdout.len());
 }
 
 /// A process that ignores SIGTERM has not ended when the call returns, so
 /// the call does not say how it ended. The program waits for its SIGKILL.
 #[test]
 fn a_process_that_ignores_sigterm_has_no_known_exit() {
-    const SECOND: i64 = 1_000_000_000;
     let clock = SystemClock::new();
+    let canceler = clock.canceler();
     let watch = Watch {
         clock: &clock,
-        deadline: Some(clock.elapsed() + SECOND / 3),
+        deadline: None,
     };
+    let mut canceled = None;
     let r = Local
         .exec(
-            &request(&["sh", "-c", "trap '' TERM; while :; do sleep 1; done"]),
+            &request(&["sh", "-c", "trap '' TERM; echo; while :; do sleep 1; done"]),
             &watch,
-            &mut |_, _| {},
+            // The process ignores the signal now.
+            &mut |_, _| {
+                canceled.get_or_insert_with(|| {
+                    canceler.request();
+                    Instant::now()
+                });
+            },
         )
         .unwrap();
-    assert_eq!(r.stopped, Some(Code::TIMEOUT));
+    assert_eq!(r.stopped, Some(Code::CANCELED));
+    // After SIGKILL the exit would be known.
     assert_eq!(r.exit, Exit::Unknown);
-    assert!(clock.elapsed() < 3 * SECOND, "the call waited for SIGKILL");
     clock.finish();
+    let grace = canceled.expect("the process printed a line").elapsed();
     assert!(
-        clock.elapsed() >= 5 * SECOND,
-        "SIGKILL came before the grace"
+        grace >= Duration::from_secs(5),
+        "SIGKILL came after {grace:?}"
     );
 }
 

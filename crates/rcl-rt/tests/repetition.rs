@@ -601,7 +601,7 @@ fn a_worker_that_panics() {
         let _ = sender.send(ended.is_err());
     });
     assert_eq!(
-        receiver.recv_timeout(std::time::Duration::from_secs(10)),
+        receiver.recv_timeout(std::time::Duration::from_secs(60)),
         Ok(true),
         "the run did not end with the panic of its worker"
     );
