@@ -388,6 +388,11 @@ pub(super) struct Tally {
     pub changed: Change,
     pub started: bool,
     pub left_out: bool,
+    /// Whether a step that ended the sequence has the outcome unknown. Of
+    /// steps that ran at the same time, and of the iterations of a step,
+    /// more than one can fail, and only the first failure is the error of
+    /// the sequence.
+    pub unknown: bool,
     /// What the steps inside an operation that is a module have for its
     /// event: they report none of their own.
     pub inside: Inside,
@@ -420,6 +425,7 @@ impl Tally {
             changed: Change::False,
             started: false,
             left_out: false,
+            unknown: false,
             inside: Inside::default(),
         }
     }
@@ -442,17 +448,29 @@ impl Tally {
         self.left_out |= state.is_some();
     }
 
+    /// Adds the failure of the step with the result `result`, which nothing
+    /// tolerated.
+    pub fn fail(&mut self, result: &Value) {
+        let outcome = result.as_record().and_then(|r| r.field("outcome"));
+        self.unknown |= outcome.and_then(Value::as_str) == Some(Progress::Unknown.as_str());
+    }
+
     /// Adds what the steps of a nested sequence did.
     pub fn merge(&mut self, other: Tally) {
         self.changed = aggregate(self.changed, other.changed);
         self.started |= other.started;
         self.left_out |= other.left_out;
+        self.unknown |= other.unknown;
         self.inside.merge(other.inside);
     }
 
-    /// The outcome of an owner whose sequence failed with `fault`.
+    /// The outcome of an owner whose sequence failed with `fault`. It is
+    /// unknown also if another failure than `fault` has this outcome: a
+    /// process may still run, so the work is not safe to repeat
+    /// (execution.md, section 3.2).
     pub fn outcome(&self, fault: &Fault) -> Progress {
         match fault.progress {
+            _ if self.unknown => Progress::Unknown,
             Progress::Unknown => Progress::Unknown,
             Progress::Completed => Progress::Completed,
             Progress::NotStarted if self.started => Progress::Completed,
@@ -1086,6 +1104,9 @@ impl Engine<'_, '_> {
             output,
         );
         tally.add(&r, state);
+        if fault.is_some() {
+            tally.fail(&r);
+        }
         tally.inside.merge(end.tally.inside);
         (r, fault.map_or(Ok(()), Err))
     }

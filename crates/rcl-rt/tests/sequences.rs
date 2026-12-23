@@ -881,6 +881,26 @@ fn an_operation_that_is_a_module_is_one_step() {
     );
 }
 
+/// `failedWhen` judges an operation that is a module only after a success.
+/// After a failure inside it the steps that follow did not run, whatever the
+/// code of the failure is (execution.md, section 3.3).
+#[test]
+fn failed_when_does_not_judge_a_module_that_failed_inside() {
+    let rows = [
+        (0, false, None),
+        (0, true, Some(Code::CONDITION_FAILED)),
+        (1, false, Some(Code::UNACCEPTED_EXIT_CODE)),
+        (1, true, Some(Code::UNACCEPTED_EXIT_CODE)),
+    ];
+    for (breaks, condition, want) in rows {
+        let step = invoke(module(breaks, true), at(3))
+            .policy(Policy::FailedWhen, lit(at(4), Value::bool(condition)));
+        let (result, _) = execute(&program(vec![], seq(0, vec![step])));
+        let code = result.error.as_ref().map(|e| e.code);
+        assert_eq!(code, want, "{breaks} failures inside, {condition}");
+    }
+}
+
 /// The hooks of an execution that a deadline ended run under the cleanup:
 /// until the stop plus the limit of 30 seconds. A second stop, a deadline
 /// of a group around, ends the hook step that runs, and a hook that starts
