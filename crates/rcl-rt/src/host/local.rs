@@ -473,19 +473,19 @@ impl Group {
     }
 }
 
-/// Sends `SIGTERM` to a process group, and `SIGKILL` [`GRACE`] later if a
+/// Sends `SIGTERM` to a process group, and `SIGKILL` after `grace` if a
 /// process of it is still there. The clock keeps the thread that waits.
 /// Only then `feed` closes the input: a program that goes on after
 /// `SIGTERM` must not see an end. A time alone would not do, because both
 /// threads can stand still until every time has passed.
-fn end_group(group: &Group, clock: &dyn Clock, feed: &Feed) {
+fn end_group(group: &Group, clock: &dyn Clock, feed: &Feed, grace: Duration) {
     let _ = group.signal(libc::SIGTERM);
     let group = group.clone();
     let feed = feed.clone();
     let ender = thread::spawn(move || {
         let start = std::time::Instant::now();
         while !group.gone() {
-            if start.elapsed() >= GRACE {
+            if start.elapsed() >= grace {
                 // macOS gives a signal to the members of a group one after
                 // the other. A shell whose child is dead could run its next
                 // command before its own signal comes. A stopped one cannot.
@@ -540,7 +540,7 @@ fn collect(
                 got.unfed = feed.failure();
             }
             if got.stopped.is_some() || got.unfed.is_some() {
-                end_group(group, watch.clock, feed);
+                end_group(group, watch.clock, feed, GRACE);
                 killed = Some(std::time::Instant::now());
             }
         }
@@ -1069,6 +1069,48 @@ mod tests {
         child.wait().unwrap();
         group.waited.store(true, Ordering::Release);
         assert!(group.gone(), "the leader was waited for");
+    }
+
+    /// Runs `script`, ends its group when it has printed a line, and gives its
+    /// status. The program that waits for the end of the group goes on then.
+    fn ended(script: &str, grace: Duration) -> ExitStatus {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = [0];
+        let stdout = child.stdout.as_mut().unwrap();
+        stdout.read_exact(&mut line).unwrap();
+        let clock = crate::clock::SystemClock::new();
+        let group = Group::new(child.id());
+        end_group(&group, &clock, &Feed::default(), grace);
+        let status = child.wait().unwrap();
+        group.waited.store(true, Ordering::Release);
+        let (done, wait) = mpsc::channel();
+        thread::spawn(move || {
+            clock.finish();
+            done.send(())
+        });
+        wait.recv_timeout(Duration::from_secs(60))
+            .expect("the program waits for a group that is gone");
+        status
+    }
+
+    /// The limit gives a process time to clean up, and it holds nobody up who
+    /// does not need it. The limits here are far from every time that a slow
+    /// machine takes.
+    #[test]
+    fn a_group_gets_sigkill_only_after_the_limit() {
+        let hour = Duration::from_secs(3600);
+        // A shell runs its trap when the command in front of it ends.
+        let cleans_up = "trap 'sleep 0.3; exit 7' TERM; echo; while :; do sleep 0.1; done";
+        assert_eq!(ended(cleans_up, hour).code(), Some(7));
+        // `sleep` ignores the signal as well.
+        let ignores = "trap '' TERM; echo; sleep 60";
+        let status = ended(ignores, Duration::ZERO);
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
 
     #[test]
