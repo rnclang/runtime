@@ -932,13 +932,23 @@ fn run_cases(mode: &str, triple: &str, program: &Path) -> Result<Option<Vec<Prin
     }
 }
 
-/// The text without the time at the end of a summary line, such as
-/// `in 0.0s`, which differs between two runs.
+/// The text without the times at the ends of its lines, which differ
+/// between two runs: `in 0.0s` of the summary, and `(1.2s)` of a step that
+/// took more than a second.
 fn without_time(text: &str) -> String {
+    let is_time = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_digit())
+            && s.ends_with(['s', 'm'])
+            && s.chars().all(|c| c.is_ascii_digit() || ".hms".contains(c))
+    };
     text.lines()
-        .map(|l| match l.rsplit_once(" in ") {
-            Some((head, tail)) if tail.ends_with('s') => head,
-            _ => l,
+        .map(|l| {
+            let step = l.strip_suffix(')').and_then(|l| l.rsplit_once(" ("));
+            [l.rsplit_once(" in "), step]
+                .into_iter()
+                .flatten()
+                .find(|(_, tail)| is_time(tail))
+                .map_or(l, |(head, _)| head)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -975,7 +985,35 @@ fn expand(template: &str, vars: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{client_symbol, expand, names};
+    use super::{client_symbol, expand, names, without_time};
+
+    #[test]
+    fn two_runs_that_take_different_times_print_the_same_text() {
+        for (line, want) in [
+            (
+                "ok install in the background (1.2s)",
+                "ok install in the background",
+            ),
+            ("failed exec (3m05s)", "failed exec"),
+            (
+                "Success: 2 ok, 1 changed in 0.0s",
+                "Success: 2 ok, 1 changed",
+            ),
+            (
+                "Success: 2 ok, 1 changed in 1h02m",
+                "Success: 2 ok, 1 changed",
+            ),
+            // No times.
+            (
+                "exec at main.rcl:1:1 (try 2)",
+                "exec at main.rcl:1:1 (try 2)",
+            ),
+            ("the parameter is in tests", "the parameter is in tests"),
+            ("ok copy the files (5)", "ok copy the files (5)"),
+        ] {
+            assert_eq!(without_time(line), want);
+        }
+    }
 
     #[test]
     fn names_matches_whole_symbols() {

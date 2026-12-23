@@ -10,6 +10,7 @@ use rcl_rt::cli::secrets::Outside;
 use rcl_rt::cli::{Parameter, exit};
 use rcl_rt::engine::{Expr, Param, Program, Scenario, Sequence, Stop};
 use rcl_rt::event::Position;
+use rcl_rt::event::record::Sources;
 use rcl_rt::event::text::Style;
 use rcl_rt::host::scripted::Scripted;
 use rcl_rt::secure::Wiped;
@@ -182,7 +183,10 @@ fn run(argv: &[&str], input: &str) -> (i32, String, String) {
     let status = case::run_with(
         "cases",
         5,
-        &load,
+        &|case| {
+            let (program, params) = load(case);
+            (Sources::default(), program, params)
+        },
         &argv,
         &mut input.as_bytes(),
         &machine,

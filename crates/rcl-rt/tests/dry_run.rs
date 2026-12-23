@@ -936,7 +936,7 @@ fn a_case_of_a_dry_run_writes_its_unknown_output() {
             Sequence::new(1, vec![Step::Invoke(exec(1, &["make", "install"]).slot(0))])
                 .output(Expr::new(at(2), |_, f| field_of(f, 0, 0, "exitCode"))),
         );
-        (p, Vec::new())
+        (Default::default(), p, Vec::new())
     };
     let world = World::new(vec![]);
     let argv: Vec<std::ffi::OsString> = vec!["--dry-run".into()];

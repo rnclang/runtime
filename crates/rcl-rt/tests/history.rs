@@ -3,19 +3,21 @@
 //! status if it cannot be written, and what a killed program leaves.
 //!
 //! The test runs itself as the program: with the argument `--program`,
-//! this binary runs a scenario through `rcl_rt::cli::main`. The file has no
-//! test harness, because the program starts its signal thread while it has
-//! one thread.
+//! this binary runs a scenario through `rcl_rt::cli::main`, and with
+//! `--cases` as the only case of a program of cases. The file has no test
+//! harness, because the program starts its signal thread while it has one
+//! thread.
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use rcl_rt::Pos;
-use rcl_rt::cli::Parameter;
+use rcl_rt::cli::{self, Parameter};
 use rcl_rt::engine::{Expr, Invocation, Param, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::record::Sources;
@@ -25,10 +27,18 @@ use rcl_rt::value::{Type, Value};
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|a| a == "--program") {
-        std::process::exit(program(&args[2..]));
+    match args.get(1).and_then(|a| a.to_str()) {
+        Some("--program") => {
+            let (sources, program, params) = scenario();
+            let status = cli::main("history", &program, &sources, &params, &args[2..]);
+            std::process::exit(status);
+        }
+        Some("--cases") => {
+            std::process::exit(cli::case::main("history", 1, &|_| scenario(), &args[2..]));
+        }
+        _ => {}
     }
-    let tests: [(&str, fn()); 4] = [
+    let tests: [(&str, fn()); 5] = [
         ("the_place_of_the_record", the_place_of_the_record),
         ("a_run_without_a_record", a_run_without_a_record),
         (
@@ -39,6 +49,10 @@ fn main() {
             "a_killed_program_leaves_the_lines_it_wrote",
             a_killed_program_leaves_the_lines_it_wrote,
         ),
+        (
+            "a_case_has_a_record_only_with_the_option",
+            a_case_has_a_record_only_with_the_option,
+        ),
     ];
     for (name, test) in tests {
         test();
@@ -48,7 +62,7 @@ fn main() {
 
 /// Three steps `sh -c`: `exit 0`, `exit 0` and the parameter `last`. The
 /// secret `token` is in no step.
-fn program(argv: &[OsString]) -> i32 {
+fn scenario() -> (Sources, Program, Vec<Parameter>) {
     let sh = |pos: u32, script: Expr| {
         Step::Invoke(Invocation::new(&EXEC, Pos(pos)).arg("cmd", script).unwrap())
     };
@@ -75,13 +89,8 @@ fn program(argv: &[OsString]) -> i32 {
         entry: "main.rcl".to_owned(),
         files: vec![("main.rcl".to_owned(), [0xab; 32])],
     };
-    rcl_rt::cli::main(
-        "history",
-        &program,
-        &sources,
-        &[parameter, Parameter::secret("token", Type::String)],
-        argv,
-    )
+    let params = vec![parameter, Parameter::secret("token", Type::String)];
+    (sources, program, params)
 }
 
 /// A directory for a test, which is removed at its end.
@@ -115,9 +124,18 @@ impl Dir {
     /// The program with the home directory here and none of the variables
     /// that choose the place.
     fn program(&self, env: &[(&str, &str)], args: &[&str]) -> Command {
+        self.start("--program", env, args)
+    }
+
+    /// The program of cases, as [`Dir::program`].
+    fn cases(&self, env: &[(&str, &str)], args: &[&str]) -> Command {
+        self.start("--cases", env, args)
+    }
+
+    fn start(&self, kind: &str, env: &[(&str, &str)], args: &[&str]) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .arg("--program")
+            .arg(kind)
             .args(args)
             .current_dir(&self.0)
             .env("HOME", self.0.join("home"))
@@ -360,4 +378,54 @@ fn a_killed_program_leaves_the_lines_it_wrote() {
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(kinds(&files[0]), ["start", STEPS[0], STEPS[1]]);
+}
+
+fn a_case_has_a_record_only_with_the_option() {
+    let rows: [Row<Option<&str>>; 5] = [
+        ("nothing", &[], &[], None),
+        ("the variable", &[("RUNCIL_HISTORY", "{dir}/a")], &[], None),
+        (
+            "the option wins over a variable that is off",
+            &[("RUNCIL_HISTORY", "off")],
+            &["--history=a"],
+            Some("a"),
+        ),
+        ("a dry run", &[], &["--history=a", "--dry-run"], None),
+        ("--no-history", &[], &["--no-history"], None),
+    ];
+    let run = |dir: &Dir, env, args| {
+        let mut child = dir
+            .cases(env, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(br#"{"case": 0, "args": {}}"#).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        stderr(&out)
+    };
+    for (name, env, args, want) in rows {
+        let dir = Dir::new("case");
+        run(&dir, env, args);
+        let files = dir.files();
+        let Some(want) = want else {
+            assert!(files.is_empty(), "{name}: {files:?}");
+            continue;
+        };
+        assert_eq!(files.len(), 1, "{name}: {files:?}");
+        assert_eq!(files[0].parent(), Some(&*dir.0.join(want)), "{name}");
+        let [a, b, c] = STEPS;
+        assert_eq!(kinds(&files[0]), ["start", a, b, c, "end"], "{name}");
+        let text = fs::read_to_string(&files[0]).unwrap();
+        assert!(text.contains(r#""entry":"main.rcl""#), "{name}: {text}");
+    }
+
+    let dir = Dir::new("case");
+    let events = run(&dir, &[], &["--history=/dev/null/records", "--events=json"]);
+    let count = events.matches(r#""event":"warning""#).count();
+    assert_eq!(count, 1, "{events}");
 }

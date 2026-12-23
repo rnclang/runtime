@@ -19,19 +19,22 @@
 //!
 //! A secret is never an argument. The program obtains the secrets of the
 //! case as a run does, from its environment or the terminal. The run of a
-//! case writes no record (tool.md, "The record of a run"): a harness starts
-//! hundreds of them, and none is a run that a person asked for.
+//! case writes a record (tool.md, "The record of a run") only if the command
+//! line has `--history`: a harness starts hundreds of them, and none is a
+//! run that a person asked for.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 
+use super::history::{Choice, History, Surroundings};
 use super::{
     ArgError, Output, Parameter, Written, arguments, exit, run_bound, scrub_environment, secrets,
     signals,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::engine::Program;
+use crate::event::record::Sources;
 use crate::event::text::Style;
 use crate::host::Machine;
 use crate::host::local::Local;
@@ -198,9 +201,10 @@ fn complete(value: Value, ty: &Type, at: &str) -> Result<Value, String> {
     }
 }
 
-/// Loads the program of a case and the parameters of its command line.
-/// `rcl_run_case` loads only the case that a run asks for.
-pub type Load<'a> = dyn Fn(usize) -> (Program, Vec<Parameter>) + 'a;
+/// Loads the program of a case, the files that it was built from and the
+/// parameters of its command line. `rcl_run_case` loads only the case that a
+/// run asks for.
+pub type Load<'a> = dyn Fn(usize) -> (Sources, Program, Vec<Parameter>) + 'a;
 
 /// Runs the case that standard input names, of the `count` cases that
 /// `load` gives. Gives the exit status.
@@ -228,7 +232,6 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
                     target: &world.machine("local"),
                     provider: world,
                     terminal: &world.terminal(),
-                    history: None,
                     stdout: &mut std::io::stdout(),
                     stderr: &mut std::io::stderr(),
                     style: Style::for_stderr(),
@@ -255,7 +258,6 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
             target: &Local,
             provider: &Direct::default(),
             terminal: &Tty::controlling(),
-            history: None,
             stdout: &mut std::io::stdout(),
             stderr: &mut std::io::stderr(),
             style: Style::for_stderr(),
@@ -296,7 +298,6 @@ pub fn run_with(
             target,
             provider: &Direct::default(),
             terminal: &Tty::controlling(),
-            history: None,
             stdout,
             stderr,
             style,
@@ -364,7 +365,7 @@ fn run_on(
         ));
         return usage(out.stderr, &[e]);
     }
-    let (program, params) = load(request.case);
+    let (sources, program, params) = load(request.case);
     let mut args = match bind_args(&params, &request.args) {
         Ok(args) => args,
         Err(errors) => return usage(out.stderr, &errors),
@@ -378,5 +379,10 @@ fn run_on(
         Err(errors) => return usage(out.stderr, &errors),
     }
     bound();
-    run_bound(clock, &program, args, options, out)
+    let surroundings = matches!(options.history, Choice::Directory(_)).then(Surroundings::system);
+    let history = surroundings.as_ref().map(|surroundings| History {
+        surroundings,
+        sources: &sources,
+    });
+    run_bound(clock, &program, args, options, history, out)
 }
