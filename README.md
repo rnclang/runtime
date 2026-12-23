@@ -65,7 +65,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-131 functions, 25 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+130 functions, 25 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -214,7 +214,6 @@ contract against each target's `abi.json`.
 | `i32 rcl_fn_merge(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Merge maps in argument order. A later value replaces an earlier one. |
 | `i32 rcl_fn_pick(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Keep entries whose keys are in the list. |
 | `i32 rcl_fn_omit(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Remove entries whose keys are in the list. |
-| `i32 rcl_fn_emptyMap(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return a map with no entries. Pass count zero. |
 
 ### Ordering and numbers
 

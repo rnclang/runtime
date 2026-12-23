@@ -258,7 +258,6 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 | `i32 rcl_fn_merge(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Merge maps in argument order. A later value replaces an earlier one. |
 | `i32 rcl_fn_pick(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Keep entries whose keys are in the list. |
 | `i32 rcl_fn_omit(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Remove entries whose keys are in the list. |
-| `i32 rcl_fn_emptyMap(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return a map with no entries. Pass count zero. |
 
 ### Ordering and numbers
 

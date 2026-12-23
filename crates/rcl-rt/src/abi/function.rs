@@ -89,7 +89,6 @@ export! {
     "rcl_fn_merge", rcl_fn_merge, merge, plain;
     "rcl_fn_pick", rcl_fn_pick, pick, plain;
     "rcl_fn_omit", rcl_fn_omit, omit, plain;
-    "rcl_fn_emptyMap", rcl_fn_empty_map, empty_map, plain;
 
     // Ordering and numbers
     "rcl_fn_sort", rcl_fn_sort, sort, plain;
