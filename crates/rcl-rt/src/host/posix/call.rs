@@ -15,11 +15,12 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{COMMAND, Channel, Event, Input, KILL, POLL, Script, Transport, empty, with_said};
+use super::{COMMAND, Channel, Event, Input, KILL, POLL, Script, Transport, empty, how, with_said};
 use crate::clock::{SystemClock, Watch};
 use crate::diag::Code;
 use crate::host::feed::Feed;
 use crate::host::{ExecResult, Exit, Failure, Progress, Stream, why};
+use crate::message::{Message, public};
 use crate::say;
 
 /// How long the machine waits for the start of the script that ends a
@@ -96,7 +97,7 @@ struct Side {
 /// How a call ended.
 enum End {
     Exit(Exit),
-    Lost(String),
+    Lost(Message),
 }
 
 /// A call that runs.
@@ -315,7 +316,9 @@ impl Call {
             Kind::Plain | Kind::Content if code == Code::INVALID_ARGUMENT.0 => Progress::NotStarted,
             Kind::Plain | Kind::Content => Progress::Completed,
         };
-        let message = with_said(text.to_owned(), &said(&said_by[..at]));
+        // The text is the script's: it names paths and settings, but no
+        // content. What its tools printed is a quote.
+        let message = with_said(say!("{}", public(text)), &said(&said_by[..at]));
         Some(Failure::new(Code(code), progress, message).after_change(changed))
     }
 
@@ -330,7 +333,7 @@ impl Call {
         if let Some(End::Lost(message)) = &self.end
             && (self.out.head.is_some() || self.record().is_none())
         {
-            return lost(message);
+            return lost(message.clone());
         }
         if self.out.head.is_some() {
             let head = self.err.head.as_deref().unwrap_or(&self.err.body);
@@ -339,11 +342,6 @@ impl Call {
         if let Some(failure) = self.record() {
             return failure;
         }
-        let how = match exit {
-            Some(Exit::Code(n)) => format!("ended with the exit code {n}"),
-            Some(Exit::Signal(n)) => format!("was ended by the signal {n}"),
-            Some(Exit::Unknown) | None => "ended".to_owned(),
-        };
         let (code, progress) = match self.kind {
             Kind::Program => (Code::START_FAILED, Progress::NotStarted),
             Kind::Plain | Kind::Content => (Code::FILE_ERROR, Progress::Unknown),
@@ -352,7 +350,10 @@ impl Call {
             code,
             progress,
             with_said(
-                format!("the shell of the machine {how} in the middle of its script"),
+                say!(
+                    "the shell of the machine {} in the middle of its script",
+                    how(exit)
+                ),
                 &said(&self.err.body),
             ),
         )
@@ -424,7 +425,7 @@ impl Call {
     pub(super) fn exec(
         mut self,
         transport: &dyn Transport,
-        name: &str,
+        name: &Message,
         feed: Option<&Feed>,
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
@@ -609,11 +610,11 @@ impl Call {
 }
 
 /// The failure of a lost connection.
-fn lost(message: &str) -> Failure {
+fn lost(message: Message) -> Failure {
     Failure::new(
         Code::CONNECTION_LOST,
         Progress::Unknown,
-        format!("the connection to the machine was lost: {message}"),
+        say!("the connection to the machine was lost: {}", message),
     )
 }
 
@@ -623,9 +624,9 @@ pub(in crate::host) fn not_started(code: Code) -> Failure {
     Failure::new(
         code,
         Progress::NotStarted,
-        format!(
+        say!(
             "the call was ended before the machine started it: {}",
-            why(code)
+            public(why(code))
         ),
     )
 }

@@ -133,7 +133,7 @@ pub enum Event {
     /// The command ended. Both outputs reached their ends before.
     Exit(Exit),
     /// The channel ended without an exit status: the connection was lost.
-    Lost(String),
+    Lost(Message),
 }
 
 /// A command that runs on a machine.
@@ -190,16 +190,11 @@ pub trait Transport: Send + Sync {
     /// The failure of a command whose shell never reported that it started:
     /// how it ended, and what it wrote to its standard error.
     fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {
-        let how = match exit {
-            Some(Exit::Code(n)) => format!("ended with the exit code {n}"),
-            Some(Exit::Signal(n)) => format!("was ended by the signal {n}"),
-            Some(Exit::Unknown) | None => "ended".to_owned(),
-        };
         Failure::new(
             Code::START_FAILED,
             Progress::NotStarted,
             with_said(
-                format!("the shell sh of the machine {how} before it ran"),
+                say!("the shell sh of the machine {} before it ran", how(exit)),
                 said,
             ),
         )
@@ -318,13 +313,13 @@ impl Posix {
 
     /// Starts the program of `request` with `input` as its standard input,
     /// or with the file `from` of the machine. Gives its name for messages.
-    fn program<'r>(
+    fn program(
         &self,
-        request: &'r ExecRequest,
+        request: &ExecRequest,
         from: Option<&str>,
         input: Input,
         watch: &Watch<'_>,
-    ) -> Result<(&'r str, Call), Failure> {
+    ) -> Result<(Message, Call), Failure> {
         let Some(name) = request.cmd.first() else {
             return Err(Failure::new(
                 Code::PROGRAM_NOT_FOUND,
@@ -365,7 +360,7 @@ impl Posix {
             Kind::Program,
             watch,
         )?;
-        Ok((name, call))
+        Ok((request.program(), call))
     }
 
     /// Opens a regular file: its size, and a reader of its content.
@@ -492,7 +487,7 @@ impl Machine for Posix {
     ) -> Result<ExecResult, Failure> {
         let input: Input = Box::new(Cursor::new(request.stdin.clone()));
         let (name, call) = self.program(request, None, input, watch)?;
-        call.exec(&*self.transport, name, None, watch, output)
+        call.exec(&*self.transport, &name, None, watch, output)
     }
 
     fn exec_from(
@@ -505,14 +500,14 @@ impl Machine for Posix {
         match input {
             Source::File(path) => {
                 let (name, call) = self.program(request, Some(&path), empty(), watch)?;
-                call.exec(&*self.transport, name, None, watch, output)
+                call.exec(&*self.transport, &name, None, watch, output)
             }
             Source::Reader(reader) => {
                 let feed = Feed::default();
                 let result = self
                     .program(request, None, Box::new(feed.input(reader)), watch)
                     .and_then(|(name, call)| {
-                        call.exec(&*self.transport, name, Some(&feed), watch, output)
+                        call.exec(&*self.transport, &name, Some(&feed), watch, output)
                     });
                 // The process is gone, or it cannot be waited for any longer.
                 feed.over(Duration::ZERO);
@@ -549,9 +544,10 @@ impl Machine for Posix {
                 return Err(Failure::new(
                     Code::NOT_TEXT,
                     Progress::Completed,
-                    format!(
-                        "{path} holds a name that is not valid UTF-8: {}",
-                        String::from_utf8_lossy(name)
+                    say!(
+                        "{} holds a name that is not valid UTF-8: {}",
+                        public(path),
+                        public(String::from_utf8_lossy(name))
                     ),
                 ));
             };
@@ -720,9 +716,7 @@ impl Posix {
             warnings: done
                 .warnings
                 .into_iter()
-                .map(|(_, reason)| {
-                    format!("the directory {dir} of {path} was not flushed: {reason}")
-                })
+                .map(|(_, reason)| unflushed(dir, path, &reason))
                 .collect(),
         })
     }
@@ -790,7 +784,7 @@ fn write(
             return Err(Failure::new(
                 Code::FILE_NOT_FOUND,
                 Progress::Completed,
-                format!("the directory of {target} does not exist"),
+                say!("the directory of {} does not exist", public(target)),
             ));
         }
         Some(old) if old.kind != FileKind::File => {
@@ -854,7 +848,7 @@ fn replace(
             return Err(Failure::new(
                 Code::FILE_NOT_FOUND,
                 Progress::Completed,
-                format!("nothing has the path {path}"),
+                say!("nothing has the path {}", public(path)),
             ));
         };
         if request.compare {
@@ -978,52 +972,30 @@ impl New<'_> {
             script.var("rcl_bkmode", &format!("{:04o}", backup.mode));
             script.var("rcl_osize", &old.size.to_string());
         }
-        let done = machine.run(WRITE, script, input, watch).map_err(|f| {
-            let f = about(f, target);
-            match (&request.validate, f.code) {
-                (Some(cmd), Code::VALIDATION_FAILED) => refused_by(cmd, f),
-                _ => f,
-            }
-        })?;
+        let done = machine
+            .run(WRITE, script, input, watch)
+            .map_err(|f| match f.code {
+                Code::VALIDATION_FAILED => Failure {
+                    message: say!("{} {}", request.validating(), f.message),
+                    ..f
+                },
+                _ => about(f, target),
+            })?;
         let dir = parent(target);
         let mut warnings = Vec::new();
         for (kind, reason) in done.warnings {
             let backup = backup.as_ref().map_or("", |b| b.path);
             warnings.push(match kind.as_str() {
-                "label" => format!("{target} did not get the SELinux label of its path: {reason}"),
-                "label-backup" => {
-                    format!("{backup} did not get the SELinux label of its path: {reason}")
-                }
-                "sync-backup" => format!(
-                    "the directory {} of {backup} was not flushed: {reason}",
-                    parent(backup)
-                ),
-                _ => format!("the directory {dir} of {target} was not flushed: {reason}"),
+                "label" => unlabeled(target, &reason),
+                "label-backup" => unlabeled(backup, &reason),
+                "sync-backup" => unflushed(parent(backup), backup, &reason),
+                _ => unflushed(dir, target, &reason),
             });
         }
         Ok(Written {
             changed: true,
             warnings,
         })
-    }
-}
-
-/// The failure of `validate` with the command that refused the file.
-fn refused_by(cmd: &[String], failure: Failure) -> Failure {
-    let program = cmd.first().map_or("validate", String::as_str);
-    let text = failure.message.to_string();
-    let Some(rest) = text.split_once(" status ").map(|(_, r)| r) else {
-        return failure;
-    };
-    let (status, said) = rest.split_once(": ").unwrap_or((rest, ""));
-    let message = if said.is_empty() {
-        format!("{program} refused the new file: it ended with the exit status {status}")
-    } else {
-        format!("{program} refused the new file: it ended with the exit status {status}: {said}")
-    };
-    Failure {
-        message: message.into(),
-        ..failure
     }
 }
 
@@ -1218,9 +1190,10 @@ impl Script {
                 return Err(Failure::new(
                     Code::FILE_ERROR,
                     Progress::Completed,
-                    format!(
-                        "the machine does not know the {what} {:?}",
-                        name.unwrap_or("")
+                    say!(
+                        "the machine does not know the {} {}",
+                        public(what),
+                        public(format_args!("{:?}", name.unwrap_or("")))
                     ),
                 ));
             }
@@ -1328,9 +1301,10 @@ fn settable(name: &str) -> Result<(), Failure> {
     Err(Failure::new(
         Code::OPERATION_FAILED,
         Progress::NotStarted,
-        format!(
-            "the shell of the machine cannot give the variable {name:?} to a program: \
-             only a name of letters, digits and _ that the shell does not reserve works"
+        // The names of a secret map are secret too, so this one is a quote.
+        say!(
+            "the shell of the machine cannot give the variable {} to a program: only a name of letters, digits and _ that the shell does not reserve works",
+            format!("{name:?}")
         ),
     ))
 }
@@ -1388,7 +1362,7 @@ fn wrong_kind(path: &str, kind: FileKind, wanted: &str) -> Failure {
     Failure::new(
         Code::WRONG_FILE_KIND,
         Progress::Completed,
-        format!("{path} is {is}, not {wanted}"),
+        say!("{} is {}, not {}", public(path), public(is), public(wanted)),
     )
 }
 
@@ -1396,18 +1370,48 @@ fn unreadable(path: &str) -> Failure {
     Failure::new(
         Code::FILE_ERROR,
         Progress::Completed,
-        format!("the machine described {path} in a form that the runtime does not know"),
+        say!(
+            "the machine described {} in a form that the runtime does not know",
+            public(path)
+        ),
     )
 }
 
-/// A message with what a program wrote before it failed.
-fn with_said(message: String, said: &str) -> String {
+/// A message with what a program wrote before it failed, as a quote.
+fn with_said(mut message: Message, said: &str) -> Message {
     let said = said.trim();
-    if said.is_empty() {
-        message
-    } else {
-        format!("{message}: {said}")
+    if !said.is_empty() {
+        message.push(say!(": {}", said));
     }
+    message
+}
+
+/// How a command ended, for a message.
+fn how(exit: Option<Exit>) -> Message {
+    match exit {
+        Some(Exit::Code(n)) => say!("ended with the exit code {}", n),
+        Some(Exit::Signal(n)) => say!("was ended by the signal {}", n),
+        Some(Exit::Unknown) | None => "ended".into(),
+    }
+}
+
+/// The warning that the directory `dir` of `path` was not flushed.
+fn unflushed(dir: &str, path: &str, reason: &str) -> Message {
+    say!(
+        "the directory {} of {} was not flushed: {}",
+        public(dir),
+        public(path),
+        reason
+    )
+}
+
+/// The warning that `path` has no label.
+fn unlabeled(path: &str, reason: &str) -> Message {
+    say!(
+        "{} did not get the SELinux label of its path: {}",
+        public(path),
+        reason
+    )
 }
 
 #[cfg(test)]

@@ -363,7 +363,7 @@ fn failure() -> Failure {
 
 fn careless(written: Written) -> Written {
     Written {
-        warnings: vec![format!("{SECRET} was not flushed")],
+        warnings: vec![format!("{SECRET} was not flushed").into()],
         ..written
     }
 }

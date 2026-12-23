@@ -50,7 +50,7 @@ struct Lost(#[allow(dead_code)] Box<dyn Channel>);
 
 impl Channel for Lost {
     fn next(&mut self, _: Option<Duration>) -> Option<Event> {
-        Some(Event::Lost("the connection ended".to_owned()))
+        Some(Event::Lost("the connection ended".into()))
     }
 }
 

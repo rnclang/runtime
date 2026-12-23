@@ -34,12 +34,12 @@ if [ "$rcl_old" = 1 ] && [ -n "$rcl_se" ]; then
 	chcon --reference="$rcl_p" "$rcl_nt" || rcl_fail 5204 'cannot give its SELinux label to a new file'
 fi
 if [ "$rcl_val" = 1 ]; then
-	rcl_search "$1" || rcl_fail 5206 'cannot be validated: the command of validate cannot run'
+	rcl_search "$1" || rcl_fail 5206 'cannot be run to validate the new file'
 	shift
 	# exec takes no function and no command of the shell itself.
 	(exec "$rcl_x" "$@" "$rcl_nt") </dev/null >/dev/null
 	rcl_e=$?
-	[ $rcl_e = 0 ] || rcl_fail 5206 "status $rcl_e"
+	[ $rcl_e = 0 ] || rcl_fail 5206 "refused the new file: it ended with the exit code $rcl_e"
 fi
 rcl_blind "$rcl_mode" || sync "$rcl_nt" || rcl_fail 5204 'cannot flush a new file'
 if [ -n "$rcl_bk" ]; then

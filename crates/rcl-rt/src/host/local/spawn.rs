@@ -20,6 +20,8 @@ use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::posix::{Channel, Event, Input, Stop, Transport};
 use crate::host::{Connection, Exit, Failure, Progress, Stream};
+use crate::message::{Message, public};
+use crate::say;
 
 /// How many pieces of its outputs a process can be ahead of the reader.
 const ROOM: usize = 16;
@@ -96,7 +98,7 @@ impl Transport for Spawn {
             Failure::new(
                 Code::START_FAILED,
                 Progress::NotStarted,
-                format!("{program} cannot be started: {e}"),
+                say!("{} cannot be started: {}", public(program), e),
             )
         })?;
         // The end of the process does not wait for room: whoever drops the
@@ -146,7 +148,7 @@ struct Process {
     /// Which outputs reached their ends.
     ended: [bool; 2],
     /// How the process ended, once the waiting thread knows.
-    exit: Option<Result<Exit, String>>,
+    exit: Option<Result<Exit, Message>>,
     /// Whether the last event was given, or the process was detached.
     done: bool,
 }
@@ -190,16 +192,16 @@ impl Channel for Process {
                         Ok(s) => match (s.code(), s.signal()) {
                             (Some(code), _) => Ok(Exit::Code(code)),
                             (None, Some(signal)) => Ok(Exit::Signal(signal)),
-                            (None, None) => Err("the process ended without a status".to_owned()),
+                            (None, None) => Err("the process ended without a status".into()),
                         },
-                        Err(e) => Err(format!("the process cannot be waited for: {e}")),
+                        Err(e) => Err(say!("the process cannot be waited for: {}", e)),
                     });
                 }
                 Err(RecvTimeoutError::Timeout) => return None,
                 Err(RecvTimeoutError::Disconnected) => {
                     self.done = true;
                     return Some(Event::Lost(
-                        "the threads of the process ended without its status".to_owned(),
+                        "the threads of the process ended without its status".into(),
                     ));
                 }
             }

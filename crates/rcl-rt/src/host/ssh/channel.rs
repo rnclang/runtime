@@ -487,9 +487,9 @@ impl SshChannel {
         match self.exit {
             Some(exit) => Event::Exit(exit),
             None if closed => {
-                Event::Lost("the machine closed the channel without an exit status".to_owned())
+                Event::Lost("the machine closed the channel without an exit status".into())
             }
-            None => Event::Lost("the connection ended".to_owned()),
+            None => Event::Lost("the connection ended".into()),
         }
     }
 }

@@ -19,6 +19,8 @@ use super::{Posix, Script, about, empty, no_nul, operand, text, unreadable};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{Failure, Machine, Progress, Removal, Source};
+use crate::message::public;
+use crate::say;
 
 const RECEIVE: &str = super::RECEIVE;
 const SAME: &str = super::SAME;
@@ -128,9 +130,11 @@ impl Posix {
             return Err(Failure::new(
                 Code::FILE_ERROR,
                 Progress::Completed,
-                format!(
-                    "{target} did not get its whole content: {} of {sent} bytes arrived",
-                    new.size
+                say!(
+                    "{} did not get its whole content: {} of {} bytes arrived",
+                    public(target),
+                    new.size,
+                    sent
                 ),
             ));
         }
@@ -161,7 +165,10 @@ impl Posix {
                 return Err(Failure::new(
                     code,
                     Progress::Completed,
-                    format!("{why} before the whole content arrived; the target is unchanged"),
+                    say!(
+                        "{} before the whole content arrived; the target is unchanged",
+                        public(why)
+                    ),
                 ));
             }
             let piece = match waiting.take() {

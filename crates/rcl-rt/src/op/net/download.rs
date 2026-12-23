@@ -17,7 +17,7 @@ use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, Machine, Progress, Source, WriteRequest};
-use crate::message::{Message, public};
+use crate::message::public;
 use crate::net::{Answer, Body};
 use crate::op::contract::{self, net_download};
 use crate::op::fs::{check_path, failed};
@@ -184,7 +184,7 @@ fn download(cx: &OpCx<'_>, args: &Args) -> Result<Outcome, Failure> {
             .write_from(&request, Source::Reader(Box::new(fetch)), &watch)?
     };
     Ok(Outcome {
-        warnings: written.warnings.into_iter().map(Message::from).collect(),
+        warnings: written.warnings,
         ..Outcome::success(Some(written.changed), Vec::new())
     })
 }

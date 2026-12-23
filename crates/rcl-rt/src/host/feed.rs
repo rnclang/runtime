@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::{Failure, Progress};
 use crate::diag::Code;
+use crate::say;
 
 /// How often a thread that waits for the end of its call looks at it.
 const POLL: Duration = Duration::from_millis(20);
@@ -84,7 +85,7 @@ impl Read for Input {
             Failure::new(
                 Code::FILE_ERROR,
                 Progress::Unknown,
-                format!("the input cannot be read: {e}"),
+                say!("the input cannot be read: {}", e),
             )
         });
         self.feed.state().failure = Some(Failure {
