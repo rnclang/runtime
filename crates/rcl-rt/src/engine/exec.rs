@@ -831,12 +831,15 @@ impl Engine<'_, '_> {
             // `failedWhen` judges a try that did its work: a success, a
             // process whose exit code is not accepted, or a server whose
             // status is not (execution.md, section 3.3). `fail` with the
-            // code of such a failure is neither. A dry run does not judge
+            // code of such a failure is neither. An operation that is a
+            // module has the code of the step that failed inside it, and it
+            // ended before its other steps. A dry run does not judge
             // what it left out, and an unknown condition leaves the
             // judgment as it is.
             let did_work = end.state.is_none()
                 && end.failure.as_ref().is_none_or(|f| {
                     matches!(f.code, Code::UNACCEPTED_EXIT_CODE | Code::UNACCEPTED_STATUS)
+                        && matches!(inv.body, Body::Op(_))
                         && !f.explicit
                 });
             if did_work {
