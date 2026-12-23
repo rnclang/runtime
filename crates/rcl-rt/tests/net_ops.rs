@@ -521,21 +521,94 @@ fn credentials_stay_at_the_first_server() {
         let stranger = [None, None, some("x"), host];
         assert_eq!(others, [stranger.clone(), stranger], "{}", op.info().name);
     }
+}
 
-    // A login in the URL works as the arguments do, which win.
-    let server = always(200, "");
-    let with_login = url(&server, "/").replace("//", "//me:pass@");
-    call(&HTTP_GET).text("url", &with_login).run(&machine);
-    call(&HTTP_GET)
-        .text("url", with_login)
-        .text("user", "you")
-        .run(&machine);
-    let got: Vec<_> = server
-        .got()
-        .iter()
-        .map(|got| got.header("authorization").map(str::to_owned))
-        .collect();
-    assert_eq!(got, [some(basic), some("Basic eW91Og==")]);
+/// `user` replaces the login of a URL, and `password` alone its password
+/// (network.md, section 4.2).
+#[test]
+fn a_login_comes_from_the_url_and_the_arguments() {
+    let machine = TestMachine::default();
+    // The login in the URL, the arguments, and what the server gets.
+    type Row = (
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let rows: [Row; 9] = [
+        ("", None, None, None),
+        // me:pass
+        ("me:pass@", None, None, Some("Basic bWU6cGFzcw==")),
+        ("me@", None, Some("pass"), Some("Basic bWU6cGFzcw==")),
+        ("me:old@", None, Some("pass"), Some("Basic bWU6cGFzcw==")),
+        (
+            "you:x@",
+            Some("me"),
+            Some("pass"),
+            Some("Basic bWU6cGFzcw=="),
+        ),
+        // you:
+        ("me:pass@", Some("you"), None, Some("Basic eW91Og==")),
+        ("", Some("you"), None, Some("Basic eW91Og==")),
+        // :pass
+        ("", None, Some("pass"), Some("Basic OnBhc3M=")),
+        // m e:p:w
+        ("m%20e:p%3Aw@", None, None, Some("Basic bSBlOnA6dw==")),
+    ];
+    for op in [&HTTP_GET as &'static dyn Operation, &HTTP_POST, &HTTP_CHECK] {
+        for (in_url, user, password, want) in rows {
+            let server = always(200, "");
+            let to = url(&server, "/").replace("//", &format!("//{in_url}"));
+            let mut call = call(op).text("url", to);
+            if let Some(user) = user {
+                call = call.text("user", user);
+            }
+            if let Some(password) = password {
+                call = call.text("password", password);
+            }
+            assert_eq!(call.run(&machine).error, None);
+            let name = format!("{in_url} {user:?} {password:?}");
+            assert_eq!(server.got()[0].header("authorization"), want, "{name}");
+        }
+    }
+}
+
+/// A server cannot say which login the next request has: a `Location` with
+/// one is not followed, and the redirection is the answer (network.md,
+/// section 4.3).
+#[test]
+fn a_login_of_a_server_is_never_used() {
+    let machine = TestMachine::default();
+    for op in [&HTTP_GET as &'static dyn Operation, &NET_DOWNLOAD] {
+        for (login, scheme) in [("evil:x@", "http:"), ("evil@", ""), ("@", "http:")] {
+            let s = Scratch::new("logins");
+            let other = always(200, "one");
+            let port = other.port;
+            let first = Server::new(None, move |got| {
+                let port = match got.header("host").unwrap().rsplit_once(':') {
+                    Some((_, own)) if got.line.contains("/in") => own.to_owned(),
+                    _ => port.to_string(),
+                };
+                let to = format!("{scheme}//{login}127.0.0.1:{port}/next");
+                answer(302, &[("Location", &to)], b"")
+            });
+            for path in ["/in", "/out"] {
+                let mut call = call(op)
+                    .text("url", url(&first, path))
+                    .text("user", "me")
+                    .text("password", "pass");
+                if op.info().name == "net.download" {
+                    call = call.text("to", s.path("file"));
+                }
+                let name = format!("{} {scheme}//{login} {path}", op.info().name);
+                let code = call.run(&machine).code();
+                assert_eq!(code, Some(Code::UNACCEPTED_STATUS), "{name}");
+            }
+            let lines = lines(&first);
+            assert_eq!(lines, ["GET /in HTTP/1.1", "GET /out HTTP/1.1"]);
+            assert_eq!(other.got(), []);
+        }
+    }
 }
 
 /// A secret goes to the first server in the login and the query of the URL
@@ -654,11 +727,21 @@ fn an_argument_outside_its_limits_starts_nothing() {
         Vec<(&'static str, &'static str)>,
         u32,
     );
+    const COLON: &str = "\"http://secret%3Ab:c@127.0.0.1:1/\"";
     let good = ("url", "\"http://127.0.0.1:1/\"");
     let rows: Vec<Row> = vec![
         (&HTTP_GET, vec![("url", "\"file:///etc/secret\"")], 2),
         (&HTTP_POST, vec![("url", "\"http://secret:x/\"")], 2),
         (&HTTP_CHECK, vec![("url", "\"secret\"")], 2),
+        // A colon in the user name of a URL, also if `user` replaces it.
+        (&HTTP_GET, vec![("url", COLON)], 2),
+        (&HTTP_POST, vec![("url", COLON), ("user", "\"me\"")], 2),
+        (&HTTP_PUT, vec![("url", COLON)], 2),
+        (&HTTP_PATCH, vec![("url", COLON)], 2),
+        (&HTTP_DELETE, vec![("url", COLON)], 2),
+        (&HTTP_CHECK, vec![("url", COLON)], 2),
+        (&NET_DOWNLOAD, vec![("url", COLON), ("to", "\"/x\"")], 2),
+        (&NET_UPLOAD, vec![("path", "\"/x\""), ("to", COLON)], 3),
         (
             &HTTP_GET,
             vec![good, ("headers", "{\"$map\":{\"A B\":\"secret\"}}")],
