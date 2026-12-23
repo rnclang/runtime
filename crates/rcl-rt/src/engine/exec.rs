@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::clock::{Cancellation, Clock, InCleanup, Waited, Watch};
 use crate::diag::Code;
-use crate::engine::control::Control;
+use crate::engine::control::{Composed, Control};
 use crate::engine::mode::Action;
 use crate::engine::op::SystemSession;
 use crate::engine::op::{
@@ -30,7 +30,7 @@ use crate::engine::{
     Body, Frame, Invocation, Level, Param, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step,
     sequence_result,
 };
-use crate::event::{DryEnd, Event, Position, RunError, Sink, StepInfo, StepState, Stream};
+use crate::event::{Around, DryEnd, Event, Position, RunError, Sink, StepInfo, StepState, Stream};
 use crate::host::{Machine, OpScope};
 use crate::message::{Shown, public};
 use crate::ops;
@@ -611,8 +611,17 @@ impl Engine<'_, '_> {
                 // The execution failed and is not tolerated, so the run ends
                 // with its error, whatever the hooks do (section 4), unless
                 // the cancellation ended a hook step.
-                let (hook, cleanup) =
-                    self.hooks(inv, &mut step, &r, true, None, scope, &hook_control, tally);
+                let (hook, cleanup) = self.hooks(
+                    inv,
+                    &shape,
+                    &mut step,
+                    &r,
+                    true,
+                    None,
+                    scope,
+                    &hook_control,
+                    tally,
+                );
                 self.close_group(inv, &places);
                 let mut fault = self.canceled_hook(hook).unwrap_or(fault);
                 fault.cleanup = cleanup;
@@ -713,15 +722,12 @@ impl Engine<'_, '_> {
                     && (*action != Action::LeaveOut || (*known && op.checks_machine(args)))
                     && !(op.refuses_program() && session.on_program()) =>
                 {
-                    // Inside an operation that is a module, the events of
-                    // the session name the invocation of that operation.
-                    let pos = control.operation().unwrap_or(inv.pos);
-                    let at = self.position(pos).clone();
+                    let at = self.position(inv.pos).clone();
+                    let step = step_info(&shape, &at, control, None, title);
                     let need = Need {
-                        at: pos,
                         watch,
                         control,
-                        step: step_info(&shape, &at, control, None, title),
+                        step: control.operation().unwrap_or(step),
                     };
                     Some(self.ready(session, &need))
                 }
@@ -1062,6 +1068,7 @@ impl Engine<'_, '_> {
         };
         let (hook, cleanup) = self.hooks(
             inv,
+            &shape,
             &mut step,
             &r,
             fault.is_some(),
@@ -1216,6 +1223,15 @@ impl Engine<'_, '_> {
         (Value::UNKNOWN, Ok(()))
     }
 
+    /// The execution of `inv` as an entry of the path of the steps inside it.
+    fn around(&self, inv: &Invocation, shape: &Shape<'_>) -> Around {
+        Around {
+            at: self.position(inv.pos).clone(),
+            index: shape.index,
+            key: shape.key.cloned(),
+        }
+    }
+
     /// Reports a `match` step in the state unknown, the one step without
     /// events in a run.
     pub(super) fn unknown_event(
@@ -1231,7 +1247,7 @@ impl Engine<'_, '_> {
         let at = self.position(pos).clone();
         self.env.event(&Event::Finished {
             time,
-            step: StepInfo::new(&at, operation, control.depth),
+            step: StepInfo::new(&at, operation, control.path()),
             attempt: 0,
             result: &Value::UNKNOWN,
             error: None,
@@ -1640,10 +1656,9 @@ impl Engine<'_, '_> {
                     values: args.values(),
                 });
                 let need = || Need {
-                    at: control.operation().unwrap_or(inv.pos),
                     watch,
                     control,
-                    step: info,
+                    step: control.operation().unwrap_or(info),
                 };
                 let streams = TryStreams {
                     engine: &*self,
@@ -1730,12 +1745,19 @@ impl Engine<'_, '_> {
                     .target
                     .clone()
                     .unwrap_or_else(|| Arc::clone(control.target()));
-                let mut inner = if m.operation {
-                    control.quiet(inv.pos).with_deadline(bound.deadline)
+                let around = self.around(inv, shape);
+                let inner = if m.operation {
+                    control.quiet(Composed {
+                        step: around,
+                        name: shape.operation.to_owned(),
+                        title: title.map(str::to_owned),
+                    })
                 } else {
-                    control.deeper().with_deadline(bound.deadline)
+                    control.deeper(around)
                 };
-                inner = inner.with_target(Arc::clone(&target));
+                let inner = inner
+                    .with_deadline(bound.deadline)
+                    .with_target(Arc::clone(&target));
                 // An invocation of an operation with `once: session` gives
                 // the result that the connection of its session keeps
                 // (design/runtime.md, section 13.18). Two of them on one
@@ -1810,7 +1832,9 @@ impl Engine<'_, '_> {
             }
             (Body::Group(seq), Bind::Group(limits)) => {
                 let mut frame = Frame::child(step, seq.slots);
-                let mut inner = control.deeper().with_deadline(bound.deadline);
+                let mut inner = control
+                    .deeper(self.around(inv, shape))
+                    .with_deadline(bound.deadline);
                 if let Some(on) = &places.on {
                     inner = inner.with_target(Arc::clone(on));
                 }
@@ -1928,6 +1952,7 @@ impl Engine<'_, '_> {
     fn hooks(
         &mut self,
         inv: &Invocation,
+        shape: &Shape<'_>,
         step: &mut Frame<'_>,
         result: &Value,
         failed: bool,
@@ -1957,7 +1982,7 @@ impl Engine<'_, '_> {
                 ),
                 None => control.clone(),
             }
-            .deeper();
+            .deeper(self.around(inv, shape));
             ran = earliest(ran, hook.cleanup());
             let mut frame = Frame::child(step, seq.slots);
             let end = self.sequence(seq, &mut frame, Some(scope), &hook);
@@ -2037,7 +2062,7 @@ fn redact_fields(result: &Value, hidden: impl Fn(&str) -> bool) -> Option<Value>
 fn step_info<'a>(
     shape: &Shape<'a>,
     at: &'a Position,
-    control: &Control,
+    control: &'a Control,
     machine: Option<&'a str>,
     title: Option<&'a str>,
 ) -> StepInfo<'a> {
@@ -2049,7 +2074,7 @@ fn step_info<'a>(
         machine: machine.filter(|_| shape.host),
         index: shape.index,
         key: shape.key,
-        ..StepInfo::new(at, shape.operation, control.depth)
+        ..StepInfo::new(at, shape.operation, control.path())
     }
 }
 

@@ -327,7 +327,7 @@ impl<W: Write + Send> Text<W> {
         args: &[(&str, Value)],
     ) -> io::Result<()> {
         self.clear()?;
-        let indent = "  ".repeat(step.depth);
+        let indent = "  ".repeat(step.depth());
         // An import can have the alias `message` (language.md, section 13.10).
         let message = step.operation == "message" && step.module.is_none();
         if !message {
@@ -396,7 +396,7 @@ impl<W: Write + Send> Text<W> {
         let tried = self.stopped(step);
         let status = Status::of(result, state);
         self.counts[status as usize] += 1;
-        let indent = "  ".repeat(step.depth);
+        let indent = "  ".repeat(step.depth());
         let field = |name| result.as_record().and_then(|r| r.field(name).cloned());
         let duration = field("duration")
             .as_ref()

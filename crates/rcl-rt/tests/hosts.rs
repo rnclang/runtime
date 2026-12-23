@@ -364,6 +364,26 @@ fn every_selected_host_has_an_event() {
     assert_eq!(hosts.collect::<Vec<_>>(), want, "{stderr}");
 }
 
+/// The path of a step of the scenario begins with the wrapper, so that the
+/// steps of two hosts can be told apart. The depth does not count the
+/// wrapper (events.md, section 2).
+#[test]
+fn the_steps_of_two_hosts_have_different_paths() {
+    let file = format!("hosts:\n  a: {{vars: {{{OK}}}}}\n  b: {{vars: {{{OK}}}}}\n");
+    let (status, _, stderr) = run(&file, &["--events=json", "--forks=1"]);
+    assert_eq!(status, exit::SUCCESS, "{stderr}");
+    let steps = stderr.lines().filter_map(|l| {
+        let (_, step) = l.split_once(r#""event":"finished","#)?;
+        let (_, step) = step.split_once(r#""at":"site.rcl:2:1","path":"#)?;
+        Some(step.split_once(r#","operation""#)?.0)
+    });
+    let want = [0, 1].map(|host| {
+        let wrapper = r#"{"at":"<inventory>:11:1"}"#;
+        format!(r#"[{{"at":"<inventory>:9:1","index":{host}}},{wrapper}],"depth":0"#)
+    });
+    assert_eq!(steps.collect::<Vec<_>>(), want, "{stderr}");
+}
+
 #[test]
 fn no_host_changes_when_as_many_fail_the_check_as_the_limit_allows() {
     let file = format!(

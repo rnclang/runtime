@@ -10,10 +10,14 @@ use std::sync::Arc;
 
 use common::*;
 use rcl_rt::Pos;
+use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
-    ELEMENT_SLOT, Expr, FIRST_SLOT, Invocation, Policy, Program, RunResult, Sequence, Step,
+    ELEMENT_SLOT, Env, Expr, FIRST_SLOT, Invocation, Module, Policy, Program, RunResult, Sequence,
+    Settings, Step, run,
 };
 use rcl_rt::event::RunStatus;
+use rcl_rt::event::json::Json;
+use rcl_rt::host::scripted::Scripted;
 use rcl_rt::value::Value;
 
 /// The error of a failed run, as `RCL5101 main.rcl:3:1`.
@@ -167,6 +171,80 @@ fn a_map_in_ascending_order_of_its_keys() {
     assert!(events[0].contains(" #0:api "), "{events:#?}");
     assert!(events[2].contains(" #1:web "), "{events:#?}");
     assert_eq!(text(get(&result.output.unwrap(), "status")), r#""success""#);
+}
+
+/// A step names the iterations, the groups, the modules and the hooks
+/// around it, so that its events can be paired when several iterations run
+/// at the same time (events.md, section 2).
+#[test]
+fn the_path_of_a_step() {
+    // group "Deploy":
+    //     each: name, port in ports
+    //     concurrency: 2
+    //     steps:
+    //         deploy:
+    //             each: h in ["a", "b"]
+    //             always: ping "hook"
+    let named = |line, name| ping(at(line), lit(at(line), Value::str(name)), 1, false);
+    let module = Arc::new(Module {
+        name: "deploy".into(),
+        file: "deploy.rcl".into(),
+        params: vec![],
+        seq: Arc::new(seq(0, vec![named(20, "step")])),
+        operation: false,
+        timeout: None,
+        once: false,
+    });
+    let deploy = Invocation::module(module, at(5))
+        .each(lit(at(6), strs(&["a", "b"])))
+        .always(Arc::new(seq(0, vec![named(7, "hook")])));
+    let ports = vec![
+        (Value::str("api"), Value::int(81)),
+        (Value::str("web"), Value::int(80)),
+    ];
+    let group = Invocation::group(Arc::new(seq(0, vec![deploy])), at(1))
+        .each(lit(at(2), Value::map(ports).unwrap()))
+        .concurrency(lit(at(3), Value::int(2)));
+    let mut sink = Json::new(Vec::new());
+    let mut env = Env {
+        clock: &Virtual::new(),
+        sink: &mut sink,
+        mode: &Run,
+        target: &Scripted::new("web", vec![]),
+        provider: &rcl_rt::session::Direct::default(),
+        settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
+    };
+    let result = run(&program(seq(0, vec![group])), &mut env, vec![]);
+    assert_eq!(result.status, RunStatus::Success);
+    let text = String::from_utf8(sink.into_inner()).unwrap();
+    // The place and the path of each step that an event of a kind names.
+    let places = |event: &str| {
+        let event = format!(r#""event":"{event}""#);
+        let lines = text.lines().filter(|l| l.contains(&event));
+        let places = lines.filter_map(|l| {
+            let place = &l[l.find(r#""at":"#)?..];
+            Some(place.split_once(r#","operation""#)?.0.to_owned())
+        });
+        sorted(places.collect())
+    };
+    let mut want = vec![r#""at":"main.rcl:1:1","depth":0"#.to_owned(); 2];
+    for (i, key) in [(0, "api"), (1, "web")] {
+        let group = format!(r#"{{"at":"main.rcl:1:1","index":{i},"key":"{key}"}}"#);
+        for h in [0, 1] {
+            let deploy = format!(r#"{{"at":"main.rcl:5:1","index":{h}}}"#);
+            for line in [7, 20] {
+                want.push(format!(
+                    r#""at":"main.rcl:{line}:1","path":[{group},{deploy}],"depth":2"#
+                ));
+            }
+            want.push(format!(r#""at":"main.rcl:5:1","path":[{group}],"depth":1"#));
+        }
+    }
+    let want = sorted(want);
+    assert_eq!(places("started"), want, "{text}");
+    assert_eq!(places("finished"), want, "{text}");
 }
 
 #[test]

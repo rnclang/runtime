@@ -12,7 +12,7 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::json::Json;
 use rcl_rt::event::text::{Style, Text};
-use rcl_rt::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo};
+use rcl_rt::event::{Around, DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::Value;
@@ -143,10 +143,22 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         frames: Vec::new(),
         inside: None,
     };
+    let around = |at: &Position, index, key| Around {
+        at: at.clone(),
+        index,
+        key,
+    };
+    // A group, an iteration over a map, and one over a map that is not
+    // public.
+    let path = [
+        around(&at, None, None),
+        around(&inner, Some(0), Some(Value::str("web"))),
+        around(&inner, Some(2), Some(Value::NOT_KEPT)),
+    ];
     let group = StepInfo {
         group: true,
         title: Some("Prepare the server"),
-        ..StepInfo::new(&at, "group", 0)
+        ..StepInfo::new(&at, "group", &[])
     };
     let key = Value::str("web");
     let iteration = StepInfo {
@@ -154,11 +166,11 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         index: Some(1),
         key: Some(&key),
         machine: Some("local"),
-        ..StepInfo::new(&inner, "exec", 1)
+        ..StepInfo::new(&inner, "exec", &path[..1])
     };
     let module = StepInfo {
         module: Some("std/systemd/unit.rcl"),
-        ..StepInfo::new(&inner, "systemd.unit", 1)
+        ..StepInfo::new(&inner, "systemd.unit", &path)
     };
     let args = [
         ("cmd", strs(&["make", "install"])),
@@ -195,6 +207,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         Event::Opening {
             time: EPOCH,
             at: &inner,
+            path: &path[..2],
             session: "web",
             machine: "web1",
         },
@@ -218,6 +231,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         Event::Handler {
             time: EPOCH,
             at: &at,
+            path: &path[..1],
             name: "restart",
             state: "pending",
             machine: "web1",
@@ -285,7 +299,7 @@ fn only_the_end_of_a_run_has_the_frames_of_a_failure() {
 
     let finished = line(&Event::Finished {
         time: EPOCH,
-        step: StepInfo::new(&at, "file.line", 0),
+        step: StepInfo::new(&at, "file.line", &[]),
         attempt: 1,
         result: &Value::NULL,
         error: None,
@@ -308,7 +322,7 @@ fn minutes(style: Style, seconds: i64, wait: bool) -> String {
     let step = StepInfo {
         title: Some("Migrate the database"),
         machine: Some("db1"),
-        ..StepInfo::new(&at, "exec", 0)
+        ..StepInfo::new(&at, "exec", &[])
     };
     let mut sink = Text::new(Vec::new(), style);
     sink.event(&Event::Started {

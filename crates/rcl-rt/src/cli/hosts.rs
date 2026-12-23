@@ -24,8 +24,8 @@ use crate::message::{Quote, Shown, public};
 use crate::say;
 use crate::value::{Type, Value};
 
-/// The groups and the module invocation around a step of the entry
-/// scenario: they do not count for its depth.
+/// The group and the module invocation of the wrapper around a step of the
+/// entry scenario: they do not count for its depth.
 const DEPTH: usize = 2;
 
 /// The code of a run over hosts.
@@ -186,10 +186,7 @@ impl<'a> Hosts<'a> {
         let wrapper = self.inside(step.at);
         StepInfo {
             wrapper,
-            depth: match wrapper {
-                true => step.depth,
-                false => step.depth.saturating_sub(DEPTH),
-            },
+            outer: if wrapper { 0 } else { DEPTH },
             ..*step
         }
     }
@@ -531,7 +528,7 @@ mod tests {
                 time: TIME,
                 step: StepInfo {
                     index: Some(end.index),
-                    ..StepInfo::new(end.at, "group", 0)
+                    ..StepInfo::new(end.at, "group", &[])
                 },
                 attempt: 1,
                 result: &Value::record(&RESULT, result),

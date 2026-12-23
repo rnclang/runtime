@@ -131,7 +131,7 @@ fn a_failure_inside_an_operation_has_its_place() {
                 time,
                 step: StepInfo {
                     composed,
-                    ..StepInfo::new(&at, operation, 0)
+                    ..StepInfo::new(&at, operation, &[])
                 },
                 attempt: 1,
                 result: &result,
@@ -191,7 +191,7 @@ fn the_record_of_the_example_of_the_specification() {
     let step = |at, operation, title| StepInfo {
         title: Some(title),
         machine: Some("local"),
-        ..StepInfo::new(at, operation, 0)
+        ..StepInfo::new(at, operation, &[])
     };
     let finished = |sink: &mut dyn Sink, time, step, result: Value| {
         sink.event(&Event::Finished {
@@ -232,6 +232,7 @@ fn the_record_of_the_example_of_the_specification() {
         sink.event(&Event::Handler {
             time: moment("2026-12-22T09:14:05.911702Z"),
             at: &handler,
+            path: &[],
             name: "restart",
             state: "pending",
             machine: "local",
@@ -274,7 +275,7 @@ fn the_outcome_of_a_host_has_a_line() {
             time: moment("2026-12-22T10:02:41Z"),
             step: StepInfo {
                 wrapper: true,
-                ..StepInfo::new(&at, "group", 0)
+                ..StepInfo::new(&at, "group", &[])
             },
             attempt: 1,
             result: &Value::record(

@@ -18,6 +18,7 @@ use rcl_rt::engine::{
     Planning, Policy, Program, RunResult, Sensitive, Sequence, SessionAddr, SessionKind,
     SessionRow, Settings, Step, Stop,
 };
+use rcl_rt::event::json::Json;
 use rcl_rt::event::{Event, RunStatus, Sink};
 use rcl_rt::host::scripted::Scripted;
 use rcl_rt::host::{ExecRequest, ExecResult, Failure, FileInfo, Machine, Progress, Stream};
@@ -373,6 +374,7 @@ impl Sink for Lines {
                 at,
                 session,
                 machine,
+                ..
             } => format!("{}s opening {session} {machine} {at}", time.secs),
             Event::Closed {
                 time,
@@ -1325,6 +1327,64 @@ fn once_keeps_the_result_with_the_connection() {
             "0s opening web web01 main.rcl:5:1",
         ]
     );
+}
+
+/// Inside an operation that is a module, the events of a session name the
+/// invocation of that operation with its iteration, and nothing of the
+/// module (design/runtime.md, section 13.20).
+#[test]
+fn a_session_that_opens_inside_an_operation_names_the_operation() {
+    let group = Invocation::group(
+        Arc::new(Sequence::new(0, vec![Step::Invoke(here(11))])),
+        at(10),
+    );
+    let install = Module {
+        name: "package".into(),
+        file: "package.rcl".into(),
+        params: vec![],
+        seq: Arc::new(Sequence::new(0, vec![Step::Invoke(group)])),
+        operation: true,
+        timeout: None,
+        once: false,
+    };
+    let mut invoke = Invocation::module(Arc::new(install), at(3))
+        .target(outer(0))
+        .each(lit(at(3), Value::list(vec![Value::int(7)])));
+    invoke.title = Some(lit(at(3), Value::str("Installing")));
+    let around = Invocation::group(
+        Arc::new(Sequence::new(0, vec![Step::Invoke(invoke)])),
+        at(2),
+    );
+    let p = program(steps(
+        vec![remote("web")],
+        vec![bind(0, 1, "web01"), Step::Invoke(around)],
+    ));
+    let lab = Lab::failing(&[("web01", Code::HOST_UNREACHABLE)]);
+    let mut sink = Json::new(Vec::new());
+    let mut env = Env {
+        clock: &Virtual::new(),
+        sink: &mut sink,
+        mode: &Run,
+        target: &Scripted::new("local", vec![]),
+        provider: &lab,
+        settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
+    };
+    let result = rcl_rt::engine::run(&p, &mut env, Vec::new());
+    assert_eq!(result.status, RunStatus::Success);
+    let text = String::from_utf8(sink.into_inner()).unwrap();
+    let place = r#""at":"main.rcl:3:1","path":[{"at":"main.rcl:2:1"}],"#;
+    let opening = format!(r#"{place}"session":"web","machine":"web01"}}"#);
+    let waiting = format!(
+        r#"{place}"depth":1,"operation":"package","title":"Installing","index":0,"attempt":1,"wait":"1s","session":"web"}}"#
+    );
+    let got: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(r#""event":"opening""#) || l.contains(r#""event":"waiting""#))
+        .map(|l| &l[l.find(r#""at":"#).unwrap()..])
+        .collect();
+    assert_eq!(got, [&opening, &waiting, &opening], "{text}");
 }
 
 /// A type without the capability `concurrentOperations` lets one try at a
