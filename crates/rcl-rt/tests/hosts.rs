@@ -448,6 +448,19 @@ fn the_values_of_the_command_line_reach_the_scenario() {
 }
 
 #[test]
+fn a_check_of_the_command_line_runs_no_host() {
+    let file = "hosts:\n  a: {vars: {release: \"1\"}}\n";
+    let nothing = (exit::SUCCESS, String::new(), String::new());
+    assert_eq!(run(file, &["--runcil:check"]), nothing);
+    let (status, stdout, stderr) = run(file, &["--runcil:check", "--limit=b", "--forks=x"]);
+    assert_eq!((status, &*stdout), (exit::USAGE, ""), "{stderr}");
+    assert!(
+        stderr.contains("--limit") && stderr.contains("--forks"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn with_verbose_the_run_says_where_the_values_come_from() {
     let file = "hosts:
   a: {vars: {release: \"1\", keep: 5}}

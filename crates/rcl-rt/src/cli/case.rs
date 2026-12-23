@@ -381,6 +381,9 @@ fn run_on(
         Ok(selected) => selected,
         Err(e) => return usage(out.stderr, &[ArgError::new(e)]),
     };
+    if options.check {
+        return exit::SUCCESS;
+    }
     let args = match with_secrets(&params, shown, args, &options, outside) {
         Ok(args) => args,
         Err(errors) => return usage(out.stderr, &errors),

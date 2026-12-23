@@ -101,6 +101,14 @@ pub const TOOL_OPTIONS: [&str; 20] = [
     "list-tags",
 ];
 
+/// The option, without `--`, with which a program only checks its command
+/// line: it binds the arguments, checks the selection of the tags, reports the
+/// errors and ends. `runcil run` starts a program with it before it runs a
+/// command that gives a secret, because the arguments come first (secrets.md,
+/// section 8). It is not for people, so no help names it, and no parameter
+/// has an option with a colon.
+const CHECK: &str = "runcil:check";
+
 /// A row of the table of parameters.
 #[derive(Clone, Debug)]
 pub struct Parameter {
@@ -336,6 +344,8 @@ pub struct Options {
     pub hosts: Option<Selection>,
     /// `--tags` and `--skip-tags`: the selected steps.
     pub tags: TagOptions,
+    /// `--runcil:check`: nothing runs after the check of the command line.
+    pub check: bool,
 }
 
 /// A source that an option names for the secret with this index.
@@ -647,6 +657,7 @@ fn bind_over(
                 "run-handlers" if inline.is_none() => options.run_handlers = true,
                 "dry-run" if inline.is_none() => options.dry_run = true,
                 "exit-code" if inline.is_none() => options.exit_code = true,
+                CHECK if inline.is_none() => options.check = true,
                 "no-history" if inline.is_none() => {
                     if no_history {
                         wrong(&mut errors, name, "is given twice");
@@ -1350,6 +1361,9 @@ fn run_on(
             return exit::USAGE;
         }
     };
+    if options.check {
+        return exit::SUCCESS;
+    }
     let args = match with_secrets(params, shown, args, &options, outside) {
         Ok(args) => args,
         Err(errors) => {
