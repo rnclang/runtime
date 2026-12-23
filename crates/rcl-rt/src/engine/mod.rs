@@ -804,6 +804,28 @@ impl Invocation {
         self
     }
 
+    /// The level of the output of an execution: that of the expression that
+    /// gives it. That is `output` of the step, or else the output of the
+    /// module or of the group (secrets.md, section 3).
+    fn output_level(&self) -> Level {
+        let inside = match &self.body {
+            Body::Op(_) => None,
+            Body::Module(m) => m.seq.output.as_ref(),
+            Body::Group(seq) => seq.output.as_ref(),
+        };
+        let expr = self.output.as_ref().or(inside);
+        expr.map_or(Level::Public, |e| e.level)
+    }
+
+    /// Whether an event hides the field `name` of the result. The tables
+    /// name the fields that the contract or the property `sensitive` covers,
+    /// and a group has no such list, so the level of the output counts for
+    /// every step.
+    pub(crate) fn hides(&self, name: &str) -> bool {
+        self.sensitive.iter().any(|f| f == name)
+            || (name == "output" && !self.output_level().is_public())
+    }
+
     /// Sets the guard.
     #[must_use]
     pub fn guard(mut self, expr: Expr) -> Invocation {

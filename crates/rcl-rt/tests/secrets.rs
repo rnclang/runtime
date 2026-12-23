@@ -303,6 +303,116 @@ fn a_message_names_only_a_public_value() {
     }
 }
 
+/// The output of a step has the level of the expression that gives it. The
+/// tables name no sensitive field for a group (rnclang/runtime#252), so the
+/// event has to look at the expression. Each iteration has its own event.
+#[test]
+fn the_output_in_an_event_has_the_level_of_its_expression() {
+    // group: steps: exec ["cat"] as read, stdin: token; output: read.stdout
+    let steps = |level: Level| {
+        let cmd = Value::list(vec![Value::str("cat")]);
+        let read = Invocation::new(&EXEC, Pos(1))
+            .arg("cmd", constant(2, cmd))
+            .unwrap()
+            .sensitive(vec!["stdout".into(), "stderr".into(), "text".into()])
+            .slot(0);
+        let output = Expr::new(Pos(3), |_, frame| {
+            let read = frame.get(0, 0).as_record().unwrap();
+            Ok(read.field("stdout").unwrap().clone())
+        });
+        Arc::new(Sequence::new(1, vec![Step::Invoke(read)]).output(output.level(level)))
+    };
+    let module = |level: Level, operation: bool| {
+        Arc::new(Module {
+            name: "work".to_owned(),
+            file: "work.rcl".to_owned(),
+            params: vec![],
+            seq: steps(level),
+            operation,
+            timeout: None,
+            once: false,
+        })
+    };
+    let names = || constant(4, Value::list(vec![Value::str("a"), Value::str("b")]));
+    let own = |level: Level| Expr::new(Pos(5), |_, _| Ok(Value::str("own"))).level(level);
+    type Make<'a> = &'a dyn Fn(Level) -> Invocation;
+    let group = |level| Invocation::group(steps(level), Pos(0));
+    let rows: [(&str, Make<'_>, usize, &str); 5] = [
+        ("group", &group, 1, "token=s3cr3t-Value-42\\n"),
+        (
+            "group with each",
+            &|level| group(level).each(names()),
+            2,
+            "token=s3cr3t-Value-42\\n",
+        ),
+        (
+            "module",
+            &|level| Invocation::module(module(level, false), Pos(0)),
+            1,
+            "token=s3cr3t-Value-42\\n",
+        ),
+        (
+            "operation that is a module",
+            &|level| Invocation::module(module(level, true), Pos(0)),
+            1,
+            "token=s3cr3t-Value-42\\n",
+        ),
+        // Its own output takes the place of the one of the module.
+        (
+            "module with its own output",
+            &|level| Invocation::module(module(Level::Sensitive, false), Pos(0)).output(own(level)),
+            1,
+            "own",
+        ),
+    ];
+    for (name, make, count, value) in rows {
+        for level in [Level::Public, Level::Marked, Level::Sensitive] {
+            let program = program(vec![Step::Invoke(make(level))]);
+            let (events, error) = events(&program, &Recorder::default());
+            assert_eq!(error, None, "{name}: {events}");
+            let shown = format!("\"output\":\"{value}\"");
+            let hidden = "\"output\":{\"$redacted\":true}";
+            let want = if level == Level::Public {
+                [count, 0]
+            } else {
+                [0, count]
+            };
+            let got = [
+                events.matches(&shown).count(),
+                events.matches(hidden).count(),
+            ];
+            assert_eq!(got, want, "{name}, {level:?}: {events}");
+        }
+    }
+}
+
+/// An argument of a module and a default have the level of their
+/// expression, also if the parameter is not a secret.
+#[test]
+fn an_argument_of_a_module_has_the_level_of_its_expression() {
+    for (level, count) in [(Level::Public, 2), (Level::Sensitive, 0)] {
+        let default = Expr::new(Pos(2), |_, _| Ok(Value::str(SECRET))).level(level);
+        let module = Arc::new(Module {
+            name: "deploy".to_owned(),
+            file: "deploy.rcl".to_owned(),
+            params: vec![
+                Param::new("given", 0),
+                Param::new("other", 1).default(default, vec![]),
+            ],
+            seq: Arc::new(Sequence::new(2, vec![])),
+            operation: false,
+            timeout: None,
+            once: false,
+        });
+        let step = Invocation::module(module, Pos(0))
+            .arg("given", secret(1, 0, level))
+            .unwrap();
+        let (events, error) = events(&program(vec![Step::Invoke(step)]), &Recorder::default());
+        assert_eq!(error, None, "{events}");
+        assert_eq!(events.matches(SECRET).count(), count, "{level:?}: {events}");
+    }
+}
+
 /// The key of an iteration has the level of the collection, and the index
 /// tells the iterations apart (events.md, section 3).
 #[test]
