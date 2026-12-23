@@ -143,6 +143,7 @@ impl Failure {
             progress: self.progress,
             explicit: self.explicit,
             changed: self.changed,
+            untouched: self.untouched,
         }
     }
 
