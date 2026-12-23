@@ -921,19 +921,48 @@ pub fn s4_2_validate_checks_the_new_file(on: &On) {
 
     let before = on.get("file");
     let refused = "echo out; echo \"line 7: $(cat \"$1\")\" >&2; exit 3";
-    for (row, cmd, part) in [
-        ("a command that refuses", script(refused), "line 7: bad"),
-        ("a command that a signal ends", script("kill -KILL $$"), ""),
-        ("a command that ends with 127", script("exit 127"), ""),
+    for (row, cmd, parts) in [
+        (
+            "a command that refuses",
+            script(refused),
+            vec![
+                "sh refused the new file: it ended with the exit code 3",
+                "line 7: bad",
+            ],
+        ),
+        // The shell of a machine gives a number for a signal, which a
+        // program can also exit with. The message calls it no exit code.
+        (
+            "a command that a signal ends",
+            script("kill -KILL $$"),
+            vec!["sh refused the new file: it "],
+        ),
+        (
+            "a command that ends with 127",
+            script("exit 127"),
+            vec!["sh refused the new file: it ended with the exit code 127"],
+        ),
         (
             "a program that does not exist",
             strs(&["rcl-no-such-program"]),
-            "",
+            vec!["rcl-no-such-program"],
         ),
-        ("a path to nothing", strs(&["/no/such/program"]), ""),
+        (
+            "a path to nothing",
+            strs(&["/no/such/program"]),
+            vec!["/no/such/program"],
+        ),
     ] {
+        let signal = row == "a command that a signal ends";
         let ran = on.refuses(row, &FILE, &file("bad", cmd), Code::VALIDATION_FAILED);
-        assert!(ran.message().contains(part), "{row}: {}", ran.message());
+        for part in parts {
+            assert!(ran.message().contains(part), "{row}: {}", ran.message());
+        }
+        assert!(
+            !signal || !ran.message().contains("exit code"),
+            "{row}: {}",
+            ran.message()
+        );
         assert_eq!(on.get("file"), before, "{row}");
         assert_eq!(on.names("."), ["file"], "{row}");
     }

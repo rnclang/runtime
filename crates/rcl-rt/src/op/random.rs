@@ -89,7 +89,7 @@ impl Operation for RandomString {
             Ok(Created::New { content, warnings }) => match kept(path, content) {
                 Ok(kept) => Outcome {
                     output: Value::string(kept),
-                    warnings: warnings.into_iter().map(Message::from).collect(),
+                    warnings,
                     ..Outcome::success(Some(true), Vec::new())
                 },
                 Err(f) => failed(f.after_change(true)),

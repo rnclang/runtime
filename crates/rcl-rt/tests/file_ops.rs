@@ -169,7 +169,7 @@ impl Machine for Disk {
             }),
             Answer::Written(warnings) => Ok(Written {
                 changed: true,
-                warnings: warnings.iter().map(|w| (*w).to_owned()).collect(),
+                warnings: warnings.iter().map(|w| (*w).to_owned().into()).collect(),
             }),
             Answer::Fail(code) => Err(failure(code)),
             Answer::FailAfterChange(code) => Err(failure(code).after_change(true)),

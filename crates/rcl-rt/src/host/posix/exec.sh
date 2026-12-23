@@ -28,7 +28,7 @@ rcl_unstarted() {
 	'#!'*)
 		set -f
 		set -- ${rcl_l#??}
-		[ -f "$1" ] && [ -x "$1" ] || rcl_fail 5103 "cannot be started: its interpreter $1 is not a file that may be executed"
+		[ -f "$1" ] && [ -x "$1" ] || rcl_fail 5103 'cannot be started: its interpreter is not a file that may be executed' "interpreter $1"
 		;;
 	esac
 	rcl_fail 5103 'cannot be started'

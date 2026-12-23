@@ -175,6 +175,7 @@ pub(crate) fn process(
     accepts: &dyn Fn(i64) -> bool,
 ) -> Outcome {
     let cmd = strings(args.get(CMD));
+    let name = args.quote_item(CMD, 0).or("the program");
     let request = ExecRequest {
         cmd,
         env: args
@@ -188,6 +189,7 @@ pub(crate) fn process(
             .unwrap_or_default(),
         workdir: args.get(WORKDIR).as_str().map(str::to_owned),
         stdin: as_bytes(args.get(STDIN)).unwrap_or_default().to_vec(),
+        name: Some(name.clone()),
     };
     let changed = if read_only { Some(false) } else { None };
 
@@ -213,7 +215,6 @@ pub(crate) fn process(
     let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     let text = stdout.trim_end_matches(is_space).to_owned();
-    let name = args.quote_item(CMD, 0).or("the program");
     let (exit_code, failure) = match result.exit {
         exit if result.stopped.is_some() => (
             match exit {

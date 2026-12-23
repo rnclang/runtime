@@ -177,7 +177,7 @@ impl Failure {
             Err(e) => Failure::new(
                 Code::FILE_ERROR,
                 Progress::Completed,
-                format!("the content cannot be read: {e}"),
+                say!("the content cannot be read: {}", e),
             ),
         }
     }
@@ -248,6 +248,21 @@ pub struct ExecRequest {
     pub workdir: Option<String>,
     /// The bytes of the standard input. The input ends after them.
     pub stdin: Vec<u8>,
+    /// What messages call the program, if its word is not public or the
+    /// caller has another name for it.
+    pub name: Option<Shown>,
+}
+
+impl ExecRequest {
+    /// The program in a message. Without [`name`](ExecRequest::name) it is
+    /// a quote of the first word, which a step with a value that is not
+    /// public redacts.
+    pub fn program(&self) -> Message {
+        match &self.name {
+            Some(name) => name.clone().into(),
+            None => self.cmd.first().cloned().unwrap_or_default().into(),
+        }
+    }
 }
 
 /// Where a call reads bytes that are no value of the scenario: the content
@@ -378,12 +393,26 @@ pub struct WriteRequest {
     /// A command that checks the new file, with its path as the last
     /// argument, before it takes the place of the target.
     pub validate: Option<Vec<String>>,
+    /// What messages call the program of `validate`, as
+    /// [`ExecRequest::name`].
+    pub validator: Option<Shown>,
     /// A path for a copy of the old content, made only when the content
     /// changes.
     pub backup: Option<String>,
     /// Only compare: say whether a write would change the file, and change
     /// nothing.
     pub compare: bool,
+}
+
+impl WriteRequest {
+    /// The program of `validate` in a message.
+    pub fn validating(&self) -> Message {
+        match (&self.validator, &self.validate) {
+            (Some(name), _) => name.clone().into(),
+            (None, Some(cmd)) => cmd.first().cloned().unwrap_or_default().into(),
+            (None, None) => "the command of validate".into(),
+        }
+    }
 }
 
 /// What `write` did.
@@ -394,7 +423,7 @@ pub struct Written {
     /// Problems after the new file took the place of the target, which do
     /// not fail the call: a label or a flush of the directory. A tool
     /// prints each one as a warning.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Message>,
 }
 
 /// What `directory` makes a directory have (operations.md, section 4.7).
@@ -439,7 +468,7 @@ pub enum Created {
         /// the value that the harness reports.
         content: Vec<u8>,
         /// The warnings of `write` after its point of success.
-        warnings: Vec<String>,
+        warnings: Vec<Message>,
     },
     /// A regular file has the path, maybe through a symbolic link, or
     /// another run made it first. This is its content. The call changed
@@ -597,7 +626,11 @@ fn unsupported(machine: &str, call: &str) -> Failure {
     Failure::new(
         Code::OPERATION_FAILED,
         Progress::NotStarted,
-        format!("the machine {machine} does not support {call} yet"),
+        say!(
+            "the machine {} does not support {} yet",
+            public(machine),
+            public(call)
+        ),
     )
 }
 

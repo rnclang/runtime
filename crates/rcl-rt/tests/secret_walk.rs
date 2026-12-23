@@ -363,7 +363,7 @@ fn failure() -> Failure {
 
 fn careless(written: Written) -> Written {
     Written {
-        warnings: vec![format!("{SECRET} was not flushed")],
+        warnings: vec![format!("{SECRET} was not flushed").into()],
         ..written
     }
 }
@@ -776,6 +776,89 @@ fn no_output_shows_what_a_machine_quotes_in_a_sensitive_operation() {
             assert!(failed > 0 || info.machine.is_none(), "{name}");
         }
     }
+}
+
+// ---- the scripts ----
+
+/// The first word of `text`, a piece of a shell script, and what follows it.
+/// A double quote inside `$(...)` does not end the word.
+fn word(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'));
+    let Some(quote) = quote else {
+        return text.split_at(text.find([' ', ';']).unwrap_or(text.len()));
+    };
+    let mut depth = 0;
+    for (i, c) in text.char_indices().skip(1) {
+        match c {
+            '(' if quote == '"' && text[..i].ends_with('$') => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            c if c == quote && depth == 0 => return (&text[..=i], &text[i + 1..]),
+            _ => {}
+        }
+    }
+    panic!("the word does not end: {text}")
+}
+
+/// The names of the variables and of the commands that a word inserts.
+fn inserted(word: &str) -> Vec<&str> {
+    let pieces = word.split('$').skip(1);
+    let names = pieces.map(|piece| {
+        let name = piece.trim_start_matches(['{', '(']);
+        // A parameter of a function has one digit.
+        let end = match name.starts_with(|c: char| c.is_ascii_digit()) {
+            true => Some(1),
+            false => name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_'),
+        };
+        &name[..end.unwrap_or(name.len())]
+    });
+    names.collect()
+}
+
+/// The runtime states the text of a script as public, because it cannot see
+/// what the script put into it. So a text inserts only what is on this list:
+/// a path, a setting, or words of the script. What a tool said or a file
+/// holds is the third argument of `rcl_fail`, which is a quote.
+#[test]
+fn the_text_of_a_script_inserts_only_public_values() {
+    // The path of the call, and the words for a kind of file.
+    const EVERYWHERE: [&str; 2] = ["rcl_p", "rcl_kind"];
+    const IN_ONE_FILE: [(&str, &str); 8] = [
+        ("bootid.sh", "rcl_i"),
+        ("exec.sh", "rcl_in"),
+        // One of the texts that `rcl_search` sets.
+        ("exec.sh", "rcl_w"),
+        // The name of an owner or a group, and the start of a text.
+        ("prelude.sh", "1"),
+        ("prelude.sh", "2"),
+        ("receive.sh", "rcl_from"),
+        ("write.sh", "rcl_bk"),
+        ("write.sh", "rcl_how"),
+    ];
+    let mut texts = 0;
+    for entry in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/host/posix")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "sh") {
+            continue;
+        }
+        let file = path.file_name().unwrap().to_str().unwrap();
+        let script = fs::read_to_string(&path).unwrap();
+        for line in script.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            // Both take the text as the second argument.
+            for call in ["rcl_fail ", "rcl_absent "] {
+                for args in line.split(call).skip(1) {
+                    let (text, _) = word(word(args).1);
+                    texts += 1;
+                    for name in inserted(text) {
+                        let known =
+                            EVERYWHERE.contains(&name) || IN_ONE_FILE.contains(&(file, name));
+                        assert!(known, "{file} puts {name} into a text: {text}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(texts > 50, "{texts} texts");
 }
 
 // ---- the outputs of steps ----

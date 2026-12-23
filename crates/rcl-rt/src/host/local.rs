@@ -55,6 +55,8 @@ const POLL: Duration = Duration::from_millis(20);
 const GRACE: Duration = Duration::from_secs(5);
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
+use crate::message::{Message, public};
+use crate::say;
 
 /// The machine that runs the program.
 ///
@@ -147,11 +149,11 @@ impl Local {
     }
 }
 
-fn not_found(message: String) -> Failure {
+fn not_found(message: Message) -> Failure {
     Failure::new(Code::PROGRAM_NOT_FOUND, Progress::NotStarted, message)
 }
 
-fn start_failed(message: String) -> Failure {
+fn start_failed(message: Message) -> Failure {
     Failure::new(Code::START_FAILED, Progress::NotStarted, message)
 }
 
@@ -172,14 +174,10 @@ fn executable(path: &Path) -> bool {
 /// working directory of the process; otherwise the first directory of
 /// `path` that holds a regular file with this name that may be executed.
 /// An entry of `path` that is empty or not absolute is skipped.
-fn find_program(name: &str, path: Option<&OsStr>, workdir: &Path) -> Result<PathBuf, Failure> {
+fn find_program(name: &str, path: Option<&OsStr>, workdir: &Path) -> Option<PathBuf> {
     if name.contains('/') {
         let program = workdir.join(name);
-        return if program.symlink_metadata().is_ok() {
-            Ok(program)
-        } else {
-            Err(not_found(format!("{name} does not exist")))
-        };
+        return program.symlink_metadata().is_ok().then_some(program);
     }
     if let Some(path) = path {
         for dir in std::env::split_paths(path) {
@@ -188,11 +186,11 @@ fn find_program(name: &str, path: Option<&OsStr>, workdir: &Path) -> Result<Path
             }
             let candidate = dir.join(name);
             if executable(&candidate) {
-                return Ok(candidate);
+                return Some(candidate);
             }
         }
     }
-    Err(not_found(format!("no program {name} in PATH")))
+    None
 }
 
 /// What the threads of a process tell the thread that waits for it.
@@ -548,24 +546,31 @@ impl Local {
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
         let Some(name) = request.cmd.first() else {
-            return Err(not_found("the command is empty".to_owned()));
+            return Err(not_found("the command is empty".into()));
         };
+        let called = request.program();
         let workdir = match &request.workdir {
             Some(dir) => PathBuf::from(dir),
             None => std::env::current_dir()
-                .map_err(|e| start_failed(format!("the working directory is not usable: {e}")))?,
+                .map_err(|e| start_failed(say!("the working directory is not usable: {}", e)))?,
         };
         if !workdir.metadata().is_ok_and(|m| m.is_dir()) {
-            return Err(start_failed(format!(
+            return Err(start_failed(say!(
                 "the working directory {} does not exist or is not a directory",
-                workdir.display()
+                public(workdir.display())
             )));
         }
         let path: Option<OsString> = match request.env.iter().rev().find(|(k, _)| k == "PATH") {
             Some((_, v)) => Some(v.into()),
             None => std::env::var_os("PATH"),
         };
-        let program = find_program(name, path.as_deref(), &workdir)?;
+        let program = find_program(name, path.as_deref(), &workdir).ok_or_else(|| {
+            not_found(if name.contains('/') {
+                say!("{} does not exist", called)
+            } else {
+                say!("{} is not in PATH", called)
+            })
+        })?;
 
         let mut command = Command::new(&program);
         without_secrets(&mut command);
@@ -582,10 +587,11 @@ impl Local {
         let mut child = command.spawn().map_err(|e| match e.kind() {
             // The program is there, so what is missing is the interpreter
             // that its first line names.
-            std::io::ErrorKind::NotFound if program.exists() => start_failed(format!(
-                "{name} cannot be started: its interpreter does not exist"
+            std::io::ErrorKind::NotFound if program.exists() => start_failed(say!(
+                "{} cannot be started: its interpreter does not exist",
+                called
             )),
-            _ => start_failed(format!("{name} cannot be started: {e}")),
+            _ => start_failed(say!("{} cannot be started: {}", called, e)),
         })?;
 
         let feed = Feed::default();
@@ -631,7 +637,7 @@ impl Local {
                     Failure::new(
                         Code::OPERATION_FAILED,
                         Progress::Unknown,
-                        format!("the input of {name} could not be written: {e}"),
+                        say!("the input of {} could not be written: {}", called, e),
                     )
                 })?;
         }
@@ -639,7 +645,7 @@ impl Local {
             Failure::new(
                 Code::OPERATION_FAILED,
                 Progress::Unknown,
-                format!("the output of {name} could not be read: {e}"),
+                say!("the output of {} could not be read: {}", called, e),
             )
         };
         let status = status.transpose().map_err(lost)?;
@@ -653,7 +659,7 @@ impl Local {
                 return Err(Failure::new(
                     Code::OPERATION_FAILED,
                     Progress::Unknown,
-                    format!("{name} ended without an exit code or a signal"),
+                    say!("{} ended without an exit code or a signal", called),
                 ));
             }
         };
@@ -787,15 +793,14 @@ mod tests {
         let path = OsString::from(":relative/bin:/bin:/usr/bin");
         let found = find_program("sh", Some(&path), Path::new("/")).unwrap();
         assert!(found.is_absolute(), "{}", found.display());
-        assert!(find_program("sh", Some(OsStr::new("::bin")), Path::new("/")).is_err());
-        assert!(find_program("sh", None, Path::new("/")).is_err());
+        assert!(find_program("sh", Some(OsStr::new("::bin")), Path::new("/")).is_none());
+        assert!(find_program("sh", None, Path::new("/")).is_none());
     }
 
     #[test]
     fn a_path_is_relative_to_the_working_directory() {
         let found = find_program("./sh", None, Path::new("/bin")).unwrap();
         assert_eq!(found, Path::new("/bin/./sh"));
-        let err = find_program("./no-such-program", None, Path::new("/bin")).unwrap_err();
-        assert_eq!(err.code, Code::PROGRAM_NOT_FOUND);
+        assert!(find_program("./no-such-program", None, Path::new("/bin")).is_none());
     }
 }

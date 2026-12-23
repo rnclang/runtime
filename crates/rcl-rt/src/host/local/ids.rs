@@ -10,6 +10,8 @@ use std::fs;
 
 use crate::diag::Code;
 use crate::host::{Failure, Progress};
+use crate::message::public;
+use crate::say;
 
 /// The ID of a user.
 pub(super) fn user(name: &str) -> Result<u32, Failure> {
@@ -59,7 +61,7 @@ fn resolve(name: &str, database: Database) -> Result<u32, Failure> {
             Failure::new(
                 Code::FILE_ERROR,
                 Progress::Completed,
-                format!("the {what} ID {name} is too large"),
+                say!("the {} ID {} is too large", public(what), public(name)),
             )
         });
     }
@@ -71,7 +73,11 @@ fn resolve(name: &str, database: Database) -> Result<u32, Failure> {
         Failure::new(
             Code::FILE_ERROR,
             Progress::Completed,
-            format!("the machine local knows no {what} named {name}"),
+            say!(
+                "the machine local knows no {} named {}",
+                public(what),
+                public(name)
+            ),
         )
     })
 }

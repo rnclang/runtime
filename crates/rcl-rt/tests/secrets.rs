@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 use rcl_rt::cli::secrets::{self, Outside, Source};
@@ -16,8 +17,11 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::Position;
 use rcl_rt::event::json::Json;
+use rcl_rt::host::local::Local;
+use rcl_rt::host::local::spawn::Spawn;
+use rcl_rt::host::posix::Posix;
 use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Stream};
-use rcl_rt::op::{EXEC, HTTP_GET};
+use rcl_rt::op::{EXEC, FILE, HTTP_GET};
 use rcl_rt::secure::Wiped;
 use rcl_rt::value::{Type, Value};
 use rcl_rt::{Code, Pos};
@@ -411,6 +415,180 @@ fn an_argument_of_a_module_has_the_level_of_its_expression() {
         assert_eq!(error, None, "{events}");
         assert_eq!(events.matches(SECRET).count(), count, "{level:?}: {events}");
     }
+}
+
+/// The machine of the program, and one behind a shell.
+fn on_both(check: impl Fn(&str, &dyn Machine)) {
+    check("local", &Local);
+    check("posix", &Posix::new("web", Arc::new(Spawn::new())));
+}
+
+/// How a test marks what a message could quote.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    /// Every value is public.
+    None,
+    /// The level of the value.
+    Value(Level),
+    /// The step has `sensitive: true`.
+    Step,
+    /// The step is inside an operation that is a module, such as
+    /// `file.line`, and the operation has `sensitive: true`.
+    Around,
+}
+
+impl Mark {
+    fn level(self) -> Level {
+        match self {
+            Mark::Value(level) => level,
+            _ => Level::Public,
+        }
+    }
+
+    /// The step `inv`, or the operation around it. `fields` are the fields
+    /// of its result that `sensitive: true` covers.
+    fn step(self, inv: Invocation, fields: &[&str]) -> Step {
+        let fields = || fields.iter().map(|f| (*f).to_owned()).collect();
+        match self {
+            Mark::None | Mark::Value(_) => Step::Invoke(inv),
+            Mark::Step => Step::Invoke(inv.sensitive(fields())),
+            Mark::Around => {
+                let module = Module {
+                    name: "file.line".to_owned(),
+                    file: "std/prelude/file-line.rcl".to_owned(),
+                    params: vec![Param::new("token", 0)],
+                    seq: Arc::new(Sequence::new(1, vec![Step::Invoke(inv)])),
+                    operation: true,
+                    timeout: None,
+                    once: false,
+                };
+                Step::Invoke(
+                    Invocation::module(Arc::new(module), Pos(6))
+                        .arg("token", secret(7, 0, Level::Public))
+                        .unwrap()
+                        .sensitive(vec!["output".to_owned()]),
+                )
+            }
+        }
+    }
+}
+
+/// The command of `validate` can quote the new content, so its standard
+/// error is in the message only if everything that it knows is public. What
+/// the author needs stays: the program and how it ended
+/// (operations.md, section 4.2; secrets.md, section 7).
+#[test]
+fn a_refused_file_quotes_standard_error_only_if_all_is_public() {
+    let dir = std::env::temp_dir().join(format!("rcl-secrets-validate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.conf");
+    let refused =
+        |quote: &str| format!("sh refused the new file: it ended with the exit code 1: {quote}");
+    let shown = refused(SECRET);
+    let hidden = refused("<redacted>");
+    on_both(|name, machine| {
+        for (content, validate, mark, text) in [
+            (Level::Public, Level::Public, Mark::None, &shown),
+            (Level::Marked, Level::Public, Mark::None, &hidden),
+            (Level::Sensitive, Level::Public, Mark::None, &hidden),
+            (Level::Public, Level::Sensitive, Mark::None, &hidden),
+            (Level::Public, Level::Public, Mark::Step, &hidden),
+            (Level::Public, Level::Public, Mark::Around, &hidden),
+        ] {
+            let command = ["sh", "-c", "cat \"$1\" >&2; exit 1", "check"];
+            let command = Value::list(command.map(Value::str).to_vec());
+            // The first word is written in place and stays public.
+            let parts = match validate {
+                Level::Public => vec![],
+                _ => vec![Part::Index(3)],
+            };
+            let inv = Invocation::new(&FILE, Pos(0))
+                .arg("path", constant(1, Value::str(path.to_str().unwrap())))
+                .unwrap()
+                .arg("content", secret(2, 0, content))
+                .unwrap()
+                .arg("validate", constant(3, command).level(validate))
+                .unwrap()
+                .parts(parts);
+            let what = format!("{name}, {content:?}, {validate:?}, {mark:?}");
+            let (events, error) = events(&program(vec![mark.step(inv, &["output"])]), machine);
+            assert_eq!(error, Some(Code::VALIDATION_FAILED), "{what}: {events}");
+            // The whole message, so that nothing can follow the quote.
+            let message = format!("\"message\":\"{text}\"");
+            assert!(events.contains(&message), "{what}: {events}");
+            assert!(!path.exists(), "{what}");
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A message names a program only if its word is public. The word stays in
+/// the message when another argument of the step is not, and with
+/// `sensitive: true` (operations.md, section 4.2).
+#[test]
+fn a_message_names_a_program_only_if_its_word_is_public() {
+    let output = ["stdout", "stderr", "text"];
+    on_both(|name, machine| {
+        for (mark, parts, named) in [
+            (Mark::None, vec![], true),
+            (Mark::Value(Level::Marked), vec![Part::Index(0)], false),
+            (Mark::Value(Level::Marked), vec![Part::Index(1)], true),
+            (Mark::Value(Level::Sensitive), vec![], false),
+            (Mark::Step, vec![], true),
+            (Mark::Around, vec![], true),
+        ] {
+            let cmd = Expr::new(Pos(1), |_, frame| {
+                Ok(Value::list(vec![frame.get(1, 0).clone(), Value::str("-v")]))
+            })
+            .level(mark.level());
+            let inv = Invocation::new(&EXEC, Pos(0))
+                .arg("cmd", cmd)
+                .unwrap()
+                .parts(parts.clone());
+            let what = format!("{name}, {mark:?}, {parts:?}");
+            let (events, error) = events(&program(vec![mark.step(inv, &output)]), machine);
+            assert_eq!(error, Some(Code::PROGRAM_NOT_FOUND), "{what}: {events}");
+            let message = if named {
+                format!("\"message\":\"{SECRET} is not in PATH\"")
+            } else {
+                "\"message\":\"the program is not in PATH\"".to_owned()
+            };
+            assert!(events.contains(&message), "{what}: {events}");
+        }
+    });
+}
+
+/// A script of a machine can name what it found in a file, such as the
+/// interpreter in the first line of a program. That is a quote too.
+#[test]
+fn a_message_names_an_interpreter_only_if_all_is_public() {
+    let dir = std::env::temp_dir().join(format!("rcl-secrets-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tool");
+    std::fs::write(&path, format!("#!/no/{SECRET}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = path.to_str().unwrap();
+    on_both(|name, machine| {
+        for mark in [Mark::None, Mark::Step] {
+            let cmd = Value::list(vec![Value::str(path)]);
+            let inv = Invocation::new(&EXEC, Pos(0))
+                .arg("cmd", constant(1, cmd))
+                .unwrap();
+            let step = mark.step(inv, &["stdout", "stderr", "text"]);
+            let (events, error) = events(&program(vec![step]), machine);
+            assert_eq!(
+                error,
+                Some(Code::START_FAILED),
+                "{name}, {mark:?}: {events}"
+            );
+            let text = format!("{path} cannot be started: its interpreter ");
+            assert!(events.contains(&text), "{name}, {mark:?}: {events}");
+            // This machine does not say which interpreter it is.
+            let shown = mark == Mark::None && name == "posix";
+            assert_eq!(events.contains(SECRET), shown, "{name}, {mark:?}: {events}");
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The key of an iteration has the level of the collection, and the index

@@ -31,6 +31,7 @@ use crate::host::{
     CreateRequest, Created, DirectoryRequest, ExecRequest, Exit, Failure, FileInfo, FileKind,
     Machine, Progress, Removal, WriteRequest, Written,
 };
+use crate::message::{Message, public};
 use crate::say;
 
 /// The most symbolic links that `write` follows, as `SYMLOOP_MAX` of Linux.
@@ -123,7 +124,8 @@ impl System for Os {
         if status.success() {
             Ok(())
         } else {
-            Err(io::Error::other(format!("restorecon ended with {status}")))
+            let how = say!("restorecon ended with {}", public(status));
+            Err(io::Error::other(how))
         }
     }
 }
@@ -200,18 +202,32 @@ mod label {
     }
 }
 
-fn fail(code: Code, message: String) -> Failure {
+fn fail(code: Code, message: Message) -> Failure {
     Failure::new(code, Progress::Completed, message)
 }
 
 /// A failure of the system: `RCL5202` if it does not allow the call,
 /// otherwise `RCL5204`.
-fn system(e: &io::Error, what: &str, path: &Path) -> Failure {
+fn system(e: &io::Error, what: impl Into<Message>, path: &Path) -> Failure {
     let code = match e.raw_os_error() {
         Some(libc::EACCES | libc::EPERM) => Code::PERMISSION_DENIED,
         _ => Code::FILE_ERROR,
     };
-    fail(code, format!("cannot {what} {}: {e}", path.display()))
+    let what = what.into();
+    fail(
+        code,
+        say!("cannot {} {}: {}", what, public(path.display()), e),
+    )
+}
+
+/// The warning that the directory `dir` of `path` was not flushed.
+fn unflushed(dir: &Path, path: &Path, e: &io::Error) -> Message {
+    say!(
+        "the directory {} of {} was not flushed: {}",
+        public(dir.display()),
+        public(path.display()),
+        e
+    )
 }
 
 fn missing(e: &io::Error) -> bool {
@@ -224,15 +240,23 @@ fn missing(e: &io::Error) -> bool {
 fn not_found(path: &Path) -> Failure {
     fail(
         Code::FILE_NOT_FOUND,
-        format!("nothing has the path {}", path.display()),
+        say!("nothing has the path {}", public(path.display())),
     )
 }
 
 fn no_directory(path: &Path) -> Failure {
     fail(
         Code::FILE_NOT_FOUND,
-        format!("the directory of {} does not exist", path.display()),
+        say!("the directory of {} does not exist", public(path.display())),
     )
+}
+
+/// Whether a path where nothing is asks for a place in a directory that does
+/// not exist: a slash at its end asks for a directory. The calls of macOS 15
+/// that make a link do not refuse such a path. They follow a link before the
+/// slash and make the entry that it names (rnclang/runtime#277).
+fn in_no_directory(path: &str) -> bool {
+    path.ends_with('/')
 }
 
 fn kind_of(metadata: &Metadata) -> FileKind {
@@ -260,10 +284,11 @@ fn kind_name(metadata: &Metadata) -> &'static str {
 fn wrong_kind(path: &Path, metadata: &Metadata, wanted: &str) -> Failure {
     fail(
         Code::WRONG_FILE_KIND,
-        format!(
-            "{} is {}, not {wanted}",
-            path.display(),
-            kind_name(metadata)
+        say!(
+            "{} is {}, not {}",
+            public(path.display()),
+            public(kind_name(metadata)),
+            public(wanted)
         ),
     )
 }
@@ -328,9 +353,10 @@ pub(super) fn list(path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failu
         let Some(name) = name.to_str() else {
             return Err(fail(
                 Code::NOT_TEXT,
-                format!(
-                    "{path} holds a name that is not valid UTF-8: {}",
-                    name.to_string_lossy()
+                say!(
+                    "{} holds a name that is not valid UTF-8: {}",
+                    public(path),
+                    public(name.to_string_lossy())
                 ),
             ));
         };
@@ -415,7 +441,11 @@ fn follow(path: &str) -> Result<(PathBuf, bool), Failure> {
     }
     Err(fail(
         Code::FILE_ERROR,
-        format!("{path} passes through more than {LINKS} symbolic links"),
+        say!(
+            "{} passes through more than {} symbolic links",
+            public(path),
+            LINKS
+        ),
     ))
 }
 
@@ -597,7 +627,10 @@ fn pour(from: &mut dyn Read, to: &mut File, path: &Path, watch: &Watch<'_>) -> R
             };
             return Err(fail(
                 code,
-                format!("{why} before the whole content arrived; the target is unchanged"),
+                say!(
+                    "{} before the whole content arrived; the target is unchanged",
+                    public(why)
+                ),
             ));
         }
         let n = match from.read(&mut piece) {
@@ -766,7 +799,7 @@ impl New<'_> {
                 .map_err(|e| {
                     system(
                         &e,
-                        &format!("give the label of {} to", target.display()),
+                        say!("give the label of {} to", public(target.display())),
                         &temp.path,
                     )
                 })?;
@@ -774,7 +807,7 @@ impl New<'_> {
 
         if let Some(cmd) = &request.validate {
             step(Step::Validate, &temp).map_err(|e| system(&e, "validate", &temp.path))?;
-            validate(cmd, &temp.path, watch)?;
+            validate(cmd, request, &temp.path, watch)?;
         }
 
         step(Step::FlushFile, &temp)
@@ -799,9 +832,10 @@ impl New<'_> {
                 .before(Step::Restorecon, target)
                 .and_then(|()| sys.restorecon(target))
         {
-            warnings.push(format!(
-                "{} did not get the SELinux label of its path: {e}",
-                target.display()
+            warnings.push(say!(
+                "{} did not get the SELinux label of its path: {}",
+                public(target.display()),
+                e
             ));
         }
         if let Err(e) = sys
@@ -809,11 +843,7 @@ impl New<'_> {
             .and_then(|()| flush_directory(dir))
             && !cannot_flush_directory(&e)
         {
-            warnings.push(format!(
-                "the directory {} of {} was not flushed: {e}",
-                dir.display(),
-                target.display()
-            ));
+            warnings.push(unflushed(dir, target, &e));
         }
         Ok(Written {
             changed: true,
@@ -835,7 +865,7 @@ fn copy(
     metadata: &Metadata,
     backup: &Backup<'_>,
     watch: &Watch<'_>,
-) -> Result<Vec<String>, Failure> {
+) -> Result<Vec<Message>, Failure> {
     let path = Path::new(backup.path);
     let old = match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => Some(m),
@@ -853,10 +883,10 @@ fn copy(
         return Err(Failure::new(
             Code::INVALID_ARGUMENT,
             Progress::NotStarted,
-            format!(
+            say!(
                 "the backup {} is the file {} itself",
-                path.display(),
-                target.display()
+                public(path.display()),
+                public(target.display())
             ),
         ));
     }
@@ -877,7 +907,7 @@ fn copy(
     if copied.len() != metadata.len() {
         return Err(fail(
             Code::FILE_ERROR,
-            format!("{} changed while it was copied", target.display()),
+            say!("{} changed while it was copied", public(target.display())),
         ));
     }
     let new = New {
@@ -899,28 +929,35 @@ fn copy(
 }
 
 /// Runs the command of `validate` with the path of the new file as its
-/// last argument (operations.md, section 4.2).
-fn validate(cmd: &[String], path: &Path, watch: &Watch<'_>) -> Result<(), Failure> {
+/// last argument (operations.md, section 4.2). Its standard error is a
+/// quote: it can show the content (secrets.md, section 7).
+fn validate(
+    cmd: &[String],
+    request: &WriteRequest,
+    path: &Path,
+    watch: &Watch<'_>,
+) -> Result<(), Failure> {
     let Some(file) = path.to_str() else {
         return Err(fail(
             Code::FILE_ERROR,
-            format!(
+            say!(
                 "the path {} cannot be given to validate: it is not valid UTF-8",
-                path.display()
+                public(path.display())
             ),
         ));
     };
     let mut argv = cmd.to_vec();
     argv.push(file.to_owned());
-    let program = cmd.first().map_or("validate", String::as_str);
+    let program = request.validating();
     let request = ExecRequest {
         cmd: argv,
+        name: request.validator.clone(),
         ..ExecRequest::default()
     };
     let result = Local.exec(&request, watch, &mut |_, _| {}).map_err(|f| {
         fail(
             Code::VALIDATION_FAILED,
-            format!("the command of validate cannot run: {}", f.message),
+            say!("the command of validate cannot run: {}", f.message),
         )
     })?;
     if let Some(code) = result.stopped {
@@ -941,16 +978,15 @@ fn validate(cmd: &[String], path: &Path, watch: &Watch<'_>) -> Result<(), Failur
     }
     let how = match result.exit {
         Exit::Code(0) => return Ok(()),
-        Exit::Code(n) => format!("ended with the exit code {n}"),
-        Exit::Signal(n) => format!("was ended by the signal {n}"),
-        Exit::Unknown => "did not report how it ended".to_owned(),
+        Exit::Code(n) => say!("ended with the exit code {}", n),
+        Exit::Signal(n) => say!("was ended by the signal {}", n),
+        Exit::Unknown => "did not report how it ended".into(),
     };
+    let mut message = say!("{} refused the new file: it {}", program, how);
     let tail = tail(&result.stderr);
-    let message = if tail.is_empty() {
-        format!("{program} refused the new file: it {how}")
-    } else {
-        format!("{program} refused the new file: it {how}: {tail}")
-    };
+    if !tail.is_empty() {
+        message.push(say!(": {}", tail));
+    }
     Err(fail(Code::VALIDATION_FAILED, message))
 }
 
@@ -1072,6 +1108,9 @@ pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Create
     if let Some(content) = existing(path)? {
         return Ok(Created::Exists(content));
     }
+    if in_no_directory(&request.path) {
+        return Err(no_directory(path));
+    }
     let dir = parent(path);
     match fs::metadata(dir) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -1123,7 +1162,10 @@ pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Create
                 Some(content) => Ok(Created::Exists(content)),
                 None => Err(fail(
                     Code::FILE_ERROR,
-                    format!("{} was removed while it was created", path.display()),
+                    say!(
+                        "{} was removed while it was created",
+                        public(path.display())
+                    ),
                 )),
             };
         }
@@ -1136,11 +1178,7 @@ pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Create
         .and_then(|()| flush_directory(dir))
         && !cannot_flush_directory(&e)
     {
-        warnings.push(format!(
-            "the directory {} of {} was not flushed: {e}",
-            dir.display(),
-            path.display()
-        ));
+        warnings.push(unflushed(dir, path, &e));
     }
     Ok(Created::New {
         content: request.content.clone(),
@@ -1235,9 +1273,9 @@ fn create_way(dir: &Path, changed: &mut bool) -> io::Result<()> {
 fn file_on_the_way(path: &Path) -> Failure {
     fail(
         Code::WRONG_FILE_KIND,
-        format!(
+        say!(
             "something on the way to {} is not a directory",
-            path.display()
+            public(path.display())
         ),
     )
 }
@@ -1301,7 +1339,7 @@ pub(super) fn remove(path: &str, removal: Removal) -> Result<bool, Failure> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Err(fail(
             Code::FILE_ERROR,
-            format!("the directory {path} is not empty"),
+            say!("the directory {} is not empty", public(path)),
         )),
         Err(e) => Err(system(&e, "remove", p)),
     }
@@ -1319,6 +1357,9 @@ pub(super) fn link(path: &str, to: &str) -> Result<bool, Failure> {
             Ok(true)
         }
         Ok(metadata) => Err(wrong_kind(p, &metadata, "a symbolic link")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && in_no_directory(path) => {
+            Err(no_directory(p))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             std::os::unix::fs::symlink(to, p).map_err(|e| {
                 if missing(&e) || !parent(p).is_dir() {

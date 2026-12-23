@@ -190,6 +190,10 @@ impl Operation for File {
                     .map(|w| w.as_str().unwrap_or_default().to_owned())
                     .collect()
             }),
+            validator: Some(
+                args.quote_item(file::VALIDATE, 0)
+                    .or("the command of validate"),
+            ),
             backup: backup.map(str::to_owned),
             compare: false,
         };
@@ -202,7 +206,7 @@ impl Operation for File {
         };
         match written {
             Ok(written) => Outcome {
-                warnings: written.warnings.into_iter().map(Message::from).collect(),
+                warnings: written.warnings,
                 ..Outcome::success(Some(written.changed), Vec::new())
             },
             Err(f) => failed(f),
