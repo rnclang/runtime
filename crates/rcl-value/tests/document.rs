@@ -206,9 +206,8 @@ fn decoding_distinguishes_optional_fields_from_nullable_fields() {
         record,
         vec![
             Field {
-                ty: Type::String,
                 optional: true,
-                default: None,
+                ..Type::String.into()
             },
             ty("int?").into(),
         ],

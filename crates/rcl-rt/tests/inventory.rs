@@ -20,9 +20,9 @@ use rcl_rt::value::{Field, RecordType, Type, Value, notation};
 /// The type `Inventory` as the generator describes it.
 fn inventory() -> Type {
     let field = |ty: &str, optional: bool, default: Option<Value>| Field {
-        ty: Type::parse(ty).unwrap(),
         optional,
         default,
+        ..Type::parse(ty).unwrap().into()
     };
     let host = Type::Record(
         RecordType::leak(

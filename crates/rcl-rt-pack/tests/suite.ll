@@ -280,7 +280,7 @@ entry:
   %maximum = call i32 @rcl_v_truth(ptr %flag)
   %is.max = icmp eq i32 %maximum, 1
   %next = and i1 %largest.ok, %is.max
-  %empty = call i32 @rcl_fn_emptyMap(ptr %ctx, i32 2, ptr null, ptr null, i64 0, ptr %args)
+  %empty = call i32 @rcl_map_new(ptr %ctx, ptr null, ptr null, i64 0, ptr %args)
   %empty.ok = icmp eq i32 %empty, 0
   %length = call i32 @rcl_fn_len(ptr %ctx, i32 2, ptr null, ptr %args, i64 1, ptr %result)
   %length.ok = icmp eq i32 %length, 0

@@ -295,11 +295,6 @@ pub fn omit(items: &Value, keys: &Value) -> Value {
     Value::map(entries).expect("the keys are distinct")
 }
 
-/// `emptyMap()`: a map without entries.
-pub fn empty_map() -> Value {
-    Value::map(Vec::new()).expect("no keys")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

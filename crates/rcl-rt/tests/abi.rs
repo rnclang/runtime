@@ -38,7 +38,7 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_field", 2),
         ("rcl_record", 4),
         ("rcl_type", 4),
-        ("rcl_member", 4),
+        ("rcl_member", 6),
         ("rcl_binding", 4),
         ("rcl_template", 5),
         ("rcl_fragment", 5),
@@ -830,8 +830,15 @@ fn the_tables_name_their_fields() {
         ),
         (
             "rcl_member",
-            &["ty", "optional", "default_value", "default_len"],
-            &["default_value", "default_len"],
+            &[
+                "ty",
+                "optional",
+                "default_value",
+                "default_len",
+                "minimum",
+                "maximum",
+            ],
+            &["default_value", "default_len", "minimum", "maximum"],
         ),
         (
             "rcl_binding",

@@ -19,7 +19,7 @@
 %position = type { ptr, i64, i64, i64 }
 %field = type { ptr, i64 }
 %record = type { ptr, i64, ptr, i64 }
-%member = type { ptr, i64, ptr, i64 }
+%member = type { ptr, i64, ptr, i64, ptr, ptr }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
@@ -69,9 +69,9 @@
 @type.string = private constant %type { i64 7, ptr null, ptr null, ptr null }
 @type.port = private constant %type { i64 1, ptr @type.int, ptr null, ptr null }
 @members = private constant [3 x %member] [
-  %member { ptr @type.string, i64 0, ptr null, i64 0 },
-  %member { ptr @type.port, i64 0, ptr @eighty, i64 2 },
-  %member { ptr @type.string, i64 1, ptr null, i64 0 }
+  %member { ptr @type.string, i64 0, ptr null, i64 0, ptr null, ptr null },
+  %member { ptr @type.port, i64 0, ptr @eighty, i64 2, ptr null, ptr null },
+  %member { ptr @type.string, i64 1, ptr null, i64 0, ptr null, ptr null }
 ]
 @type.server = private constant %type { i64 11, ptr null, ptr @record, ptr @members }
 

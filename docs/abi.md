@@ -258,7 +258,6 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 | `i32 rcl_fn_merge(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Merge maps in argument order. A later value replaces an earlier one. |
 | `i32 rcl_fn_pick(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Keep entries whose keys are in the list. |
 | `i32 rcl_fn_omit(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Remove entries whose keys are in the list. |
-| `i32 rcl_fn_emptyMap(ptr ctx, i32 pos, ptr types, ptr args, i64 count, ptr out)` | Return a map with no entries. Pass count zero. |
 
 ### Ordering and numbers
 
@@ -466,7 +465,11 @@ The generator finds a field by its name: `abi.json` of a pack gives the
 fields of every table in their order. An optional field may be all bits
 zero, which means none or absent, so a generator that does not know it
 leaves it zero. A required field that the generator does not know is an
-error of the build. The macro `table!` of `crates/rcl-rt/src/abi/tables.rs`
+error of the build. The rows of an array follow each other, and `abi.json`
+gives the size of a row too: a new field, also an optional one, moves the
+rows. So a module works only with the pack that it was generated for.
+`runcil` always links that pack. Nothing refuses a module that is linked by
+hand with another one. The macro `table!` of `crates/rcl-rt/src/abi/tables.rs`
 declares the tables and marks the optional fields.
 
 The loader turns the tables of a sequence into the structures of the engine
@@ -977,12 +980,19 @@ A default is data in the [typed value notation](https://github.com/rnclang/rncla
 An absent pointer means no default. An explicit null in the file blocks
 the default. An optional field cannot have a default.
 
+A value outside the limits does not fit where data is decoded or bound
+(values.md, section 12.3): `json.decode`, `yaml.decode`, `bind` and the
+argument file report `RCL6103` with its place. `rcl_is_type` and
+`rcl_narrow` do not look at the limits.
+
 | Word | Field | Optional | Meaning |
 |---|---|---|---|
 | 0 | `ty` | | Pointer to the field's `rcl_type` |
 | 1 | `optional` | | One for an optional field, zero otherwise |
 | 2 | `default_value` | yes | Constant UTF-8 data for the field default |
 | 3 | `default_len` | yes | Default length in bytes |
+| 4 | `minimum` | yes | Pointer to a constant `i64`: the least value of an `int`, or of a `duration` in nanoseconds. Null for no limit, because zero is a limit too |
+| 5 | `maximum` | yes | Pointer to the greatest value, in the same form |
 
 ### `rcl_binding`
 

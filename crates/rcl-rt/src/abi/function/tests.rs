@@ -60,6 +60,8 @@ fn eager_symbols_and_checked_calls_agree() {
         optional: 0,
         default_value: null(),
         default_len: 0,
+        minimum: null(),
+        maximum: null(),
     };
     let record = RecordType::leak("Item", &["key"]);
     let item = RclType {
@@ -143,7 +145,6 @@ fn eager_symbols_and_checked_calls_agree() {
         run(name, vec![map(), Value::list(vec![s("b")])], None);
     }
     run("merge", vec![map(), map()], None);
-    assert_eq!(run("emptyMap", vec![], None).as_map().unwrap().len(), 0);
     run("sortBy", vec![Value::list(vec![]), s("key")], Some(&item));
     assert_eq!(run("max", vec![n(1), n(3), n(2)], None), n(3));
     assert_eq!(run("min", vec![n(7)], None), n(7));
@@ -180,7 +181,7 @@ fn eager_symbols_and_checked_calls_agree() {
     );
     assert_eq!(run("bind", vec![n(42)], Some(&int)), n(42));
     assert_eq!(seen.len(), EXPORTS.len());
-    assert_eq!(seen.len(), 63);
+    assert_eq!(seen.len(), 62);
     assert!(checked::lookup("unknown").is_none());
 }
 

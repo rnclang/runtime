@@ -27,7 +27,7 @@
 %type = type { i64, ptr, ptr, ptr }
 %field = type { ptr, i64 }
 %record = type { ptr, i64, ptr, i64 }
-%member = type { ptr, i64, ptr, i64 }
+%member = type { ptr, i64, ptr, i64, ptr, ptr }
 %call = type { ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, i64 }
 
 @file = private constant [13 x i8] c"functions.rcl"
@@ -41,7 +41,7 @@
 @s.key = private constant [3 x i8] c"key"
 @item.fields = private constant [1 x %field] [%field { ptr @s.key, i64 3 }]
 @item.record = private constant %record { ptr @s.item, i64 4, ptr @item.fields, i64 1 }
-@item.members = private constant [1 x %member] [%member { ptr @type.int, i64 0, ptr null, i64 0 }]
+@item.members = private constant [1 x %member] [%member { ptr @type.int, i64 0, ptr null, i64 0, ptr null, ptr null }]
 @type.item = private constant %type { i64 11, ptr null, ptr @item.record, ptr @item.members }
 @type.items = private constant %type { i64 9, ptr @type.item, ptr null, ptr null }
 
@@ -55,7 +55,7 @@
 define i32 @main(i32 %argc, ptr %argv) {
 entry:
   call void @rcl_abi_1()
-  %code = call i32 @rcl_run_tests(ptr @positions, i64 1, ptr @tests, i64 63)
+  %code = call i32 @rcl_run_tests(ptr @positions, i64 1, ptr @tests, i64 62)
   ret i32 %code
 }
 
@@ -149,7 +149,7 @@ done:
   ret i32 %code
 }
 
-@tests = private constant [63 x %test] [
+@tests = private constant [62 x %test] [
   %test { i64 0, ptr @trim.name, i64 4, ptr @trim.test },
   %test { i64 0, ptr @lower.name, i64 5, ptr @lower.test },
   %test { i64 0, ptr @upper.name, i64 5, ptr @upper.test },
@@ -182,7 +182,6 @@ done:
   %test { i64 0, ptr @merge.name, i64 5, ptr @merge.test },
   %test { i64 0, ptr @pick.name, i64 4, ptr @pick.test },
   %test { i64 0, ptr @omit.name, i64 4, ptr @omit.test },
-  %test { i64 0, ptr @emptyMap.name, i64 8, ptr @emptyMap.test },
   %test { i64 0, ptr @sort.name, i64 4, ptr @sort.test },
   %test { i64 0, ptr @sortBy.name, i64 6, ptr @sortBy.test },
   %test { i64 0, ptr @min.name, i64 3, ptr @min.test },
@@ -500,15 +499,6 @@ define internal i32 @pick.test(ptr %ctx, ptr %frame, ptr %out) {
 @omit.call = private constant %call { ptr @rcl_fn_omit, ptr null, ptr null, ptr @omit.args, i64 25, i64 2, ptr null, ptr @omit.want, i64 7 }
 define internal i32 @omit.test(ptr %ctx, ptr %frame, ptr %out) {
   %status = call i32 @check(ptr %ctx, ptr @omit.call, ptr %out)
-  ret i32 %status
-}
-
-@emptyMap.name = private constant [8 x i8] c"emptyMap"
-@emptyMap.args = private constant [2 x i8] c"[]"
-@emptyMap.want = private constant [2 x i8] c"{}"
-@emptyMap.call = private constant %call { ptr @rcl_fn_emptyMap, ptr null, ptr null, ptr @emptyMap.args, i64 2, i64 0, ptr null, ptr @emptyMap.want, i64 2 }
-define internal i32 @emptyMap.test(ptr %ctx, ptr %frame, ptr %out) {
-  %status = call i32 @check(ptr %ctx, ptr @emptyMap.call, ptr %out)
   ret i32 %status
 }
 

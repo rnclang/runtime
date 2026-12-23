@@ -99,13 +99,13 @@ fn functions_on_maps() {
     assert_eq!(c::values(&m), ints(&[3, 1, 2]));
     let picked = c::pick(&m, &names);
     assert_eq!(picked, map(&[("a", int(1))]));
-    assert_eq!(c::merge(&[m.clone(), picked, c::empty_map()]), m);
+    assert_eq!(c::merge(&[m.clone(), picked, map(&[])]), m);
     assert_eq!(c::omit(&m, &names), map(&[("Z", int(3)), ("b", int(2))]));
     assert_eq!(c::at_key(&m, &Value::str("a")), int(1));
     assert!(c::at_key(&m, &Value::str("x")).is_missing());
-    assert_eq!(notation::write(&c::empty_map()), r#"{"$map":{}}"#);
-    assert_eq!(c::len(&c::empty_map()), int(0));
-    assert_eq!(c::keys(&c::empty_map()), strs(&[]));
+    assert_eq!(notation::write(&map(&[])), r#"{"$map":{}}"#);
+    assert_eq!(c::len(&map(&[])), int(0));
+    assert_eq!(c::keys(&map(&[])), strs(&[]));
     // "merge takes the last entry"
     let a = map(&[("x", int(1)), ("y", int(2))]);
     let b = map(&[("y", int(3))]);
@@ -279,9 +279,8 @@ fn sort_by_a_field() {
             Type::String.into(),
             Type::Int.into(),
             Field {
-                ty: Type::String,
                 optional: true,
-                default: None,
+                ..Type::String.into()
             },
             Type::Nullable(Box::new(Type::String)).into(),
             Type::Bool.into(),

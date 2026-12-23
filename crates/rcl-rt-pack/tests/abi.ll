@@ -5,7 +5,7 @@
 ;
 ;   primary param name: string = "world"
 ;   param count: int = 2
-;   param label: map[string] = emptyMap[string]()
+;   param label: map[string] = {}
 ;
 ;   values:
 ;       greeting = "Hello, " + name
@@ -89,7 +89,7 @@
 @s.args = private unnamed_addr constant [4 x i8] c"Args"
 @s.label = private unnamed_addr constant [5 x i8] c"label"
 @s.map = private unnamed_addr constant [11 x i8] c"map[string]"
-@s.empty = private unnamed_addr constant [18 x i8] c"emptyMap[string]()"
+@s.empty = private unnamed_addr constant [2 x i8] c"{}"
 @fields = private constant [3 x %field] [
   %field { ptr @s.name, i64 4 },
   %field { ptr @s.count, i64 5 },
@@ -119,7 +119,7 @@
 @params = private constant [3 x %param] [
   %param { ptr @s.name, i64 4, ptr @s.name, i64 4, ptr @type.string, ptr @s.string, i64 6, ptr @s.world.text, i64 7, ptr @s.doc, i64 19, i64 1, i64 0, ptr @default.name, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0 },
   %param { ptr @s.count, i64 5, ptr @s.count, i64 5, ptr @type.int, ptr @s.int, i64 3, ptr @s.two, i64 1, ptr null, i64 0, i64 0, i64 1, ptr @default.count, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0 },
-  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @type.labels, ptr @s.map, i64 11, ptr @s.empty, i64 18, ptr null, i64 0, i64 0, i64 5, ptr @default.label, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0 }
+  %param { ptr @s.label, i64 5, ptr @s.label, i64 5, ptr @type.labels, ptr @s.map, i64 11, ptr @s.empty, i64 2, ptr null, i64 0, i64 0, i64 5, ptr @default.label, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0 }
 ]
 
 @args.message = private constant [1 x %arg] [

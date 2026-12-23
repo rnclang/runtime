@@ -66,6 +66,8 @@ fn predicates_borrow_a_shared_type_graph() {
             optional: 1,
             default_value: null(),
             default_len: 0,
+            minimum: null(),
+            maximum: null(),
         };
         let fields = [optional(), optional()];
         let root = RclType {

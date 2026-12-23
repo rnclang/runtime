@@ -100,7 +100,6 @@ functions! {
     "merge" => merge(pos, _ty, all @ [_, ..]) { Ok(collections::merge(all)) }
     "pick" => pick(pos, _ty, [a, b]) { Ok(collections::pick(a, b)) }
     "omit" => omit(pos, _ty, [a, b]) { Ok(collections::omit(a, b)) }
-    "emptyMap" => empty_map(pos, _ty, []) { Ok(collections::empty_map()) }
 
     // Ordering and numbers
     "sort" => sort(pos, _ty, [a]) { Ok(order::sort(a)) }
