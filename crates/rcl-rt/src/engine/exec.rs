@@ -27,7 +27,7 @@ use crate::engine::run::{Change, Engine, Fault, Inside, Refused, Scope, SeqEnd, 
 use crate::engine::session::{Kept, Need, Session, Steps, Which};
 use crate::engine::stream::TryStreams;
 use crate::engine::{
-    Body, Frame, Invocation, Level, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step,
+    Body, Frame, Invocation, Level, Param, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step,
     sequence_result,
 };
 use crate::event::{DryEnd, Event, Position, RunError, Sink, StepInfo, StepState, Stream};
@@ -1358,12 +1358,17 @@ impl Engine<'_, '_> {
                 // in the frame of the module. A Missing value leaves its
                 // parameter unbound.
                 let mut values = vec![None; m.params.len()];
+                // The level of each value: that of its argument, or else that
+                // of the default.
+                let default = |p: &Param| p.default.as_ref().map_or(Level::Public, |d| d.level);
+                let mut levels: Vec<Level> = m.params.iter().map(default).collect();
                 for arg in &inv.args {
                     let value = self
                         .eval(&arg.expr, step)
                         .map_err(|e| not_started(self, e))?;
                     if !value.is_missing() {
                         values[arg.index] = Some(value);
+                        levels[arg.index] = arg.expr.level;
                     }
                 }
                 let mut frame = Frame::root(m.seq.slots);
@@ -1373,9 +1378,10 @@ impl Engine<'_, '_> {
                 })?;
                 // A secret of the module is never shown, whatever the caller
                 // bound (secrets.md, section 6).
-                named.extend(m.params.iter().map(|p| {
+                named.extend(m.params.iter().zip(levels).map(|(p, level)| {
                     let value = frame.get(0, p.slot);
-                    let shown = if p.secret && !value.is_missing() {
+                    let hidden = p.secret || !level.is_public();
+                    let shown = if hidden && !value.is_missing() {
                         Value::NOT_KEPT
                     } else {
                         value.clone()
@@ -1981,7 +1987,7 @@ impl Engine<'_, '_> {
         }
         let time = self.env.clock.now();
         let at = self.position(inv.pos).clone();
-        let shown = redact_fields(result, &inv.sensitive);
+        let shown = redact_fields(result, |name| inv.hides(name));
         let error = fault.map(|f| f.clone().into_run_error());
         self.env.event(&Event::Finished {
             time,
@@ -1994,23 +2000,21 @@ impl Engine<'_, '_> {
     }
 }
 
-/// The result as the event `finished` shows it: each sensitive field that
-/// holds a value is redacted (secrets.md, sections 3 and 7). `None` if no
-/// field changes.
-fn redact_fields(result: &Value, sensitive: &[String]) -> Option<Value> {
-    if sensitive.is_empty() {
-        return None;
-    }
+/// The result as the event `finished` shows it: each field that `hidden`
+/// names and that holds a value is redacted (secrets.md, sections 3 and 7).
+/// `None` if no field changes.
+fn redact_fields(result: &Value, hidden: impl Fn(&str) -> bool) -> Option<Value> {
     let record = result.as_record()?;
     let ty = record.ty();
+    if !ty.fields().iter().any(|name| hidden(name.as_str())) {
+        return None;
+    }
     let fields: Vec<Value> = ty
         .fields()
         .iter()
         .enumerate()
         .map(|(i, name)| match record.get(i) {
-            Some(v) if !v.is_missing() && sensitive.iter().any(|f| f == name.as_str()) => {
-                Value::NOT_KEPT
-            }
+            Some(v) if !v.is_missing() && hidden(name.as_str()) => Value::NOT_KEPT,
             Some(v) => v.clone(),
             None => Value::MISSING,
         })
