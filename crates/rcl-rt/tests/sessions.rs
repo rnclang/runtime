@@ -22,8 +22,8 @@ use rcl_rt::host::scripted::Scripted;
 use rcl_rt::host::{Failure, Machine, Progress};
 use rcl_rt::session::sudo::SUDO;
 use rcl_rt::session::{
-    Below, Connection, Constant, Opened, Profile, Provider, SessionInfo, SessionType, Setting,
-    SettingType, Settings as Bound,
+    Below, Connection, Constant, Means, Opened, Profile, Provider, SessionInfo, SessionType,
+    Setting, SettingType, Settings as Bound,
 };
 use rcl_rt::value::Value;
 use rcl_rt::{Code, EvalError};
@@ -84,7 +84,7 @@ impl SessionType for Remote {
         self.0
     }
 
-    fn open(&self, _: &Bound, _: Below<'_>, _: &Watch<'_>) -> Opened {
+    fn open(&self, _: &Bound, _: Below<'_>, _: &Watch<'_>, _: &Means) -> Opened {
         unreachable!("the provider of the test opens every session")
     }
 }

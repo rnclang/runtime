@@ -5,7 +5,7 @@
 //! reports no event and is never closed: the engine gives the machine of
 //! the program for it, and never calls `open`.
 
-use super::{Below, Opened, SessionInfo, SessionType, Settings};
+use super::{Below, Means, Opened, SessionInfo, SessionType, Settings};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{Failure, Progress};
@@ -22,7 +22,7 @@ impl SessionType for Local {
         &super::SESSION_LOCAL
     }
 
-    fn open(&self, _: &Settings, below: Below<'_>, _: &Watch<'_>) -> Opened {
+    fn open(&self, _: &Settings, below: Below<'_>, _: &Watch<'_>, _: &Means) -> Opened {
         Opened::failed(
             below.machine_name().unwrap_or("local"),
             Failure::new(

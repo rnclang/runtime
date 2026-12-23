@@ -60,7 +60,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-129 functions, 23 operation symbols, 2 session type symbols and 20 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+129 functions, 23 operation symbols, 3 session type symbols and 20 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -314,6 +314,7 @@ Pass the address of the session type symbol in a session row. The setting under 
 |---|---|---|---|---|
 | `rcl_session_local` | `core/local` | | | The machine of the program. It is always ready, reports no event and is never closed. The target of the entry scenario is such a session, which no table names. |
 | `rcl_session_sudo` | `core/sudo` | `via`, `user`, `password`, `connectTimeout` | `via` | Runs every command of the session below as `user` through `sudo`, and tests the elevation once when it opens. Without `via` it works through the target. The machine is `user@<machine below>`. |
+| `rcl_session_ssh` | `ssh/ssh` | `host`, `port`, `user`, `os`, `identity`, `passphrase`, `password`, `agent`, `verify`, `knownHosts`, `hostKey`, `via`, `connectTimeout`, `keepAlive` | `via` | Connects to `host` over SSH, through the `ssh` session of `via` if it is given, checks the key of the machine, logs in with the key, the agent or the password, and reads the name of the kernel. The machine is `host`. |
 
 ### Results without an operation
 

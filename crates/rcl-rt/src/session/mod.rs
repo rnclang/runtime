@@ -15,12 +15,15 @@
 //!
 //! The engine does not call `open` itself. It asks the [`Provider`] of the
 //! run, one of its parameters. The provider of a program, [`Direct`], calls
-//! `open` of the type; a scripted host gives connections of its own.
+//! `open` of the type with the [`Means`] of the run, what the types share;
+//! a scripted host gives connections of its own.
 
 pub mod local;
+pub mod ssh;
 pub mod sudo;
 
-use std::sync::Arc;
+use std::any::Any;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::clock::Watch;
 use crate::diag::Code;
@@ -296,6 +299,12 @@ pub trait Connection: Send + Sync {
         None
     }
 
+    /// For a connection over SSH, the connection itself: an `ssh` session
+    /// whose `via` names this one opens a channel of it.
+    fn ssh(&self) -> Option<&crate::host::ssh::Connection> {
+        None
+    }
+
     /// Whether the connection has ended. It makes no call to the machine.
     fn lost(&self) -> bool {
         false
@@ -314,11 +323,50 @@ pub trait SessionType: Send + Sync {
     fn info(&self) -> &'static SessionInfo;
 
     /// One try to reach the machine, with the bound settings, what the
-    /// session works through, and the limits of the try of the operation
-    /// that needs the session. It ends when the deadline of `watch` passes
-    /// or the run is canceled. A type keeps its limit `connectTimeout`
-    /// itself.
-    fn open(&self, settings: &Settings, below: Below<'_>, watch: &Watch<'_>) -> Opened;
+    /// session works through, the limits of the try of the operation that
+    /// needs the session, and what the types of the run share. It ends when
+    /// the deadline of `watch` passes or the run is canceled. A type keeps
+    /// its limit `connectTimeout` itself.
+    fn open(
+        &self,
+        settings: &Settings,
+        below: Below<'_>,
+        watch: &Watch<'_>,
+        means: &Means,
+    ) -> Opened;
+}
+
+/// What the session types of one run share, such as the driver of the SSH
+/// connections. A type makes its part at its first opening, so a program
+/// holds the code of that part only if it has a session of that type
+/// (design/runtime.md, section 10).
+#[derive(Default)]
+pub struct Means {
+    parts: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
+}
+
+impl Means {
+    /// The part of the type `T`, made by `make` at the first call.
+    pub fn part<T: Any + Send + Sync>(&self, make: impl FnOnce() -> T) -> Arc<T> {
+        let mut parts = self.parts.lock().unwrap_or_else(PoisonError::into_inner);
+        for part in parts.iter() {
+            if let Ok(found) = Arc::clone(part).downcast::<T>() {
+                return found;
+            }
+        }
+        let made = Arc::new(make());
+        parts.push(Arc::clone(&made) as Arc<dyn Any + Send + Sync>);
+        made
+    }
+}
+
+impl std::fmt::Debug for Means {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts = self.parts.lock().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("Means")
+            .field("parts", &parts.len())
+            .finish()
+    }
 }
 
 /// Who opens the sessions of a run (design/runtime.md, section 13.19).
@@ -335,9 +383,12 @@ pub trait Provider: Sync {
     ) -> Opened;
 }
 
-/// The provider of a program: it calls `open` of the session type.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Direct;
+/// The provider of a program: it calls `open` of the session type. One
+/// provider serves one run.
+#[derive(Debug, Default)]
+pub struct Direct {
+    means: Means,
+}
 
 impl Provider for Direct {
     fn open(
@@ -347,7 +398,7 @@ impl Provider for Direct {
         below: Below<'_>,
         watch: &Watch<'_>,
     ) -> Opened {
-        ty.open(settings, below, watch)
+        ty.open(settings, below, watch, &self.means)
     }
 }
 
@@ -360,4 +411,4 @@ pub(crate) fn unusable(ty: &str, machine: &str) -> Failure {
     )
 }
 
-pub use crate::op::contract::{SESSION_LOCAL, SESSION_SUDO};
+pub use crate::op::contract::{SESSION_LOCAL, SESSION_SSH, SESSION_SUDO};

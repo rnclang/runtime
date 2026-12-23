@@ -120,6 +120,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
     let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
     let cases = assemble(&bin, &pack, &manifest, &dir, "cases")?;
     let net = assemble(&bin, &pack, &manifest, &dir, "net")?;
+    let ssh = assemble(&bin, &pack, &manifest, &dir, "ssh")?;
     let world = match variant {
         Variant::Normal => None,
         Variant::Test => Some(assemble(&bin, &pack, &manifest, &dir, "world")?),
@@ -186,27 +187,26 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         // code stay out of a program that does not use them.
         let all = [&program, &lean, &suite, &record, &functions, &cases];
         for path in all.into_iter().chain(&world) {
-            let client = client_symbols(&bin, path)?;
-            if !client.is_empty() {
+            let (bytes, client) = client_code(&bin, path)?;
+            if bytes >= CLIENT_CODE {
                 return Err(format!(
-                    "{mode}: {} holds {} symbols of the ssh or https client, such as {:?}",
-                    path.display(),
-                    client.len(),
-                    &client[..client.len().min(10)]
+                    "{mode}: {} holds {bytes} bytes of the ssh or https client {client:?}",
+                    path.display()
                 ));
             }
         }
-        if client_symbols(&bin, &net)?.is_empty() {
+        if client_code(&bin, &net)?.0 < CLIENT_CODE {
             return Err(format!(
-                "{mode}: {} has no symbol of the https client, so the symbol test cannot see one",
+                "{mode}: {} does not hold the https client, so the check cannot see one",
                 net.display()
             ));
         }
         println!(
-            "ok   {mode}: linked; only the programs that use exec and the https client hold their symbols"
+            "ok   {mode}: linked; only the programs that use exec and the https client hold their code"
         );
+        let remote = check_ssh(&bin, &pack, &manifest, mode, &ssh, &dir)?;
         programs.push((
-            mode, program, lean, suite, record, functions, cases, net, world,
+            mode, program, lean, suite, record, functions, cases, net, world, remote,
         ));
     }
 
@@ -216,7 +216,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean, suite, record, functions, cases, net, world) in &programs {
+    for (mode, program, lean, suite, record, functions, cases, net, world, remote) in &programs {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
         };
@@ -239,6 +239,19 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         run_functions(mode, functions)?;
         run_program_of_cases(mode, cases)?;
         run_net(mode, net, &dir)?;
+        let help = start(remote)
+            .arg("--help")
+            .output()
+            .map_err(|e| format!("{}: {e}", remote.display()))?;
+        if !help.status.success() {
+            return Err(format!(
+                "{}: {}, stderr {:?}",
+                remote.display(),
+                help.status,
+                String::from_utf8_lossy(&help.stderr)
+            ));
+        }
+        println!("ok   {mode}: the program with ssh and sudo loads its tables");
         if let Some(world) = world {
             world::run(mode, world)?;
             world::run_invalid(mode, world, r#"{"case":0,"args":{}}"#)?;
@@ -462,7 +475,7 @@ fn run_net(mode: &str, program: &Path, dir: &Path) -> Result<()> {
 
 /// The modules of the test, without the extension, in
 /// `crates/rcl-rt-pack/tests`.
-const MODULES: [&str; 8] = [
+const MODULES: [&str; 9] = [
     "abi",
     "message",
     "suite",
@@ -471,7 +484,12 @@ const MODULES: [&str; 8] = [
     "cases",
     "net",
     "world",
+    "ssh",
 ];
+
+/// The largest program with `ssh` and `sudo`, linked as runcil links it:
+/// 3.5 MB (design/runtime.md, section 10).
+const SSH_LIMIT: u64 = 3_500_000;
 
 /// Fails if a function of `abi.json` is named by no module of the test, so
 /// that each export is called at least once.
@@ -590,6 +608,46 @@ fn assemble(bin: &Path, pack: &Path, manifest: &Value, dir: &Path, name: &str) -
     Ok(out)
 }
 
+/// Links the program of `ssh.ll` in a link mode, checks that it holds the
+/// ssh client, and links it again without symbols and debug information,
+/// as runcil links every program (`--strip-all` for ELF, `-S -x` for
+/// Mach-O), to check its size. Gives the program with its symbols.
+fn check_ssh(
+    bin: &Path,
+    pack: &Path,
+    manifest: &Value,
+    mode: &str,
+    input: &Path,
+    dir: &Path,
+) -> Result<PathBuf> {
+    let program = link(bin, pack, manifest, mode, input, dir)?;
+    let (bytes, _) = client_code(bin, &program)?;
+    if bytes < CLIENT_CODE {
+        return Err(format!(
+            "{mode}: {} opens an ssh session and holds only {bytes} bytes of the ssh client",
+            program.display()
+        ));
+    }
+    let strip: &[&str] = match manifest["link"]["flavor"].as_str() {
+        Some("darwin") => &["-S", "-x"],
+        _ => &["--strip-all"],
+    };
+    let stripped = link_with(bin, pack, manifest, mode, input, dir, "-stripped", strip)?;
+    let size = fs::metadata(&stripped)
+        .map_err(|e| format!("{}: {e}", stripped.display()))?
+        .len();
+    if size > SSH_LIMIT {
+        return Err(format!(
+            "{mode}: the program with ssh and sudo has {size} bytes, more than {SSH_LIMIT}"
+        ));
+    }
+    println!(
+        "ok   {mode}: the program with ssh and sudo holds the client and has {:.2} MB",
+        size as f64 / 1e6
+    );
+    Ok(program)
+}
+
 /// Links `input` with `rust-lld` and the arguments of `pack.json` for a link
 /// mode into `<input name>-<mode>` next to it.
 fn link(
@@ -600,8 +658,24 @@ fn link(
     input: &Path,
     dir: &Path,
 ) -> Result<PathBuf> {
+    link_with(bin, pack, manifest, mode, input, dir, "", &[])
+}
+
+/// [`link`] with the arguments `extra` after those of `pack.json`, into
+/// `<input name>-<mode><suffix>`.
+#[allow(clippy::too_many_arguments)] // The parts of one link.
+fn link_with(
+    bin: &Path,
+    pack: &Path,
+    manifest: &Value,
+    mode: &str,
+    input: &Path,
+    dir: &Path,
+    suffix: &str,
+    extra: &[&str],
+) -> Result<PathBuf> {
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
-    let program = dir.join(format!("{stem}-{mode}"));
+    let program = dir.join(format!("{stem}-{mode}{suffix}"));
     let link = &manifest["link"];
     let flavor = link["flavor"]
         .as_str()
@@ -623,7 +697,8 @@ fn link(
         .collect();
     run(Command::new(bin.join("rust-lld"))
         .args(["-flavor", flavor])
-        .args(&args))?;
+        .args(&args)
+        .args(extra))?;
     if cfg!(target_os = "macos") && flavor == "darwin" {
         run(Command::new("codesign")
             .args(["--verify", "--strict"])
@@ -640,32 +715,44 @@ fn exec_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
     })
 }
 
-/// How many names of the crates of a client a program can have without the
-/// client. LLVM merges functions with the same body, such as two vectors
-/// that grow by items of one size, and keeps the name of one of them. A
-/// program without a client had 10 such names, and one with the https
-/// client has more than 900 names.
-const MERGED_NAMES: usize = 40;
+/// From this many bytes of functions named after the ssh or the https
+/// client on, a program holds a client, which takes about 1 MB. Below it,
+/// it holds none: rustc merges functions with the same code, such as two
+/// instances of a generic of the standard library, and the one that stays
+/// can have the name of a copy in a client. Such functions take a few
+/// hundred bytes in a program without ssh.
+const CLIENT_CODE: u64 = 16 * 1024;
 
-/// The symbols of the ssh client or the https client in a program, or
-/// nothing if the program holds neither.
-fn client_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
-    let names = symbols_matching(bin, program, client_symbol)?;
-    Ok(if holds_client(&names) {
-        names
-    } else {
-        Vec::new()
-    })
+/// The bytes and the names of the functions of `program` that belong to the
+/// ssh or the https client by their names. The size of a function is the
+/// distance to the next one, which every object format gives.
+fn client_code(bin: &Path, program: &Path) -> Result<(u64, Vec<String>)> {
+    let text = run(Command::new(bin.join("llvm-nm"))
+        .args(["--demangle", "--defined-only", "--numeric-sort"])
+        .arg(program))?;
+    let functions: Vec<(u64, &str)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, ' ');
+            let address = u64::from_str_radix(parts.next()?, 16).ok()?;
+            let kind = parts.next()?;
+            let name = parts.next()?;
+            matches!(kind, "t" | "T").then_some((address, name))
+        })
+        .collect();
+    let mut bytes = 0;
+    let mut names = Vec::new();
+    for (i, (address, name)) in functions.iter().enumerate() {
+        if client_symbol(name) {
+            let next = functions.get(i + 1).map_or(*address, |f| f.0);
+            bytes += next - address;
+            names.push((*name).to_owned());
+        }
+    }
+    Ok((bytes, names))
 }
 
-/// Whether a program whose symbols of a client are `names` holds one. The
-/// C code of `ring` is native, so no merged function has its name, and both
-/// clients need it.
-fn holds_client(names: &[String]) -> bool {
-    names.iter().any(|s| s.contains("ring_core_")) || names.len() > MERGED_NAMES
-}
-
-/// Whether a demangled symbol names the ssh client or the https
+/// Whether a demangled symbol belongs to the ssh client or the https
 /// client: to one of their crates, or to the C code of `ring`.
 fn client_symbol(symbol: &str) -> bool {
     symbol.contains("ring_core_")
@@ -840,7 +927,7 @@ fn expand(template: &str, vars: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MERGED_NAMES, client_symbol, expand, holds_client, names};
+    use super::{client_symbol, expand, names};
 
     #[test]
     fn names_matches_whole_symbols() {
@@ -849,20 +936,6 @@ mod tests {
         assert!(!names(text, "rcl_fn_regex_find"));
         assert!(names(text, "rcl_fn_sort"));
         assert!(!names(text, "rcl_fn_sortBy"));
-    }
-
-    #[test]
-    fn a_few_merged_names_are_not_a_client() {
-        let merged = "t <alloc::raw_vec::RawVec<rustls::Name>>::grow_one".to_owned();
-        let native = "t _ring_core_0_17_14__LIMB_shr".to_owned();
-        for (names, want) in [
-            (vec![], false),
-            (vec![merged.clone(); MERGED_NAMES], false),
-            (vec![merged.clone(); MERGED_NAMES + 1], true),
-            (vec![merged, native], true),
-        ] {
-            assert_eq!(holds_client(&names), want, "{names:?}");
-        }
     }
 
     #[test]

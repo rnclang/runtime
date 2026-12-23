@@ -15,11 +15,15 @@ chown rcl:rcl /home/rcl/.ssh/authorized_keys
 chmod 600 /home/rcl/.ssh/authorized_keys
 echo 'rcl ALL=(ALL) ALL' >/etc/sudoers.d/rcl
 chmod 440 /etc/sudoers.d/rcl
+# The tests open twenty first contacts at once while others log in: more
+# than the 10 connections before the login that sshd takes by default. The
+# driver makes one try, so a connection that sshd drops fails the test.
 cat >/etc/ssh/sshd_config.d/rcl.conf <<'EOF'
 PasswordAuthentication yes
 KbdInteractiveAuthentication no
 HostKey /etc/ssh/ssh_host_ed25519_key
 HostKey /etc/ssh/ssh_host_rsa_key
+MaxStartups 100:30:200
 EOF
 mkdir -p /run/sshd
 echo "rcl: sshd starts"

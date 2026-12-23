@@ -212,9 +212,10 @@ can see such code.
 
 `cargo xtask abi-test --target <triple>` builds the pack, links modules
 written in IR against it in both link modes, checks that a program holds no
-symbol of an operation that it does not use and none of the ssh client or
-the https client unless it sends requests,
-and runs the programs where the machine can (docs/abi.md, section Tests).
+symbol of an operation that it does not use, and neither the ssh client nor
+the https client unless it opens an ssh session or sends requests, checks
+the size of the program with `ssh` and `sudo`, and runs the programs where
+the machine can (docs/abi.md, section Tests).
 
 `cargo xtask abi-test --target <triple> --variant test` does the same with
 the test pack, and runs every program again, without `RUNCIL_WORLD`. It also

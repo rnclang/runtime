@@ -221,7 +221,7 @@ fn run_as(p: &Program, world: &World, mode: &dyn Mode) -> RunResult {
         sink: &mut sink,
         mode,
         target: &local,
-        provider: &rcl_rt::session::Direct,
+        provider: &rcl_rt::session::Direct::default(),
         settings: Settings::default(),
         terminal: &terminal,
         run: RunInfo::default(),

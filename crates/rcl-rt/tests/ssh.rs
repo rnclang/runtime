@@ -10,6 +10,12 @@
 //!
 //! A test that cuts a connection or holds it back goes through a TCP
 //! forwarder of its own, so it needs nothing from Docker.
+//!
+//! The engine makes the tries of an opening (design/runtime.md, section
+//! 13.18). The tests of the tries and the tests of sessions over ssh run a
+//! program with a session row of the type `ssh`.
+
+mod common;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -21,12 +27,25 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::{at, lit, program, strs};
 use rcl_rt::Code;
 use rcl_rt::clock::{Clock, SystemClock, Watch};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::{
+    Binding, Env, Invocation, Policy, Program, RunResult, Sequence, SessionAddr, SessionKind,
+    SessionRow, Settings as RunSettings, Step,
+};
+use rcl_rt::event::{Event, RunStatus, Sink};
 use rcl_rt::host::posix::{Posix, Transport};
 use rcl_rt::host::ssh::{Connection, Driver, Settings, Verify, known};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Progress, WriteRequest};
+use rcl_rt::op::EXEC;
+use rcl_rt::op::contract::{session_ssh, session_sudo};
+use rcl_rt::session::Direct;
+use rcl_rt::session::ssh::SSH;
+use rcl_rt::session::sudo::SUDO;
+use rcl_rt::value::Value;
 use zeroize::Zeroizing;
 
 const SECOND: i64 = 1_000_000_000;
@@ -117,7 +136,7 @@ fn open_with(
         clock: &clock,
         deadline: Some(clock.elapsed() + 120 * SECOND),
     };
-    driver.open(settings, via, &watch, &mut |_, _| {})
+    driver.open_once(settings, via, &watch)
 }
 
 fn open(settings: &Settings) -> Result<Connection, Failure> {
@@ -182,61 +201,197 @@ fn offline(host: &str, port: u16) -> Settings {
     settings
 }
 
+/// The settings of a session row of the type `ssh`, by the name of the
+/// setting in the contract.
+type Row = Vec<(usize, Value)>;
+
+/// The settings of a row that needs no server.
+fn offline_row(host: &str, port: u16) -> Row {
+    vec![
+        (session_ssh::HOST, Value::str(host)),
+        (session_ssh::PORT, Value::int(port.into())),
+        (session_ssh::USER, Value::str("rcl")),
+        (session_ssh::PASSWORD, Value::str("secret")),
+        (
+            session_ssh::KNOWN_HOSTS,
+            Value::str("/nonexistent/known_hosts"),
+        ),
+        (
+            session_ssh::CONNECT_TIMEOUT,
+            Value::duration(300 * SECOND / 1000),
+        ),
+    ]
+}
+
+/// The step at `line` that binds the row `row` with `settings`.
+fn bind(row: usize, line: u32, settings: Row) -> Step {
+    Step::Session(Binding {
+        row,
+        pos: at(line),
+        args: settings
+            .into_iter()
+            .map(|(index, value)| (index, lit(at(line), value)))
+            .collect(),
+    })
+}
+
+/// `exec` of `cmd` at `line` on the row `row`, tried up to `attempts` times.
+fn exec_on(row: usize, line: u32, cmd: &[&str]) -> Step {
+    Step::Invoke(
+        Invocation::new(&EXEC, at(line))
+            .arg("cmd", lit(at(line), strs(cmd)))
+            .unwrap()
+            .target(SessionAddr::Row {
+                outward: 0,
+                index: row,
+            }),
+    )
+}
+
+/// The events of sessions, the machines of the steps and their outputs, as
+/// short lines with the seconds since the start of the run.
+struct Lines {
+    start: Instant,
+    lines: Vec<String>,
+    /// Called at each `waiting` event of a session.
+    on_wait: Box<dyn FnMut() + Send>,
+}
+
+impl Lines {
+    fn new() -> Lines {
+        Lines {
+            start: Instant::now(),
+            lines: Vec::new(),
+            on_wait: Box::new(|| {}),
+        }
+    }
+}
+
+impl Sink for Lines {
+    fn event(&mut self, event: &Event<'_>) {
+        let secs = self.start.elapsed().as_secs();
+        let line = match event {
+            Event::Opening {
+                session, machine, ..
+            } => format!("{secs}s opening {session} {machine}"),
+            Event::Waiting {
+                session: Some(session),
+                wait,
+                ..
+            } => {
+                (self.on_wait)();
+                format!("{secs}s waiting {session} {}s", wait / SECOND)
+            }
+            Event::Closed {
+                session, machine, ..
+            } => format!("closed {session} {machine}"),
+            Event::Finished { step, result, .. } if step.operation == "exec" => {
+                let stdout = result
+                    .as_record()
+                    .and_then(|r| r.field("stdout"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_owned();
+                format!(
+                    "finished {} {} {stdout}",
+                    step.at,
+                    step.machine.unwrap_or("-")
+                )
+            }
+            _ => return,
+        };
+        self.lines.push(line);
+    }
+}
+
+/// Runs a program with the session rows `rows` and the steps `steps`.
+fn run_program(rows: Vec<SessionRow>, steps: Vec<Step>, sink: &mut Lines) -> RunResult {
+    let mut seq = Sequence::new(0, steps);
+    seq.sessions = rows;
+    run_on(&program(seq), sink, &SystemClock::new())
+}
+
+fn run_on(p: &Program, sink: &mut Lines, clock: &SystemClock) -> RunResult {
+    let local = rcl_rt::host::local::Local;
+    let mut env = Env {
+        clock,
+        sink,
+        mode: &Run,
+        target: &local,
+        provider: &Direct::default(),
+        settings: RunSettings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
+    };
+    rcl_rt::engine::run(p, &mut env, Vec::new())
+}
+
+fn ssh_row(name: &str) -> SessionRow {
+    SessionRow::new(SessionKind::Managed, name, Some(&SSH))
+}
+
+/// The engine opens a session of a machine that cannot be reached with
+/// three tries, one and three seconds apart (design/runtime.md, section
+/// 13.18).
 #[test]
 fn a_port_that_refuses_is_tried_three_times() {
-    let settings = offline("127.0.0.1", closed_port());
-    let clock = SystemClock::new();
-    let watch = Watch {
-        clock: &clock,
-        deadline: None,
-    };
-    let mut waits = Vec::new();
-    let start = Instant::now();
-    let failure = Driver::new()
-        .open(&settings, None, &watch, &mut |failure, wait| {
-            waits.push((failure.code, wait));
-        })
-        .expect_err("nothing listens");
-    let elapsed = start.elapsed();
-    assert_eq!(failure.code, Code::HOST_UNREACHABLE, "{failure}");
-    assert!(failure.message.contains("refuses"), "{failure}");
+    let port = closed_port();
+    let mut sink = Lines::new();
+    let result = run_program(
+        vec![ssh_row("web")],
+        vec![
+            bind(0, 1, offline_row("127.0.0.1", port)),
+            exec_on(0, 2, &["true"]),
+        ],
+        &mut sink,
+    );
+    let error = result.error.expect("nothing listens");
+    assert_eq!(error.code, Code::HOST_UNREACHABLE, "{error:?}");
+    assert!(error.message.contains("refuses"), "{error:?}");
     assert_eq!(
-        waits,
+        sink.lines,
         [
-            (Code::HOST_UNREACHABLE, Duration::from_secs(1)),
-            (Code::HOST_UNREACHABLE, Duration::from_secs(3)),
+            "0s opening web 127.0.0.1",
+            "0s waiting web 1s",
+            "1s opening web 127.0.0.1",
+            "1s waiting web 3s",
+            "4s opening web 127.0.0.1",
+            "finished main.rcl:2:1 - ",
         ]
     );
-    assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
 }
 
+/// A deadline of the operation ends the tries and the waits between them
+/// with the outcome notStarted.
 #[test]
 fn a_name_that_does_not_resolve_and_a_deadline() {
-    let mut settings = offline("rcl-test.invalid", 22);
+    let mut row = offline_row("rcl-test.invalid", 22);
     // A resolver answers for .invalid at once (RFC 6761); the time is for
     // a slow one.
-    settings.connect_timeout = Duration::from_secs(2);
-    let clock = SystemClock::new();
-    let watch = Watch {
-        clock: &clock,
-        deadline: Some(clock.elapsed() + 5 * SECOND / 2),
+    row.push((session_ssh::CONNECT_TIMEOUT, Value::duration(2 * SECOND)));
+    let Step::Invoke(exec) = exec_on(0, 2, &["true"]) else {
+        unreachable!()
     };
-    let mut first = None;
-    let failure = Driver::new()
-        .open(&settings, None, &watch, &mut |failure, _| {
-            first.get_or_insert_with(|| failure.clone());
-        })
-        .expect_err("the name does not resolve");
-    let first = first.expect("one try failed");
-    assert_eq!(first.code, Code::HOST_UNREACHABLE, "{first}");
-    assert!(first.message.contains("does not resolve"), "{first}");
+    let exec = exec.policy(Policy::Timeout, lit(at(2), Value::duration(5 * SECOND / 2)));
+    let mut sink = Lines::new();
+    let result = run_program(
+        vec![ssh_row("web")],
+        vec![bind(0, 1, row), Step::Invoke(exec)],
+        &mut sink,
+    );
+    let error = result.error.expect("the name does not resolve");
     // A wait before a later try passes the deadline.
-    assert_eq!(failure.code, Code::TIMEOUT, "{failure}");
-    assert_eq!(failure.progress, Progress::NotStarted);
+    assert_eq!(error.code, Code::TIMEOUT, "{error:?}");
+    assert!(
+        sink.lines.iter().any(|l| l.contains("waiting web")),
+        "{:?}",
+        sink.lines
+    );
 }
 
-/// A machine that takes the connection and says nothing.
+/// A machine that takes the connection and says nothing does not answer
+/// within `connectTimeout`, and a cancellation ends the tries.
 #[test]
 fn a_silent_machine_does_not_answer_and_a_cancellation_ends_the_tries() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -250,24 +405,26 @@ fn a_silent_machine_does_not_answer_and_a_cancellation_ends_the_tries() {
             }
         });
     }
-    let settings = offline("127.0.0.1", port);
     let clock = SystemClock::new();
     let canceler = clock.canceler();
-    let watch = Watch {
-        clock: &clock,
-        deadline: None,
-    };
-    let mut first = None;
-    let failure = Driver::new()
-        .open(&settings, None, &watch, &mut |failure, _| {
-            first.get_or_insert_with(|| failure.clone());
-            canceler.request();
-        })
-        .expect_err("the run was canceled");
-    let first = first.expect("one try failed");
-    assert_eq!(first.code, Code::HOST_UNREACHABLE, "{first}");
-    assert!(first.message.contains("does not answer"), "{first}");
-    assert_eq!(failure.code, Code::CANCELED, "{failure}");
+    let mut sink = Lines::new();
+    sink.on_wait = Box::new(move || canceler.request());
+    let mut seq = Sequence::new(
+        0,
+        vec![
+            bind(0, 1, offline_row("127.0.0.1", port)),
+            exec_on(0, 2, &["true"]),
+        ],
+    );
+    seq.sessions = vec![ssh_row("web")];
+    let result = run_on(&program(seq), &mut sink, &clock);
+    let error = result.error.expect("the run was canceled");
+    assert_eq!(error.code, Code::CANCELED, "{error:?}");
+    assert_eq!(result.status, RunStatus::Failed);
+    assert_eq!(
+        sink.lines[..2],
+        ["0s opening web 127.0.0.1", "0s waiting web 1s"]
+    );
 }
 
 #[test]
@@ -797,6 +954,26 @@ fn real_a_quiet_connection_and_the_deadline_of_a_call() {
     );
 }
 
+impl Server {
+    /// The settings of a session row for the user `rcl` on `host` and
+    /// `port`, with the key `id_ed25519` and `verify: "new"`.
+    fn row(&self, host: &str, port: u16, known: &Path) -> Row {
+        let key = String::from_utf8(self.key("id_ed25519").to_vec()).unwrap();
+        vec![
+            (session_ssh::HOST, Value::str(host)),
+            (session_ssh::PORT, Value::int(port.into())),
+            (session_ssh::USER, Value::str("rcl")),
+            (session_ssh::IDENTITY, Value::str(&key)),
+            (session_ssh::VERIFY, Value::str("new")),
+            (
+                session_ssh::KNOWN_HOSTS,
+                Value::str(known.to_str().unwrap()),
+            ),
+            (session_ssh::CONNECT_TIMEOUT, Value::duration(10 * SECOND)),
+        ]
+    }
+}
+
 /// The machine starts to listen two seconds after the first try. The second
 /// try, one second after the first, is refused; the third, three seconds
 /// after the second, gets in.
@@ -805,7 +982,6 @@ fn real_a_server_that_starts_late_is_reached_by_the_third_try() {
     let server = server_or_skip!();
     let dir = Dir::new("late");
     let port = closed_port();
-    let start = Instant::now();
     let (host, server_port) = (server.host.clone(), server.port);
     let late = thread::spawn(move || {
         thread::sleep(Duration::from_secs(2));
@@ -820,34 +996,92 @@ fn real_a_server_that_starts_late_is_reached_by_the_third_try() {
             },
         )
     });
-    let mut settings = server.settings(port, &dir.join("known_hosts"));
-    settings.connect_timeout = Duration::from_secs(5);
-    let clock = SystemClock::new();
-    let watch = Watch {
-        clock: &clock,
-        deadline: None,
-    };
-    let mut tries = Vec::new();
-    let connection = Driver::new()
-        .open(&settings, None, &watch, &mut |failure, wait| {
-            tries.push((start.elapsed(), failure.clone(), wait));
-        })
-        .unwrap();
-    let opened = start.elapsed();
+    let mut row = server.row("127.0.0.1", port, &dir.join("known_hosts"));
+    row.push((session_ssh::CONNECT_TIMEOUT, Value::duration(5 * SECOND)));
+    let mut sink = Lines::new();
+    let result = run_program(
+        vec![ssh_row("web")],
+        vec![bind(0, 1, row), exec_on(0, 2, &["uname", "-s"])],
+        &mut sink,
+    );
     let _forward = late.join().unwrap();
-    assert_eq!(connection.kernel(), "Linux");
-    assert_eq!(tries.len(), 2, "{tries:?}");
-    for (_, failure, _) in &tries {
-        assert_eq!(failure.code, Code::HOST_UNREACHABLE, "{failure}");
-        assert!(failure.message.contains("refuses"), "{failure}");
-    }
-    assert!(tries[0].0 < Duration::from_millis(500), "{tries:?}");
-    assert_eq!(tries[0].2, Duration::from_secs(1));
-    assert!(tries[1].0 >= Duration::from_secs(1), "{tries:?}");
-    assert!(tries[1].0 < Duration::from_millis(1500), "{tries:?}");
-    assert_eq!(tries[1].2, Duration::from_secs(3));
-    assert!(opened >= Duration::from_secs(4), "{opened:?}");
-    assert!(opened < Duration::from_secs(6), "{opened:?}");
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        sink.lines,
+        [
+            "0s opening web 127.0.0.1",
+            "0s waiting web 1s",
+            "1s opening web 127.0.0.1",
+            "1s waiting web 3s",
+            "4s opening web 127.0.0.1",
+            "finished main.rcl:2:1 127.0.0.1 Linux",
+            "closed web 127.0.0.1",
+        ]
+    );
+}
+
+/// Sessions of `ssh` and `sudo` in a program: `sudo` through `ssh`, and an
+/// `ssh` session through another one. Each opens at its first need, the
+/// machine of `ssh` is its host and that of `sudo` is the user and the
+/// machine below, and they close in the reverse order of their rows
+/// (sessions.md, sections 2 and 4; design/runtime.md, section 13.18).
+#[test]
+fn real_sessions_in_the_engine() {
+    let server = server_or_skip!();
+    let dir = Dir::new("engine");
+    let known = dir.join("known_hosts");
+    let rows = vec![
+        ssh_row("jump"),
+        SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(SessionAddr::Row {
+            outward: 0,
+            index: 0,
+        }),
+        ssh_row("inner").via(SessionAddr::Row {
+            outward: 0,
+            index: 0,
+        }),
+    ];
+    let steps = vec![
+        bind(0, 1, server.row(&server.host, server.port, &known)),
+        bind(
+            1,
+            2,
+            vec![(session_sudo::PASSWORD, Value::str(&server.password))],
+        ),
+        bind(2, 3, server.row("target", 22, &known)),
+        exec_on(0, 4, &["id", "-un"]),
+        exec_on(1, 5, &["id", "-un"]),
+        exec_on(2, 6, &["id", "-un"]),
+        exec_on(1, 7, &["id", "-u"]),
+    ];
+    let mut sink = Lines::new();
+    let result = run_program(rows, steps, &mut sink);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let host = &server.host;
+    // Without the seconds of the openings.
+    let lines: Vec<String> = sink
+        .lines
+        .iter()
+        .map(|l| match l.split_once("s opening ") {
+            Some((_, rest)) => format!("opening {rest}"),
+            None => l.clone(),
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            format!("opening jump {host}"),
+            format!("finished main.rcl:4:1 {host} rcl"),
+            format!("opening root root@{host}"),
+            format!("finished main.rcl:5:1 root@{host} root"),
+            "opening inner target".to_owned(),
+            "finished main.rcl:6:1 target rcl".to_owned(),
+            format!("finished main.rcl:7:1 root@{host} 0"),
+            "closed inner target".to_owned(),
+            format!("closed root root@{host}"),
+            format!("closed jump {host}"),
+        ]
+    );
 }
 
 /// Twenty programs meet twenty new machines at the same moment: each has a

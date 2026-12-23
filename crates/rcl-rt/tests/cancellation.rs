@@ -307,7 +307,7 @@ fn run_requested(p: &Program, requests: &[Duration]) -> (RunResult, Duration) {
         sink: &mut sink,
         mode: &Run,
         target: &Local,
-        provider: &rcl_rt::session::Direct,
+        provider: &rcl_rt::session::Direct::default(),
         settings: Settings::default(),
         terminal: &rcl_rt::terminal::NoTerminal,
         run: rcl_rt::engine::RunInfo::default(),

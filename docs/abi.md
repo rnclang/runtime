@@ -386,6 +386,7 @@ a session, or null. That setting is no argument of the step of the kind
 |---|---|---|---|---|
 | `rcl_session_local` | `core/local` | | | The machine of the program. It is always ready, reports no event and is never closed. The target of the entry scenario is such a session, which no table names. |
 | `rcl_session_sudo` | `core/sudo` | `via`, `user`, `password`, `connectTimeout` | `via` | Runs every command of the session below as `user` through `sudo`, and tests the elevation once when it opens. Without `via` it works through the target. The machine is `user@<machine below>`. |
+| `rcl_session_ssh` | `ssh/ssh` | `host`, `port`, `user`, `os`, `identity`, `passphrase`, `password`, `agent`, `verify`, `knownHosts`, `hostKey`, `via`, `connectTimeout`, `keepAlive` | `via` | Connects to `host` over SSH, through the `ssh` session of `via` if it is given, checks the key of the machine, logs in with the key, the agent or the password, and reads the name of the kernel. The machine is `host`. |
 
 ## Results without an operation
 
@@ -950,15 +951,25 @@ also links `crates/rcl-rt-pack/tests/message.ll`, which uses `message` and
 not `exec`, and fails if that program holds a symbol of `exec`
 (`rcl_op_exec` or an item of `rcl_rt::op::exec`), or if the program of
 `abi.ll` holds none. Only the program of
-`crates/rcl-rt-pack/tests/net.ll` sends requests, and none opens an ssh
-session, so the task also fails if another one holds a symbol of the ssh
-client or of the https client, or if that program holds none. Such a symbol
-is a function of the C code of `ring` (`ring_core_…`), or an item of the
-crates `russh`, `tokio`, `rustls`, `webpki`, `webpki-roots`, `httparse` or
-`ring`. A few names of these crates are allowed: LLVM merges functions with
-the same body and keeps the name of one of them. If the machine can run the programs, it runs the program
-of `net.ll` against a server that it starts on 127.0.0.1, and each program
-of `abi.ll` with eight command lines, compares the exit status and
+`crates/rcl-rt-pack/tests/net.ll` sends requests, and only the program of
+`crates/rcl-rt-pack/tests/ssh.ll` opens an ssh session, so the task also
+fails if another one holds the ssh client or the https client: 16 KiB or
+more of functions named after the crates `russh`, `tokio`, `rustls`,
+`webpki`, `webpki-roots`, `httparse` or `ring`, or after the C code of
+`ring` (`ring_core_…`). The size of a function is the distance to the next
+symbol. A program without a client can show a few such names in a few
+hundred bytes: functions with the same code are merged, such as two
+instances of a generic of the standard library, and the one that stays can
+have the name of a copy in a client. A client takes about 1 MB. The task
+fails too if one of these two programs holds less than 16 KiB of the
+clients. The module `ssh.ll` has an `ssh` session and a `sudo` session
+through it, and its program must not have more than 3.5 MB when it is
+linked as runcil links a program, with `--strip-all` for ELF and `-S -x`
+for Mach-O (design/runtime.md, section 10). The task runs that program only
+with `--help`, which loads its tables. If the machine can run the programs,
+it runs the program of `net.ll` against a server that it starts on
+127.0.0.1, and each program of `abi.ll` with eight command lines, compares
+the exit status and
 the output, and checks that the two modes print the same. Without
 `--target` the target is the one of the machine (musl on Linux). CI runs it
 for the four targets.

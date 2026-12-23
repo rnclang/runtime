@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{Below, Connection, Opened, SessionInfo, SessionType, Settings, unusable};
+use super::{Below, Connection, Means, Opened, SessionInfo, SessionType, Settings, unusable};
 use crate::clock::Watch;
 use crate::host::Machine;
 use crate::host::local::spawn::Spawn;
@@ -47,7 +47,7 @@ impl SessionType for SudoType {
         &super::SESSION_SUDO
     }
 
-    fn open(&self, settings: &Settings, below: Below<'_>, watch: &Watch<'_>) -> Opened {
+    fn open(&self, settings: &Settings, below: Below<'_>, watch: &Watch<'_>, _: &Means) -> Opened {
         let user = settings.text(session_sudo::USER).unwrap_or("root");
         let below_name = below.machine_name().unwrap_or("local");
         let machine = format!("{user}@{below_name}");

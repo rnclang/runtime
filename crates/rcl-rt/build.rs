@@ -8,9 +8,10 @@
 //! `changed` and the capabilities (design/runtime.md, section 3.3). Each operation of the
 //! runtime takes its constant from there, so the engine has no list of
 //! operation names, and the facts cannot disagree with the contract. The
-//! session types of the contract get their facts the same way: their
-//! settings with defaults and limits, and their capabilities
-//! (design/runtime.md, section 13.19).
+//! session types of the contract, and the type `ssh` of
+//! `contracts/ssh.yaml`, get their facts the same way: their settings with
+//! defaults and limits, and their capabilities (design/runtime.md, section
+//! 13.19).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -21,7 +22,7 @@ use rcl_value::func::yaml;
 fn main() {
     let spec = rcl_spec::for_build();
     let dir = std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");
-    for contract in ["core", "net"] {
+    for contract in ["core", "net", "ssh"] {
         let path = spec.join(format!("spec/contracts/{contract}.yaml"));
         println!("cargo:rerun-if-changed={}", path.display());
         let text = std::fs::read_to_string(&path)
@@ -150,9 +151,9 @@ fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
     let args = members(get(ty, "arguments"));
     let caps = get(ty, "capabilities").unwrap_or(&Node::Null);
     let index = |arg: &str| {
-        args.iter()
-            .position(|(k, _)| k == arg)
-            .unwrap_or_else(|| panic!("core.yaml: the session type {name} has no argument {arg}"))
+        args.iter().position(|(k, _)| k == arg).unwrap_or_else(|| {
+            panic!("the contract: the session type {name} has no argument {arg}")
+        })
     };
     let profile = match get(ty, "profile") {
         Some(Node::Plain(s)) if s == "build" => "Profile::Build".to_owned(),
@@ -160,10 +161,10 @@ fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
             match (scalar(get(p, "session")), scalar(get(p, "argument"))) {
                 (Some(a), None) => format!("Profile::Session({})", index(a)),
                 (None, Some(a)) => format!("Profile::Argument({})", index(a)),
-                _ => panic!("core.yaml: the session type {name} has the profile {p:?}"),
+                _ => panic!("the contract: the session type {name} has the profile {p:?}"),
             }
         }
-        other => panic!("core.yaml: the session type {name} has the profile {other:?}"),
+        other => panic!("the contract: the session type {name} has the profile {other:?}"),
     };
     let mut via = "None".to_owned();
     let mut settings = Vec::new();
@@ -177,18 +178,18 @@ fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
             Some(t) if t.starts_with("session[") => {
                 assert_eq!(
                     via, "None",
-                    "core.yaml: {name} has two settings that hold a session"
+                    "the contract: {name} has two settings that hold a session"
                 );
                 via = format!("Some({i})");
                 "SettingType::Session"
             }
-            other => panic!("core.yaml: {what} has the type {other:?}"),
+            other => panic!("the contract: {what} has the type {other:?}"),
         };
         let sensitive = match scalar(get(node, "sensitive")) {
             None | Some("reject") => "Sensitive::Reject",
             Some("accept") => "Sensitive::Accept",
             Some("expose") => "Sensitive::Expose",
-            Some(other) => panic!("core.yaml: {what} is {other:?}"),
+            Some(other) => panic!("the contract: {what} is {other:?}"),
         };
         // A number of the contract: an int, or a duration in nanoseconds.
         let number = |key: &str| -> Option<i64> {
@@ -196,11 +197,11 @@ fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
             let n = match node {
                 Node::Object(_) => nanos(
                     scalar(get(node, "$duration"))
-                        .unwrap_or_else(|| panic!("core.yaml: {what} has the {key} {node:?}")),
+                        .unwrap_or_else(|| panic!("the contract: {what} has the {key} {node:?}")),
                 ),
                 _ => scalar(Some(node))
                     .and_then(|t| t.parse().ok())
-                    .unwrap_or_else(|| panic!("core.yaml: {what} has the {key} {node:?}")),
+                    .unwrap_or_else(|| panic!("the contract: {what} has the {key} {node:?}")),
             };
             Some(n)
         };
@@ -216,12 +217,12 @@ fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
             ("SettingType::Bool", d) => match scalar(d) {
                 Some("true") => "Some(Constant::Bool(true))".to_owned(),
                 Some("false") => "Some(Constant::Bool(false))".to_owned(),
-                _ => panic!("core.yaml: {what} has the default {d:?}"),
+                _ => panic!("the contract: {what} has the default {d:?}"),
             },
             ("SettingType::String", Some(Node::Plain(s) | Node::Str(s))) => {
                 format!("Some(Constant::Str({s:?}))")
             }
-            (_, d) => panic!("core.yaml: {what} has the default {d:?}"),
+            (_, d) => panic!("the contract: {what} has the default {d:?}"),
         };
         let choices: Vec<String> = match get(node, "enum") {
             None => Vec::new(),
@@ -229,7 +230,7 @@ fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
                 .iter()
                 .map(|n| format!("{:?}", scalar(Some(n)).expect("an enum holds text")))
                 .collect(),
-            Some(other) => panic!("core.yaml: {what} has the enum {other:?}"),
+            Some(other) => panic!("the contract: {what} has the enum {other:?}"),
         };
         settings.push(format!(
             "        Setting {{ name: {arg:?}, ty: {kind}, sensitive: {sensitive}, default: {default}, minimum: {}, maximum: {}, choices: &[{}] }},",

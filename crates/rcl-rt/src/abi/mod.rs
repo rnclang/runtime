@@ -188,12 +188,18 @@ pub static rcl_session_local: SessionRef = &crate::session::local::LOCAL;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_session_sudo: SessionRef = &crate::session::sudo::SUDO;
 
+/// The session type `ssh`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_session_ssh: SessionRef = &crate::session::ssh::SSH;
+
 /// The symbols of the session types with their facts, for `abi.json` of a
 /// pack.
-pub fn sessions() -> [(&'static str, &'static SessionInfo); 2] {
+pub fn sessions() -> [(&'static str, &'static SessionInfo); 3] {
     [
         ("rcl_session_local", rcl_session_local.info()),
         ("rcl_session_sudo", rcl_session_sudo.info()),
+        ("rcl_session_ssh", rcl_session_ssh.info()),
     ]
 }
 

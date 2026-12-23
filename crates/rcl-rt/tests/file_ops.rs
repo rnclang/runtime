@@ -313,7 +313,7 @@ fn run(inv: Invocation, machine: &dyn Machine) -> Ran {
             sink: &mut sink,
             mode: &Run,
             target: machine,
-            provider: &rcl_rt::session::Direct,
+            provider: &rcl_rt::session::Direct::default(),
             settings: Settings::default(),
             terminal: &rcl_rt::terminal::NoTerminal,
             run: rcl_rt::engine::RunInfo::default(),
