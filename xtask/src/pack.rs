@@ -130,6 +130,20 @@ pub fn name(target: &Target, variant: Variant) -> String {
     format!("{}{}", target.name(), variant.suffix())
 }
 
+/// Refuses a tag that is not `v` and the version of the workspace. Every
+/// program prints this version, and a published pack is never changed, so a
+/// wrong one would stay.
+pub fn check_tag(tag: &str) -> Result<()> {
+    let version = env!("CARGO_PKG_VERSION");
+    if tag == format!("v{version}") {
+        return Ok(());
+    }
+    Err(format!(
+        "the tag is {tag}, and the version in Cargo.toml is {version}, which programs print; \
+         its tag is v{version}"
+    ))
+}
+
 /// The task `pack`: builds the directory and the archive of the pack of a
 /// target and prints the size of every part.
 pub fn pack(triple: &str, variant: Variant) -> Result<()> {
@@ -1287,7 +1301,17 @@ fn tar_header(data: &mut Vec<u8>, name: &str, mode: u32, size: usize, kind: u8) 
 mod tests {
     use std::path::PathBuf;
 
-    use super::{contains, scan_prefixes, tar_header};
+    use super::{check_tag, contains, scan_prefixes, tar_header};
+
+    #[test]
+    fn a_release_has_the_tag_of_its_version() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(check_tag(&format!("v{version}")), Ok(()));
+        for tag in ["v99.0.0", version, &format!("v{version}-rc.1"), "v", ""] {
+            let error = check_tag(tag).expect_err(tag);
+            assert!(error.contains(&format!("its tag is v{version}")), "{error}");
+        }
+    }
 
     /// A source that equals its replacement is not searched for: the
     /// remapped paths would match it.

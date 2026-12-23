@@ -72,10 +72,13 @@ jobs:
       - name: Fetch the pinned files of the specification
         run: cargo xtask spec
 
+      # With the tag, the task refuses a version in Cargo.toml that differs.
       - name: Build the pack
         shell: bash
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
-          cargo xtask pack --target ${{ matrix.target }} | tee pack.txt
+          cargo xtask pack --target ${{ matrix.target }} ${TAG:+--tag "$TAG"} | tee pack.txt
           {
             echo "### Pack for ${{ matrix.target }}"
             echo '```text'
