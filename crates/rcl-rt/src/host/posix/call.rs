@@ -112,7 +112,7 @@ pub(super) struct Call {
 }
 
 /// A mark that is new for each call.
-fn mark() -> String {
+pub(in crate::host) fn mark() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -122,7 +122,8 @@ fn mark() -> String {
     format!("rclmark-{a:016x}{b:016x}")
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// The position of the first `needle` in `haystack`.
+pub(in crate::host) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 

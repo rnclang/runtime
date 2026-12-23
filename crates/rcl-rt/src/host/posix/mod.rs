@@ -40,8 +40,8 @@ use std::io::{Cursor, Read};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-pub(super) use call::not_started;
 use call::{Call, Done, Kind, Reader};
+pub(super) use call::{find, mark, not_started};
 use stream::Received;
 
 use super::feed::Feed;

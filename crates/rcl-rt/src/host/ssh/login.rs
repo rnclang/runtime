@@ -19,11 +19,12 @@ use zeroize::Zeroizing;
 use super::known::{self, Key, Verdict};
 use super::{Open, Settings, Verify, label};
 use crate::diag::Code;
+use crate::host::posix::{find, mark};
 use crate::host::{Failure, Progress};
 use crate::message::{Message, Quote, public};
 use crate::say;
 
-/// The most of the output of `uname -s` that a try keeps.
+/// The most of the output of `uname -s` that a try keeps, after the mark.
 const KERNEL_MAX: usize = 256;
 
 /// The settings of a session in the form that a try needs.
@@ -641,6 +642,11 @@ async fn agent(
 /// channel of the new connection (sessions.md, section 4.2). A machine that
 /// gives no name fails with `RCL5307`; a connection that ends first is
 /// `RCL5301`.
+///
+/// The server runs the command with the login shell of the user, and a file
+/// that this shell reads, such as `.bashrc`, can print text before it. So
+/// the name is what follows a mark, as in every other call. `echo` and `;`
+/// mean the same in the login shells of every family.
 async fn kernel(handle: &client::Handle<Client>, machine: &str) -> Result<String, Failure> {
     let lost = || {
         unreachable(say!(
@@ -660,15 +666,29 @@ async fn kernel(handle: &client::Handle<Client>, machine: &str) -> Result<String
         )
     };
     let mut channel = handle.channel_open_session().await.map_err(|_| lost())?;
-    channel.exec(true, "uname -s").await.map_err(|_| lost())?;
+    let mark = mark();
+    channel
+        .exec(true, format!("echo {mark}; uname -s"))
+        .await
+        .map_err(|_| lost())?;
     let mut out = Vec::new();
+    let mut marked = false;
     let mut status = None;
     let mut refused = false;
     loop {
         match channel.wait().await {
             Some(ChannelMsg::Data { data }) => {
-                let room = KERNEL_MAX.saturating_sub(out.len());
-                out.extend_from_slice(&data[..data.len().min(room)]);
+                out.extend_from_slice(&data);
+                if let Some(at) = find(&out, mark.as_bytes()).filter(|_| !marked) {
+                    out.drain(..at + mark.len());
+                    marked = true;
+                }
+                if marked {
+                    out.truncate(KERNEL_MAX);
+                } else {
+                    // A part of the mark can be at the end.
+                    out.drain(..out.len().saturating_sub(mark.len()));
+                }
             }
             Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
             Some(ChannelMsg::Failure) => refused = true,
@@ -682,8 +702,9 @@ async fn kernel(handle: &client::Handle<Client>, machine: &str) -> Result<String
             Some(_) => {}
         }
     }
-    let text = String::from_utf8_lossy(&out);
-    let name = text.lines().next().unwrap_or_default().trim();
+    let text = String::from_utf8_lossy(if marked { &out } else { b"" });
+    // The first line is the end of that of the mark.
+    let name = text.lines().nth(1).unwrap_or_default().trim();
     match status {
         _ if refused => Err(no_name("it refused to run uname -s".into())),
         Some(0) if !name.is_empty() => Ok(name.to_owned()),

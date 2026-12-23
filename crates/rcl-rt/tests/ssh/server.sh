@@ -3,8 +3,9 @@
 # crates/rcl-rt/tests/ssh.rs and matrix: an OpenSSH server for the user rcl,
 # who logs in with the keys in /keys or the password in
 # RCL_TEST_SSH_PASSWORD, and may use sudo with that password. On Debian the
-# shell of the scripts is dash and the server has two host keys, of the types
-# ssh-ed25519 and ssh-rsa. On Alpine the shell and the tools are BusyBox. On
+# shell of the scripts is dash, the login shell prints a line on each of its
+# outputs before every command, and the server has two host keys, of the
+# types ssh-ed25519 and ssh-rsa. On Alpine the shell and the tools are BusyBox. On
 # the port 23 the server forbids forwarded connections. It sets a proxy for
 # every command, and only root can read the certificate store.
 set -eu
@@ -17,6 +18,9 @@ else
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends openssh-server sudo >/dev/null
     useradd -m -s /bin/bash rcl
+    # bash reads this file also for a command that sshd starts.
+    printf '%s\n' 'echo Welcome to the machine' 'echo mind the disk >&2' \
+        >/home/rcl/.bashrc
 fi
 # A user whose name is a number that is not its id.
 echo '54321:x:4321:4321::/:/bin/false' >>/etc/passwd
