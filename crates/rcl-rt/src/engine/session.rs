@@ -25,7 +25,7 @@
 //! of a sequence ends, its sessions are closed in the reverse order of the
 //! rows, and each one that was ready reports `closed`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -47,8 +47,8 @@ pub(super) const TRIES: u32 = 3;
 /// The waits before the second and the third try, in nanoseconds.
 const WAITS: [i64; 2] = [1_000_000_000, 3_000_000_000];
 
-/// How often a thread that waits for the opening of another one looks at
-/// its limits.
+/// How often a thread that waits for another one, for an opening or for a
+/// [`Turn`], looks at its limits.
 const POLL: Duration = Duration::from_millis(10);
 
 /// A result that the connection of a session keeps for `once: session`.
@@ -83,10 +83,12 @@ pub(crate) struct Session {
     waiters: AtomicUsize,
     /// Held by a try of an operation when the type cannot perform several
     /// at the same time.
-    exclusive: Turn,
+    exclusive: Arc<Turn>,
     /// Held by an invocation with `once: session`, so that two of them run
-    /// one after the other.
-    once: Turn,
+    /// one after the other. Every operation has a turn of its own, by the
+    /// address of the sequence of the module: an operation can invoke
+    /// another one on the same session.
+    once: Mutex<HashMap<usize, Arc<Turn>>>,
     /// The results kept on the machine of the program, whose session is
     /// never closed.
     kept: KeptResults,
@@ -199,47 +201,75 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// that wait for it in their order. A thread that waits tells the clock
 /// that it waits. The thread that gives the lock up tells the clock that
 /// the next one goes on, before it wakes it, so that a scripted clock
-/// never moves while a thread that can go on has not woken yet.
+/// never moves while a thread that can go on has not woken yet. A wait ends
+/// at the limits of the operation, and the thread then leaves the line.
 #[derive(Default)]
 struct Turn {
     line: Mutex<Line>,
     next: Condvar,
 }
 
-/// The tickets of a [`Turn`]: the number handed out, and the ticket that
-/// holds the lock.
+/// The tickets of a [`Turn`]: the number handed out, and the tickets of the
+/// threads in their order. The first one holds the lock.
 #[derive(Default)]
 struct Line {
     taken: u64,
-    served: u64,
+    tickets: VecDeque<u64>,
 }
 
 /// A [`Turn`] that a thread holds until it drops it.
 pub(super) struct Held<'a> {
-    turn: &'a Turn,
+    turn: Arc<Turn>,
     clock: &'a dyn Clock,
 }
 
 impl Turn {
-    fn hold<'a>(&'a self, clock: &'a dyn Clock) -> Held<'a> {
+    /// Waits for the turn while `stop` gives no code, and otherwise gives
+    /// that code.
+    fn hold<'a>(
+        self: &Arc<Self>,
+        clock: &'a dyn Clock,
+        stop: &dyn Fn() -> Option<Code>,
+    ) -> Result<Held<'a>, Code> {
+        let held = || Held {
+            turn: Arc::clone(self),
+            clock,
+        };
         let mut line = lock(&self.line);
         let ticket = line.taken;
         line.taken += 1;
-        if line.served != ticket {
-            clock.waiting(true);
-            while line.served != ticket {
-                line = self.next.wait(line).unwrap_or_else(PoisonError::into_inner);
+        line.tickets.push_back(ticket);
+        if line.tickets.front() == Some(&ticket) {
+            return Ok(held());
+        }
+        clock.waiting(true);
+        loop {
+            line = self
+                .next
+                .wait_timeout(line, POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            if line.tickets.front() == Some(&ticket) {
+                // The thread that gave the lock up told the clock that this
+                // one goes on. Its limits can have passed in the meantime.
+                drop(line);
+                let held = held();
+                return stop().map_or(Ok(held), Err);
+            }
+            if let Some(code) = stop() {
+                line.tickets.retain(|t| *t != ticket);
+                clock.waiting(false);
+                return Err(code);
             }
         }
-        Held { turn: self, clock }
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         let mut line = lock(&self.turn.line);
-        line.served += 1;
-        if line.taken > line.served {
+        line.tickets.pop_front();
+        if !line.tickets.is_empty() {
             self.clock.waiting(false);
         }
         self.turn.next.notify_all();
@@ -269,8 +299,8 @@ impl Session {
             state: Mutex::new(State::Idle),
             changed: Condvar::new(),
             waiters: AtomicUsize::new(0),
-            exclusive: Turn::default(),
-            once: Turn::default(),
+            exclusive: Arc::default(),
+            once: Mutex::default(),
             kept: Mutex::new(HashMap::new()),
         }
     }
@@ -306,17 +336,30 @@ impl Session {
     }
 
     /// Holds the session for one try, if its type performs one operation at
-    /// a time.
-    pub fn exclusive<'a>(&'a self, clock: &'a dyn Clock) -> Option<Held<'a>> {
+    /// a time. If another try holds it, waits while `stop` gives no code, and
+    /// otherwise gives that code.
+    pub fn exclusive<'a>(
+        &self,
+        clock: &'a dyn Clock,
+        stop: &dyn Fn() -> Option<Code>,
+    ) -> Result<Option<Held<'a>>, Code> {
         match self.ty {
-            Some(ty) if !ty.info().concurrent => Some(self.exclusive.hold(clock)),
-            _ => None,
+            Some(ty) if !ty.info().concurrent => self.exclusive.hold(clock, stop).map(Some),
+            _ => Ok(None),
         }
     }
 
-    /// Holds the session for an invocation with `once: session`.
-    pub fn once<'a>(&'a self, clock: &'a dyn Clock) -> Held<'a> {
-        self.once.hold(clock)
+    /// Holds the session for an invocation, with `once: session`, of the
+    /// module whose sequence has the address `module`. If another one holds
+    /// it, waits as [`Session::exclusive`] does.
+    pub fn once<'a>(
+        &self,
+        module: usize,
+        clock: &'a dyn Clock,
+        stop: &dyn Fn() -> Option<Code>,
+    ) -> Result<Held<'a>, Code> {
+        let turn = Arc::clone(lock(&self.once).entry(module).or_default());
+        turn.hold(clock, stop)
     }
 
     /// The connection of the session if it is ready now: open, not lost,
