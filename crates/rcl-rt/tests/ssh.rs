@@ -663,9 +663,14 @@ impl Forward {
         }
     }
 
-    /// Drops what comes from now on, in both directions.
+    /// Holds back what comes from now on, in both directions.
     fn freeze(&self) {
         self.frozen.store(true, Ordering::SeqCst);
+    }
+
+    /// Passes on what was held back, and what comes from now on.
+    fn thaw(&self) {
+        self.frozen.store(false, Ordering::SeqCst);
     }
 }
 
@@ -676,8 +681,8 @@ fn pump(mut from: TcpStream, mut into: TcpStream, frozen: &AtomicBool) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        if frozen.load(Ordering::SeqCst) {
-            continue;
+        while frozen.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
         }
         if into.write_all(&buf[..n]).is_err() {
             break;
@@ -740,6 +745,53 @@ fn real_a_connection_that_goes_quiet() {
     // One second, then three checks one second apart without an answer.
     assert!(
         start.elapsed() < Duration::from_secs(12),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// A connection that stops answering does not hold a call past its deadline
+/// or a cancellation, though `connectTimeout` is longer. The machine answers
+/// the requests of more calls than it allows channels (`MaxSessions`, 10 by
+/// default) once the connection goes on, and each of these channels closes.
+#[test]
+fn real_a_quiet_connection_and_the_deadline_of_a_call() {
+    let server = server_or_skip!();
+    let dir = Dir::new("stop");
+    let forward = Forward::start(&server);
+    let mut settings = server.settings(forward.port, &dir.join("known_hosts"));
+    settings.connect_timeout = Duration::from_secs(30);
+    let connection = open(&settings).unwrap();
+    let posix = machine(&connection);
+    assert_eq!(output(&posix, &["echo", "up"]), "up\n");
+    forward.freeze();
+    let start = Instant::now();
+    let request = ExecRequest {
+        cmd: vec!["true".to_owned()],
+        ..ExecRequest::default()
+    };
+    for call in 0..12 {
+        let clock = SystemClock::new();
+        let watch = Watch {
+            clock: &clock,
+            deadline: (call > 0).then(|| clock.elapsed() + SECOND / 10),
+        };
+        let want = if call > 0 {
+            Code::TIMEOUT
+        } else {
+            clock.canceler().request();
+            Code::CANCELED
+        };
+        let failure = posix
+            .exec(&request, &watch, &mut |_, _| {})
+            .expect_err("the call ended");
+        assert_eq!(failure.code, want, "{failure}");
+        assert_eq!(failure.progress, Progress::NotStarted, "{failure}");
+    }
+    forward.thaw();
+    assert_eq!(output(&posix, &["echo", "back"]), "back\n");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
         "{:?}",
         start.elapsed()
     );
@@ -849,7 +901,7 @@ fn real_an_unread_channel_does_not_hold_up_the_connection() {
         .map(|s| (*s).to_owned())
         .collect();
     let unread = connection
-        .start(&command, Box::new(std::io::empty()))
+        .start(&command, Box::new(std::io::empty()), &|| None)
         .unwrap();
     thread::sleep(Duration::from_secs(2));
     let start = Instant::now();

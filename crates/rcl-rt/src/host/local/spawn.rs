@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use super::{PIECE, Report, read_pieces, suppress_sigpipe};
 use crate::diag::Code;
-use crate::host::posix::{Channel, Event, Input, Transport};
+use crate::host::posix::{Channel, Event, Input, Stop, Transport};
 use crate::host::{Exit, Failure, Progress, Stream};
 
 /// Starts commands as processes of the machine of the program.
@@ -79,7 +79,13 @@ fn copy_input(mut pipe: ChildStdin, mut input: Input) -> io::Result<()> {
 }
 
 impl Transport for Spawn {
-    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
+    /// The start of a process waits for nothing, so `stop` is not asked.
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        _stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
         let Some(program) = command.first() else {
             return Err(Failure::new(
                 Code::START_FAILED,

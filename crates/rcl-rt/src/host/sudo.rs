@@ -26,7 +26,7 @@ use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::posix::{COMMAND, Channel, Event, Input, Transport};
+use super::posix::{COMMAND, Channel, Event, Input, POLL, Stop, Transport};
 use super::{Exit, Failure, Progress, Stream};
 use crate::Code;
 use crate::clock::Watch;
@@ -97,9 +97,6 @@ impl Sudo {
     }
 }
 
-/// How often the test of `sudo` looks at the clock.
-const POLL: Duration = Duration::from_millis(20);
-
 /// The most of the standard error of the test that the message keeps.
 const SAID: usize = 4096;
 
@@ -124,34 +121,21 @@ impl Sudo {
                 Box::new(Once { line, sent: 0 })
             }
         };
+        let until = Instant::now() + self.limit;
+        let late = || (Instant::now() >= until).then_some(Code::TIMEOUT);
+        let stop = || watch.stop().or_else(late);
         let mut channel = self
             .via
-            .start(&self.command(&command), input)
-            .map_err(|f| {
-                if f.code == Code::CONNECTION_LOST {
-                    f
-                } else {
-                    self.failed(&f.message)
-                }
+            .start(&self.command(&command), input, &stop)
+            .map_err(|f| match f.code {
+                Code::CONNECTION_LOST => f,
+                Code::CANCELED | Code::TIMEOUT => self.unanswered(f.code),
+                _ => self.failed(&f.message),
             })?;
-        let until = Instant::now() + self.limit;
         let mut said = Vec::new();
         loop {
-            if watch.clock.canceled() {
-                return Err(Failure::new(
-                    Code::CANCELED,
-                    Progress::NotStarted,
-                    format!(
-                        "the run was canceled while sudo as the user {} was tested",
-                        self.user
-                    ),
-                ));
-            }
-            if Instant::now() >= until || watch.passed() {
-                return Err(self.failed(&format!(
-                    "it did not answer within {}s",
-                    self.limit.as_secs_f64()
-                )));
+            if let Some(code) = stop() {
+                return Err(self.unanswered(code));
             }
             match channel.next(Some(POLL)) {
                 Some(Event::Output(Stream::Stderr, bytes)) => {
@@ -175,6 +159,25 @@ impl Sudo {
                 }
             }
         }
+    }
+
+    /// The failure of a test that was ended with `code` before `sudo`
+    /// answered.
+    fn unanswered(&self, code: Code) -> Failure {
+        if code == Code::CANCELED {
+            return Failure::new(
+                Code::CANCELED,
+                Progress::NotStarted,
+                format!(
+                    "the run was canceled while sudo as the user {} was tested",
+                    self.user
+                ),
+            );
+        }
+        self.failed(&format!(
+            "it did not answer within {}s",
+            self.limit.as_secs_f64()
+        ))
     }
 
     fn failed(&self, why: &str) -> Failure {
@@ -203,10 +206,15 @@ impl Read for Once {
 }
 
 impl Transport for Sudo {
-    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
         let line = self.command(command);
         let Some(password) = &self.password else {
-            return self.via.start(&line, input);
+            return self.via.start(&line, input, stop);
         };
         let gate = Arc::new(Gate::default());
         let mut first = Wiped(Vec::with_capacity(password.0.len() + 1));
@@ -221,7 +229,7 @@ impl Transport for Sudo {
             gate: Arc::clone(&gate),
             until: Instant::now() + self.limit,
         };
-        let channel = self.via.start(&line, Box::new(reader))?;
+        let channel = self.via.start(&line, Box::new(reader), stop)?;
         Ok(Box::new(Watched {
             inner: Some(channel),
             gate,

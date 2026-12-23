@@ -18,7 +18,8 @@ use rcl_rt::Code;
 use rcl_rt::clock::{Clock, SystemClock, Watch};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
-use rcl_rt::host::posix::{COMMAND, Channel, Input, Posix, SCRIPTS, Transport};
+use rcl_rt::host::posix::{COMMAND, Channel, Input, Posix, SCRIPTS, Stop, Transport};
+use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{
     CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileKind,
     Machine, Progress, Removal, WriteRequest,
@@ -217,9 +218,14 @@ struct Recording {
 }
 
 impl Transport for Recording {
-    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
         self.commands.lock().unwrap().push(command.to_vec());
-        self.inner.start(command, input)
+        self.inner.start(command, input, stop)
     }
 }
 
@@ -408,6 +414,119 @@ fn without_a_group_and_setsid_only_the_process_ends() {
     // SAFETY: kill(2) takes plain integers; the child is a process of
     // this test.
     unsafe { libc::kill(pids[1], libc::SIGKILL) };
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A transport that waits for its machine before it starts a command, and
+/// asks `stop` while it waits: `quiet` machines never answer, and others
+/// answer at the first question.
+struct Waiting {
+    inner: Spawn,
+    quiet: bool,
+}
+
+impl Transport for Waiting {
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(code) = stop() {
+                return Err(Failure::new(code, Progress::NotStarted, "stopped"));
+            }
+            if !self.quiet {
+                return self.inner.start(command, input, stop);
+            }
+            if Instant::now() >= until {
+                let why = "the start was not stopped";
+                return Err(Failure::new(
+                    Code::CONNECTION_LOST,
+                    Progress::NotStarted,
+                    why,
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn a_start_ends_at_the_deadline_and_at_the_cancellation() {
+    type Call = fn(&dyn Machine, &Watch<'_>) -> Result<(), Failure>;
+    let calls: [(&str, Call); 2] = [
+        ("exec", |machine, watch| {
+            machine
+                .exec(&request(&["true"]), watch, &mut |_, _| {})
+                .map(drop)
+        }),
+        ("write", |machine, watch| {
+            let request = WriteRequest {
+                path: "/nonexistent/file".into(),
+                content: Some(Vec::new()),
+                ..WriteRequest::default()
+            };
+            machine.write(&request, watch).map(drop)
+        }),
+    ];
+    let waiting = || Waiting {
+        inner: Spawn::new(),
+        quiet: true,
+    };
+    let sudo = Sudo::new(
+        Arc::new(waiting()),
+        "root",
+        Some(b"password"),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    for (name, transport) in [
+        ("plain", Arc::new(waiting()) as Arc<dyn Transport>),
+        ("sudo", Arc::new(sudo)),
+    ] {
+        let machine = Posix::new(name, transport);
+        for (call, run) in calls {
+            for (cancel, code) in [(false, Code::TIMEOUT), (true, Code::CANCELED)] {
+                let clock = SystemClock::new();
+                let canceler = clock.canceler();
+                let deadline = (!cancel).then_some(SECOND / 5);
+                let start = Instant::now();
+                let failure = std::thread::scope(|scope| {
+                    if cancel {
+                        scope.spawn(move || {
+                            std::thread::sleep(Duration::from_millis(200));
+                            canceler.request();
+                        });
+                    }
+                    run(&machine, &watch(&clock, deadline)).unwrap_err()
+                });
+                assert_eq!(failure.code, code, "{name} {call}: {failure}");
+                assert_eq!(failure.progress, Progress::NotStarted, "{name} {call}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "{name} {call} took too long"
+                );
+            }
+        }
+    }
+}
+
+/// The start of the script that ends a process comes after the stop of the
+/// call, so that stop must not end it.
+#[test]
+fn the_signals_are_sent_through_a_transport_that_asks_for_the_stop() {
+    let dir = scratch("asks");
+    let file = dir.join("pids");
+    let transport = Waiting {
+        inner: Spawn::new(),
+        quiet: false,
+    };
+    let machine = Posix::new("asks", Arc::new(transport));
+    let (r, pids) = end_at_deadline("asks", &machine, &file);
+    let left = if r.alone { &pids[..1] } else { &pids[..] };
+    gone(left, Duration::from_secs(8), "asks");
     let _ = fs::remove_dir_all(dir);
 }
 

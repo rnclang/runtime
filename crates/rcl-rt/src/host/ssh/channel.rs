@@ -26,11 +26,11 @@ use std::time::{Duration, Instant};
 use russh::client::Msg;
 use russh::{ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf, Sig};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use super::{Background, Connection};
 use crate::diag::Code;
-use crate::host::posix::{Channel, Event, Input, Transport};
+use crate::host::posix::{Channel, Event, Input, POLL, Stop, Transport, not_started};
 use crate::host::{Exit, Failure, Progress, Stream};
 
 /// The size of the pieces of the input.
@@ -98,42 +98,96 @@ fn lost(machine: &str, why: &str) -> Failure {
     )
 }
 
+/// Waits for `work`, and asks `stop` every [`POLL`]: its code ends the wait.
+fn wait<T>(
+    runtime: &tokio::runtime::Handle,
+    stop: &Stop<'_>,
+    work: impl Future<Output = T>,
+) -> Result<T, Failure> {
+    let mut work = pin!(work);
+    loop {
+        if let Some(code) = stop() {
+            return Err(not_started(code));
+        }
+        let piece = async { tokio::time::timeout(POLL, work.as_mut()).await };
+        if let Ok(done) = runtime.block_on(piece) {
+            return Ok(done);
+        }
+    }
+}
+
+impl Connection {
+    /// Opens a channel within `limit`, or `None` if the machine does not
+    /// answer by then. The request is a task of its own: if `stop` ends the
+    /// wait, the task closes the channel that the machine opens later, which
+    /// would otherwise count among the open channels of the connection.
+    fn open_channel(
+        &self,
+        limit: Duration,
+        stop: &Stop<'_>,
+    ) -> Result<Option<Result<russh::Channel<Msg>, russh::Error>>, Failure> {
+        let runtime = &self.open.background.handle;
+        let (to, mut opened) = oneshot::channel();
+        let open = Arc::clone(&self.open);
+        runtime.spawn(async move {
+            let request = open.handle().channel_open_session();
+            let answer = tokio::time::timeout(limit, request).await.ok();
+            if let Err(Some(Ok(channel))) = to.send(answer) {
+                let _ = channel.close().await;
+            }
+        });
+        match wait(runtime, stop, &mut opened) {
+            Ok(answer) => Ok(answer.unwrap_or(None)),
+            Err(failure) => {
+                opened.close();
+                if let Ok(Some(Ok(channel))) = opened.try_recv() {
+                    runtime.spawn(async move {
+                        let _ = channel.close().await;
+                    });
+                }
+                Err(failure)
+            }
+        }
+    }
+}
+
 impl Transport for Connection {
-    fn start(&self, command: &[String], input: Input) -> Result<Box<dyn Channel>, Failure> {
+    fn start(
+        &self,
+        command: &[String],
+        input: Input,
+        stop: &Stop<'_>,
+    ) -> Result<Box<dyn Channel>, Failure> {
         let open = &self.open;
         let machine = open.label.as_str();
         let runtime = &open.background.handle;
-        let handle = open.handle();
         let until = Instant::now() + open.limit;
         let mut pause = FIRST_PAUSE;
         let channel = loop {
             let left = until.saturating_duration_since(Instant::now());
-            let opened = runtime.block_on(async {
-                tokio::time::timeout(left, handle.channel_open_session()).await
-            });
-            match opened {
-                Ok(Ok(channel)) => break channel,
+            match self.open_channel(left, stop)? {
+                Some(Ok(channel)) => break channel,
                 // A server that has too many channels open refuses one
                 // more: OpenSSH says "connect failed" for a session over
                 // MaxSessions, other servers say "resource shortage" or
                 // "administratively prohibited".
-                Ok(Err(russh::Error::ChannelOpenFailure(
+                Some(Err(russh::Error::ChannelOpenFailure(
                     ChannelOpenFailure::ConnectFailed
                     | ChannelOpenFailure::AdministrativelyProhibited
                     | ChannelOpenFailure::ResourceShortage,
                 ))) if Instant::now() + pause < until => {
-                    thread::sleep(pause);
+                    wait(runtime, stop, async { tokio::time::sleep(pause).await })?;
                     pause = (pause * 2).min(LONGEST_PAUSE);
                 }
-                Ok(Err(russh::Error::ChannelOpenFailure(reason))) => {
+                Some(Err(russh::Error::ChannelOpenFailure(reason))) => {
                     return Err(Failure::new(
                         Code::START_FAILED,
                         Progress::NotStarted,
                         format!("the machine {machine} refused to open a channel: {reason:?}"),
                     ));
                 }
-                Ok(Err(e)) => return Err(lost(machine, &e.to_string())),
-                Err(_) => {
+                Some(Err(e)) => return Err(lost(machine, &e.to_string())),
+                None => {
                     return Err(lost(
                         machine,
                         &format!(
@@ -147,7 +201,7 @@ impl Transport for Connection {
         let (mut read, write) = channel.split();
         let mut early = VecDeque::new();
         let left = until.saturating_duration_since(Instant::now());
-        let answered = runtime.block_on(async {
+        let answered = wait(runtime, stop, async {
             tokio::time::timeout(left, async {
                 write
                     .exec(true, line(command))
@@ -177,9 +231,9 @@ impl Transport for Connection {
             .await
         });
         let failure = match answered {
-            Ok(Ok(())) => None,
-            Ok(Err(failure)) => Some(failure),
-            Err(_) => Some(lost(
+            Ok(Ok(Ok(()))) => None,
+            Ok(Ok(Err(failure))) | Err(failure) => Some(failure),
+            Ok(Err(_)) => Some(lost(
                 machine,
                 &format!(
                     "it did not answer a request within {}s",
