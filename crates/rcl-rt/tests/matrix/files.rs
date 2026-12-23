@@ -1007,11 +1007,13 @@ pub fn s4_2_validate_that_is_ended_leaves_the_target(on: &On) {
 }
 
 /// `validate` finds its program as `exec` does, so a command that only a
-/// shell has is no program.
+/// shell has is no program, and neither is a script without a line `#!`.
 pub fn s4_2_validate_runs_a_program_of_the_machine(on: &On) {
     on.put("file", "old", 0o644);
+    on.put("bare", "exit 0\n", 0o755);
     for cmd in [
         &["exit", "0"][..],
+        &[&on.path("bare")],
         &["return", "0"],
         &["rcl_warn", "x"],
         &["eval", ":"],

@@ -80,6 +80,22 @@ pub fn s3_1_the_elements_of_cmd_arrive_as_they_are(on: &On) {
     assert!(got == want, "{:?}", got.replace(&long, "LONG"));
     let first = output(on, "the first element", &["sh", "-c", "echo \"$0\""], &[]);
     assert_eq!(first, "sh\n");
+    // An entry of PATH that is not absolute is skipped. A shell would not
+    // skip it, and a machine behind one can give the path of the program if
+    // the entry holds a file of that name (sessions.md, section 5.1).
+    let path = [
+        ("env", env(&[("PATH", ":rel:/usr/bin:/bin")])),
+        ("workdir", s(&on.dir)),
+    ];
+    let cmd = ["sh", "-c", "echo \"$0\""];
+    assert_eq!(output(on, "relative entries", &cmd, &path), "sh\n");
+    on.put("sh", "#!/bin/sh\necho wrong\n", 0o755);
+    let first = output(on, "a file in one", &cmd, &path);
+    let name = first.trim_end();
+    assert!(
+        name == "sh" || !on.local && ["/usr/bin/sh", "/bin/sh"].contains(&name),
+        "{first}"
+    );
     // A program with the name of a command that the shell has itself. The
     // shell of BusyBox runs another tool by that name.
     let script = "mkdir bin; case $(readlink -f /bin/sh) in *busybox) ;; *) ln -s /bin/sh bin/printf; echo made ;; esac";
@@ -167,10 +183,16 @@ pub fn s3_1_the_path_of_the_process_finds_the_program(on: &On) {
 /// A program that is not found and one that cannot be started are told
 /// apart from a program that ends with 126 or 127.
 pub fn s3_1_a_program_that_cannot_start(on: &On) {
-    on.sh("mkdir dir locked && chmod 000 locked", &[]);
+    on.sh(
+        "mkdir dir locked && chmod 000 locked && mkfifo pipe && chmod 755 pipe",
+        &[],
+    );
     on.put("plain", "#!/bin/sh\n", 0o644);
     on.put("lost", "#!/no/such/interpreter\n", 0o755);
     on.put("lines", "#!/bin/sh\r\ntrue\r\n", 0o755);
+    on.put("bare", "echo ran\n", 0o755);
+    on.put("empty", "", 0o755);
+    on.put("bytes", b"\x01\x02\x03\0\x01garbage\n", 0o755);
     on.sh("ln -s none dangling", &[]);
     let cmd = |program: &str| ("cmd", strs(&[program]));
     let within = |dir: &str| ("workdir", on.at(dir));
@@ -196,6 +218,11 @@ pub fn s3_1_a_program_that_cannot_start(on: &On) {
             Code::START_FAILED,
         ),
         (
+            "a named pipe",
+            vec![cmd(&on.path("pipe"))],
+            Code::START_FAILED,
+        ),
+        (
             "a file that may not be executed",
             vec![cmd(&on.path("plain"))],
             Code::START_FAILED,
@@ -210,8 +237,29 @@ pub fn s3_1_a_program_that_cannot_start(on: &On) {
             vec![cmd(&on.path("lines"))],
             Code::START_FAILED,
         ),
+        // The system refuses these files, and a shell would run them.
         (
-            "such a script in PATH",
+            "a script without a line #!",
+            vec![cmd(&on.path("bare"))],
+            Code::START_FAILED,
+        ),
+        (
+            "such a script by its name",
+            vec![cmd("bare"), ("env", env(&[("PATH", &on.dir)]))],
+            Code::START_FAILED,
+        ),
+        (
+            "an empty file",
+            vec![cmd(&on.path("empty"))],
+            Code::START_FAILED,
+        ),
+        (
+            "bytes that are no program",
+            vec![cmd(&on.path("bytes"))],
+            Code::START_FAILED,
+        ),
+        (
+            "a script whose interpreter does not exist, in PATH",
             vec![cmd("lost"), ("env", env(&[("PATH", &on.dir)]))],
             Code::START_FAILED,
         ),
@@ -239,6 +287,12 @@ pub fn s3_1_a_program_that_cannot_start(on: &On) {
             "{row}"
         );
     }
+    let ran = on.run(&EXEC, &[cmd(&on.path("bare"))]);
+    assert!(
+        ran.message().contains("Name its interpreter"),
+        "{}",
+        ran.message()
+    );
     if !on.is_root() {
         let args = [cmd("true"), within("locked")];
         on.refuses(
@@ -287,7 +341,7 @@ pub fn s3_2_the_entries_of_env_are_added(on: &On) {
 
     // A shell cannot set these variables, and their values must not be on a
     // command line, so a machine behind a shell refuses them before the
-    // start (#215).
+    // start (sessions.md, section 5.1).
     for name in ["A.B", "UID"] {
         let args = [("cmd", strs(&["env"])), ("env", env(&[(name, "value")]))];
         let ran = on.run(&EXEC, &args);

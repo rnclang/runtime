@@ -170,6 +170,32 @@ fn executable(path: &Path) -> bool {
     unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
 }
 
+/// Whether the file at `path` starts with `#!` or like a binary of Linux or
+/// macOS. The system decides about a file that cannot be read and about
+/// anything that is no regular file: opening a named pipe would wait.
+fn has_format(path: &Path) -> bool {
+    if !path.is_file() {
+        return true;
+    }
+    let mut start = Vec::new();
+    let file = std::fs::File::open(path);
+    if file
+        .and_then(|file| file.take(4).read_to_end(&mut start))
+        .is_err()
+    {
+        return true;
+    }
+    start.starts_with(b"#!")
+        || matches!(
+            start.as_slice(),
+            b"\x7fELF"
+                | b"\xcf\xfa\xed\xfe"
+                | b"\xce\xfa\xed\xfe"
+                | b"\xca\xfe\xba\xbe"
+                | b"\xca\xfe\xba\xbf"
+        )
+}
+
 /// Finds the program of `name`: a path if it contains `/`, relative to the
 /// working directory of the process; otherwise the first directory of
 /// `path` that holds a regular file with this name that may be executed.
@@ -571,6 +597,18 @@ impl Local {
                 say!("{} is not in PATH", called)
             })
         })?;
+        let no_format = || {
+            start_failed(say!(
+                "{} cannot be started: it has no line #! and is no binary of the system. \
+                 Name its interpreter, as in [\"sh\", \"script\"]",
+                called
+            ))
+        };
+        // The execvp of glibc and of macOS, which Command calls, gives a file
+        // that the system refuses to sh. That of musl does not.
+        if !cfg!(target_env = "musl") && !has_format(&program) {
+            return Err(no_format());
+        }
 
         let mut command = Command::new(&program);
         without_secrets(&mut command);
@@ -591,6 +629,7 @@ impl Local {
                 "{} cannot be started: its interpreter does not exist",
                 called
             )),
+            _ if e.raw_os_error() == Some(libc::ENOEXEC) => no_format(),
             _ => start_failed(say!("{} cannot be started: {}", called, e)),
         })?;
 

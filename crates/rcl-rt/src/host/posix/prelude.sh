@@ -182,11 +182,26 @@ rcl_chown() {
 rcl_blind() {
 	case $1 in *[4-7]??) return 1 ;; esac
 }
+# rcl_format: whether the file rcl_f starts with #! or like a binary of Linux
+# or macOS. The system refuses another file, but the shell would take it for a
+# script and run its lines. The system decides about a file that may not be
+# read.
+rcl_format() (
+	[ -r "$rcl_f" ] || exit 0
+	LC_ALL=C
+	IFS= read -r rcl_l <"$rcl_f"
+	case $rcl_l in '#!'* | ?ELF*) exit 0 ;; esac
+	for rcl_b in '\317\372\355\376' '\316\372\355\376' '\312\376\272\276' '\312\376\272\277'; do
+		case $rcl_l in "$(printf "$rcl_b")"*) exit 0 ;; esac
+	done
+	exit 1
+)
 # rcl_search PROGRAM: finds PROGRAM by the rules of operations.md, section
 # 3.1. Sets rcl_f to its path, and rcl_x to what exec gets: PROGRAM itself
 # where exec finds the same file by that name, so that the process gets it as
 # its first argument, and the path otherwise. Without a program it fails and
 # sets rcl_y to a code and rcl_w to a text.
+rcl_nf='cannot be started: it has no line #! and is no binary of the system. Name its interpreter, as in ["sh", "script"]'
 rcl_search() {
 	rcl_f=$1
 	case $1 in
@@ -195,7 +210,9 @@ rcl_search() {
 		rcl_y=5102 rcl_w='does not exist'
 		[ -e "$1" ] || [ -L "$1" ] || return 1
 		rcl_y=5103 rcl_w='cannot be started: it is not a file that may be executed'
-		[ -f "$1" ] && [ -x "$1" ]
+		[ -f "$1" ] && [ -x "$1" ] || return 1
+		rcl_w=$rcl_nf
+		rcl_format
 		return
 		;;
 	esac
@@ -209,15 +226,17 @@ rcl_search() {
 			rcl_f=$rcl_d/$1
 			break
 		fi ;;
-		*) rcl_s=1 ;;
+		*) if [ -e "${rcl_d:-.}/$1" ]; then rcl_s=1; fi ;;
 		esac
 	done
 	IFS=$rcl_o
 	set +f
 	[ -n "$rcl_f" ] || return 1
+	rcl_y=5103 rcl_w=$rcl_nf
+	rcl_format || return 1
 	rcl_x=$rcl_f
-	# exec does not skip an entry that is empty or relative. A shell of
-	# BusyBox that prefers its own tools to those of PATH knows cat without
-	# any PATH.
+	# exec does not skip an entry that is empty or relative, so it would take
+	# a file of that name there. A shell of BusyBox that prefers its own tools
+	# to those of PATH knows cat without any PATH.
 	if [ -z "$rcl_s" ] && ! (PATH=/dev/null && command -v cat) >/dev/null 2>&1; then rcl_x=$1; fi
 }
