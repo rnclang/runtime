@@ -214,18 +214,23 @@ can see such code.
 written in IR against it in both link modes, checks that a program holds no
 symbol of an operation that it does not use, and neither the ssh client nor
 the https client unless it opens an ssh session or sends requests, checks
-the size of the program with `ssh` and `sudo`, and runs the programs where
-the machine can (docs/abi.md, section Tests).
+the sizes of the program with one `message` and of the program with `ssh`
+and `sudo`, and runs the programs where the machine can (docs/abi.md,
+section Tests). A change that makes a program larger than its limit in
+`xtask/src/abi_test.rs` makes the runtime smaller, or raises the limit and
+gives the reason in its pull request.
 
 `cargo xtask abi-test --target <triple> --variant test` does the same with
-the test pack, and runs every program again, without `RUNCIL_WORLD`. It also
-links `crates/rcl-rt-pack/tests/world.ll`, the example of
-conformance/README.md as a program of one case, and runs it in five run
-cases: the task stands for the harness on two pipes, answers the requests
-of the program, and compares the exit status, the standard output, every
-request, and the event `end`. Then it starts that program and the sample
-program with a value of `RUNCIL_WORLD` that names one descriptor, and
-expects the status 2 from both entries.
+the test pack, except that it does not check the size of the program with
+one `message`: a test pack also holds the scripted host. It runs every
+program again, without `RUNCIL_WORLD`. It also links
+`crates/rcl-rt-pack/tests/world.ll`, the example of conformance/README.md as
+a program of one case, and runs it in five run cases: the task stands for
+the harness on two pipes, answers the requests of the program, and compares
+the exit status, the standard output, every request, and the event `end`.
+Then it starts that program and the sample program with a value of
+`RUNCIL_WORLD` that names one descriptor, and expects the status 2 from both
+entries.
 
 The workflow `Packs` builds and tests the four packs on Linux runners for
 Linux and on macOS runners for macOS, and writes the size of every file into
