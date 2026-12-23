@@ -22,6 +22,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -278,33 +280,66 @@ impl Collected {
     }
 }
 
+/// The process group that a started process leads.
+#[derive(Clone)]
+struct Group {
+    id: libc::pid_t,
+    /// Whether the leader ended and was waited for.
+    waited: Arc<AtomicBool>,
+}
+
+impl Group {
+    fn new(id: u32) -> Group {
+        Group {
+            id: libc::pid_t::try_from(id).unwrap_or(libc::pid_t::MAX),
+            waited: Arc::default(),
+        }
+    }
+
+    /// Sends `signal` to every process of the group, and says whether one
+    /// of them can get it. The signal 0 only asks.
+    fn signal(&self, signal: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: kill(2) takes plain integers and touches no memory of this
+        // process. The group keeps its id while a process of it lives, so
+        // the signal reaches the group of the child or no process.
+        if unsafe { libc::kill(-self.id, signal) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Whether the group has no process left to wait for.
+    ///
+    /// `EPERM` alone does not say so. macOS gives it while the group has
+    /// only processes that ended and were not waited for, and every system
+    /// gives it for the processes of another user. The leader decides then:
+    /// a process of another user that is left after it cannot be ended.
+    fn gone(&self) -> bool {
+        let waited = self.waited.load(Ordering::Acquire);
+        self.signal(0)
+            .is_err_and(|e| waited || e.raw_os_error() != Some(libc::EPERM))
+    }
+}
+
 /// Sends `SIGTERM` to a process group, and `SIGKILL` [`GRACE`] later if a
 /// process of it is still there. The clock keeps the thread that waits.
-fn end_group(group: libc::pid_t, clock: &dyn Clock) {
-    // SAFETY: kill(2) takes plain integers and touches no memory of this
-    // process. The group keeps its id while a process of it lives, so the
-    // signal reaches the group of the child or no process.
-    unsafe { libc::kill(-group, libc::SIGTERM) };
+fn end_group(group: &Group, clock: &dyn Clock) {
+    let _ = group.signal(libc::SIGTERM);
+    let group = group.clone();
     let ender = thread::spawn(move || {
         let start = std::time::Instant::now();
-        loop {
-            // SAFETY: as above; the signal 0 only asks whether the group
-            // still has a process.
-            if unsafe { libc::kill(-group, 0) } != 0 {
+        while !group.gone() {
+            if start.elapsed() >= GRACE {
+                let _ = group.signal(libc::SIGKILL);
+                // The group is gone when its processes have been waited
+                // for: the leader by the thread that waits for it.
+                let killed = std::time::Instant::now();
+                while !group.gone() && killed.elapsed() < DRAIN {
+                    thread::sleep(POLL);
+                }
                 return;
             }
-            if start.elapsed() >= GRACE {
-                break;
-            }
-            thread::sleep(POLL);
-        }
-        // SAFETY: as above.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        // The group is gone when its processes have been waited for: the
-        // leader by the thread that waits for it.
-        let killed = std::time::Instant::now();
-        // SAFETY: as above.
-        while unsafe { libc::kill(-group, 0) } == 0 && killed.elapsed() < DRAIN {
             thread::sleep(POLL);
         }
     });
@@ -316,7 +351,7 @@ fn end_group(group: libc::pid_t, clock: &dyn Clock) {
 /// is canceled or the deadline of `watch` passes first, ends the process
 /// group and waits [`DRAIN`] at most for the rest.
 fn collect(
-    group: libc::pid_t,
+    group: &Group,
     reports: &Receiver<Report>,
     watch: &Watch<'_>,
     output: &mut dyn FnMut(Stream, &[u8]),
@@ -489,11 +524,14 @@ impl Machine for Local {
         if let Some(pipe) = child.stderr.take() {
             read_pieces(Stream::Stderr, pipe, to.clone());
         }
-        let group = libc::pid_t::try_from(child.id()).unwrap_or(libc::pid_t::MAX);
+        let group = Group::new(child.id());
+        let waited = Arc::clone(&group.waited);
         thread::spawn(move || {
-            let _ = to.send(Report::Exited(child.wait()));
+            let status = child.wait();
+            waited.store(true, Ordering::Release);
+            let _ = to.send(Report::Exited(status));
         });
-        let got = collect(group, &reports, watch, output);
+        let got = collect(&group, &reports, watch, output);
         let stopped = got.stopped;
         let (stdout, stderr) = (got.stdout, got.stderr);
         let status = match (got.status, stopped) {
@@ -623,6 +661,38 @@ mod tests {
         assert_eq!(dir.kind, FileKind::Directory);
         assert_eq!(dir.size, 0);
         assert_eq!(Local.stat("/").unwrap().unwrap().kind, FileKind::Directory);
+    }
+
+    /// A leader that ended stays in its group until someone waits for it.
+    /// `kill` gives `EPERM` for such a group on macOS, and success on Linux.
+    #[test]
+    fn a_group_is_gone_when_its_leader_was_waited_for() {
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = Group::new(child.id());
+        assert!(!group.gone(), "the leader runs");
+
+        group.signal(libc::SIGKILL).unwrap();
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        // SAFETY: waitid(2) writes to `info`, which lives for the call. With
+        // WNOWAIT the child stays as it is: ended and not waited for.
+        let ended = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(ended, 0, "{}", std::io::Error::last_os_error());
+        assert!(!group.gone(), "the leader ended and was not waited for");
+
+        child.wait().unwrap();
+        group.waited.store(true, Ordering::Release);
+        assert!(group.gone(), "the leader was waited for");
     }
 
     #[test]
