@@ -19,6 +19,7 @@
 //! processes, and the calling thread gives up the wait at the limits
 //! (`aside`).
 
+use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Cursor, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -177,32 +178,6 @@ fn executable(path: &Path) -> bool {
     // SAFETY: `c` is a valid C string that lives for the call, and access(2)
     // only reads it.
     unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
-}
-
-/// Whether the file at `path` starts with `#!` or like a binary of Linux or
-/// macOS. The system decides about a file that cannot be read and about
-/// anything that is no regular file: opening a named pipe would wait.
-fn has_format(path: &Path) -> bool {
-    if !path.is_file() {
-        return true;
-    }
-    let mut start = Vec::new();
-    let file = std::fs::File::open(path);
-    if file
-        .and_then(|file| file.take(4).read_to_end(&mut start))
-        .is_err()
-    {
-        return true;
-    }
-    start.starts_with(b"#!")
-        || matches!(
-            start.as_slice(),
-            b"\x7fELF"
-                | b"\xcf\xfa\xed\xfe"
-                | b"\xce\xfa\xed\xfe"
-                | b"\xca\xfe\xba\xbe"
-                | b"\xca\xfe\xba\xbf"
-        )
 }
 
 /// Finds the program of `name`: a path if it contains `/`, relative to the
@@ -857,16 +832,9 @@ impl Local {
                 called
             ))
         };
-        // The execvp of glibc and of macOS, which Command calls, gives a file
-        // that the system refuses to sh. That of musl does not.
-        if !cfg!(target_env = "musl") && !has_format(&program) {
-            return Err(no_format());
-        }
-
         let mut command = Command::new(&program);
         without_secrets(&mut command);
         command
-            .arg0(name)
             .args(&request.cmd[1..])
             .envs(request.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&workdir)
@@ -875,6 +843,8 @@ impl Local {
             .stderr(Stdio::piped())
             .process_group(0);
         empty_signal_mask(&mut command);
+        without_shell(&mut command, name)
+            .map_err(|e| start_failed(say!("{} cannot be started: {}", called, e)))?;
         caller.check()?;
         let child = command.spawn().map_err(|e| match e.kind() {
             // The program is there, so what is missing is the interpreter
@@ -941,6 +911,78 @@ pub(crate) fn empty_signal_mask(command: &mut Command) {
             }
             Ok(())
         });
+    }
+}
+
+/// Lets the child of `command` start its program itself, with the first
+/// argument `name`, as the last thing before the exec of [`Command`]. That
+/// one is execvp(3), and those of glibc and of macOS give a file that the
+/// system refuses to `sh`, which runs its lines (rnclang/runtime#307).
+fn without_shell(command: &mut Command, name: &str) -> std::io::Result<()> {
+    let image = Image::new(command, name)?;
+    // SAFETY: the function runs in the child between fork and exec, and
+    // calls only execve(2), which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || Err(image.start()));
+    }
+    Ok(())
+}
+
+/// What execve(2) gets. It is made before the fork, because the child must
+/// not allocate memory.
+struct Image {
+    program: CString,
+    /// What the pointers of `args` and `env` point to.
+    _strings: Vec<CString>,
+    args: Vec<*const libc::c_char>,
+    env: Vec<*const libc::c_char>,
+}
+
+// SAFETY: the pointers point into the heap memory of `_strings`, which stays
+// where it is when the value moves, and which nobody changes.
+unsafe impl Send for Image {}
+// SAFETY: as above, and a shared reference only reads.
+unsafe impl Sync for Image {}
+
+impl Image {
+    fn new(command: &Command, name: &str) -> std::io::Result<Image> {
+        let mut vars: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => vars.insert(key.into(), value.into()),
+                None => vars.remove(key),
+            };
+        }
+        let mut strings = vec![CString::new(name)?];
+        for arg in command.get_args() {
+            strings.push(CString::new(arg.as_bytes())?);
+        }
+        let args = strings.len();
+        for (key, value) in vars {
+            strings.push(CString::new(
+                [key.as_bytes(), b"=", value.as_bytes()].concat(),
+            )?);
+        }
+        let list = |strings: &[CString]| {
+            let end = std::iter::once(std::ptr::null());
+            strings.iter().map(|s| s.as_ptr()).chain(end).collect()
+        };
+        Ok(Image {
+            program: CString::new(command.get_program().as_bytes())?,
+            args: list(&strings[..args]),
+            env: list(&strings[args..]),
+            _strings: strings,
+        })
+    }
+
+    /// Replaces the process by the program. Returns only when the system
+    /// refuses that.
+    fn start(&self) -> std::io::Error {
+        // SAFETY: the path is a C string, and both lists hold pointers to C
+        // strings that live as long as `self`, with a null pointer at the
+        // end.
+        unsafe { libc::execve(self.program.as_ptr(), self.args.as_ptr(), self.env.as_ptr()) };
+        std::io::Error::last_os_error()
     }
 }
 

@@ -218,7 +218,7 @@ pub struct RunError {
     /// invocation. The message stays as its author wrote it, and a scenario
     /// does not see this position. The steps around the operation fail with
     /// the same error, so a sink reports the position only for the operation
-    /// ([`inside`]) and for the run.
+    /// and for the run.
     pub inside: Option<Position>,
 }
 

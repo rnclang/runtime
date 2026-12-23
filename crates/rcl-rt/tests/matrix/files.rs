@@ -1026,6 +1026,18 @@ pub fn s4_2_validate_runs_a_program_of_the_machine(on: &On) {
         on.refuses(&cmd.join(" "), &FILE, &args, Code::VALIDATION_FAILED);
         assert_eq!(on.get("file").text(), "old", "{cmd:?}");
     }
+    // A file that starts like a binary, but the system refuses it. The
+    // shell of another machine may try it (sessions.md, section 5.1).
+    if on.local {
+        on.put("binary", b"\x7fELF\nexit 0\n", 0o755);
+        let args = [
+            ("path", on.at("file")),
+            content("new"),
+            ("validate", strs(&[&on.path("binary")])),
+        ];
+        on.refuses("a binary", &FILE, &args, Code::VALIDATION_FAILED);
+        assert_eq!(on.get("file").text(), "old");
+    }
     let args = [
         ("path", on.at("file")),
         content("new"),
