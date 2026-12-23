@@ -27,6 +27,8 @@ use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::local::Local;
 use crate::host::{Connection, Failure, Machine, NetSettings, Network, Progress, Route};
+use crate::message::{Message, Quote, Shown, public};
+use crate::say;
 
 pub use message::{Answer, Body, basic};
 pub use url::Url;
@@ -146,12 +148,8 @@ impl<'a> Client<'a> {
     }
 
     /// The server for messages.
-    fn server(&self, url: &Url) -> String {
-        if self.public {
-            format!("the server {}", url.place())
-        } else {
-            "the server".to_owned()
-        }
+    fn server(&self, url: &Url) -> Shown {
+        Quote::new(format_args!("the server {}", url.place()), self.public).or("the server")
     }
 
     /// Opens a connection to the proxy, or to the server without one.
@@ -165,11 +163,11 @@ impl<'a> Client<'a> {
                     return stop;
                 }
                 let peer = match proxy {
-                    Some(proxy) => format!("the proxy {}", proxy.place()),
-                    None => self.server(url),
+                    Some(proxy) => say!("the proxy {}", public(proxy.place())),
+                    None => self.server(url).into(),
                 };
                 Failure {
-                    message: format!("{peer} was not reached: {}", failure.message),
+                    message: say!("{} was not reached: {}", peer, failure.message),
                     ..failure
                 }
             })?;
@@ -182,18 +180,18 @@ impl<'a> Client<'a> {
 
     /// Asks the proxy for a tunnel to the server.
     fn tunnel(&self, wire: Wire<'a>, proxy: &Url, url: &Url) -> Result<Wire<'a>, Failure> {
-        let refused = |why: String| {
-            let mut to = self.server(url);
-            to.insert_str(0, "a tunnel to ");
-            unreachable(format!(
-                "the proxy {} did not open {to}: {why}",
-                proxy.place()
+        let refused = |why: Message| {
+            unreachable(say!(
+                "the proxy {} did not open a tunnel to {}: {}",
+                public(proxy.place()),
+                self.server(url),
+                why
             ))
         };
         let (wire, status) = message::tunnel(wire, proxy, url)
-            .map_err(|e| Failure::from_io(e).unwrap_or_else(|e| refused(e.to_string())))?;
+            .map_err(|e| Failure::from_io(e).unwrap_or_else(|e| refused(say!("{}", e))))?;
         if !(200..300).contains(&status) {
-            return Err(refused(format!("it answered with the status {status}")));
+            return Err(refused(say!("it answered with the status {}", status)));
         }
         Ok(wire)
     }
@@ -204,21 +202,22 @@ impl<'a> Client<'a> {
         mut wire: Wire<'a>,
         url: &Url,
     ) -> Result<StreamOwned<ClientConnection, Wire<'a>>, Failure> {
-        let failed = |e: &dyn std::fmt::Display, client: &Self| {
-            unreachable(format!("no TLS connection to {}: {e}", client.server(url)))
+        let failed = |why: Message, client: &Self| {
+            unreachable(say!("no TLS connection to {}: {}", client.server(url), why))
         };
         let config = match &self.tls {
             Some(config) => Arc::clone(config),
             None => {
                 let now = self.watch.clock.now();
                 let config = trust::config(self.ca, &self.settings.store, now)
-                    .map_err(|e| failed(&e, self))?;
+                    .map_err(|e| failed(e.to_string().into(), self))?;
                 Arc::clone(self.tls.insert(Arc::new(config)))
             }
         };
         let name = ServerName::try_from(url.host.clone())
-            .map_err(|_| failed(&"its name is not a DNS name or an address", self))?;
-        let mut tls = ClientConnection::new(config, name).map_err(|e| failed(&e, self))?;
+            .map_err(|_| failed("its name is not a DNS name or an address".into(), self))?;
+        let mut tls =
+            ClientConnection::new(config, name).map_err(|e| failed(e.to_string().into(), self))?;
         while tls.is_handshaking() {
             tls.complete_io(&mut wire)
                 .map_err(|e| match Failure::from_io(e) {
@@ -227,13 +226,13 @@ impl<'a> Client<'a> {
                         Some(rustls::Error::InvalidCertificate(why)) => Failure::new(
                             Code::SERVER_NOT_TRUSTED,
                             Progress::NotStarted,
-                            format!(
+                            say!(
                                 "the certificate of {} is not trusted: {}",
                                 self.server(url),
                                 trust::why(why)
                             ),
                         ),
-                        _ => failed(&e, self),
+                        _ => failed(say!("{}", e), self),
                     },
                 })?;
         }
@@ -243,7 +242,7 @@ impl<'a> Client<'a> {
 }
 
 /// A server or a proxy that was not reached.
-fn unreachable(message: impl Into<String>) -> Failure {
+fn unreachable(message: impl Into<Message>) -> Failure {
     Failure::new(Code::SERVER_UNREACHABLE, Progress::NotStarted, message)
 }
 
@@ -286,7 +285,7 @@ impl Wire<'_> {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "no answer within connectTimeout",
+                    Message::from("no answer within connectTimeout"),
                 ));
             }
             match f(&mut *self.connection) {

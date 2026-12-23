@@ -22,8 +22,10 @@ use crate::diag::Code;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Outcome};
 use crate::host::{Failure, Progress};
+use crate::message::{Message, public};
 use crate::net::{Answer, Client, Content, Request, Url, basic};
 use crate::op::fs::check_range;
+use crate::say;
 use crate::value::Value;
 
 /// `connectTimeout` without the argument: 30 seconds.
@@ -56,12 +58,12 @@ fn is_token(text: &str) -> bool {
 
 /// Checks the arguments that the network operations share (network.md,
 /// section 4). `url` is the name of the argument that holds the URL.
-fn check(info: &OpInfo, args: &Args, url: &str) -> Result<(), ArgError> {
-    let bad = |name: &str, why: &str| {
-        Err(ArgError {
-            index: info.arg_index(name).unwrap_or_default(),
-            message: format!("{name} of {} {why}", info.name),
-        })
+fn check(info: &OpInfo, args: &Args, url: &'static str) -> Result<(), ArgError> {
+    let bad = |name: &'static str, why: Message| {
+        Err(ArgError::new(
+            info.arg_index(name).unwrap_or_default(),
+            say!("{} of {} {}", public(name), public(info.name), why),
+        ))
     };
     match arg(info, args, url).as_str().map(Url::parse) {
         Some(Ok(Url {
@@ -70,20 +72,23 @@ fn check(info: &OpInfo, args: &Args, url: &str) -> Result<(), ArgError> {
         })) if user.contains(':') => {
             return bad(
                 url,
-                "has a colon in its user name, which ends there in a request",
+                "has a colon in its user name, which ends there in a request".into(),
             );
         }
         Some(Ok(_)) => {}
-        Some(Err(why)) => return bad(url, &format!("is not a usable URL: {why}")),
-        None => return bad(url, "is required"),
+        Some(Err(why)) => return bad(url, say!("is not a usable URL: {}", public(why))),
+        None => return bad(url, "is required".into()),
     }
     if let Some(headers) = arg(info, args, "headers").as_map() {
-        // The names are public, the values are not (network.md, section 4.2).
+        let index = info.arg_index("headers").unwrap_or_default();
         for (name, value) in headers.iter() {
             if !is_token(name) {
                 return bad(
                     "headers",
-                    &format!("has the name {name:?}, which HTTP does not allow"),
+                    say!(
+                        "has the name {}, which HTTP does not allow",
+                        args.quote_name(index, name)
+                    ),
                 );
             }
             if value
@@ -92,7 +97,10 @@ fn check(info: &OpInfo, args: &Args, url: &str) -> Result<(), ArgError> {
             {
                 return bad(
                     "headers",
-                    &format!("has a line break or U+0000 in the value of {name}"),
+                    say!(
+                        "has a line break or U+0000 in the value of {}",
+                        args.quote_name(index, name)
+                    ),
                 );
             }
         }
@@ -101,13 +109,16 @@ fn check(info: &OpInfo, args: &Args, url: &str) -> Result<(), ArgError> {
         .as_str()
         .is_some_and(|user| user.contains(':'))
     {
-        return bad("user", "has a colon, which ends a user name in a request");
+        return bad(
+            "user",
+            "has a colon, which ends a user name in a request".into(),
+        );
     }
     if arg(info, args, "connectTimeout")
         .as_duration()
         .is_some_and(|limit| limit < 1)
     {
-        return bad("connectTimeout", "must be above 0s");
+        return bad("connectTimeout", "must be above 0s".into());
     }
     for (name, range) in [
         ("expect", 100..=599),
@@ -163,7 +174,12 @@ impl<'a> Requests<'a> {
             Failure::new(
                 Code::INVALID_ARGUMENT,
                 Progress::NotStarted,
-                format!("{url} of {} is not a usable URL: {why}", info.name),
+                say!(
+                    "{} of {} is not a usable URL: {}",
+                    public(url),
+                    public(info.name),
+                    public(why)
+                ),
             )
         })?;
         // `user` replaces the login of the URL, and `password` alone only
@@ -313,11 +329,11 @@ impl Got {
 
 /// An answer whose status is not accepted. `stayed` says why the answer is a
 /// redirection that was not followed.
-fn unaccepted(status: i64, stayed: Option<&str>) -> Failure {
-    let mut message = format!("the server answered with the status {status}");
+fn unaccepted(status: i64, stayed: Option<&'static str>) -> Failure {
+    let mut message = say!("the server answered with the status {}", status);
     if let Some(why) = stayed {
-        message.push_str(", and the redirection was not followed: ");
-        message.push_str(why);
+        message.push(", and the redirection was not followed: ");
+        message.push(why);
     }
     Failure::new(Code::UNACCEPTED_STATUS, Progress::Completed, message)
 }

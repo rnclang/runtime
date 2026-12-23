@@ -14,8 +14,10 @@ use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, FileKind, Progress, Removal, WriteRequest};
+use crate::message::{Message, public};
 use crate::op::contract::{self, file};
 use crate::op::fs::{as_bytes, check_enum, check_path, check_range, check_stream, failed, read};
+use crate::say;
 use crate::value::Kind;
 
 /// The operation `file`.
@@ -32,7 +34,7 @@ pub(crate) const STATES: [&str; 2] = ["present", "absent"];
 /// any call of the machine, at the operation and with the outcome
 /// `notStarted` (operations.md, section 1.3). The failure is one of the
 /// binding, so no other try is made (execution.md, section 3.2).
-pub(crate) fn invalid(message: impl Into<String>) -> Outcome {
+pub(crate) fn invalid(message: impl Into<Message>) -> Outcome {
     failed(Failure::new(
         Code::INVALID_ARGUMENT,
         Progress::NotStarted,
@@ -61,16 +63,16 @@ fn content(args: &Args) -> Option<Vec<u8>> {
 }
 
 /// The combinations of arguments that fail before the operation starts.
-fn combinations(args: &Args) -> Result<(), String> {
+fn combinations(args: &Args) -> Result<(), Message> {
     if absent(args, file::STATE) {
         let others = (0..contract::FILE.args.len())
             .filter(|&i| i != file::PATH && i != file::STATE && given(args, i))
             .map(|i| contract::FILE.args[i])
             .collect::<Vec<_>>();
         if !others.is_empty() {
-            return Err(format!(
+            return Err(say!(
                 "file with state \"absent\" takes no {}",
-                others.join(", ")
+                public(others.join(", "))
             ));
         }
         return Ok(());
@@ -78,9 +80,9 @@ fn combinations(args: &Args) -> Result<(), String> {
     if !given(args, file::CONTENT) {
         for index in [file::VALIDATE, file::BACKUP] {
             if given(args, index) {
-                return Err(format!(
+                return Err(say!(
                     "file without content takes no {}",
-                    contract::FILE.args[index]
+                    public(contract::FILE.args[index])
                 ));
             }
         }
@@ -92,7 +94,7 @@ fn combinations(args: &Args) -> Result<(), String> {
             .components()
             .eq(std::path::Path::new(path).components())
     {
-        return Err("backup of file must not be its path".to_owned());
+        return Err("backup of file must not be its path".into());
     }
     Ok(())
 }
@@ -116,7 +118,10 @@ fn backup<'a>(
         Some(found) if found.kind != FileKind::File => Err(Failure::new(
             Code::WRONG_FILE_KIND,
             Progress::Completed,
-            format!("backup {backup} is not a regular file; a copy is never written through it"),
+            say!(
+                "backup {} is not a regular file; a copy is never written through it",
+                public(backup)
+            ),
         )),
         _ => Ok(Some(backup)),
     }
@@ -138,10 +143,10 @@ impl Operation for File {
             let words: Vec<&str> = cmd.iter().map(|w| w.as_str().unwrap_or_default()).collect();
             if words.first().is_none_or(|w| w.is_empty()) || words.iter().any(|w| w.contains('\0'))
             {
-                return Err(ArgError {
-                    index: file::VALIDATE,
-                    message: "validate of file needs a program, and no word with U+0000".to_owned(),
-                });
+                return Err(ArgError::new(
+                    file::VALIDATE,
+                    "validate of file needs a program, and no word with U+0000",
+                ));
             }
         }
         Ok(())
@@ -189,7 +194,7 @@ impl Operation for File {
         };
         match written {
             Ok(written) => Outcome {
-                warnings: written.warnings,
+                warnings: written.warnings.into_iter().map(Message::from).collect(),
                 ..Outcome::success(Some(written.changed), Vec::new())
             },
             Err(f) => failed(f),
@@ -226,7 +231,10 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
         failed(Failure::new(
             Code::WRONG_FILE_KIND,
             Progress::Completed,
-            format!("{path} is neither a regular file nor a symbolic link"),
+            say!(
+                "{} is neither a regular file nor a symbolic link",
+                public(path)
+            ),
         ))
     };
     if absent(args, file::STATE) {
@@ -248,7 +256,7 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
                 failed(Failure::new(
                     Code::FILE_NOT_FOUND,
                     Progress::Completed,
-                    format!("nothing has the path {path}"),
+                    say!("nothing has the path {}", public(path)),
                 )),
                 None,
             ),

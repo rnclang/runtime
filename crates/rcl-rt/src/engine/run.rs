@@ -11,12 +11,14 @@ use crate::engine::op::{self, Diff, Progress};
 use crate::engine::repeat::Limits;
 use crate::engine::session::{Session, Steps, Which};
 use crate::engine::{
-    Binding, Cx, Expr, Frame, Handler, Match, Notify, Param, Program, STEP_SLOTS, Sequence, Step,
-    Stop, sequence_result,
+    Binding, Cx, Expr, Frame, Handler, Level, Match, Notify, Param, Program, STEP_SLOTS, Sequence,
+    Step, Stop, sequence_result,
 };
 use crate::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo, StepState};
 use crate::host::Machine;
+use crate::message::{Message, Quote, Shown};
 use crate::ops;
+use crate::say;
 use crate::session::{Provider, SessionType, Settings as Bound};
 use crate::terminal::Terminal;
 use crate::value::{Kind, RecordType, StrRef, Value, notation};
@@ -276,7 +278,7 @@ impl<'s, 'r> Engine<'s, 'r> {
 #[derive(Clone, Debug)]
 pub(super) struct Fault {
     pub code: Code,
-    pub message: String,
+    pub message: Shown,
     /// Where the failure happened.
     pub at: Option<Position>,
     /// The module invocations that the failure left, from the innermost
@@ -292,6 +294,15 @@ pub(super) struct Fault {
     /// whose sequence it ends fails as with a failure of its binding
     /// (sessions.md, section 2.1). The owner clears the mark.
     pub binding: bool,
+}
+
+/// An error of evaluation whose message can be shown. The engine makes one
+/// where it knows the level of the expression.
+#[derive(Clone, Debug)]
+pub(super) struct Refused {
+    pub code: Code,
+    pub pos: Pos,
+    pub message: Shown,
 }
 
 impl Fault {
@@ -571,11 +582,11 @@ impl Engine<'_, '_> {
     }
 
     /// The failure of an evaluation, as it leaves the expression.
-    pub(super) fn fault(&self, e: EvalError, progress: Progress) -> Fault {
+    pub(super) fn fault(&self, e: Refused, progress: Progress) -> Fault {
         Fault {
             code: e.code,
             at: self.env.program.position(e.pos).cloned(),
-            message: super::error_message(e, &self.env.program.positions),
+            message: e.message,
             frames: Vec::new(),
             progress,
             cleanup: None,
@@ -588,12 +599,12 @@ impl Engine<'_, '_> {
         &self,
         code: Code,
         pos: Pos,
-        message: &str,
+        message: impl Into<Shown>,
         progress: Progress,
     ) -> Fault {
         Fault {
             code,
-            message: message.to_owned(),
+            message: message.into(),
             at: Some(self.position(pos).clone()),
             frames: Vec::new(),
             progress,
@@ -602,16 +613,26 @@ impl Engine<'_, '_> {
         }
     }
 
-    pub(super) fn eval(&mut self, expr: &Expr, frame: &Frame<'_>) -> Result<Value, EvalError> {
+    /// The error of an expression with the level `level`. One of a value
+    /// that is not public quotes nothing (secrets.md, section 7). Its code
+    /// and position stay.
+    fn refused(&self, mut e: EvalError, level: Level) -> Refused {
+        if !level.is_public() {
+            e.message = "the evaluation of a value that is not public failed".to_owned();
+        }
+        let (code, pos) = (e.code, e.pos);
+        let text = super::error_message(e, &self.env.program.positions);
+        Refused {
+            code,
+            pos,
+            message: Message::from(text).shown(Level::Public),
+        }
+    }
+
+    pub(super) fn eval(&mut self, expr: &Expr, frame: &Frame<'_>) -> Result<Value, Refused> {
         match (expr.thunk)(&mut self.cx, frame) {
             Ok(v) => Ok(v),
-            // An error of a value that is not public quotes nothing
-            // (secrets.md, section 7). Its code and position stay.
-            Err(Stop::Error(mut e)) if !expr.level.is_public() => {
-                e.message = "the evaluation of a value that is not public failed".to_owned();
-                Err(e)
-            }
-            Err(Stop::Error(e)) => Err(e),
+            Err(Stop::Error(e)) => Err(self.refused(e, expr.level)),
             // The place of the expression decides what an unknown value
             // does (dry-run.md, section 3.3).
             Err(Stop::Unknown) => {
@@ -633,7 +654,7 @@ impl Engine<'_, '_> {
         params: &[Param],
         frame: &mut Frame<'_>,
         args: Vec<Option<Value>>,
-    ) -> Result<(), EvalError> {
+    ) -> Result<(), Refused> {
         let mut done = vec![false; params.len()];
         for ((param, arg), done) in params.iter().zip(args).zip(&mut done) {
             if let Some(value) = arg {
@@ -653,7 +674,7 @@ impl Engine<'_, '_> {
         index: usize,
         frame: &mut Frame<'_>,
         done: &mut [bool],
-    ) -> Result<(), EvalError> {
+    ) -> Result<(), Refused> {
         if done[index] {
             return Ok(());
         }
@@ -953,15 +974,19 @@ impl Engine<'_, '_> {
         ty: &'static dyn SessionType,
         binding: &Binding,
         frame: &Frame<'_>,
-    ) -> Result<Bound, EvalError> {
+    ) -> Result<Bound, Refused> {
         let info = ty.info();
         let mut settings = Bound::defaults(info);
         for (index, expr) in &binding.args {
             let value = self.eval(expr, frame)?;
             if let Err(message) = info.settings[*index].check(&value) {
-                return Err(EvalError::new(Code::INVALID_ARGUMENT, expr.pos, &message));
+                return Err(Refused {
+                    code: Code::INVALID_ARGUMENT,
+                    pos: expr.pos,
+                    message: message.shown(expr.level),
+                });
             }
-            settings.set(*index, value);
+            settings.set(*index, value, expr.level);
         }
         Ok(settings)
     }
@@ -1070,7 +1095,11 @@ impl Engine<'_, '_> {
             None => Err(self.fault_at(
                 Code::NO_MATCHING_CASE,
                 m.subject.pos,
-                &format!("no case fits the subject {}", notation::write(&subject)),
+                say!(
+                    "no case fits the subject {}",
+                    Quote::new(notation::write(&subject), m.subject.level.is_public())
+                )
+                .shown(m.subject.level),
                 Progress::NotStarted,
             )),
         }

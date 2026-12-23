@@ -137,7 +137,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
     let inner = Position::new("site.rcl", 3, 9);
     let error = RunError {
         code: Code::UNACCEPTED_EXIT_CODE,
-        message: "make ended with the exit code 2".to_owned(),
+        message: "make ended with the exit code 2".into(),
         at: Some(inner.clone()),
         frames: Vec::new(),
     };
@@ -199,7 +199,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
             time: EPOCH,
             session: "web",
             machine: "web1",
-            error: Some("the connection was lost"),
+            error: Some(&"the connection was lost".into()),
         },
         Event::Finished {
             time: EPOCH,
@@ -221,7 +221,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         },
         Event::Warning {
             time: EPOCH,
-            message: "the record of the run cannot be written",
+            message: &"the record of the run cannot be written".into(),
         },
         Event::End {
             time: EPOCH,
@@ -243,7 +243,7 @@ fn only_the_end_of_a_run_has_the_frames_of_a_failure() {
     let at = Position::new("lib/b.rcl", 4, 1);
     let error = |frames: &[Position]| RunError {
         code: Code::EXPLICIT_FAILURE,
-        message: "stop".to_owned(),
+        message: "stop".into(),
         at: Some(at.clone()),
         frames: frames.to_vec(),
     };
@@ -423,7 +423,7 @@ fn a_warning_is_a_line_of_its_own() {
     let mut sink = Text::new(Vec::new(), Style::default());
     sink.event(&Event::Warning {
         time: EPOCH,
-        message: "the record of the run cannot be written",
+        message: &"the record of the run cannot be written".into(),
     });
     assert_eq!(
         String::from_utf8(sink.into_inner()).unwrap(),

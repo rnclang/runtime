@@ -944,7 +944,7 @@ fn a_failure_of_the_harness_has_the_outcome_of_its_code() {
     assert_eq!(t.error, None);
     let error = result.error.unwrap();
     assert_eq!(
-        (error.code, error.message.as_str()),
+        (error.code, &*error.message),
         (Code::PROGRAM_NOT_FOUND, "no zsh")
     );
     assert_eq!(

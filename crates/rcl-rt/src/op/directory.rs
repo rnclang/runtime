@@ -8,15 +8,17 @@ use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{DirectoryRequest, Failure, FileKind, Progress, Removal};
+use crate::message::public;
 use crate::op::contract::{self, directory};
 use crate::op::file::{STATES, absent, invalid};
 use crate::op::fs::{check_enum, check_path, check_range, failed};
+use crate::say;
 
 pub(crate) fn wrong_kind(path: &str, wanted: &str) -> Outcome {
     failed(Failure::new(
         Code::WRONG_FILE_KIND,
         Progress::Completed,
-        format!("{path} is not {wanted}"),
+        say!("{} is not {}", public(path), public(wanted)),
     ))
 }
 

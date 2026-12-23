@@ -8,6 +8,8 @@ use super::run::Engine;
 use super::session::{Need, Ready, Session, TRIES, lock};
 use crate::diag::Code;
 use crate::host::{Failure, Progress};
+use crate::message::public;
+use crate::say;
 
 /// The session of a try, as `reboot` uses it.
 pub(super) struct Target<'a, 'e, 'r> {
@@ -40,9 +42,9 @@ impl<'a, 'e, 'r> Target<'a, 'e, 'r> {
             Failure::new(
                 Code::CONNECTION_LOST,
                 Progress::NotStarted,
-                format!(
+                say!(
                     "the connection of the session {} was lost",
-                    self.session.name
+                    public(&self.session.name)
                 ),
             )
         })

@@ -24,6 +24,7 @@ use std::time::Duration;
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{Failure, Progress};
+use crate::say;
 use crate::secure::{self, Wiped};
 
 /// How often a wait looks at the deadline and the cancellation.
@@ -212,7 +213,7 @@ fn broken(e: &io::Error) -> Failure {
     Failure::new(
         Code::OPERATION_FAILED,
         Progress::Unknown,
-        format!("the terminal cannot be used: {e}"),
+        say!("the terminal cannot be used: {}", e),
     )
 }
 

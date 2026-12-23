@@ -10,6 +10,8 @@ use super::{Content, Request, Wire};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{Connection, Failure, Progress};
+use crate::message::Message;
+use crate::say;
 
 /// The most bytes and headers of the head of an answer.
 const HEAD_MAX: usize = 64 * 1024;
@@ -85,10 +87,13 @@ fn interrupted(e: io::Error) -> Failure {
     Failure::from_io(e).unwrap_or_else(|e| {
         let why = match e.kind() {
             io::ErrorKind::UnexpectedEof => {
-                "the connection ended before the answer was complete".to_owned()
+                "the connection ended before the answer was complete".into()
             }
-            io::ErrorKind::InvalidData => format!("the server gave no usable answer: {e}"),
-            _ => format!("the connection failed before the answer was complete: {e}"),
+            io::ErrorKind::InvalidData => say!("the server gave no usable answer: {}", e),
+            _ => say!(
+                "the connection failed before the answer was complete: {}",
+                e
+            ),
         };
         Failure::new(Code::TRANSFER_INTERRUPTED, Progress::Unknown, why)
     })
@@ -171,9 +176,9 @@ fn write_request(
     let mut piece = vec![0; PIECE];
     loop {
         let read = match body.read(&mut piece) {
-            Ok(0) if left.is_some_and(|left| left > 0) => {
-                Err(io::Error::other("it is shorter than it was at the start"))
-            }
+            Ok(0) if left.is_some_and(|left| left > 0) => Err(io::Error::other(Message::from(
+                "it is shorter than it was at the start",
+            ))),
             read => read,
         };
         let n = match read {
@@ -191,7 +196,7 @@ fn write_request(
                     Failure::new(
                         Code::FILE_ERROR,
                         Progress::Unknown,
-                        format!("the body of the request cannot be read: {e}"),
+                        say!("the body of the request cannot be read: {}", e),
                     )
                 });
                 // The server got a part of the request.
@@ -288,10 +293,10 @@ fn answer(connection: Box<dyn Connection + '_>) -> io::Result<Answer<'_>> {
     })
 }
 
-fn malformed(why: &str) -> io::Error {
+fn malformed(why: impl Into<Message>) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!("the answer is not HTTP/1.1: {why}"),
+        say!("the answer is not HTTP/1.1: {}", why.into()),
     )
 }
 
@@ -358,7 +363,7 @@ fn parse(bytes: &[u8]) -> io::Result<Option<(usize, Head)>> {
                 .collect();
             Ok(Some((end, (status, headers))))
         }
-        Err(e) => Err(malformed(&e.to_string())),
+        Err(e) => Err(malformed(e.to_string())),
     }
 }
 

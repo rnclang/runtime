@@ -35,7 +35,7 @@ pub static PROBE: Probe = Probe;
 fn exec_args(args: &Args) -> Args {
     let mut exec = Args::new(EXEC_INFO.args.len());
     for (from, to) in PROBE_ARGS {
-        exec.set(to, args.get(from).clone());
+        exec.take(to, args, from);
     }
     exec.set(READ_ONLY, Value::bool(true));
     exec

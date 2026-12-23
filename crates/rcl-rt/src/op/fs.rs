@@ -14,7 +14,9 @@ use crate::diag::Code;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, FileInfo, FileKind, Progress};
+use crate::message::public;
 use crate::op::contract::{self, FILE_INFO_TYPE, fs_bytes, fs_list};
+use crate::say;
 use crate::value::{Kind, Value};
 
 /// Checks an argument of the type `stream`: a string, bytes or a stream
@@ -22,13 +24,14 @@ use crate::value::{Kind, Value};
 pub(crate) fn check_stream(info: &OpInfo, args: &Args, index: usize) -> Result<(), ArgError> {
     match args.get(index).kind() {
         Kind::Missing | Kind::String | Kind::Bytes | Kind::Stream => Ok(()),
-        _ => Err(ArgError {
+        _ => Err(ArgError::new(
             index,
-            message: format!(
+            say!(
                 "{} of {} must be a string, bytes or a stream",
-                info.args[index], info.name
+                public(info.args[index]),
+                public(info.name)
             ),
-        }),
+        )),
     }
 }
 
@@ -48,13 +51,14 @@ pub(crate) fn check_path(info: &OpInfo, args: &Args, index: usize) -> Result<(),
     {
         return Ok(());
     }
-    Err(ArgError {
+    Err(ArgError::new(
         index,
-        message: format!(
+        say!(
             "{} of {} must be a path that is not empty and has no U+0000",
-            info.args[index], info.name
+            public(info.args[index]),
+            public(info.name)
         ),
-    })
+    ))
 }
 
 /// Checks a `string` argument against the strings of its `enum`.
@@ -68,15 +72,15 @@ pub(crate) fn check_enum(
     if value.is_missing() || value.as_str().is_some_and(|s| allowed.contains(&s)) {
         return Ok(());
     }
-    Err(ArgError {
+    Err(ArgError::new(
         index,
-        message: format!(
+        say!(
             "{} of {} must be one of {}",
-            info.args[index],
-            info.name,
-            allowed.join(", ")
+            public(info.args[index]),
+            public(info.name),
+            public(allowed.join(", "))
         ),
-    })
+    ))
 }
 
 /// Checks an `int` argument against its `minimum` and `maximum`.
@@ -90,16 +94,16 @@ pub(crate) fn check_range(
     if value.is_missing() || value.as_int().is_some_and(|n| range.contains(&n)) {
         return Ok(());
     }
-    Err(ArgError {
+    Err(ArgError::new(
         index,
-        message: format!(
+        say!(
             "{} of {} must be from {} to {}",
-            info.args[index],
-            info.name,
+            public(info.args[index]),
+            public(info.name),
             range.start(),
             range.end()
         ),
-    })
+    ))
 }
 
 /// The name of a kind of entry in a `FileInfo`.
@@ -138,7 +142,7 @@ fn read_error(path: &str, e: &std::io::Error) -> Failure {
     Failure::new(
         Code::FILE_ERROR,
         Progress::Completed,
-        format!("cannot read {path}: {e}"),
+        say!("cannot read {}: {}", public(path), e),
     )
 }
 
@@ -187,7 +191,7 @@ impl Operation for FsRead {
             Err(_) => failed(Failure::new(
                 Code::NOT_TEXT,
                 Progress::Completed,
-                format!("{path} holds bytes that are not valid UTF-8"),
+                say!("{} holds bytes that are not valid UTF-8", public(path)),
             )),
         }
     }
@@ -222,7 +226,7 @@ impl Operation for FsBytes {
             Ok(content) if content.len() as u64 > limit => failed(Failure::new(
                 Code::DATA_TOO_LARGE,
                 Progress::Completed,
-                format!("{path} holds more than {limit} bytes"),
+                say!("{} holds more than {} bytes", public(path), limit),
             )),
             Ok(content) => Outcome::output(Value::bytes(content)),
             Err(f) => failed(f),

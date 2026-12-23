@@ -192,7 +192,7 @@ impl Sink for Recorder {
                             Some((d.path.clone(), before, after))
                         })
                         .collect(),
-                    failure: dry.failure.map(|e| (e.code, e.message.clone())),
+                    failure: dry.failure.map(|e| (e.code, e.message.to_string())),
                 });
             }
             _ => {}

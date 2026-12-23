@@ -12,9 +12,11 @@ use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{CreateRequest, Created, Failure, Progress};
+use crate::message::{Message, public};
 use crate::op::contract::{self, random_string};
 use crate::op::file::invalid;
 use crate::op::fs::{check_path, check_range, failed};
+use crate::say;
 use crate::secure;
 use crate::value::Value;
 
@@ -45,10 +47,10 @@ impl Operation for RandomString {
             seen.sort_unstable();
             seen.dedup();
             if count == 0 || seen.len() != count {
-                return Err(ArgError {
-                    index: random_string::ALPHABET,
-                    message: "alphabet of random.string must hold at least one character, and no character twice".to_owned(),
-                });
+                return Err(ArgError::new(
+                    random_string::ALPHABET,
+                    "alphabet of random.string must hold at least one character, and no character twice",
+                ));
             }
         }
         check_path(info, args, random_string::PATH)?;
@@ -56,8 +58,8 @@ impl Operation for RandomString {
     }
 
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
-        if let Err(outcome) = combinations(args) {
-            return outcome;
+        if let Err(why) = combinations(args) {
+            return invalid(why);
         }
         let value = match generate(args) {
             Ok(value) => value,
@@ -87,7 +89,7 @@ impl Operation for RandomString {
             Ok(Created::New { content, warnings }) => match kept(path, content) {
                 Ok(kept) => Outcome {
                     output: Value::string(kept),
-                    warnings,
+                    warnings: warnings.into_iter().map(Message::from).collect(),
                     ..Outcome::success(Some(true), Vec::new())
                 },
                 Err(f) => failed(f.after_change(true)),
@@ -104,8 +106,8 @@ impl Operation for RandomString {
     /// a path where nothing is, it writes nothing, and the output is not
     /// known (operations.md, section 5.2).
     fn compare(&self, cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
-        if let Err(outcome) = combinations(args) {
-            return (outcome, None);
+        if let Err(why) = combinations(args) {
+            return (invalid(why), None);
         }
         let Some(path) = args.get(random_string::PATH).as_str() else {
             return (Outcome::success(Some(false), Vec::new()), None);
@@ -124,7 +126,7 @@ impl Operation for RandomString {
 
 /// `owner`, `group` or `mode` without `path` fails at the operation,
 /// before it starts.
-fn combinations(args: &Args) -> Result<(), Outcome> {
+fn combinations(args: &Args) -> Result<(), Message> {
     if !args.get(random_string::PATH).is_missing() {
         return Ok(());
     }
@@ -140,10 +142,10 @@ fn combinations(args: &Args) -> Result<(), Outcome> {
     if given.is_empty() {
         return Ok(());
     }
-    Err(invalid(format!(
+    Err(say!(
         "random.string without path takes no {}",
-        given.join(", ")
-    )))
+        public(given.join(", "))
+    ))
 }
 
 /// The value of a file that exists: its content without one line feed at
@@ -156,14 +158,17 @@ fn kept(path: &str, mut content: Vec<u8>) -> Result<String, Failure> {
         return Err(Failure::new(
             Code::FILE_ERROR,
             Progress::Completed,
-            format!("{path} holds no value: the file is empty or holds only a line feed"),
+            say!(
+                "{} holds no value: the file is empty or holds only a line feed",
+                public(path)
+            ),
         ));
     }
     String::from_utf8(content).map_err(|_| {
         Failure::new(
             Code::NOT_TEXT,
             Progress::Completed,
-            format!("{path} holds a value that is not valid UTF-8"),
+            say!("{} holds a value that is not valid UTF-8", public(path)),
         )
     })
 }
@@ -185,7 +190,7 @@ fn generate(args: &Args) -> Result<String, Failure> {
         Failure::new(
             Code::OPERATION_FAILED,
             Progress::NotStarted,
-            format!("the source of randomness of the system failed: {e}"),
+            say!("the source of randomness of the system failed: {}", e),
         )
     })
 }

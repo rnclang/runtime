@@ -17,9 +17,11 @@ use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, Machine, Progress, Source, WriteRequest};
+use crate::message::{Message, public};
 use crate::net::{Answer, Body};
 use crate::op::contract::{self, net_download};
 use crate::op::fs::{check_path, failed};
+use crate::say;
 
 /// The operation `net.download`.
 #[derive(Debug)]
@@ -88,7 +90,7 @@ fn digest(
             return Err(Failure::new(
                 code,
                 Progress::Completed,
-                format!("{} was not read to its end in time", to(args)),
+                say!("{} was not read to its end in time", public(to(args))),
             ));
         }
         match file.read(&mut piece) {
@@ -100,7 +102,7 @@ fn digest(
                     Failure::new(
                         Code::FILE_ERROR,
                         Progress::Completed,
-                        format!("cannot read {}: {e}", to(args)),
+                        say!("cannot read {}: {}", public(to(args)), e),
                     )
                 }));
             }
@@ -137,7 +139,7 @@ impl Fetch<'_> {
                 Failure::new(
                     Code::TRANSFER_INTERRUPTED,
                     Progress::Completed,
-                    format!("the content cannot be read: {e}"),
+                    say!("the content cannot be read: {}", e),
                 )
             })
         })?;
@@ -148,9 +150,10 @@ impl Fetch<'_> {
                 return Err(Failure::new(
                     Code::DIGEST_MISMATCH,
                     Progress::Completed,
-                    format!(
-                        "the content has the SHA-256 digest {found}, not {}",
-                        self.wanted
+                    say!(
+                        "the content has the SHA-256 digest {}, not {}",
+                        public(&found),
+                        public(&self.wanted)
                     ),
                 ));
             }
@@ -192,7 +195,7 @@ fn download(cx: &OpCx<'_>, args: &Args) -> Result<Outcome, Failure> {
             .write_from(&request, Source::Reader(Box::new(fetch)), &watch)?
     };
     Ok(Outcome {
-        warnings: written.warnings,
+        warnings: written.warnings.into_iter().map(Message::from).collect(),
         ..Outcome::success(Some(written.changed), Vec::new())
     })
 }
@@ -254,10 +257,10 @@ impl Operation for Download {
             .as_str()
             .is_some_and(|d| d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err(ArgError {
-                index: net_download::SHA256,
-                message: "sha256 of net.download must have 64 hexadecimal digits".to_owned(),
-            });
+            return Err(ArgError::new(
+                net_download::SHA256,
+                "sha256 of net.download must have 64 hexadecimal digits",
+            ));
         }
         Ok(())
     }

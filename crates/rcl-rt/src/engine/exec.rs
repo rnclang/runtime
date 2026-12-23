@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::clock::{Cancellation, Clock, InCleanup, Waited, Watch};
-use crate::diag::{Code, EvalError};
+use crate::diag::Code;
 use crate::engine::control::Control;
 use crate::engine::mode::Action;
 use crate::engine::op::SystemSession;
@@ -23,15 +23,18 @@ use crate::engine::op::{
 use crate::engine::output::Pieces;
 use crate::engine::repeat::{Limits, Place};
 use crate::engine::restart::Target;
-use crate::engine::run::{Change, Engine, Fault, Inside, Scope, SeqEnd, Tally, aggregate};
+use crate::engine::run::{Change, Engine, Fault, Inside, Refused, Scope, SeqEnd, Tally, aggregate};
 use crate::engine::session::{Kept, Need, Session, Steps, Which};
 use crate::engine::stream::TryStreams;
 use crate::engine::{
-    Body, Frame, Invocation, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step, sequence_result,
+    Body, Frame, Invocation, Level, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step,
+    sequence_result,
 };
 use crate::event::{DryEnd, Event, Position, RunError, Sink, StepInfo, StepState, Stream};
 use crate::host::{Machine, OpScope};
+use crate::message::{Shown, public};
 use crate::ops;
+use crate::say;
 use crate::session::Settings;
 use crate::value::{Kind, RecordType, Value};
 
@@ -69,7 +72,7 @@ impl Common {
     }
 
     fn of(end: &TryEnd, attempts: i64, duration: i64) -> Common {
-        match &end.outcome.failure {
+        match &end.failure {
             None => Common {
                 status: "success",
                 progress: Progress::Completed,
@@ -221,9 +224,12 @@ enum Bind {
 
 /// What one try gave.
 struct TryEnd {
-    /// The failure and the result fields. The engine reads `changed` from
-    /// [`TryEnd::changed`].
-    outcome: Outcome,
+    /// The failure, or `None` for a success. Its message can be shown: a
+    /// failure of an operation or of a machine is judged when it becomes the
+    /// end of a try.
+    failure: Option<Failure<Shown>>,
+    /// The result fields of the contract, as in [`Outcome::fields`].
+    fields: Vec<Value>,
     /// What the body gave as its output: the output of the module or of
     /// the group, or Missing.
     output: Value,
@@ -236,7 +242,7 @@ struct TryEnd {
     /// The difference of the content that a comparison found.
     diff: Option<Diff>,
     /// A failure that a dry run let pass after left-out work.
-    passed: Option<Failure>,
+    passed: Option<Failure<Shown>>,
     /// What the steps inside an operation that is a module have for its
     /// event.
     inside: Inside,
@@ -247,12 +253,31 @@ struct TryEnd {
 
 impl TryEnd {
     /// The end of a try of an operation, with the output of its contract.
-    fn of(mut outcome: Outcome) -> TryEnd {
-        let output = std::mem::replace(&mut outcome.output, Value::MISSING);
+    /// `level` is the highest level of what the message of its failure can
+    /// quote ([`quotable`]).
+    fn of(outcome: Outcome, level: Level) -> TryEnd {
         TryEnd {
-            changed: Change::of(outcome.changed),
-            outcome,
-            output,
+            output: outcome.output,
+            fields: outcome.fields,
+            ..TryEnd::new(
+                outcome.failure.map(|f| f.judged(level)),
+                Change::of(outcome.changed),
+            )
+        }
+    }
+
+    /// The end of a try that failed without result fields.
+    fn failed(failure: Failure<Shown>, changed: Change) -> TryEnd {
+        TryEnd::new(Some(failure), changed)
+    }
+
+    /// The end of a try without output and result fields.
+    fn new(failure: Option<Failure<Shown>>, changed: Change) -> TryEnd {
+        TryEnd {
+            failure,
+            fields: Vec::new(),
+            changed,
+            output: Value::MISSING,
             inner: None,
             state: None,
             diff: None,
@@ -267,23 +292,25 @@ impl TryEnd {
     /// sequence with a step in the state planned or unknown is planned.
     fn ended(end: SeqEnd) -> TryEnd {
         let state = end.tally.left_out.then_some(StepState::Planned);
-        let mut t = match end.result {
+        let changed = end.tally.changed;
+        let t = match end.result {
             Ok(output) => TryEnd {
                 output,
-                ..TryEnd::of(Outcome::success(None, Vec::new()))
+                ..TryEnd::new(None, changed)
             },
-            Err(fault) => TryEnd {
-                inner: Some(fault.clone()),
-                ..TryEnd::of(Outcome::failure(
-                    Failure::new(fault.code, end.tally.outcome(&fault), fault.message),
-                    None,
-                ))
-            },
+            Err(fault) => {
+                let progress = end.tally.outcome(&fault);
+                TryEnd {
+                    inner: Some(fault.clone()),
+                    ..TryEnd::failed(stated(fault.code, progress, fault.message), changed)
+                }
+            }
         };
-        t.changed = end.tally.changed;
-        t.state = state;
-        t.inside = end.tally.inside;
-        t
+        TryEnd {
+            state,
+            inside: end.tally.inside,
+            ..t
+        }
     }
 
     /// The result of an operation that a dry run left out (dry-run.md,
@@ -298,12 +325,9 @@ impl TryEnd {
         };
         TryEnd {
             output: Value::UNKNOWN,
-            changed,
+            fields: vec![Value::UNKNOWN; info.result_fields()],
             state: Some(StepState::Planned),
-            ..TryEnd::of(Outcome::success(
-                None,
-                vec![Value::UNKNOWN; info.result_fields()],
-            ))
+            ..TryEnd::new(None, changed)
         }
     }
 
@@ -311,7 +335,7 @@ impl TryEnd {
     /// left-out operation that carries the failure (dry-run.md, section 6).
     /// An operation with a form for a dry run has an unknown `changed`.
     fn passed(self, info: &OpInfo, action: Action) -> TryEnd {
-        let failure = self.outcome.failure;
+        let failure = self.failure;
         let wanted = match action {
             Action::Compare => Action::Compare,
             _ => Action::Perform,
@@ -406,12 +430,11 @@ fn expired(last: Option<TryEnd>, code: Code) -> TryEnd {
     };
     let (progress, changed, fields) = match last {
         Some(t) => (
-            t.outcome
-                .failure
+            t.failure
                 .as_ref()
                 .map_or(Progress::Completed, |f| f.progress),
             t.changed,
-            t.outcome.fields,
+            t.fields,
         ),
         None => (Progress::NotStarted, Change::False, Vec::new()),
     };
@@ -421,11 +444,25 @@ fn expired(last: Option<TryEnd>, code: Code) -> TryEnd {
         progress
     };
     TryEnd {
-        changed,
-        ..TryEnd::of(Outcome {
-            fields,
-            ..Outcome::failure(Failure::new(code, progress, message), None)
-        })
+        fields,
+        ..TryEnd::failed(stated(code, progress, message), changed)
+    }
+}
+
+/// A failure that the engine itself reports, or that was judged before.
+fn stated(code: Code, progress: Progress, message: impl Into<Shown>) -> Failure<Shown> {
+    Failure::new(code, progress, message.into()).judged(Level::Public)
+}
+
+/// The highest level of what the message of a failure of an operation can
+/// quote: an argument that is not public, and a result with a sensitive
+/// field, such as the output of a process that got a secret (secrets.md,
+/// sections 3 and 7).
+fn quotable(inv: &Invocation, args: &Args) -> Level {
+    if inv.sensitive.is_empty() {
+        args.level()
+    } else {
+        Level::Sensitive
     }
 }
 
@@ -623,7 +660,7 @@ impl Engine<'_, '_> {
         let mut before = Change::False;
         let mut last: Option<TryEnd> = None;
         // An error of evaluation after a try: it has its own position.
-        let mut cause: Option<EvalError> = None;
+        let mut cause: Option<Refused> = None;
         loop {
             // A try starts only under a control that is not stopped, also
             // by the cancellation, which is no deadline of the watch.
@@ -669,13 +706,11 @@ impl Engine<'_, '_> {
                 Some(Err(failure)) => {
                     machine = None;
                     tries += 1;
-                    let end = TryEnd::of(Outcome::failure(failure, Some(false)));
-                    match (&inv.body, &bind) {
-                        (Body::Op(op), Bind::Op { action, .. }) => {
-                            self.let_pass(op.info(), *action, end, control)
-                        }
-                        _ => end,
-                    }
+                    let (Body::Op(op), Bind::Op { args, action, .. }) = (&inv.body, &bind) else {
+                        unreachable!("only an operation opens its session")
+                    };
+                    let end = TryEnd::failed(failure.judged(quotable(inv, args)), Change::False);
+                    self.let_pass(op.info(), *action, end, control)
                 }
                 opened => {
                     let ready = opened.map(|r| r.expect("a failure of the opening ended above"));
@@ -727,7 +762,10 @@ impl Engine<'_, '_> {
                                 // The process does not start, however far
                                 // the check itself got.
                                 let failure = failure.before_start();
-                                let end = TryEnd::of(Outcome::failure(failure, Some(false)));
+                                let end = TryEnd::failed(
+                                    failure.judged(quotable(inv, args)),
+                                    Change::False,
+                                );
                                 last = Some(self.let_pass(op.info(), *action, end, control));
                                 break;
                             }
@@ -756,7 +794,6 @@ impl Engine<'_, '_> {
                     if let (Some(session), Some(ready)) = (&places.target, &ready)
                         && !end.stream_lost
                         && end
-                            .outcome
                             .failure
                             .as_ref()
                             .is_some_and(|f| f.code == Code::CONNECTION_LOST)
@@ -769,7 +806,6 @@ impl Engine<'_, '_> {
                         // (execution.md, section 3.2).
                         if end.changed == Change::False
                             && end
-                                .outcome
                                 .failure
                                 .as_ref()
                                 .is_some_and(|f| f.progress == Progress::Unknown)
@@ -795,7 +831,7 @@ impl Engine<'_, '_> {
             // what it left out, and an unknown condition leaves the
             // judgment as it is.
             let did_work = end.state.is_none()
-                && end.outcome.failure.as_ref().is_none_or(|f| {
+                && end.failure.as_ref().is_none_or(|f| {
                     matches!(f.code, Code::UNACCEPTED_EXIT_CODE | Code::UNACCEPTED_STATUS)
                         && !f.explicit
                 });
@@ -804,13 +840,13 @@ impl Engine<'_, '_> {
                     shape.ty,
                     Common::of(&end, tries.into(), self.now() - started),
                     end.output.clone(),
-                    end.outcome.fields.clone(),
+                    end.fields.clone(),
                 );
                 match self.condition(inv, Policy::FailedWhen, &mut step, r) {
                     None => {}
                     Some(Ok(v)) if v.kind() == Kind::Unknown => {}
                     Some(Ok(v)) if ops::truth(&v) => {
-                        end.outcome.failure = Some(Failure::new(
+                        end.failure = Some(stated(
                             Code::CONDITION_FAILED,
                             Progress::Completed,
                             "the condition failedWhen is true",
@@ -818,11 +854,11 @@ impl Engine<'_, '_> {
                         end.inner = None;
                     }
                     Some(Ok(_)) => {
-                        end.outcome.failure = None;
+                        end.failure = None;
                         end.inner = None;
                     }
                     Some(Err(e)) => {
-                        end.outcome.failure = Some(Failure::new(e.code, Progress::Completed, ""));
+                        end.failure = Some(stated(e.code, Progress::Completed, ""));
                         cause = Some(e);
                     }
                 }
@@ -831,7 +867,7 @@ impl Engine<'_, '_> {
             // A setting of a session that failed inside the sequence is a
             // failure of the binding, which is never tried again.
             let binding = end.inner.as_ref().is_some_and(|f| f.binding);
-            let again = match &end.outcome.failure {
+            let again = match &end.failure {
                 None => false,
                 Some(_) if cause.is_some() || binding => false,
                 Some(f) => {
@@ -882,12 +918,12 @@ impl Engine<'_, '_> {
         // result of the try, and the step publishes a new record with the
         // output.
         let mut output = last.output.clone();
-        if last.outcome.failure.is_none() {
+        if last.failure.is_none() {
             let r = record(
                 shape.ty,
                 Common::of(&last, tries.into(), self.now() - started),
                 last.output.clone(),
-                last.outcome.fields.clone(),
+                last.fields.clone(),
             );
             match self.condition(inv, Policy::ChangedWhen, &mut step, r) {
                 None => {}
@@ -897,30 +933,30 @@ impl Engine<'_, '_> {
                     last.changed = Change::of(Some(changed));
                 }
                 Some(Err(e)) => {
-                    last.outcome.failure = Some(Failure::new(e.code, Progress::Completed, ""));
+                    last.failure = Some(stated(e.code, Progress::Completed, ""));
                     cause = Some(e);
                 }
             }
         }
-        if last.outcome.failure.is_none()
+        if last.failure.is_none()
             && let Some(expr) = &inv.output
         {
             let r = record(
                 shape.ty,
                 Common::of(&last, tries.into(), self.now() - started),
                 last.output.clone(),
-                last.outcome.fields.clone(),
+                last.fields.clone(),
             );
             step.set(RESULT_SLOT, r);
             match self.eval(expr, &step) {
                 Ok(v) => output = v,
                 Err(e) => {
-                    last.outcome.failure = Some(Failure::new(e.code, Progress::Completed, ""));
+                    last.failure = Some(stated(e.code, Progress::Completed, ""));
                     cause = Some(e);
                 }
             }
         }
-        if last.outcome.failure.is_some() {
+        if last.failure.is_some() {
             output = Value::MISSING;
         }
 
@@ -929,11 +965,11 @@ impl Engine<'_, '_> {
         // binding: `allowFail` does not cover it (sessions.md, section 2.1).
         let binding = last.inner.as_ref().is_some_and(|f| f.binding);
         // The result as it will be published.
-        let mut fault = match (cause, &last.outcome.failure) {
+        let mut fault = match (cause, &last.failure) {
             (Some(e), _) => Some(self.fault(e, Progress::Completed)),
             (None, Some(f)) => Some(match last.inner.take() {
                 Some(inner) => self.leave(inv, inner),
-                None => self.fault_at(f.code, inv.pos, &f.message, f.progress),
+                None => self.fault_at(f.code, inv.pos, f.message.clone(), f.progress),
             }),
             (None, None) => None,
         };
@@ -954,7 +990,7 @@ impl Engine<'_, '_> {
             inside.diffs.clear();
         }
         let passed = self.passed(inv, last.passed.take(), inside.failure.take());
-        let r = record(shape.ty, common, output, last.outcome.fields);
+        let r = record(shape.ty, common, output, last.fields);
         // The stop of the control decides whether `allowFail` covers a
         // failure: it is judged when the failure happened, before the
         // hooks.
@@ -1164,7 +1200,7 @@ impl Engine<'_, '_> {
     /// Lets the failure of a try pass if the mode says so: the operation is
     /// then planned and carries the failure (dry-run.md, section 6).
     fn let_pass(&self, info: &OpInfo, action: Action, end: TryEnd, control: &Control) -> TryEnd {
-        match &end.outcome.failure {
+        match &end.failure {
             Some(f)
                 if self
                     .env
@@ -1184,7 +1220,7 @@ impl Engine<'_, '_> {
     fn passed(
         &self,
         inv: &Invocation,
-        own: Option<Failure>,
+        own: Option<Failure<Shown>>,
         inside: Option<RunError>,
     ) -> Option<RunError> {
         let here = self.position(inv.pos);
@@ -1200,7 +1236,7 @@ impl Engine<'_, '_> {
         if matches!(&inv.body, Body::Module(m) if m.operation)
             && let Some(at) = error.at.replace(here.clone())
         {
-            error.message = format!("{} (at {at})", error.message);
+            error.message = with_place(error.message, &at);
         }
         Some(error)
     }
@@ -1256,10 +1292,7 @@ impl Engine<'_, '_> {
                         .map_err(|e| not_started(self, e))?;
                     known &= value.kind() != Kind::Unknown;
                     named.push((info.args[arg.index], arg.shown(&value)));
-                    args.set(arg.index, value);
-                    if !arg.expr.level.is_public() {
-                        args.hide(arg.index, arg.parts.clone());
-                    }
+                    args.bind(arg, value);
                 }
                 if let Err(bad) = check_known(*op, &args) {
                     let pos = inv
@@ -1270,7 +1303,7 @@ impl Engine<'_, '_> {
                     return Err(self.fault_at(
                         Code::INVALID_ARGUMENT,
                         pos,
-                        &bad.message,
+                        bad.message.shown(args.level()),
                         Progress::NotStarted,
                     ));
                 }
@@ -1373,7 +1406,7 @@ impl Engine<'_, '_> {
         &mut self,
         inv: &Invocation,
         step: &Frame<'_>,
-    ) -> Result<(Bound, Option<i64>, bool), EvalError> {
+    ) -> Result<(Bound, Option<i64>, bool), Refused> {
         let mut known = true;
         let mut timeout = None;
         let mut bound = Bound {
@@ -1391,7 +1424,11 @@ impl Engine<'_, '_> {
                 known = false;
                 continue;
             }
-            let outside = |message: &str| EvalError::new(Code::INVALID_ARGUMENT, expr.pos, message);
+            let outside = |message: &'static str| Refused {
+                code: Code::INVALID_ARGUMENT,
+                pos: expr.pos,
+                message: message.into(),
+            };
             match policy {
                 Policy::Timeout => {
                     let t = value.as_duration().expect("timeout is a duration");
@@ -1432,7 +1469,7 @@ impl Engine<'_, '_> {
         policy: Policy,
         step: &mut Frame<'_>,
         r: Value,
-    ) -> Option<Result<Value, EvalError>> {
+    ) -> Option<Result<Value, Refused>> {
         let (_, expr) = inv.policies.iter().find(|(p, _)| *p == policy)?;
         step.set(RESULT_SLOT, r);
         Some(self.eval(expr, step))
@@ -1579,8 +1616,9 @@ impl Engine<'_, '_> {
                 }
                 // A warning belongs to no step, so a quiet control reports
                 // it too. Its text names the step (events.md, section 7).
+                let level = quotable(inv, args);
                 for warning in std::mem::take(&mut outcome.warnings) {
-                    let message = format!("{at}: {warning}");
+                    let message = say!("{}: {}", public(&at), warning).shown(level);
                     sink.event(&Event::Warning {
                         time: clock.now(),
                         message: &message,
@@ -1594,12 +1632,13 @@ impl Engine<'_, '_> {
                 {
                     f.code = code;
                 }
-                let mut end = TryEnd::of(outcome);
+                let mut end = TryEnd::of(outcome, level);
                 end.stream_lost = streams.lost.load(Ordering::SeqCst);
                 // A comparison that found a change, or cannot tell, leaves
                 // the change out (dry-run.md, section 5.2).
-                if *action == Action::Compare && end.outcome.failure.is_none() {
-                    if end.outcome.changed.is_none() {
+                if *action == Action::Compare && end.failure.is_none() {
+                    // Null: the calls cannot tell before the run.
+                    if end.changed == Change::Null {
                         end.changed = Change::Unknown;
                     }
                     if end.changed != Change::False {
@@ -1653,8 +1692,7 @@ impl Engine<'_, '_> {
                 {
                     return TryEnd {
                         output: kept.output,
-                        changed: kept.changed,
-                        ..TryEnd::of(Outcome::success(None, Vec::new()))
+                        ..TryEnd::new(None, kept.changed)
                     };
                 }
                 let mut frame = template.clone();
@@ -1776,13 +1814,10 @@ impl Engine<'_, '_> {
             } else {
                 Progress::NotStarted
             };
-            return TryEnd {
-                changed: end.tally.changed,
-                ..TryEnd::of(Outcome::failure(
-                    Failure::new(Code::TIMEOUT, progress, "the deadline passed"),
-                    None,
-                ))
-            };
+            return TryEnd::failed(
+                stated(Code::TIMEOUT, progress, "the deadline passed"),
+                end.tally.changed,
+            );
         }
         TryEnd::ended(end)
     }
@@ -1796,7 +1831,7 @@ impl Engine<'_, '_> {
         match &inv.body {
             Body::Module(m) if m.operation => {
                 if let Some(at) = fault.at.take() {
-                    fault.message = format!("{} (at {at})", fault.message);
+                    fault.message = with_place(fault.message, &at);
                 }
                 fault.at = Some(here);
                 fault.frames.clear();
@@ -1900,6 +1935,12 @@ impl Engine<'_, '_> {
             dry,
         });
     }
+}
+
+/// The message of a failure inside an operation that is a module, with the
+/// position `at` inside the module as a detail.
+fn with_place(message: Shown, at: &Position) -> Shown {
+    say!("{} (at {})", message, public(at)).shown(Level::Public)
 }
 
 /// The result as the event `finished` shows it: each sensitive field that

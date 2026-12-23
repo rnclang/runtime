@@ -45,6 +45,7 @@ use crate::host::{
     self, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure,
     FileInfo, FileKind, OpScope, Progress, Removal, Source, Stream, WriteRequest, Written,
 };
+use crate::message::Message;
 use crate::op::contract::FILE_INFO_TYPE;
 use crate::value::Field;
 use crate::value::json::Json;
@@ -69,7 +70,7 @@ struct Reply {
 
 /// A failure of the protocol: the harness answered something that is not
 /// the answer of a machine, or did not answer.
-fn protocol(message: impl Into<String>) -> Failure {
+fn protocol(message: impl Into<Message>) -> Failure {
     Failure::new(Code::OPERATION_FAILED, Progress::Unknown, message)
 }
 

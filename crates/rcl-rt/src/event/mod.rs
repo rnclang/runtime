@@ -19,6 +19,7 @@ use crate::clock::Timestamp;
 use crate::diag::Code;
 use crate::engine::Diff;
 pub use crate::host::Stream;
+use crate::message::Shown;
 use crate::value::Value;
 
 /// A position in a source file, as `file:line:column`.
@@ -200,7 +201,7 @@ pub struct RunError {
     /// The code.
     pub code: Code,
     /// A text for people. Normative only for `fail`.
-    pub message: String,
+    pub message: Shown,
     /// The position. `None` only for an error that has no place in a source.
     pub at: Option<Position>,
     /// For a failure inside a module: the module invocations that led to
@@ -317,7 +318,7 @@ pub enum Event<'a> {
         /// Its machine.
         machine: &'a str,
         /// The message, if the session could not be closed.
-        error: Option<&'a str>,
+        error: Option<&'a Shown>,
     },
     /// A warning of the tool during the run, such as a record of the run
     /// that cannot be written. It belongs to no step and never changes the
@@ -326,14 +327,14 @@ pub enum Event<'a> {
         /// When it happened.
         time: Timestamp,
         /// A text for people.
-        message: &'a str,
+        message: &'a Shown,
     },
     /// A line that only a run with `--verbose` reports to a person.
     Detail {
         /// When it happened.
         time: Timestamp,
         /// The line.
-        text: &'a str,
+        text: &'a Shown,
     },
     /// The outcome of a host of an inventory is known (inventory.md,
     /// section 7.1). Every selected host has one before the end of the run.

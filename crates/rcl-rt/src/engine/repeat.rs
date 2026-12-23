@@ -12,14 +12,16 @@
 use std::sync::{Mutex, PoisonError};
 
 use crate::clock::Clock;
-use crate::diag::{Code, EvalError, Pos};
+use crate::diag::{Code, Pos};
 use crate::engine::control::Control;
 use crate::engine::exec::shape;
 use crate::engine::op::{self, Progress};
-use crate::engine::run::{Change, Engine, Fault, Scope, Tally};
+use crate::engine::run::{Change, Engine, Fault, Refused, Scope, Tally};
 use crate::engine::{
     ELEMENT_SLOT, Expr, FIRST_SLOT, Frame, Invocation, STEP_SLOTS, Step, repeated_result,
 };
+use crate::message::public;
+use crate::say;
 use crate::value::{Kind, Value};
 
 /// The limits of a repetition or of the steps of a group: how many run at
@@ -108,11 +110,12 @@ impl Engine<'_, '_> {
         let n = value.as_int().expect("a limit is an int");
         let n = usize::try_from(n).ok().filter(|&n| n >= 1).ok_or_else(|| {
             self.fault(
-                EvalError::new(
-                    Code::INVALID_ARGUMENT,
-                    expr.pos,
-                    format!("{name} must be at least 1, not {n}"),
-                ),
+                Refused {
+                    code: Code::INVALID_ARGUMENT,
+                    pos: expr.pos,
+                    message: say!("{} must be at least 1, not {}", public(name), n)
+                        .shown(expr.level),
+                },
                 Progress::NotStarted,
             )
         })?;

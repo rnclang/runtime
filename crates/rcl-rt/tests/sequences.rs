@@ -866,7 +866,7 @@ fn an_operation_that_is_a_module_is_one_step() {
     assert_eq!(error.code, Code::UNACCEPTED_EXIT_CODE);
     assert_eq!(error.at, Some(Position::new("main.rcl", 3, 1)));
     assert!(error.frames.is_empty());
-    assert_eq!(error.message, "exit code 3 (at lib.rcl:5:1)");
+    assert_eq!(&*error.message, "exit code 3 (at lib.rcl:5:1)");
     assert_eq!(
         events,
         [

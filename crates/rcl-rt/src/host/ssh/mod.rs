@@ -48,6 +48,8 @@ use super::posix::POLL;
 use super::{Failure, Progress};
 use crate::clock::Watch;
 use crate::diag::Code;
+use crate::message::{Message, Say, public};
+use crate::say;
 
 /// How a machine that the file of known hosts does not name is treated
 /// (the setting `verify`).
@@ -169,7 +171,7 @@ impl Background {
             Failure::new(
                 Code::OPERATION_FAILED,
                 Progress::NotStarted,
-                format!("the thread of the SSH connections cannot be started: {e}"),
+                say!("the thread of the SSH connections cannot be started: {}", e),
             )
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -306,10 +308,10 @@ impl Driver {
                 return Err(Failure::new(
                     Code::HOST_UNREACHABLE,
                     Progress::NotStarted,
-                    format!(
+                    say!(
                         "the machine {} does not answer: no login within {}s",
-                        target.label(),
-                        limit.as_secs_f64()
+                        public(target.label()),
+                        public(limit.as_secs_f64())
                     ),
                 ));
             }
@@ -394,7 +396,10 @@ fn canceled(machine: &str) -> Failure {
     Failure::new(
         Code::CANCELED,
         Progress::NotStarted,
-        format!("the run was canceled while the connection to {machine} was opened"),
+        say!(
+            "the run was canceled while the connection to {} was opened",
+            public(machine)
+        ),
     )
 }
 
@@ -402,8 +407,43 @@ fn timed_out(machine: &str) -> Failure {
     Failure::new(
         Code::TIMEOUT,
         Progress::NotStarted,
-        format!("the deadline passed while the connection to {machine} was opened"),
+        say!(
+            "the deadline passed while the connection to {} was opened",
+            public(machine)
+        ),
     )
+}
+
+/// The errors of the protocol have fixed words, numbers and names of
+/// algorithms. Any other error of `russh` can quote what it is about, such
+/// as a key.
+impl Say for russh::Error {
+    fn say(&self, message: &mut Message) {
+        use russh::Error;
+        match self {
+            Error::IO(e) => e.say(message),
+            Error::Version
+            | Error::KexInit
+            | Error::Kex
+            | Error::NoCommonAlgo { .. }
+            | Error::StrictKeyExchangeViolation { .. }
+            | Error::WrongServerSig
+            | Error::PacketAuth
+            | Error::PacketSize(_)
+            | Error::DecryptionError
+            | Error::Inconsistent
+            | Error::ChannelOpenFailure(_)
+            | Error::RequestDenied
+            | Error::Disconnect
+            | Error::HUP
+            | Error::ConnectionTimeout
+            | Error::KeepaliveTimeout
+            | Error::InactivityTimeout
+            | Error::SendError
+            | Error::RecvError => public(self).say(message),
+            _ => self.to_string().say(message),
+        }
+    }
 }
 
 /// The machine for messages: the host, and the port if it is not 22.

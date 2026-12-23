@@ -16,10 +16,12 @@ use super::history::Surroundings;
 use super::{ArgError, Origin, OverHosts, Parameter, Selected, Selection, base, inventory};
 use crate::clock::Timestamp;
 use crate::diag::Code;
-use crate::engine::{Body, Program, Step};
+use crate::engine::{Body, Level, Program, Step};
 use crate::event::{Event, Outcome, Position, RunError, Sink, StepInfo};
 use crate::func::conversion;
 use crate::func::document::Place;
+use crate::message::{Quote, Shown, public};
+use crate::say;
 use crate::value::{Type, Value};
 
 /// The groups and the module invocation around a step of the entry
@@ -290,24 +292,27 @@ impl<'a> Hosts<'a> {
         };
         let sources: Vec<String> = self.rows().map(source).collect();
         if !sources.is_empty() {
-            let text = &format!("{}: {}", row.name, sources.join(", "));
+            // The names of parameters and groups, and no value.
+            let text = say!("{}: {}", public(&row.name), public(sources.join(", ")));
+            let text = &text.shown(Level::Public);
             self.sink.event(&Event::Detail { time, text });
         }
     }
 
     /// The first parameter that has no value on a host, or whose value in
     /// `vars` does not fit: the place and the message.
-    fn unfit(&self, row: &Selected) -> Option<(Place, String)> {
+    fn unfit(&self, row: &Selected) -> Option<(Place, Shown)> {
         let given = self.given.as_map()?;
         for p in self.rows().filter(|p| given.get(&p.name).is_none()) {
             let Some(var) = row.vars.iter().find(|v| v.name == p.name) else {
                 if p.required() {
-                    let message = format!(
-                        "the parameter {} has no value: give it with an option, or in vars of \
-                         {} or of a group of it",
-                        p.name, row.name
+                    let message = say!(
+                        "the parameter {} has no value: give it with an option, or in vars of {} \
+                         or of a group of it",
+                        public(&p.name),
+                        public(&row.name)
                     );
-                    return Some((row.at, message));
+                    return Some((row.at, message.shown(Level::Public)));
                 }
                 continue;
             };
@@ -320,8 +325,14 @@ impl<'a> Hosts<'a> {
                     "" => String::new(),
                     at => format!(" at {at}"),
                 };
-                let message = format!("the parameter {}{within}: {}{quote}", p.name, e.message);
-                return Some((var.at, message));
+                let message = say!(
+                    "the parameter {}{}: {}{}",
+                    public(&p.name),
+                    public(within),
+                    Quote::new(e.message, !p.secret),
+                    public(quote)
+                );
+                return Some((var.at, message.shown(Level::Public)));
             }
         }
         None

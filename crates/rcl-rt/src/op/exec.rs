@@ -14,11 +14,13 @@ use crate::diag::Code;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{ExecRequest, Exit, Failure, Machine, Progress};
+use crate::message::{Message, public};
 use crate::op::contract::EXEC as EXEC_INFO;
 pub(crate) use crate::op::contract::exec::{
     CMD, CREATES, ENV, OK_CODES, READ_ONLY, REMOVES, STDIN, WORKDIR,
 };
 use crate::op::fs::{as_bytes, check_stream};
+use crate::say;
 use crate::value::{Kind, Value};
 
 /// The operation `exec`.
@@ -28,11 +30,8 @@ pub struct Exec;
 /// The operation `exec`.
 pub static EXEC: Exec = Exec;
 
-fn bad(index: usize, message: impl Into<String>) -> Result<(), ArgError> {
-    Err(ArgError {
-        index,
-        message: message.into(),
-    })
+fn bad(index: usize, message: impl Into<Message>) -> Result<(), ArgError> {
+    Err(ArgError::new(index, message))
 }
 
 /// The white space of the language: tab, line feed, form feed, carriage
@@ -77,11 +76,20 @@ impl Operation for Exec {
                 if name.contains(['=', '\0']) {
                     return bad(
                         ENV,
-                        format!("the name {name:?} of env contains = or U+0000"),
+                        say!(
+                            "the name {} of env contains = or U+0000",
+                            args.quote_name(ENV, name)
+                        ),
                     );
                 }
                 if value.as_str().unwrap_or_default().contains('\0') {
-                    return bad(ENV, format!("the value of {name} in env contains U+0000"));
+                    return bad(
+                        ENV,
+                        say!(
+                            "the value of {} in env contains U+0000",
+                            args.quote_name(ENV, name)
+                        ),
+                    );
                 }
             }
         }
@@ -100,9 +108,9 @@ impl Operation for Exec {
             {
                 return bad(
                     index,
-                    format!(
+                    say!(
                         "{} needs a nonempty path without U+0000",
-                        EXEC_INFO.args[index]
+                        public(EXEC_INFO.args[index])
                     ),
                 );
             }
@@ -199,7 +207,7 @@ pub(crate) fn process(
     let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     let text = stdout.trim_end_matches(is_space).to_owned();
-    let name = &request.cmd[0];
+    let name = args.quote_item(CMD, 0).or("the program");
     let (exit_code, failure) = match result.exit {
         exit if result.stopped.is_some() => (
             match exit {
@@ -212,13 +220,13 @@ pub(crate) fn process(
                     Code::CONNECTION_LOST => "the connection to its machine was lost",
                     _ => "it did not end before its deadline",
                 };
-                let mut message = format!("{name} was ended: {why}");
-                if result.alone {
-                    message.push_str(
-                        "; the machine could end only the process, \
-                         and what it started can go on",
-                    );
-                }
+                let alone = if result.alone {
+                    "; the machine could end only the process, \
+                     and what it started can go on"
+                } else {
+                    ""
+                };
+                let message = say!("{} was ended: {}{}", name, public(why), public(alone));
                 Failure::new(code, Progress::Unknown, message)
             }),
         ),
@@ -228,7 +236,7 @@ pub(crate) fn process(
             Some(Failure::new(
                 Code::UNACCEPTED_EXIT_CODE,
                 Progress::Completed,
-                format!("{name} ended with the exit code {code}"),
+                say!("{} ended with the exit code {}", name, code),
             )),
         ),
         Exit::Signal(signal) => (
@@ -236,7 +244,7 @@ pub(crate) fn process(
             Some(Failure::new(
                 Code::ENDED_BY_SIGNAL,
                 Progress::Completed,
-                format!("{name} was ended by the signal {signal}"),
+                say!("{} was ended by the signal {}", name, signal),
             )),
         ),
         // A machine that breaks its contract: only a stopped call has it.
@@ -245,7 +253,7 @@ pub(crate) fn process(
             Some(Failure::new(
                 Code::OPERATION_FAILED,
                 Progress::Unknown,
-                format!("{name} did not report how it ended"),
+                say!("{} did not report how it ended", name),
             )),
         ),
     };

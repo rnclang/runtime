@@ -87,7 +87,7 @@ fn body(result: Result) -> String {
 /// The code and the progress of a failure.
 fn failed(result: Result) -> (Code, Progress, String) {
     let failure = result.unwrap_err();
-    (failure.code, failure.progress, failure.message)
+    (failure.code, failure.progress, failure.message.to_string())
 }
 
 #[test]

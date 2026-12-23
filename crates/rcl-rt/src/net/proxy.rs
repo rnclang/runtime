@@ -4,11 +4,13 @@ use std::net::IpAddr;
 
 use super::url::{Url, split_port};
 use crate::host::NetSettings;
+use crate::message::{Message, public};
+use crate::say;
 
 /// The proxy for `url` by the variables of the machine, or `None` for a
 /// server that is reached without one. The error says why the proxy cannot
 /// be used, and never quotes its address, which can hold a password.
-pub(super) fn choose(settings: &NetSettings, url: &Url) -> Result<Option<Url>, String> {
+pub(super) fn choose(settings: &NetSettings, url: &Url) -> Result<Option<Url>, Message> {
     // A proxy would reach its own machine, not the one of the session.
     if url.is_loopback() {
         return Ok(None);
@@ -42,11 +44,14 @@ pub(super) fn choose(settings: &NetSettings, url: &Url) -> Result<Option<Url>, S
     };
     match parsed {
         Ok(proxy) if !proxy.secure => Ok(Some(proxy)),
-        Ok(_) => Err(format!(
-            "the proxy that {variable} names cannot be used: its scheme is https, and only http is supported"
+        Ok(_) => Err(say!(
+            "the proxy that {} names cannot be used: its scheme is https, and only http is supported",
+            public(variable)
         )),
-        Err(why) => Err(format!(
-            "the proxy that {variable} names cannot be used: {why}"
+        Err(why) => Err(say!(
+            "the proxy that {} names cannot be used: {}",
+            public(variable),
+            public(why)
         )),
     }
 }

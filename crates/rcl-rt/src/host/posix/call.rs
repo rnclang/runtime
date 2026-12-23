@@ -21,6 +21,7 @@ use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::feed::Feed;
 use crate::host::{ExecResult, Exit, Failure, Progress, Stream};
+use crate::say;
 
 /// How long the machine waits for the start of the script that ends a
 /// process. The deadline of the call has passed by then, or the run is
@@ -328,9 +329,7 @@ impl Call {
                 let alone = self.kill(transport);
                 let mut failure = ended(code);
                 if alone {
-                    failure
-                        .message
-                        .push_str("; what its process started can go on");
+                    failure.message.push("; what its process started can go on");
                 }
                 return Err(failure);
             }
@@ -375,9 +374,7 @@ impl Call {
                 if !(self.out.go || self.err.go) && matches!(self.end, Some(End::Exit(_))) {
                     failure.progress = Progress::NotStarted;
                 } else if alone {
-                    failure
-                        .message
-                        .push_str("; what the process started can go on");
+                    failure.message.push("; what the process started can go on");
                 }
                 return Err(failure);
             }
@@ -416,7 +413,7 @@ impl Call {
             _ => {
                 let mut failure = self.failure(transport);
                 if self.record().is_some() {
-                    failure.message = format!("{name} {}", failure.message);
+                    failure.message = say!("{} {}", name, failure.message);
                 }
                 Err(failure)
             }

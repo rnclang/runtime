@@ -314,7 +314,7 @@ fn the_first_failure_ends_the_run() {
     let error = result.error.unwrap();
     assert_eq!(error.code, Code::UNACCEPTED_EXIT_CODE);
     assert_eq!(error.at, Some(Position::new("main.rcl", 5, 1)));
-    assert_eq!(error.message, "exit code 3");
+    assert_eq!(&*error.message, "exit code 3");
     assert_eq!(
         events,
         [

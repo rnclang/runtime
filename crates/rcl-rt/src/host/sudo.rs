@@ -30,6 +30,8 @@ use super::posix::{COMMAND, Channel, Event, Input, POLL, Stop, Transport};
 use super::{Connection, Exit, Failure, Progress, Stream};
 use crate::Code;
 use crate::clock::Watch;
+use crate::message::{Message, public};
+use crate::say;
 
 /// A transport that runs each command through `sudo` on the machine of
 /// another transport.
@@ -63,8 +65,9 @@ impl Sudo {
             return Err(Failure::new(
                 Code::ELEVATION_FAILED,
                 Progress::NotStarted,
-                format!(
-                    "the password for sudo as the user {user} cannot be sent: it holds a line break or starts with rclmark-"
+                say!(
+                    "the password for sudo as the user {} cannot be sent: it holds a line break or starts with rclmark-",
+                    public(user)
                 ),
             ));
         }
@@ -130,7 +133,7 @@ impl Sudo {
             .map_err(|f| match f.code {
                 Code::CONNECTION_LOST => f,
                 Code::CANCELED | Code::TIMEOUT => self.unanswered(f.code),
-                _ => self.failed(&f.message),
+                _ => self.failed(f.message),
             })?;
         let mut said = Vec::new();
         loop {
@@ -151,9 +154,10 @@ impl Sudo {
                     return Err(Failure::new(
                         Code::CONNECTION_LOST,
                         Progress::NotStarted,
-                        format!(
-                            "the connection was lost while sudo as the user {} was tested: {message}",
-                            self.user
+                        say!(
+                            "the connection was lost while sudo as the user {} was tested: {}",
+                            public(&self.user),
+                            message
                         ),
                     ));
                 }
@@ -168,23 +172,27 @@ impl Sudo {
             return Failure::new(
                 Code::CANCELED,
                 Progress::NotStarted,
-                format!(
+                say!(
                     "the run was canceled while sudo as the user {} was tested",
-                    self.user
+                    public(&self.user)
                 ),
             );
         }
-        self.failed(&format!(
+        self.failed(say!(
             "it did not answer within {}s",
-            self.limit.as_secs_f64()
+            public(self.limit.as_secs_f64())
         ))
     }
 
-    fn failed(&self, why: &str) -> Failure {
+    fn failed(&self, why: Message) -> Failure {
         Failure::new(
             Code::ELEVATION_FAILED,
             Progress::NotStarted,
-            format!("sudo as the user {} failed its test: {why}", self.user),
+            say!(
+                "sudo as the user {} failed its test: {}",
+                public(&self.user),
+                why
+            ),
         )
     }
 }
@@ -250,22 +258,24 @@ impl Transport for Sudo {
 
     fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {
         let how = match exit {
-            Some(Exit::Code(n)) => format!(", exit code {n}"),
-            Some(Exit::Signal(n)) => format!(", signal {n}"),
-            Some(Exit::Unknown) | None => String::new(),
+            Some(Exit::Code(n)) => say!(", exit code {}", n),
+            Some(Exit::Signal(n)) => say!(", signal {}", n),
+            Some(Exit::Unknown) | None => Message::default(),
         };
         let said = said.trim();
         let said = if said.is_empty() {
-            String::new()
+            Message::default()
         } else {
-            format!(": {said}")
+            say!(": {}", said)
         };
         Failure::new(
             Code::ELEVATION_FAILED,
             Progress::NotStarted,
-            format!(
-                "sudo refused to run the shell as the user {}{how}{said}",
-                self.user
+            say!(
+                "sudo refused to run the shell as the user {}{}{}",
+                public(&self.user),
+                how,
+                said
             ),
         )
     }

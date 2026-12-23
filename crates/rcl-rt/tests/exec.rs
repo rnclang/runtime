@@ -543,7 +543,7 @@ fn a_failed_path_check_has_no_try_or_start_event() {
     let (run, events) = execute(&p, &machine);
     let error = run.error.unwrap();
     assert_eq!(error.code, Code::PERMISSION_DENIED);
-    assert_eq!(error.message, "cannot examine the path");
+    assert_eq!(&*error.message, "cannot examine the path");
     assert_eq!(events, ["finished exec \"failed\"", "end failed"]);
     assert_eq!(machine.0.into_inner().unwrap(), ["error"]);
     let r = result_on(&p, &Paths::default());

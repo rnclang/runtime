@@ -37,6 +37,8 @@ use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::posix::{Channel, Event, Input, POLL, Stop, Transport, not_started};
 use crate::host::{Exit, Failure, Progress, Stream};
+use crate::message::{Message, public};
+use crate::say;
 
 /// The size of the pieces of the input.
 const PIECE: usize = 64 * 1024;
@@ -96,11 +98,15 @@ fn signal(name: &Sig, kernel: &str) -> i32 {
     }
 }
 
-pub(super) fn lost(machine: &str, why: &str) -> Failure {
+pub(super) fn lost(machine: &str, why: impl Into<Message>) -> Failure {
     Failure::new(
         Code::CONNECTION_LOST,
         Progress::NotStarted,
-        format!("the connection to the machine {machine} is lost: {why}"),
+        say!(
+            "the connection to the machine {} is lost: {}",
+            public(machine),
+            why.into()
+        ),
     )
 }
 
@@ -215,16 +221,20 @@ impl Transport for Connection {
                     return Err(Failure::new(
                         Code::START_FAILED,
                         Progress::NotStarted,
-                        format!("the machine {machine} refused to open a channel: {reason:?}"),
+                        say!(
+                            "the machine {} refused to open a channel: {}",
+                            public(machine),
+                            public(format_args!("{reason:?}"))
+                        ),
                     ));
                 }
-                Some(Err(e)) => return Err(lost(machine, &e.to_string())),
+                Some(Err(e)) => return Err(lost(machine, say!("{}", e))),
                 None => {
                     return Err(lost(
                         machine,
-                        &format!(
+                        say!(
                             "it did not open a channel within {}s",
-                            open.limit.as_secs_f64()
+                            public(open.limit.as_secs_f64())
                         ),
                     ));
                 }
@@ -238,7 +248,7 @@ impl Transport for Connection {
                 write
                     .exec(true, line(command))
                     .await
-                    .map_err(|e| lost(machine, &e.to_string()))?;
+                    .map_err(|e| lost(machine, say!("{}", e)))?;
                 // The answer to the request comes before the output of the
                 // command; anything else is kept for the reader.
                 loop {
@@ -248,7 +258,7 @@ impl Transport for Connection {
                             return Err(Failure::new(
                                 Code::START_FAILED,
                                 Progress::NotStarted,
-                                format!("the machine {machine} refused to run a command"),
+                                say!("the machine {} refused to run a command", public(machine)),
                             ));
                         }
                         Some(ChannelMsg::Close) => {
@@ -267,9 +277,9 @@ impl Transport for Connection {
             Ok(Ok(Err(failure))) | Err(failure) => Some(failure),
             Ok(Err(_)) => Some(lost(
                 machine,
-                &format!(
+                say!(
                     "it did not answer a request within {}s",
-                    open.limit.as_secs_f64()
+                    public(open.limit.as_secs_f64())
                 ),
             )),
         };
