@@ -21,6 +21,10 @@ runtime. It belongs to this implementation; design/architecture.md, section
   instead, with a position for each key. The error is stored in the
   context, and the module returns the status at once.
   A callback can also return 2 for Unknown. A template passes this status through.
+- In a dry run, a function of the module ends with the status 2 at the first
+  read of an unknown value (dry-run.md, section 3.2). `rcl_v_known` finds
+  it. The other functions expect known values, except the selections of a
+  part, which can give an unknown one.
 - Strings are UTF-8 with a length. Binary values can contain arbitrary
   bytes. A constant passed to `rcl_v_str` or `rcl_v_bytes` must stay
   immutable for the whole program. Both lengths count octets and fit in
@@ -160,6 +164,7 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 | `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | Borrow a slot for reading. Depth 0 selects this frame, depth 1 its parent. |
 | `void rcl_frame_arg(ptr frame, i64 depth, i64 slot, ptr out)` | Copy the argument the caller supplied for a parameter. An omitted argument stays Missing even after binding a default. Explicit null stays null. |
 | `void rcl_run_record(ptr ctx, ptr out)` | Copy the predeclared record `run` of the run: `started`, a `datetime`, and `id`, a `string`, in this order. It is the same everywhere in one run, and a module sees the record of the run that invokes it. |
+| `i32 rcl_v_known(ptr ctx, ptr value, i32 whole)` | Return 2 if a dry run reads an unknown value, and 0 otherwise. The generated function returns the 2 at once. With `whole` 1 it reads all of the value, so an unknown field, element or entry counts. With `whole` 0 it reads the value alone, as before the selection of one field or element. A run that is not dry has no unknown values and does not look. |
 | `void rcl_rec_new(ptr ty, ptr fields, ptr out)` | Borrow a constant `rcl_record` type and copy its field values in declaration order. Missing marks an absent field. The pointer to the values can be null for an empty record. |
 | `void rcl_rec_get(ptr rec, i64 index, ptr out)` | Read a record field by index. An absent field gives Missing. |
 

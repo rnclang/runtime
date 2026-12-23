@@ -134,6 +134,23 @@ fn accessors_check_the_kind() {
     }
 }
 
+/// Each level holds the level below twice, so the value has 2^60 leaves in
+/// 60 objects. `is_known` looks at each object once.
+#[test]
+fn a_shared_part_is_searched_for_unknown_values_once() {
+    static FIELDS: [StrRef; 2] = [StrRef::new("a"), StrRef::new("b")];
+    static PAIR: RecordType = RecordType::new("Pair", &FIELDS);
+    let mut value = Value::int(1);
+    for _ in 0..20 {
+        value = Value::list(vec![value.clone(), value]);
+        value = Value::record(&PAIR, vec![value.clone(), value]);
+        let entries = ["a", "b"].map(|key| (Value::str(key), value.clone()));
+        value = Value::map(entries.into()).unwrap();
+    }
+    assert!(value.is_known());
+    assert!(!Value::list(vec![value, Value::UNKNOWN]).is_known());
+}
+
 #[test]
 fn bytes_and_maps_are_counted_and_shared() {
     let map = Value::map(vec![
