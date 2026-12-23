@@ -1164,13 +1164,51 @@ pub(super) fn directory(request: &DirectoryRequest) -> Result<bool, Failure> {
         request.group.as_deref(),
         request.mode,
     )?;
+    match existing_directory(path, &wanted)? {
+        Some(changed) => Ok(changed),
+        None => create_directory(path, &wanted),
+    }
+}
+
+/// Gives the directory at `path` its owner, its group and its mode, and says
+/// whether that changed something. `None` if nothing has the path.
+fn existing_directory(path: &Path, wanted: &Wanted) -> Result<Option<bool>, Failure> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => set_attributes(path, &metadata, &wanted, 0o777, false),
+        Ok(metadata) if metadata.is_dir() => {
+            set_attributes(path, &metadata, wanted, 0o777, false).map(Some)
+        }
         Ok(metadata) => Err(wrong_kind(path, &metadata, "a directory")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_directory(path, &wanted),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => Err(file_on_the_way(path)),
         Err(e) => Err(system(&e, "examine", path)),
     }
+}
+
+/// Creates the directory `dir` and those on the way that do not exist, and
+/// sets `changed` when it created one. Another writer can create the same
+/// directories at the same time.
+fn create_way(dir: &Path, changed: &mut bool) -> io::Result<()> {
+    let mut create = |dir: &Path| match fs::create_dir(dir) {
+        Ok(()) => {
+            *changed = true;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    };
+    // Up to the first directory that can be created, and down again.
+    let mut missing = Vec::new();
+    for up in dir.ancestors() {
+        if up.is_dir() {
+            break;
+        }
+        match create(up) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(up),
+            Err(e) => return Err(e),
+        }
+    }
+    missing.into_iter().rev().try_for_each(create)
 }
 
 fn file_on_the_way(path: &Path) -> Failure {
@@ -1188,21 +1226,28 @@ fn file_on_the_way(path: &Path) -> Failure {
 /// owner and group, then its mode.
 fn create_directory(path: &Path, wanted: &Wanted) -> Result<bool, Failure> {
     let dir = parent(path);
-    let had_parent = dir.is_dir();
-    if !had_parent {
-        fs::create_dir_all(dir).map_err(|e| match e.kind() {
+    let mut changed = false;
+    create_way(dir, &mut changed).map_err(|e| {
+        match e.kind() {
             io::ErrorKind::NotADirectory | io::ErrorKind::AlreadyExists => file_on_the_way(path),
             _ => system(&e, "create", dir),
-        })?;
-    }
-    let changed = !had_parent;
-    DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| match e.kind() {
+        }
+        .after_change(changed)
+    })?;
+    if let Err(e) = DirBuilder::new().mode(0o700).create(path) {
+        // Another writer made something at the path since the look.
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            let found = existing_directory(path, wanted).map_err(|f| f.after_change(changed))?;
+            if let Some(set) = found {
+                return Ok(changed || set);
+            }
+        }
+        return Err(match e.kind() {
             io::ErrorKind::NotADirectory => file_on_the_way(path),
-            _ => system(&e, "create", path).after_change(changed),
-        })?;
+            _ => system(&e, "create", path),
+        }
+        .after_change(changed));
+    }
     let metadata =
         fs::symlink_metadata(path).map_err(|e| system(&e, "examine", path).after_change(true))?;
     let wanted = Wanted {

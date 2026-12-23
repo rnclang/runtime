@@ -597,35 +597,39 @@ impl Machine for Posix {
 
     fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
         let path = &request.path;
-        match self.entry(path).map_err(Failure::before_change)? {
-            Some(entry) if entry.kind == FileKind::Directory => {
-                let change = Change::of(
-                    &entry,
-                    request.owner.as_deref(),
-                    request.group.as_deref(),
-                    request.mode,
-                    0o777,
-                );
-                if change.is_none() {
-                    return Ok(false);
-                }
-                self.attributes(path, &change, None)?;
-                Ok(true)
-            }
-            Some(entry) => Err(wrong_kind(path, entry.kind, "a directory")),
-            None => {
-                let mut script = Script::new();
-                script.var("rcl_p", &operand(entry_path(path)));
-                script.owner(request.owner.as_deref(), request.group.as_deref())?;
-                script.var(
-                    "rcl_mode",
-                    &format!("{:04o}", request.mode.unwrap_or(0o755)),
-                );
-                self.run(MKDIR, script, empty(), None)
-                    .map_err(|f| about(f, path))?;
-                Ok(true)
-            }
+        if let Some(entry) = self.entry(path).map_err(Failure::before_change)? {
+            return self.existing_directory(request, &entry);
         }
+        let mut script = Script::new();
+        script.var("rcl_p", &operand(entry_path(path)));
+        script.owner(request.owner.as_deref(), request.group.as_deref())?;
+        script.var(
+            "rcl_mode",
+            &format!("{:04o}", request.mode.unwrap_or(0o755)),
+        );
+        let done = self
+            .run(MKDIR, script, empty(), None)
+            .map_err(|f| about(f, path))?;
+        // Another writer made something at the path since the look. Before
+        // that the script can have made directories on the way.
+        let changed = match text(&done.stdout).trim_end() {
+            "found 0" => false,
+            "found 1" => true,
+            _ => return Ok(true),
+        };
+        let set = self.entry(path).and_then(|entry| match entry {
+            Some(entry) => self.existing_directory(request, &entry),
+            None => Err(about(
+                Failure::new(
+                    Code::FILE_ERROR,
+                    Progress::Completed,
+                    "cannot be created: another program makes it and removes it",
+                ),
+                path,
+            )),
+        });
+        set.map(|set| changed || set)
+            .map_err(|f| f.after_change(changed))
     }
 
     fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
@@ -722,6 +726,31 @@ impl Posix {
                 })
                 .collect(),
         })
+    }
+
+    /// Gives the directory `entry`, which is at the path of `request`, its
+    /// owner, its group and its mode, and says whether that changed something.
+    fn existing_directory(
+        &self,
+        request: &DirectoryRequest,
+        entry: &Entry,
+    ) -> Result<bool, Failure> {
+        let path = &request.path;
+        if entry.kind != FileKind::Directory {
+            return Err(wrong_kind(path, entry.kind, "a directory"));
+        }
+        let change = Change::of(
+            entry,
+            request.owner.as_deref(),
+            request.group.as_deref(),
+            request.mode,
+            0o777,
+        );
+        if change.is_none() {
+            return Ok(false);
+        }
+        self.attributes(path, &change, None)?;
+        Ok(true)
     }
 
     /// Gives an entry the owner, the group and the mode of `change`.
