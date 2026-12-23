@@ -13,8 +13,10 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
-use rcl_rt::host::{ExecRequest, ExecResult, FileInfo, FileKind, Machine, Stream};
-use rcl_rt::op::{EXEC, MESSAGE, SLEEP};
+use rcl_rt::host::{
+    ExecRequest, ExecResult, FileInfo, FileKind, Machine, Stream, WriteRequest, Written,
+};
+use rcl_rt::op::{EXEC, FILE, FS_READ, MESSAGE, SLEEP};
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, EvalError, Pos};
 
@@ -763,6 +765,122 @@ fn sleep_has_a_deadline_only_from_its_step() {
         );
         assert_eq!(result.error.map(|e| e.code), code, "{name}");
         assert_eq!(clock.elapsed(), elapsed, "{name}");
+    }
+}
+
+/// A machine whose calls for files give these answers in order: whether a
+/// write changed something, or how far a call that failed got.
+struct Files(Mutex<Vec<Result<bool, Progress>>>);
+
+impl Files {
+    fn next(&self) -> Result<bool, Failure> {
+        let answer = self.0.lock().unwrap().remove(0);
+        answer.map_err(|progress| Failure::new(Code::OPERATION_FAILED, progress, "failed"))
+    }
+}
+
+impl Machine for Files {
+    fn name(&self) -> &str {
+        "local"
+    }
+
+    fn exec(
+        &self,
+        _: &ExecRequest,
+        _: &Watch<'_>,
+        _: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        unreachable!("the program has no process")
+    }
+
+    fn write(&self, _: &WriteRequest, _: &Watch<'_>) -> Result<Written, Failure> {
+        Ok(Written {
+            changed: self.next()?,
+            warnings: Vec::new(),
+        })
+    }
+
+    fn read(&self, _: &str) -> Result<Box<dyn std::io::Read + Send>, Failure> {
+        self.next()?;
+        Ok(Box::new(std::io::empty()))
+    }
+}
+
+/// `changed` is the aggregate over the tries, and a try with the outcome
+/// `unknown` counts as unknown (execution.md, section 3.2). An operation
+/// that only reads changes nothing, also then.
+#[test]
+fn an_unknown_try_may_have_changed_the_machine() {
+    use Progress::{Completed, Unknown};
+    let file = || {
+        Invocation::new(&FILE, Pos(0))
+            .arg("content", lit(1, Value::str("a")))
+            .unwrap()
+    };
+    let read = || Invocation::new(&FS_READ, Pos(0));
+    for (inv, answers, want) in [
+        (
+            file(),
+            vec![Err(Unknown), Ok(false)],
+            "success completed changed=null attempts=2",
+        ),
+        (
+            file(),
+            vec![Err(Unknown), Ok(true)],
+            "success completed changed=true attempts=2",
+        ),
+        (
+            file(),
+            vec![Err(Completed), Ok(false)],
+            "success completed changed=false attempts=2",
+        ),
+        (
+            file(),
+            vec![Err(Completed), Err(Unknown)],
+            "failed unknown changed=null attempts=2",
+        ),
+        (
+            read(),
+            vec![Err(Unknown), Ok(false)],
+            "success completed changed=false attempts=2",
+        ),
+    ] {
+        let inv = inv
+            .arg("path", lit(1, Value::str("/a")))
+            .unwrap()
+            .policy(Policy::Attempts, lit(2, Value::int(2)));
+        let program = Program {
+            positions: (1..=3).map(|l| Position::new("main.rcl", l, 1)).collect(),
+            scenario: Scenario {
+                params: vec![],
+                seq: Sequence {
+                    slots: 0,
+                    steps: vec![Step::Invoke(inv)],
+                    handlers: Vec::new(),
+                    output: None,
+                    sessions: Vec::new(),
+                },
+            },
+        };
+        let clock = ManualClock::new(Timestamp::default());
+        let machine = Files(Mutex::new(answers));
+        let mut sink = Recorder::default();
+        run(
+            &program,
+            &mut Env {
+                clock: &clock,
+                sink: &mut sink,
+                mode: &Run,
+                target: &machine,
+                provider: &rcl_rt::session::Direct::default(),
+                settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: rcl_rt::engine::RunInfo::default(),
+            },
+            vec![],
+        );
+        let finished = &sink.lines[sink.lines.len() - 2];
+        assert!(finished.ends_with(want), "{finished}, expected {want}");
     }
 }
 

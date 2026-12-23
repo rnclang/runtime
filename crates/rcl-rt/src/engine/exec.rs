@@ -724,6 +724,9 @@ impl Engine<'_, '_> {
                                 if let Some(previous) = &last {
                                     before = aggregate(before, previous.changed);
                                 }
+                                // The process does not start, however far
+                                // the check itself got.
+                                let failure = failure.before_start();
                                 let end = TryEnd::of(Outcome::failure(failure, Some(false)));
                                 last = Some(self.let_pass(op.info(), *action, end, control));
                                 break;
@@ -760,7 +763,22 @@ impl Engine<'_, '_> {
                     {
                         session.lose(ready);
                     }
-                    if let (Body::Op(op), Bind::Op { action, .. }) = (&inv.body, &bind) {
+                    if let (Body::Op(op), Bind::Op { args, action, .. }) = (&inv.body, &bind) {
+                        // A try with an unknown outcome may have changed
+                        // the machine, unless the operation only reads
+                        // (execution.md, section 3.2).
+                        if end.changed == Change::False
+                            && end
+                                .outcome
+                                .failure
+                                .as_ref()
+                                .is_some_and(|f| f.progress == Progress::Unknown)
+                            && *action == Action::Perform
+                            && op.info().changed != Changed::False
+                            && !op.read_only(args)
+                        {
+                            end.changed = Change::Null;
+                        }
                         end = self.let_pass(op.info(), *action, end, control);
                     }
                     end
