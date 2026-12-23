@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::document::{DecodeError, map, pointer, record};
+use super::document::{DecodeError, Path, map, record};
 use crate::diag::{Code, EvalError, Pos};
 use crate::ops;
 use crate::value::{
@@ -170,10 +170,10 @@ impl<'a> Dynamic<'a> {
 /// `bind[T](value)`. Walk the decoded data with the destination type so a
 /// wrong value points to the exact field or index that does not fit.
 pub fn bind(value: &Value, ty: &Type) -> Result<Value, DecodeError> {
-    bind_at(value, ty, "")
+    bind_at(value, ty, Path::Root(""))
 }
 
-fn bind_at(value: &Value, ty: &Type, at: &str) -> Result<Value, DecodeError> {
+fn bind_at(value: &Value, ty: &Type, at: Path<'_>) -> Result<Value, DecodeError> {
     let bad = || {
         DecodeError::new(
             Code::INVALID_EXTERNAL_DATA,
@@ -190,23 +190,30 @@ fn bind_at(value: &Value, ty: &Type, at: &str) -> Result<Value, DecodeError> {
             .ok_or_else(bad)?
             .iter()
             .enumerate()
-            .map(|(i, v)| bind_at(v, item, &pointer(at, &i.to_string())))
+            .map(|(i, v)| bind_at(v, item, Path::Index(&at, i)))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::list),
         Type::Map(item) => {
             if let Some(m) = value.as_map() {
-                map(m.iter(), item, at, bind_at)
+                let entries = m.entries().iter();
+                map(entries.map(|(k, v)| (k.clone(), v)), item, at, &mut bind_at)
             } else if let Some(r) = value.as_record() {
-                map(r.present(), item, at, bind_at)
+                let fields = r.present();
+                map(
+                    fields.map(|(k, v)| (Value::from_static(k), v)),
+                    item,
+                    at,
+                    &mut bind_at,
+                )
             } else {
                 Err(bad())
             }
         }
         Type::Record(rt, fields) => {
             if let Some(m) = value.as_map() {
-                record(m.iter(), rt, fields, at, bind_at)
+                record(m.iter(), rt, fields, at, &mut bind_at)
             } else if let Some(r) = value.as_record() {
-                record(r.present(), rt, fields, at, bind_at)
+                record(r.present(), rt, fields, at, &mut bind_at)
             } else {
                 Err(bad())
             }

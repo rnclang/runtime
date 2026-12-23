@@ -941,9 +941,9 @@ fn read_args_file(
     let mut errors = Vec::new();
     let mut out = Vec::new();
     // A key appears once: both readers reject a key that appears twice.
-    for (key, node) in members {
-        let at = pointer("", &key);
-        let Some(index) = params.iter().position(|p| p.named() && p.name == key) else {
+    for (key, node) in members.iter() {
+        let at = pointer("", key);
+        let Some(index) = params.iter().position(|p| p.named() && p.name == **key) else {
             errors.push(ArgError::new(format!(
                 "the argument file {path}: {at}: the scenario has no parameter {key:?}"
             )));
@@ -963,7 +963,7 @@ fn read_args_file(
             )));
             continue;
         }
-        let value = to_value(&node, &params[index].ty, &at);
+        let value = to_value(node, &params[index].ty, &at);
         out.push((index, value.map_err(|e| errors.push(fail(e))).ok()));
     }
     Ok((out, errors))

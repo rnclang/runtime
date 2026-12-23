@@ -5,6 +5,7 @@
 //! then, because its meaning depends on the target (section 13.2).
 
 use std::fmt;
+use std::sync::Arc;
 
 use super::conversion::parse_scalar;
 use crate::diag::Code;
@@ -46,7 +47,13 @@ pub(super) fn entries(value: &Value, mut visit: impl FnMut(Option<&str>, &Value)
     }
 }
 
-/// A node of a document.
+/// A text of a document. The nodes that aliases copy and the values that are
+/// made of them share it, so a copy does not take the memory of the text.
+pub type Text = Arc<String>;
+
+/// A node of a document. A copy shares the texts, the elements and the
+/// members with the original: an anchor keeps a copy of its node, and anchors
+/// can be nested.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     /// `null`.
@@ -54,16 +61,16 @@ pub enum Node {
     /// `true` or `false`.
     Bool(bool),
     /// A JSON number, as its text.
-    Number(String),
+    Number(Text),
     /// A string: a JSON string, or a YAML scalar that is quoted, a block, or
     /// tagged as a string.
-    Str(String),
+    Str(Text),
     /// A YAML plain scalar, resolved by the core schema when it is converted.
-    Plain(String),
+    Plain(Text),
     /// An array or a sequence.
-    Array(Vec<Node>),
+    Array(Arc<Vec<Node>>),
     /// An object or a mapping, in the order of the document.
-    Object(Vec<(String, Node)>),
+    Object(Arc<Vec<(Text, Node)>>),
 }
 
 impl From<Json> for Node {
@@ -71,15 +78,17 @@ impl From<Json> for Node {
         match doc {
             Json::Null => Node::Null,
             Json::Bool(b) => Node::Bool(b),
-            Json::Number(n) => Node::Number(n),
-            Json::String(s) => Node::Str(s),
-            Json::Array(items) => Node::Array(items.into_iter().map(Node::from).collect()),
-            Json::Object(members) => Node::Object(
+            Json::Number(n) => Node::Number(Arc::new(n)),
+            Json::String(s) => Node::Str(Arc::new(s)),
+            Json::Array(items) => {
+                Node::Array(Arc::new(items.into_iter().map(Node::from).collect()))
+            }
+            Json::Object(members) => Node::Object(Arc::new(
                 members
                     .into_iter()
-                    .map(|(k, v)| (k, Node::from(v)))
+                    .map(|(k, v)| (Arc::new(k), Node::from(v)))
                     .collect(),
-            ),
+            )),
         }
     }
 }
@@ -223,6 +232,11 @@ impl std::error::Error for DecodeError {}
 pub fn pointer(base: &str, token: &str) -> String {
     let mut out = String::with_capacity(base.len() + token.len() + 1);
     out.push_str(base);
+    push_token(&mut out, token);
+    out
+}
+
+fn push_token(out: &mut String, token: &str) {
     out.push('/');
     for c in token.chars() {
         match c {
@@ -231,7 +245,43 @@ pub fn pointer(base: &str, token: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+}
+
+/// Where a value stands in a document, while it is converted. The JSON
+/// Pointer is written only for an error: a key that aliases repeat can be as
+/// long as the document, and the path of every node would copy it.
+#[derive(Clone, Copy)]
+pub(super) enum Path<'a> {
+    /// The pointer of the outermost value.
+    Root(&'a str),
+    /// A member of the value at the path.
+    Key(&'a Path<'a>, &'a str),
+    /// An element of the value at the path.
+    Index(&'a Path<'a>, usize),
+}
+
+impl Path<'_> {
+    fn write(self, out: &mut String) {
+        match self {
+            Path::Root(at) => out.push_str(at),
+            Path::Key(base, key) => {
+                base.write(out);
+                push_token(out, key);
+            }
+            Path::Index(base, index) => {
+                base.write(out);
+                push_token(out, &index.to_string());
+            }
+        }
+    }
+}
+
+impl From<Path<'_>> for String {
+    fn from(path: Path<'_>) -> String {
+        let mut out = String::new();
+        path.write(&mut out);
+        out
+    }
 }
 
 /// What a plain scalar means by the core schema of YAML 1.2.
@@ -342,7 +392,7 @@ fn select<'a>(mut node: &'a Node, at: &str) -> Option<&'a Node> {
     for raw in at.strip_prefix('/')?.split('/') {
         let key = token(raw)?;
         node = match node {
-            Node::Object(members) => &members.iter().find(|(k, _)| k == &key)?.1,
+            Node::Object(members) => &members.iter().find(|(k, _)| **k == key)?.1,
             Node::Array(items) => {
                 if (key.len() > 1 && key.starts_with('0')) || !digits(&key, 10) {
                     return None;
@@ -389,7 +439,7 @@ fn found(node: &Node) -> &'static str {
     }
 }
 
-fn mismatch(at: &str, ty: &Type, node: &Node) -> DecodeError {
+fn mismatch(at: Path<'_>, ty: &Type, node: &Node) -> DecodeError {
     DecodeError::new(
         Code::INVALID_EXTERNAL_DATA,
         at,
@@ -411,12 +461,12 @@ pub(super) fn record<'k, 'v, T: 'v>(
     members: impl Iterator<Item = (&'k str, &'v T)>,
     rt: &'static RecordType,
     fields: &[Field],
-    at: &str,
-    decode: fn(&T, &Type, &str) -> Result<Value, DecodeError>,
+    at: Path<'_>,
+    decode: &mut dyn FnMut(&T, &Type, Path<'_>) -> Result<Value, DecodeError>,
 ) -> Result<Value, DecodeError> {
     let mut values = vec![Value::MISSING; rt.len()];
     for (key, value) in members {
-        let path = pointer(at, key);
+        let path = Path::Key(&at, key);
         let Some(index) = rt.index(key) else {
             return Err(DecodeError::new(
                 Code::INVALID_EXTERNAL_DATA,
@@ -425,7 +475,7 @@ pub(super) fn record<'k, 'v, T: 'v>(
             ));
         };
         let field = &fields[index];
-        let value = decode(value, &field.ty, &path)?;
+        let value = decode(value, &field.ty, path)?;
         if !field.admits(&value) {
             // The message does not quote the number, which can be a secret.
             return Err(DecodeError::new(
@@ -447,7 +497,7 @@ pub(super) fn record<'k, 'v, T: 'v>(
                 let key = rt.fields()[i].as_str();
                 return Err(DecodeError::new(
                     Code::INVALID_EXTERNAL_DATA,
-                    pointer(at, key),
+                    Path::Key(&at, key),
                     format!("expected {}, the field {key} is missing", field.ty),
                 ));
             }
@@ -456,26 +506,30 @@ pub(super) fn record<'k, 'v, T: 'v>(
     Ok(Value::record(rt, values))
 }
 
-/// Check map items before sorting them by key.
-pub(super) fn map<'k, 'v, T: 'v>(
-    members: impl Iterator<Item = (&'k str, &'v T)>,
+/// Check map items before sorting them by key. Each key is a string.
+pub(super) fn map<'v, T: 'v>(
+    members: impl Iterator<Item = (Value, &'v T)>,
     item: &Type,
-    at: &str,
-    decode: fn(&T, &Type, &str) -> Result<Value, DecodeError>,
+    at: Path<'_>,
+    decode: &mut dyn FnMut(&T, &Type, Path<'_>) -> Result<Value, DecodeError>,
 ) -> Result<Value, DecodeError> {
     let entries = members
         .map(|(key, value)| {
-            let v = decode(value, item, &pointer(at, key))?;
-            Ok((Value::str(key), v))
+            let v = decode(value, item, Path::Key(&at, text(&key)))?;
+            Ok((key, v))
         })
         .collect::<Result<_, DecodeError>>()?;
     Value::map(entries).map_err(|key| {
         DecodeError::new(
             Code::DUPLICATE_DOCUMENT_KEY,
-            pointer(at, key.as_str().expect("a string key")),
+            Path::Key(&at, text(&key)),
             "duplicate key",
         )
     })
+}
+
+fn text(key: &Value) -> &str {
+    key.as_str().expect("the key of a map is a string")
 }
 
 // YAML permits octal and hexadecimal integers, including integers too
@@ -544,75 +598,119 @@ fn number(text: &str, ty: &Type, plain: bool) -> Option<Value> {
 /// Converts a selected node to the requested type. The path always starts
 /// at the root of the original document.
 pub fn to_value(node: &Node, ty: &Type, at: &str) -> Result<Value, DecodeError> {
-    if let Type::Nullable(inner) = ty {
-        return if is_null(node) {
-            Ok(Value::NULL)
-        } else {
-            to_value(node, inner, at)
+    Decoder::default().value(node, ty, Path::Root(at))
+}
+
+/// The conversion of one document.
+#[derive(Default)]
+struct Decoder {
+    /// The values of the texts that aliases repeat, by the addresses of the
+    /// text and of the type, which both outlive the conversion. A second copy
+    /// takes neither the memory nor the time of the first. It is a table of
+    /// hashes by hand, because every program holds this code and a `HashMap`
+    /// is a kilobyte larger.
+    done: Vec<Vec<(usize, usize, Value)>>,
+}
+
+/// The number of lists in [`Decoder::done`].
+const LISTS: usize = 4096;
+
+impl Decoder {
+    fn value(&mut self, node: &Node, ty: &Type, at: Path<'_>) -> Result<Value, DecodeError> {
+        let text = match node {
+            Node::Number(s) | Node::Str(s) | Node::Plain(s) if Arc::strong_count(s) > 1 => s,
+            _ => return self.convert(node, ty, at),
         };
+        let text = Arc::as_ptr(text).addr();
+        let of = std::ptr::from_ref(ty).addr();
+        // An address is a multiple of 8.
+        let list = text / 8 % LISTS;
+        if self.done.is_empty() {
+            self.done.resize_with(LISTS, Vec::new);
+        }
+        let known = self.done[list].iter().find(|d| (d.0, d.1) == (text, of));
+        if let Some((_, _, value)) = known {
+            return Ok(value.clone());
+        }
+        let value = self.convert(node, ty, at)?;
+        self.done[list].push((text, of, value.clone()));
+        Ok(value)
     }
-    let bad = || mismatch(at, ty, node);
-    match (node, ty) {
-        (Node::Plain(s), _) if is_non_finite(s) => Err(DecodeError::new(
-            Code::INVALID_EXTERNAL_DATA,
-            at,
-            format!("expected {ty}, found a non-finite number"),
-        )),
-        (Node::Null, Type::Any) => Ok(Value::NULL),
-        (Node::Bool(b), Type::Bool | Type::Any) => Ok(Value::bool(*b)),
-        (Node::Number(n), _) => number(n, ty, false).ok_or_else(bad),
-        (Node::Str(s), Type::String | Type::Any) => Ok(Value::str(s)),
-        (Node::Plain(s), Type::Any | Type::Bool | Type::Int | Type::Float) => match resolve(s) {
-            Resolved::Null if matches!(ty, Type::Any) => Ok(Value::NULL),
-            Resolved::Bool(b) if matches!(ty, Type::Bool | Type::Any) => Ok(Value::bool(b)),
-            Resolved::Str if matches!(ty, Type::Any) => Ok(Value::str(s)),
-            Resolved::Int | Resolved::Float => number(s, ty, true).ok_or_else(bad),
-            _ => Err(bad()),
-        },
-        (
-            Node::Plain(s) | Node::Str(s),
-            Type::String | Type::Duration | Type::Datetime | Type::Bytes,
-        ) if !is_null(node) => {
-            if matches!(ty, Type::Bytes) {
-                base64::decode(s).map(Value::bytes).ok_or_else(bad)
+
+    fn convert(&mut self, node: &Node, ty: &Type, at: Path<'_>) -> Result<Value, DecodeError> {
+        if let Type::Nullable(inner) = ty {
+            return if is_null(node) {
+                Ok(Value::NULL)
             } else {
-                parse_scalar(s, ty).ok_or_else(bad)
-            }
-        }
-        (Node::Array(items), Type::List(_) | Type::Any) => {
-            let item = if let Type::List(item) = ty {
-                item.as_ref()
-            } else {
-                ty
+                self.value(node, inner, at)
             };
-            items
-                .iter()
-                .enumerate()
-                .map(|(i, v)| to_value(v, item, &pointer(at, &i.to_string())))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::list)
         }
-        (Node::Object(members), Type::Map(_) | Type::Any) => {
-            let item = if let Type::Map(item) = ty {
-                item.as_ref()
-            } else {
-                ty
-            };
-            map(
-                members.iter().map(|(k, v)| (k.as_str(), v)),
-                item,
+        let bad = || mismatch(at, ty, node);
+        match (node, ty) {
+            (Node::Plain(s), _) if is_non_finite(s) => Err(DecodeError::new(
+                Code::INVALID_EXTERNAL_DATA,
                 at,
-                to_value,
-            )
+                format!("expected {ty}, found a non-finite number"),
+            )),
+            (Node::Null, Type::Any) => Ok(Value::NULL),
+            (Node::Bool(b), Type::Bool | Type::Any) => Ok(Value::bool(*b)),
+            (Node::Number(n), _) => number(n, ty, false).ok_or_else(bad),
+            (Node::Str(s), Type::String | Type::Any) => Ok(Value::shared(s.clone())),
+            (Node::Plain(s), Type::Any | Type::Bool | Type::Int | Type::Float) => {
+                match resolve(s) {
+                    Resolved::Null if matches!(ty, Type::Any) => Ok(Value::NULL),
+                    Resolved::Bool(b) if matches!(ty, Type::Bool | Type::Any) => Ok(Value::bool(b)),
+                    Resolved::Str if matches!(ty, Type::Any) => Ok(Value::shared(s.clone())),
+                    Resolved::Int | Resolved::Float => number(s, ty, true).ok_or_else(bad),
+                    _ => Err(bad()),
+                }
+            }
+            (Node::Plain(s), Type::String) if !is_null(node) => Ok(Value::shared(s.clone())),
+            (Node::Plain(s) | Node::Str(s), Type::Duration | Type::Datetime | Type::Bytes)
+                if !is_null(node) =>
+            {
+                if matches!(ty, Type::Bytes) {
+                    base64::decode(s).map(Value::bytes).ok_or_else(bad)
+                } else {
+                    parse_scalar(s, ty).ok_or_else(bad)
+                }
+            }
+            (Node::Array(items), Type::List(_) | Type::Any) => {
+                let item = if let Type::List(item) = ty {
+                    item.as_ref()
+                } else {
+                    ty
+                };
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| self.value(v, item, Path::Index(&at, i)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Value::list)
+            }
+            (Node::Object(members), Type::Map(_) | Type::Any) => {
+                let item = if let Type::Map(item) = ty {
+                    item.as_ref()
+                } else {
+                    ty
+                };
+                let members = members.iter();
+                map(
+                    members.map(|(k, v)| (Value::shared(k.clone()), v)),
+                    item,
+                    at,
+                    &mut |v, ty, at| self.value(v, ty, at),
+                )
+            }
+            (Node::Object(members), Type::Record(rt, fields)) => record(
+                members.iter().map(|(k, v)| (k.as_str(), v)),
+                rt,
+                fields,
+                at,
+                &mut |v, ty, at| self.value(v, ty, at),
+            ),
+            _ => Err(bad()),
         }
-        (Node::Object(members), Type::Record(rt, fields)) => record(
-            members.iter().map(|(k, v)| (k.as_str(), v)),
-            rt,
-            fields,
-            at,
-            to_value,
-        ),
-        _ => Err(bad()),
     }
 }
 

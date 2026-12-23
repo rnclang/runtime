@@ -376,4 +376,8 @@ fn only_a_dry_run_reads_an_unknown_value() {
             assert_eq!(got, want, "{value:?}, dry run: {dry_run}");
         }
     }
+    let mut value = Value::str("before");
+    // SAFETY: the slot is valid.
+    unsafe { crate::abi::rcl_v_unknown(&mut value) };
+    assert_eq!(value.kind(), Kind::Unknown);
 }

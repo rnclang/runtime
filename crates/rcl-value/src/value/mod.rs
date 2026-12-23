@@ -259,7 +259,15 @@ impl Value {
         if s.is_empty() {
             return Value::from_static("");
         }
-        Value::heap(Kind::String, Arc::into_raw(Arc::new(s)))
+        Value::shared(Arc::new(s))
+    }
+
+    /// A string that shares `s` with its other owners.
+    pub fn shared(s: Arc<String>) -> Value {
+        if s.is_empty() {
+            return Value::from_static("");
+        }
+        Value::heap(Kind::String, Arc::into_raw(s))
     }
 
     /// A `bytes` value that takes `bytes`.

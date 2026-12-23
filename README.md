@@ -65,7 +65,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-130 functions, 25 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+131 functions, 25 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -82,6 +82,7 @@ contract against each target's `abi.json`.
 | Function | Meaning |
 |---|---|
 | `void rcl_v_null(ptr out)` | Write null. |
+| `void rcl_v_unknown(ptr out)` | Write the unknown value of a dry run. A module writes it for an entry of `outputs` whose function returned 2, so that the other entries keep their values. |
 | `void rcl_v_bool(i32 b, ptr out)` | Write `false` for zero and `true` for every other value. |
 | `void rcl_v_int(i64 n, ptr out)` | Write a signed integer. |
 | `void rcl_v_duration(i64 nanos, ptr out)` | Write a signed interval in nanoseconds. |

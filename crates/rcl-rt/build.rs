@@ -16,7 +16,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use rcl_value::func::document::Node;
+use rcl_value::func::document::{Node, Text};
 use rcl_value::func::yaml;
 
 fn main() {
@@ -37,13 +37,13 @@ fn main() {
 /// The value of `key` in a mapping.
 fn get<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
     match node {
-        Node::Object(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        Node::Object(members) => members.iter().find(|(k, _)| **k == key).map(|(_, v)| v),
         _ => None,
     }
 }
 
 /// The members of a mapping, in the order of the file.
-fn members(node: Option<&Node>) -> &[(String, Node)] {
+fn members(node: Option<&Node>) -> &[(Text, Node)] {
     match node {
         Some(Node::Object(members)) => members,
         _ => &[],
@@ -151,12 +151,14 @@ fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
     let args = members(get(ty, "arguments"));
     let caps = get(ty, "capabilities").unwrap_or(&Node::Null);
     let index = |arg: &str| {
-        args.iter().position(|(k, _)| k == arg).unwrap_or_else(|| {
-            panic!("the contract: the session type {name} has no argument {arg}")
-        })
+        args.iter()
+            .position(|(k, _)| **k == arg)
+            .unwrap_or_else(|| {
+                panic!("the contract: the session type {name} has no argument {arg}")
+            })
     };
     let profile = match get(ty, "profile") {
-        Some(Node::Plain(s)) if s == "build" => "Profile::Build".to_owned(),
+        Some(Node::Plain(s)) if **s == "build" => "Profile::Build".to_owned(),
         Some(p @ Node::Object(_)) => {
             match (scalar(get(p, "session")), scalar(get(p, "argument"))) {
                 (Some(a), None) => format!("Profile::Session({})", index(a)),

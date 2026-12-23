@@ -109,12 +109,18 @@ programs built on Apple silicon.
 Some crates of the runtime compile C and assembly in their build scripts
 with the crate `cc`: `ring`, which `russh` and `rustls` use for their
 cryptography, is one. Such a script links a static library
-(`cargo:rustc-link-lib=static=…`). `rt.bc` refers to its functions but does not hold them, and `rt.a` holds a
-copy of its objects. The task reads the libraries from the messages of
-cargo, puts their objects into `rt-native.a` with `llvm-ar` and takes them
-out of `rt.a`, so the pack holds each object once. A library of another
-kind, such as a shared one, fails the build. Without such crates
-`rt-native.a` is an empty archive.
+(`cargo:rustc-link-lib=static=…`). `rt.bc` refers to its functions but does
+not hold them, and `rt.a` holds a copy of its objects. The task reads the
+libraries from the messages of cargo, puts their objects into `rt-native.a`
+with `llvm-ar` and takes them out of `rt.a`, so the pack holds each object
+once. A library of another kind, such as a shared one, fails the build, and
+so does a library without objects. Without such crates `rt-native.a` is an
+empty archive.
+
+`cc` puts the objects into the library with `ar`. The task sets
+`AR_<target>` to the `llvm-ar` of the Rust release, unless the variable is
+set, because the `ar` of macOS leaves the objects of a Linux target out of
+the archive without an error.
 
 The task passes `-g0` and `-ffile-prefix-map` for each path of the table
 in the next section to the C compiler, through `CFLAGS_<target>`. `cc`

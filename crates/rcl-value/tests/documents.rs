@@ -1,5 +1,8 @@
 //! The document examples in conformance/evaluate/documents.yaml.
 
+use std::sync::Arc;
+
+use rcl_value::func::document::Node;
 use rcl_value::func::{conversion, json, yaml};
 use rcl_value::value::{Field, RecordType, Type, Value};
 use rcl_value::{Code, Pos};
@@ -486,4 +489,59 @@ fn a_value_outside_the_limits_of_a_field_does_not_fit() {
             assert_eq!(got, want, "{name}: {text}");
         }
     }
+}
+
+#[test]
+fn aliases_share_the_memory_of_their_anchor() {
+    // The memory of a copied text would be the product of its length and of
+    // the number of aliases (values.md, section 18).
+    let address = |v: &Value| {
+        v.as_str()
+            .map(|s| s.as_ptr().addr())
+            .or_else(|| v.as_bytes().map(|b| b.as_ptr().addr()))
+    };
+    let rows = [
+        ("- &a plain text\n- *a\n", "list[any]"),
+        ("- &a plain text\n- *a\n", "list[string]"),
+        ("- &a 'a quoted text'\n- *a\n", "list[string?]"),
+        ("- &a aGVsbG8=\n- *a\n", "list[bytes]"),
+    ];
+    for (text, of) in rows {
+        let v = yaml::decode(text, &ty(of)).unwrap();
+        let items = v.as_list().unwrap();
+        assert_eq!(items[0], items[1], "{text}");
+        assert!(address(&items[0]).is_some(), "{text}");
+        assert_eq!(address(&items[0]), address(&items[1]), "{text}");
+    }
+    // Two mappings with the same text as their key.
+    let v = yaml::decode("- &k key\n- {*k : 1}\n- {*k : 2}\n", &Type::Any).unwrap();
+    let items = v.as_list().unwrap();
+    let keys: Vec<_> = items[1..]
+        .iter()
+        .map(|v| address(&v.as_map().unwrap().entries()[0].0))
+        .collect();
+    assert_eq!(keys, [address(&items[0]); 2]);
+    // An anchor keeps its node, so with nested anchors every node would have
+    // as many copies as there are levels.
+    let node = yaml::parse("- &a [[1], {k: 2}]\n- *a\n").unwrap();
+    let Node::Array(items) = &node else {
+        panic!("{node:?}");
+    };
+    let (Node::Array(first), Node::Array(second)) = (&items[0], &items[1]) else {
+        panic!("{node:?}");
+    };
+    assert!(Arc::ptr_eq(first, second));
+}
+
+#[test]
+fn an_error_in_a_copy_names_the_first_place() {
+    let text = "a: &a [1, x]\nb: *a\n";
+    let e = yaml::decode(text, &ty("map[list[int]]")).unwrap_err();
+    assert_eq!(e.at, "/a/1");
+    // The same node fits one of its two types.
+    let rt = RecordType::leak("Pair", &["a", "b"]);
+    let fields = vec![ty("list[any]").into(), ty("list[int]").into()];
+    let pair = Type::Record(rt, fields);
+    let e = yaml::decode(text, &pair).unwrap_err();
+    assert_eq!(e.at, "/b/1");
 }

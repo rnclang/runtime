@@ -408,6 +408,17 @@ pub unsafe extern "C" fn rcl_v_null(out: *mut Value) {
     unsafe { *out = Value::NULL };
 }
 
+/// Writes the unknown value of a dry run.
+///
+/// # Safety
+///
+/// `out` points to a valid value.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_v_unknown(out: *mut Value) {
+    // SAFETY: by the contract of the function.
+    unsafe { *out = Value::UNKNOWN };
+}
+
 /// Writes a bool: false for 0, true for anything else.
 ///
 /// # Safety

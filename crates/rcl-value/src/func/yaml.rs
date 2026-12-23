@@ -4,11 +4,13 @@
 //! which implements YAML 1.2. This module builds the nodes and applies the
 //! rules of the section: one document, the core schema for plain scalars, a
 //! fixed list of tags, aliases as copies, keys that are scalars and appear
-//! once.
+//! once. The copies share their nodes, so the limit on nodes limits the
+//! memory too.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use saphyr_parser::{Event, Marker, Parser, ScalarStyle, ScanError, Span, Tag};
 
@@ -166,7 +168,8 @@ fn tag(tag: Option<&Cow<'_, Tag>>, span: &Span) -> Result<Tagged, DecodeError> {
     ))
 }
 
-// Check the copied subtree at the new location before allocating a copy.
+// Check the copied subtree at the new location before the copy. The copy
+// shares its nodes, and each of them becomes a value of its own.
 // A mapping has one node for each key as well as one for each value.
 fn expanded_size(node: &Node, depth: usize) -> Option<usize> {
     if depth > MAX_DEPTH {
@@ -193,8 +196,9 @@ fn too_deep(span: &Span) -> DecodeError {
 
 struct Builder<'a> {
     parser: Parser<'a, saphyr_parser::StrInput<'a>>,
-    /// The node of each anchor and the range of its places.
-    anchors: HashMap<usize, (Node, Range<usize>)>,
+    /// The node of each anchor and the range of its places. The parser
+    /// numbers the anchors from 1.
+    anchors: Vec<Option<(Node, Range<usize>)>>,
     nodes: usize,
     /// The place of every node and key, as [`Placed`] holds them.
     places: Vec<Place>,
@@ -228,8 +232,10 @@ impl<'a> Builder<'a> {
     /// Keeps a node with an anchor. Its places start at `first`.
     fn anchor(&mut self, id: usize, node: &Node, first: usize) {
         if id != 0 {
-            self.anchors
-                .insert(id, (node.clone(), first..self.places.len()));
+            if self.anchors.len() <= id {
+                self.anchors.resize_with(id + 1, || None);
+            }
+            self.anchors[id] = Some((node.clone(), first..self.places.len()));
         }
     }
 
@@ -252,24 +258,26 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 let node = if style == ScalarStyle::Plain && tagged != Tagged::Str {
-                    Node::Plain(text.into_owned())
+                    Node::Plain(Arc::new(text.into_owned()))
                 } else {
-                    Node::Str(text.into_owned())
+                    Node::Str(Arc::new(text.into_owned()))
                 };
                 self.anchor(anchor, &node, first);
                 Ok(node)
             }
             Event::Alias(id) => {
-                let (node, _) = self.anchors.get(&id).ok_or_else(|| {
+                let anchor = self.anchors.get_mut(id).and_then(Option::take);
+                let (node, places) = anchor.ok_or_else(|| {
                     error(Code::MALFORMED_DOCUMENT, &span, "an alias to no anchor")
                 })?;
-                let size = expanded_size(node, depth).ok_or_else(|| too_deep(&span))?;
+                let size = expanded_size(&node, depth).ok_or_else(|| too_deep(&span))?;
                 self.count(size - 1, &span)?;
-                let (node, places) = self.anchors[&id].clone();
+                let copy = node.clone();
                 // The copy itself stands at the alias, and what is in it
                 // where the document writes it.
                 self.places.extend_from_within(places.start + 1..places.end);
-                Ok(node)
+                self.anchors[id] = Some((node, places));
+                Ok(copy)
             }
             Event::SequenceStart(anchor, t) => {
                 if !matches!(tag(t.as_ref(), &span)?, Tagged::None | Tagged::Seq) {
@@ -287,7 +295,7 @@ impl<'a> Builder<'a> {
                     }
                     items.push(self.node(event, span, depth + 1)?);
                 }
-                let node = Node::Array(items);
+                let node = Node::Array(Arc::new(items));
                 self.anchor(anchor, &node, first);
                 Ok(node)
             }
@@ -327,7 +335,7 @@ impl<'a> Builder<'a> {
                     let value = self.node(event, span, depth + 1)?;
                     members.push((key, value));
                 }
-                let node = Node::Object(members);
+                let node = Node::Object(Arc::new(members));
                 self.anchor(anchor, &node, first);
                 Ok(node)
             }
@@ -350,7 +358,7 @@ pub fn parse(text: &str) -> Result<Node, DecodeError> {
 pub fn parse_placed(text: &str) -> Result<Placed, DecodeError> {
     let mut b = Builder {
         parser: Parser::new_from_str(text),
-        anchors: HashMap::new(),
+        anchors: Vec::new(),
         nodes: 0,
         places: Vec::new(),
     };
