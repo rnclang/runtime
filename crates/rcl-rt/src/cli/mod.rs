@@ -979,7 +979,8 @@ fn settle(
 ///
 /// Every built program ends here. A signal cancels the run (tool.md,
 /// "Cancellation"), and the program exits when every process that it
-/// ended is gone. The run writes its record, which names the files
+/// ended is gone. A run whose outputs nobody reads any more goes on. The run
+/// writes its record, which names the files
 /// `sources`. `machine` is the machine of the program:
 /// [`Local`](crate::host::local::Local), or [`Unused`](crate::host::Unused)
 /// if no operation of the program uses a machine.
@@ -991,6 +992,7 @@ pub fn main(
     argv: &[OsString],
     machine: &dyn Machine,
 ) -> i32 {
+    signals::ignore_closed_pipes();
     // A program of the test variant of a pack that a conformance harness
     // starts works on no real machine (conformance/README.md, "Built
     // programs").

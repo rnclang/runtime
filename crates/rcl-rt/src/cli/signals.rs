@@ -1,5 +1,5 @@
-//! The signal thread of a program (tool.md, "Cancellation";
-//! design/runtime.md, section 13.8).
+//! The signals of a program: the signal thread, and `SIGPIPE` (tool.md,
+//! "Cancellation"; design/runtime.md, section 13.8).
 //!
 //! `SIGINT` and `SIGTERM` cancel the run, and so does `SIGHUP` unless the
 //! program was started with it ignored. A second signal aborts the
@@ -11,10 +11,25 @@
 //! A program asks for its secrets before that, and there a signal ends it
 //! at once. [`Held`] keeps the signals back until the terminal shows again
 //! what is typed.
+//!
+//! `SIGPIPE` is ignored. It is no signal that cancels a run: a run whose
+//! output nobody reads any more goes on, with its hooks and its record.
 
 use std::sync::Arc;
 
 use crate::clock::Canceler;
+
+/// Ignores `SIGPIPE` for the program, so that a write to a pipe without a
+/// reader is an error that the writer can pass over. By default the signal
+/// ends the program between two steps, without a hook. The start code of a
+/// Rust program ignores it as well, but the `main` of a built program is not
+/// one. A process that the program starts gets the default action back:
+/// [`std::process::Command`] sets it.
+pub(super) fn ignore_closed_pipes() {
+    // SAFETY: SIG_IGN is the handler of the system, and the program has one
+    // thread here. The call fails only for a signal that does not exist.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+}
 
 /// Starts the signal thread. Call it while the program has one thread.
 pub(super) fn watch(canceler: Arc<Canceler>) {
