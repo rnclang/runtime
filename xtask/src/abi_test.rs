@@ -190,6 +190,16 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 ));
             }
         }
+        // The machine of the program comes with the operations that use
+        // one. The sample has `exec`, so it shows that the check can see it.
+        let machine = |s: &str| s.contains("local::Local as rcl_rt::host::Machine>::exec");
+        let unused = symbols_matching(&bin, &lean, machine)?;
+        if !unused.is_empty() || symbols_matching(&bin, &program, machine)?.is_empty() {
+            return Err(format!(
+                "{mode}: only a program with an operation on a machine holds the machine of the program: {} holds {unused:?}",
+                lean.display()
+            ));
+        }
         // Only the program `net` sends a request, and none opens an ssh
         // session, so no other one may hold a client: their crates and C
         // code stay out of a program that does not use them.
@@ -498,9 +508,8 @@ const MODULES: [&str; 9] = [
 /// The largest program with one `message`, linked as runcil links it. The
 /// limit is a little above the size when it was set, on `linux/amd64`, whose
 /// program is the largest, so that a change that makes every program larger
-/// shows. The limit of the design is 1.05 MB (design/runtime.md, section
-/// 10).
-const MESSAGE_LIMIT: u64 = 1_010_000;
+/// shows. The limit of the design is higher (design/runtime.md, section 10).
+const MESSAGE_LIMIT: u64 = 930_000;
 
 /// The largest program with `ssh` and `sudo`, linked as runcil links it:
 /// 3.5 MB (design/runtime.md, section 10).

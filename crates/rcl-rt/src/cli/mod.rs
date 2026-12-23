@@ -46,7 +46,6 @@ use crate::event::{Both, Event, RunStatus, Sink};
 use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
-use crate::host::local::Local;
 use crate::session::{Direct, Provider};
 use crate::terminal::{Terminal, Tty};
 use crate::value::{Type, Value, notation};
@@ -743,13 +742,16 @@ pub fn arguments(
 /// Every built program ends here. A signal cancels the run (tool.md,
 /// "Cancellation"), and the program exits when every process that it
 /// ended is gone. The run writes its record, which names the files
-/// `sources`.
+/// `sources`. `machine` is the machine of the program:
+/// [`Local`](crate::host::local::Local), or [`Unused`](crate::host::Unused)
+/// if no operation of the program uses a machine.
 pub fn main(
     program_name: &str,
     program: &Program,
     sources: &Sources,
     params: &[Parameter],
     argv: &[OsString],
+    machine: &dyn Machine,
 ) -> i32 {
     // A program of the test variant of a pack that a conformance harness
     // starts works on no real machine (conformance/README.md, "Built
@@ -792,7 +794,7 @@ pub fn main(
         program,
         params,
         argv,
-        &Local,
+        machine,
         &Direct::default(),
         &secrets::System,
         Some(History {

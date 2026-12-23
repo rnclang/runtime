@@ -30,6 +30,11 @@ pub struct OpInfo {
     /// Whether the operation belongs to the interface `host`, so that its
     /// events name a machine.
     pub host: bool,
+    /// The machine of the program, for an operation of the interface
+    /// `host`. The facts of an operation are in a program only if the
+    /// program uses the operation, so a program links the machine only if
+    /// one of its operations can work on it.
+    pub machine: Option<&'static dyn Machine>,
     /// The type of every result of the operation: the common fields, then
     /// `output`, then the result fields of the contract. A step without an
     /// output has Missing in `output`.

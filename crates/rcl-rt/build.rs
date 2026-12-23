@@ -328,6 +328,12 @@ fn operation(out: &mut String, contract: &str, name: &str, op: &Node, host: bool
     let _ = writeln!(out, "    args: &[{}],", names.join(", "));
     let _ = writeln!(out, "    sensitive: &[{}],", sensitive.join(", "));
     let _ = writeln!(out, "    host: {host},");
+    let machine = if host {
+        "Some(&crate::host::local::Local)"
+    } else {
+        "None"
+    };
+    let _ = writeln!(out, "    machine: {machine},");
     let _ = writeln!(out, "    result: &{id}_RESULT,");
     let _ = writeln!(out, "    timeout: {timeout},");
     let _ = writeln!(out, "    changed: Changed::{changed},");

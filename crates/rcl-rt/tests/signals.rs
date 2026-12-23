@@ -18,6 +18,7 @@ use rcl_rt::Pos;
 use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::record::Sources;
+use rcl_rt::host::local::Local;
 use rcl_rt::op::EXEC;
 use rcl_rt::value::Value;
 
@@ -51,7 +52,7 @@ fn program(pidfile: &Path, argv: &[OsString]) -> i32 {
             seq: Sequence::new(0, vec![Step::Invoke(exec)]),
         },
     };
-    rcl_rt::cli::main("signals", &program, &Sources::default(), &[], argv)
+    rcl_rt::cli::main("signals", &program, &Sources::default(), &[], argv, &Local)
 }
 
 fn alive(pid: libc::pid_t) -> bool {

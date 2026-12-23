@@ -187,6 +187,7 @@ static PING_INFO: OpInfo = OpInfo {
     name: "ping",
     args: &["name", "time", "fail", "changed"],
     host: false,
+    machine: None,
     result: &PING_RESULT,
     timeout: None,
     reconciliation: false,

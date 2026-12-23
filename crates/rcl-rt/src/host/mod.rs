@@ -498,6 +498,32 @@ fn unsupported(machine: &str, call: &str) -> Failure {
     )
 }
 
+impl std::fmt::Debug for dyn Machine + '_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Machine").field(&self.name()).finish()
+    }
+}
+
+/// The machine of a program whose operations use no machine. It has the
+/// name of the machine of the program, and supports no call.
+#[derive(Clone, Copy, Debug)]
+pub struct Unused;
+
+impl Machine for Unused {
+    fn name(&self) -> &str {
+        "local"
+    }
+
+    fn exec(
+        &self,
+        _: &ExecRequest,
+        _: &Watch<'_>,
+        _: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        Err(unsupported(self.name(), "exec"))
+    }
+}
+
 /// The operation that makes the calls of a machine during one try: its
 /// name as events give it, and its bound arguments by the names of its
 /// contract. A Missing value is an argument that the invocation does not

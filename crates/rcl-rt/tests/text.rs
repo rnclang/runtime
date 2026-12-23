@@ -31,6 +31,7 @@ static WORK_INFO: OpInfo = OpInfo {
     name: "work",
     args: &["changed"],
     host: false,
+    machine: None,
     result: &WORK_RESULT,
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: false,
