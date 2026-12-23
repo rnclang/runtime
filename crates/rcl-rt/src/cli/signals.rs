@@ -7,6 +7,10 @@
 //! thread, so every thread inherits the mask, and one thread takes them
 //! with sigwait(3). A process that the program starts gets an empty mask
 //! back (see `host::local`).
+//!
+//! A program asks for its secrets before that, and there a signal ends it
+//! at once. [`Held`] keeps the signals back until the terminal shows again
+//! what is typed.
 
 use std::sync::Arc;
 
@@ -14,18 +18,11 @@ use crate::clock::Canceler;
 
 /// Starts the signal thread. Call it while the program has one thread.
 pub(super) fn watch(canceler: Arc<Canceler>) {
-    // SAFETY: a zeroed sigset_t is a valid value for sigemptyset to fill.
-    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-    // SAFETY: the set is a valid, writable sigset_t.
-    unsafe { libc::sigemptyset(&raw mut set) };
     let mut signals = vec![libc::SIGINT, libc::SIGTERM];
     if !ignored(libc::SIGHUP) {
         signals.push(libc::SIGHUP);
     }
-    for signal in signals {
-        // SAFETY: the set is valid, and the signal is a valid number.
-        unsafe { libc::sigaddset(&raw mut set, signal) };
-    }
+    let set = set_of(&signals);
     // SAFETY: the set is valid; the old mask is not wanted.
     if unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut()) } != 0
     {
@@ -41,6 +38,76 @@ pub(super) fn watch(canceler: Arc<Canceler>) {
             }
         }
     });
+}
+
+/// The signals that a person or the system ends or stops a program with.
+const ENDING: [libc::c_int; 5] = [
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGTSTP,
+];
+
+/// Those signals, kept back while the program has one thread. Dropping it
+/// lets those act that came.
+pub(super) struct Held {
+    /// The mask from before, if the signals are blocked.
+    before: Option<libc::sigset_t>,
+}
+
+impl Held {
+    /// Blocks the signals.
+    pub(super) fn new() -> Held {
+        let set = set_of(&ENDING);
+        let mut before = set_of(&[]);
+        // SAFETY: both sets are valid, and the second is written.
+        let done =
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut before) };
+        Held {
+            before: (done == 0).then_some(before),
+        }
+    }
+
+    /// Whether a signal came that acts when this is dropped. One that the
+    /// program was started to ignore, or with a block of its own, does not.
+    pub(super) fn came(&self) -> bool {
+        let Some(before) = &self.before else {
+            return false;
+        };
+        let mut waiting = set_of(&[]);
+        // SAFETY: the set is valid and written.
+        unsafe { libc::sigpending(&raw mut waiting) };
+        // SAFETY: the sets are valid, and the signals are valid numbers.
+        let holds = |set: &libc::sigset_t, signal| unsafe { libc::sigismember(set, signal) == 1 };
+        ENDING
+            .iter()
+            .any(|s| holds(&waiting, *s) && !holds(before, *s) && !ignored(*s))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(before) = &self.before {
+            // SAFETY: the set is the mask that the thread had before.
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, before, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// The set of `signals`.
+fn set_of(signals: &[libc::c_int]) -> libc::sigset_t {
+    // SAFETY: a zeroed sigset_t is a valid value for sigemptyset to fill.
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: the set is a valid, writable sigset_t.
+    unsafe { libc::sigemptyset(&raw mut set) };
+    for signal in signals {
+        // SAFETY: the set is valid, and the signal is a valid number.
+        unsafe { libc::sigaddset(&raw mut set, *signal) };
+    }
+    set
 }
 
 /// Whether the program was started with `signal` ignored.
