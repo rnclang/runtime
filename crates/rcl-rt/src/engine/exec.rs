@@ -421,14 +421,19 @@ struct Places {
 /// The end of an execution whose deadline, or whose control, stopped it
 /// when no try was running: the code of the stop with the fields of the
 /// last try. A deadline keeps the outcome of the last try; a cancellation
-/// has the outcome `unknown` (operations.md, section 7).
+/// has the outcome `unknown` (operations.md, section 7). Without a try,
+/// nothing started: the stop came in the check of `creates` and `removes`,
+/// for example (operations.md, section 3.6).
 fn expired(last: Option<TryEnd>, code: Code) -> TryEnd {
-    let message = if code == Code::TIMEOUT {
-        "the deadline passed before the next try"
-    } else {
-        "the run was canceled before the next try"
+    let message = match (code == Code::TIMEOUT, last.is_some()) {
+        (true, true) => "the deadline passed before the next try",
+        (true, false) => "the deadline passed before the first try",
+        (false, true) => "the run was canceled before the next try",
+        (false, false) => "the run was canceled before the first try",
     };
     let (progress, changed, fields) = match last {
+        None => (Progress::NotStarted, Change::False, Vec::new()),
+        Some(t) if code == Code::CANCELED => (Progress::Unknown, t.changed, t.fields),
         Some(t) => (
             t.failure
                 .as_ref()
@@ -436,12 +441,6 @@ fn expired(last: Option<TryEnd>, code: Code) -> TryEnd {
             t.changed,
             t.fields,
         ),
-        None => (Progress::NotStarted, Change::False, Vec::new()),
-    };
-    let progress = if code == Code::CANCELED {
-        Progress::Unknown
-    } else {
-        progress
     };
     TryEnd {
         fields,
@@ -759,11 +758,16 @@ impl Engine<'_, '_> {
                         },
                     ) = (&inv.body, &bind)
                     {
-                        match op.should_skip(target, args) {
+                        match op.should_skip(target, args, &watch) {
                             // The check can take time: a stop during it starts
                             // no try either.
                             Ok(false) if watch.passed() || self.stop_of(control).is_some() => {
                                 last = Some(expired(last, stop_code(self)));
+                                break;
+                            }
+                            Err(f) if matches!(f.code, Code::TIMEOUT | Code::CANCELED) => {
+                                let code = self.stop_of(control).unwrap_or(f.code);
+                                last = Some(expired(last, code));
                                 break;
                             }
                             Ok(false) => {}
@@ -1618,7 +1622,6 @@ impl Engine<'_, '_> {
                     name: contract.event_name(),
                     names: contract.args,
                     values: args.values(),
-                    watch,
                 });
                 let need = || Need {
                     at: control.operation().unwrap_or(inv.pos),

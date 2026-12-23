@@ -110,7 +110,7 @@ impl Machine for World {
         self.script.exec(request, watch, output)
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+    fn stat(&self, path: &str, _: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
         if let Some((clock, nanos)) = self.check {
             clock.advance(nanos);
         }
@@ -800,7 +800,11 @@ impl Machine for Files {
         })
     }
 
-    fn read(&self, _: &str) -> Result<Box<dyn std::io::Read + Send>, Failure> {
+    fn read<'w>(
+        &self,
+        _: &str,
+        _: &Watch<'w>,
+    ) -> Result<Box<dyn std::io::Read + Send + 'w>, Failure> {
         self.next()?;
         Ok(Box::new(std::io::empty()))
     }

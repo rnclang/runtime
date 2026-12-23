@@ -65,8 +65,12 @@ fn target(args: &Args) -> WriteRequest {
 /// The reader of the target, or `None` if nothing has the path. Another
 /// kind of entry and a file that may not be read are the failures that they
 /// are for `file`.
-fn open(machine: &dyn Machine, args: &Args) -> Result<Option<Box<dyn Read + Send>>, Failure> {
-    match machine.read(to(args)) {
+fn open<'w>(
+    machine: &dyn Machine,
+    args: &Args,
+    watch: &Watch<'w>,
+) -> Result<Option<Box<dyn Read + Send + 'w>>, Failure> {
+    match machine.read(to(args), watch) {
         Ok(file) => Ok(Some(file)),
         Err(f) if f.code == Code::FILE_NOT_FOUND => Ok(None),
         Err(f) => Err(f),
@@ -80,32 +84,17 @@ fn digest(
     args: &Args,
     watch: &Watch<'_>,
 ) -> Result<Option<String>, Failure> {
-    let Some(mut file) = open(machine, args)? else {
+    let Some(mut file) = open(machine, args, watch)? else {
         return Ok(None);
     };
     let mut digest = Context::new(&SHA256);
     let mut piece = vec![0; PIECE];
     loop {
-        if let Some(code) = watch.stop() {
-            return Err(Failure::new(
-                code,
-                Progress::Completed,
-                say!("{} was not read to its end in time", public(to(args))),
-            ));
-        }
         match file.read(&mut piece) {
             Ok(0) => return Ok(Some(hex(digest))),
             Ok(n) => digest.update(&piece[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                return Err(Failure::from_io(e).unwrap_or_else(|e| {
-                    Failure::new(
-                        Code::FILE_ERROR,
-                        Progress::Completed,
-                        say!("cannot read {}: {}", public(to(args)), e),
-                    )
-                }));
-            }
+            Err(e) => return Err(Failure::of_read(e, to(args))),
         }
     }
 }
@@ -173,7 +162,7 @@ impl Read for Fetch<'_> {
 fn download(cx: &OpCx<'_>, args: &Args) -> Result<Outcome, Failure> {
     #[cfg(feature = "world")]
     if let crate::host::Route::Answered(script) = cx.machine.network()? {
-        let changed = super::scripted::download(script, args, false)?;
+        let changed = super::scripted::download(script, args, false, &cx.watch())?;
         return Ok(Outcome::success(changed, Vec::new()));
     }
     let wanted = wanted(args);
@@ -205,7 +194,7 @@ fn download(cx: &OpCx<'_>, args: &Args) -> Result<Outcome, Failure> {
 fn compare(cx: &OpCx<'_>, args: &Args) -> Result<Option<bool>, Failure> {
     #[cfg(feature = "world")]
     if let crate::host::Route::Answered(script) = cx.machine.network()? {
-        return super::scripted::download(script, args, true);
+        return super::scripted::download(script, args, true, &cx.watch());
     }
     let watch = cx.watch();
     let request = WriteRequest {
@@ -222,7 +211,7 @@ fn compare(cx: &OpCx<'_>, args: &Args) -> Result<Option<bool>, Failure> {
     )?;
     let wanted = wanted(args);
     if wanted.is_empty() {
-        return Ok(open(cx.machine, args)?.is_none().then_some(true));
+        return Ok(open(cx.machine, args, &watch)?.is_none().then_some(true));
     }
     if digest(cx.machine, args, &watch)? != Some(wanted) {
         return Ok(Some(true));

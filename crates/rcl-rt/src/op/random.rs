@@ -85,7 +85,7 @@ impl Operation for RandomString {
         // The output is what the file holds after the call, also for a
         // new file: the scripted host reports the value that the harness
         // chose (conformance/README.md, "Cases of the run stage").
-        match cx.machine.create(&request) {
+        match cx.machine.create(&request, &cx.watch()) {
             Ok(Created::New { content, warnings }) => match kept(path, content) {
                 Ok(kept) => Outcome {
                     output: Value::string(kept),
@@ -112,7 +112,7 @@ impl Operation for RandomString {
         let Some(path) = args.get(random_string::PATH).as_str() else {
             return (Outcome::success(Some(false), Vec::new()), None);
         };
-        let outcome = match cx.machine.existing(path) {
+        let outcome = match cx.machine.existing(path, &cx.watch()) {
             Ok(None) => Outcome::success(Some(true), Vec::new()),
             Ok(Some(content)) => match kept(path, content) {
                 Ok(kept) => Outcome::output(Value::string(kept)),

@@ -136,13 +136,15 @@ pub fn n10_4_a_file_gets_its_content_from_a_source(on: &On) {
         assert_eq!(found.mode, 0o640, "{row}");
     }
 
-    let (size, mut opened) = on.machine.open(&on.path("link")).unwrap();
+    let clock = clock();
+    let open = |name| on.machine.open(&on.path(name), &watch(&clock));
+    let (size, mut opened) = open("link").unwrap();
     let mut all = Vec::new();
     while let Err(e) = opened.read_to_end(&mut all) {
         assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
     }
     assert!(size == 300_000 && all == content, "fs.stream: {size}");
-    let missing = on.machine.open(&on.path("none")).err().unwrap();
+    let missing = open("none").err().unwrap();
     assert_eq!(missing.code, Code::FILE_NOT_FOUND);
     assert_eq!(on.names("."), ["a source", "link", "to"]);
 }

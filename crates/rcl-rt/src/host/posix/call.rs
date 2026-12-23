@@ -15,13 +15,11 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{
-    COMMAND, Channel, Event, Input, KILL, POLL, Script, Stop, Transport, empty, with_said,
-};
-use crate::clock::Watch;
+use super::{COMMAND, Channel, Event, Input, KILL, POLL, Script, Transport, empty, with_said};
+use crate::clock::{SystemClock, Watch};
 use crate::diag::Code;
 use crate::host::feed::Feed;
-use crate::host::{ExecResult, Exit, Failure, Progress, Stream};
+use crate::host::{ExecResult, Exit, Failure, Progress, Stream, why};
 use crate::say;
 
 /// How long the machine waits for the start of the script that ends a
@@ -32,7 +30,32 @@ const KILLER_START: Duration = Duration::from_secs(10);
 /// How long a call whose input is held open waits for the end of its
 /// process after the signals: the five seconds of `kill.sh`, and time for a
 /// slow connection.
-const GONE: Duration = Duration::from_secs(10);
+pub(super) const GONE: Duration = Duration::from_secs(10);
+
+/// The limits of work that a call still does when its own limits have
+/// passed: to end its process and to remove what it left. Nothing cancels
+/// it, and it has a deadline of its own.
+pub(super) struct Grace {
+    clock: SystemClock,
+    limit: Duration,
+}
+
+impl Grace {
+    /// `limit` from now.
+    pub(super) fn new(limit: Duration) -> Grace {
+        Grace {
+            clock: SystemClock::new(),
+            limit,
+        }
+    }
+
+    pub(super) fn watch(&self) -> Watch<'_> {
+        Watch {
+            clock: &self.clock,
+            deadline: Some(i64::try_from(self.limit.as_nanos()).unwrap_or(i64::MAX)),
+        }
+    }
+}
 
 /// How much text before the report of the bootstrap a call keeps, for the
 /// message of a transport that refused.
@@ -109,21 +132,21 @@ fn said(bytes: &[u8]) -> String {
 }
 
 impl Call {
-    /// Starts `script` with `payload` after it on the standard input. `stop`
-    /// can end the wait for the start.
+    /// Starts `script` with `payload` after it on the standard input. The
+    /// limits of `watch` end the wait for the start.
     pub(super) fn start(
         transport: &dyn Transport,
         script: &str,
         payload: Input,
         kind: Kind,
-        stop: &Stop<'_>,
+        watch: &Watch<'_>,
     ) -> Result<Call, Failure> {
         let mark = mark();
         let lines = script.matches('\n').count();
         let header = format!("{mark}\n{lines}\n{script}").into_bytes();
         let input: Input = Box::new(Cursor::new(header).chain(payload));
         let command: Vec<String> = COMMAND.iter().map(|s| (*s).to_owned()).collect();
-        let channel = transport.start(&command, input, stop)?;
+        let channel = transport.start(&command, input, &|| watch.stop())?;
         Ok(Call {
             channel: Some(channel),
             mark,
@@ -355,22 +378,22 @@ impl Call {
     }
 
     /// Runs a script of the kind `Plain` to its end, or ends it at the
-    /// deadline of `watch`.
+    /// limits of `watch`.
     pub(super) fn finish(
         mut self,
         transport: &dyn Transport,
-        watch: Option<&Watch<'_>>,
+        watch: &Watch<'_>,
     ) -> Result<Done, Failure> {
         while self.end.is_none() {
-            if let Some(code) = watch.and_then(Watch::stop) {
+            if let Some(code) = watch.stop() {
                 let alone = self.kill(transport, &mut |_, _| {});
-                let mut failure = ended(code);
+                let mut failure = Failure::ended(code);
                 if alone {
                     failure.message.push("; what its process started can go on");
                 }
                 return Err(failure);
             }
-            self.step(poll(watch), &mut |_, _| {});
+            self.step(Some(poll(watch)), &mut |_, _| {});
         }
         if !self.succeeded() {
             return Err(self.failure(transport));
@@ -429,7 +452,7 @@ impl Call {
                     alone,
                 });
             }
-            self.step(poll(Some(watch)), output);
+            self.step(Some(poll(watch)), output);
         }
         let started = self.out.go || self.err.go;
         match &self.end {
@@ -458,22 +481,21 @@ impl Call {
     }
 
     /// Waits until the script gives content, and gives what it printed
-    /// before that and a reader of the content. The deadline of `watch` and
-    /// the cancellation end the wait. With `polled`, a read that has to wait
-    /// fails with `WouldBlock` after a moment.
+    /// before that and a reader of the content. The limits of `watch` end
+    /// the wait. Whoever reads the content says with [`Reader::within`] that
+    /// they hold for it too, or looks at the limits.
     pub(super) fn reader(
         mut self,
         transport: Arc<dyn Transport>,
-        polled: bool,
-        watch: Option<&Watch<'_>>,
-    ) -> Result<(Vec<u8>, Box<dyn Read + Send>), Failure> {
+        watch: &Watch<'_>,
+    ) -> Result<(Vec<u8>, Reader<'static>), Failure> {
         let mut first = Vec::new();
         while !self.out.go && self.end.is_none() {
-            if let Some(code) = watch.and_then(Watch::stop) {
+            if let Some(code) = watch.stop() {
                 self.kill(&*transport, &mut |_, _| {});
-                return Err(ended(code));
+                return Err(Failure::ended(code));
             }
-            self.step(poll(watch), &mut |stream, bytes| {
+            self.step(Some(poll(watch)), &mut |stream, bytes| {
                 if stream == Stream::Stdout {
                     first.extend_from_slice(bytes);
                 }
@@ -484,13 +506,13 @@ impl Call {
         }
         Ok((
             std::mem::take(&mut self.out.body),
-            Box::new(Reader {
+            Reader {
                 call: self,
                 transport,
-                polled,
+                watch: None,
                 buf: first,
                 pos: 0,
-            }),
+            },
         ))
     }
 
@@ -566,17 +588,13 @@ impl Call {
         };
         let mut script = Script::new();
         script.var("rcl_k", &target);
-        let until = Instant::now() + KILLER_START;
-        let late = || (Instant::now() >= until).then_some(Code::TIMEOUT);
+        let grace = Grace::new(KILLER_START);
+        let watch = grace.watch();
         let script = script.finish(KILL);
-        match Call::start(transport, &script, empty(), Kind::Plain, &late) {
+        match Call::start(transport, &script, empty(), Kind::Plain, &watch) {
             Ok(mut killer) => {
-                while killer.report.is_none() && killer.end.is_none() {
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    killer.step(Some(left.min(POLL)), &mut |_, _| {});
+                while killer.report.is_none() && killer.end.is_none() && !watch.passed() {
+                    killer.step(Some(poll(&watch)), &mut |_, _| {});
                 }
                 let started = killer.report.is_some();
                 if let Some(channel) = killer.channel.take().filter(|_| started) {
@@ -598,16 +616,8 @@ fn lost(message: &str) -> Failure {
     )
 }
 
-/// The failure of a call that was ended with the code `code`.
-fn ended(code: Code) -> Failure {
-    Failure::new(
-        code,
-        Progress::Unknown,
-        format!("the call was ended: {}", why(code)),
-    )
-}
-
-/// The failure of a start that ended because its [`Stop`] gave `code`.
+/// The failure of a start that ended because its [`Stop`](super::Stop) gave
+/// `code`.
 pub(in crate::host) fn not_started(code: Code) -> Failure {
     Failure::new(
         code,
@@ -619,35 +629,38 @@ pub(in crate::host) fn not_started(code: Code) -> Failure {
     )
 }
 
-fn why(code: Code) -> &'static str {
-    if code == Code::CANCELED {
-        "the run was canceled"
-    } else {
-        "it did not end before its deadline"
-    }
-}
-
 /// How long a call waits for the next event before it looks at its
 /// deadline and the cancellation again.
-fn poll(watch: Option<&Watch<'_>>) -> Option<Duration> {
-    let watch = watch?;
+fn poll(watch: &Watch<'_>) -> Duration {
     let left = watch.remaining().map_or(POLL, |n| {
         Duration::from_nanos(u64::try_from(n).unwrap_or(0))
     });
-    Some(left.min(POLL))
+    left.min(POLL)
 }
 
-/// The content that a script gives, such as that of `cat` in a `read`.
-struct Reader {
+/// The content that a script gives, such as that of `cat` in a `read`. A
+/// read that has to wait fails with `WouldBlock` after a moment, unless the
+/// reader has limits of its own.
+pub(super) struct Reader<'w> {
     call: Call,
     transport: Arc<dyn Transport>,
-    /// Whether a read gives up after a moment without output.
-    polled: bool,
+    watch: Option<Watch<'w>>,
     buf: Vec<u8>,
     pos: usize,
 }
 
-impl Read for Reader {
+impl Reader<'_> {
+    /// The same reader within the limits of `watch`: a read waits until they
+    /// end it, and then ends the process of the call.
+    pub(super) fn within<'w>(self, watch: &Watch<'w>) -> Reader<'w> {
+        Reader {
+            watch: Some(*watch),
+            ..self
+        }
+    }
+}
+
+impl Read for Reader<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         loop {
             if self.pos < self.buf.len() {
@@ -662,18 +675,20 @@ impl Read for Reader {
                 if self.call.succeeded() {
                     return Ok(0);
                 }
-                let failure = self.call.failure(&*self.transport);
-                return Err(std::io::Error::other(failure));
+                return Err(self.call.failure(&*self.transport).into());
             }
+            if let Some(code) = self.watch.as_ref().and_then(Watch::stop) {
+                self.call.kill(&*self.transport, &mut |_, _| {});
+                return Err(Failure::ended(code).into());
+            }
+            let wait = self.watch.as_ref().map_or(POLL, poll);
             let buf = &mut self.buf;
-            let came = self
-                .call
-                .step(self.polled.then_some(POLL), &mut |stream, bytes| {
-                    if stream == Stream::Stdout {
-                        buf.extend_from_slice(bytes);
-                    }
-                });
-            if !came {
+            let came = self.call.step(Some(wait), &mut |stream, bytes| {
+                if stream == Stream::Stdout {
+                    buf.extend_from_slice(bytes);
+                }
+            });
+            if !came && self.watch.is_none() {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
         }

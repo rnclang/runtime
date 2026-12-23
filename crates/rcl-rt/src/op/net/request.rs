@@ -88,8 +88,10 @@ impl Http {
                 (Some(stream), _) => {
                     match cx.streams.open(stream).map_err(Failure::before_start)? {
                         Source::File(path) => {
-                            let (size, file) =
-                                cx.machine.open(&path).map_err(Failure::before_start)?;
+                            let (size, file) = cx
+                                .machine
+                                .open(&path, &cx.watch())
+                                .map_err(Failure::before_start)?;
                             reader = file;
                             Content::Sized(size, &mut *reader)
                         }

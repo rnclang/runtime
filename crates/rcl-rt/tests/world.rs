@@ -958,6 +958,30 @@ fn a_failure_of_the_harness_has_the_outcome_of_its_code() {
     assert_eq!(elapsed, 5 * SECOND);
 }
 
+/// A check of `creates` that the harness ends keeps the code of its answer,
+/// also when the clock of the case knows of no stop, and starts nothing.
+#[test]
+fn a_check_that_the_harness_ends_keeps_its_code() {
+    for (code, answer) in [
+        (Code::TIMEOUT, r#"{"failure":{"code":"RCL5003"}}"#),
+        (Code::CANCELED, r#"{"failure":{"code":"RCL5004"}}"#),
+    ] {
+        let step = exec(1, &["true"])
+            .arg("creates", lit(at(1), Value::str("/done")))
+            .unwrap();
+        let (result, _, t) = run(
+            &program(seq(0, vec![step])),
+            Case {
+                world: vec![entry("fs.stat", r#"{"path":"/done"}"#, answer)],
+                ..Case::default()
+            },
+        );
+        assert_eq!(t.error, None);
+        assert_eq!(error_code(&result), Some(code));
+        assert_eq!(t.requests, [call("fs.stat", r#"{"path":"/done"}"#)]);
+    }
+}
+
 /// The value of every secret comes from the harness, read against the type
 /// of the secret; a secret that the case does not give has no source.
 #[test]

@@ -13,8 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rcl_rt::Code;
-use rcl_rt::clock::{Clock, SystemClock, Watch};
+use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::{
+    Env, Expr, Invocation, Operation, Policy, Program, RunInfo, Scenario, Sequence, Settings, Step,
+};
+use rcl_rt::event::{Event as RunEvent, Position, Sink};
 use rcl_rt::host::local::spawn::Spawn;
 use rcl_rt::host::posix::{COMMAND, Channel, Event, Input, Posix, SCRIPTS, Stop, Transport};
 use rcl_rt::host::sudo::Sudo;
@@ -22,6 +26,9 @@ use rcl_rt::host::{
     CERTIFICATE_STORES, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, Machine, Network,
     Progress, Removal, STORE_MAX, Source, WriteRequest,
 };
+use rcl_rt::op::{DIRECTORY, EXEC, FILE, FS_LIST, FS_READ, FS_STAT, LINK, PROBE, RANDOM_STRING};
+use rcl_rt::value::{Value, notation};
+use rcl_rt::{Code, Pos};
 
 const SECOND: i64 = 1_000_000_000;
 
@@ -149,24 +156,30 @@ fn the_command_line_of_every_call_is_one_fixed_text() {
         content: Some(b"s3cr3t-content".to_vec()),
         ..WriteRequest::default()
     };
-    machine.write(&write, &watch(&clock, None)).unwrap();
-    machine.stat(&file).unwrap();
-    machine.list(dir.to_str().unwrap()).unwrap();
+    let endless = watch(&clock, None);
+    machine.write(&write, &endless).unwrap();
+    machine.stat(&file, &endless).unwrap();
+    machine.list(dir.to_str().unwrap(), &endless).unwrap();
     let mut content = String::new();
     machine
-        .read(&file)
+        .read(&file, &endless)
         .unwrap()
         .read_to_string(&mut content)
         .unwrap();
     let sub = dir.join("sub").to_str().unwrap().to_owned();
     machine
-        .directory(&DirectoryRequest {
-            path: sub.clone(),
-            ..DirectoryRequest::default()
-        })
+        .directory(
+            &DirectoryRequest {
+                path: sub.clone(),
+                ..DirectoryRequest::default()
+            },
+            &endless,
+        )
         .unwrap();
-    machine.link(&format!("{file}.link"), "secret").unwrap();
-    machine.remove(&sub, Removal::Directory).unwrap();
+    machine
+        .link(&format!("{file}.link"), "secret", &endless)
+        .unwrap();
+    machine.remove(&sub, Removal::Directory, &endless).unwrap();
     let r = machine
         .exec(
             &request(&["sleep", "30"]),
@@ -492,8 +505,9 @@ fn a_read_that_fails_in_the_middle_says_why() {
             let name = format!("{} leader={leader}", shell.name);
             let machine = shell.machine(leader);
             let mut content = Vec::new();
+            let clock = SystemClock::new();
             let error = machine
-                .read(file.to_str().unwrap())
+                .read(file.to_str().unwrap(), &watch(&clock, None))
                 .unwrap()
                 .read_to_end(&mut content)
                 .unwrap_err();
@@ -508,6 +522,234 @@ fn a_read_that_fails_in_the_middle_says_why() {
                 assert!(failure.message.contains(part), "{name}: {failure}");
             }
         }
+    }
+}
+
+/// Puts a program `tool` before the one of the machine. It writes its
+/// process id and never ends, as a tool on a file system that stopped
+/// answering.
+fn hang(shell: &Shell, tool: &str) {
+    let path = shell.dir.join(tool);
+    fs::write(&path, "#!/bin/sh\necho $$ >\"$0.pid\"\nexec sleep 300\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Waits until the program of [`hang`] runs, and gives its process id.
+fn hung(shell: &Shell, tool: &str) -> Option<i32> {
+    let file = shell.dir.join(format!("{tool}.pid"));
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        if let Some(pid) = text.strip_suffix('\n') {
+            return pid.parse().ok();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// The result of the last step that ended.
+#[derive(Default)]
+struct Last(Option<Value>);
+
+impl Sink for Last {
+    fn event(&mut self, event: &RunEvent<'_>) {
+        if let RunEvent::Finished { result, .. } = event {
+            self.0 = Some((*result).clone());
+        }
+    }
+}
+
+/// A step, and the tool of the machine that hangs while it runs.
+struct Row {
+    tool: &'static str,
+    op: &'static dyn Operation,
+    args: Vec<(&'static str, Value)>,
+}
+
+/// The steps of the test below, with the entries of `dir`: the regular file
+/// `file` and the link `link` to it.
+fn rows(dir: &Path) -> Vec<Row> {
+    let s = Value::str;
+    let at = |name| s(dir.join(name).to_str().unwrap());
+    let row = |tool, op, args| Row { tool, op, args };
+    let cmd = || Value::list(vec![s("true")]);
+    let new = |more| {
+        let mut args = vec![("path", at("file")), ("content", s("new"))];
+        args.extend(more);
+        args
+    };
+    vec![
+        row("stat", &FS_STAT, vec![("path", at("file"))]),
+        row("stat", &FS_READ, vec![("path", at("file"))]),
+        row("cat", &FS_READ, vec![("path", at("file"))]),
+        row("stat", &FS_LIST, vec![("path", at(""))]),
+        row(
+            "rm",
+            &FILE,
+            vec![("path", at("file")), ("state", s("absent"))],
+        ),
+        row("stat", &FILE, new(None)),
+        row("chmod", &FILE, new(Some(("backup", at("saved"))))),
+        row("stat", &DIRECTORY, vec![("path", at(""))]),
+        row(
+            "chmod",
+            &DIRECTORY,
+            vec![("path", at("")), ("mode", Value::int(0o700))],
+        ),
+        row("mkdir", &DIRECTORY, vec![("path", at("new"))]),
+        row(
+            "readlink",
+            &LINK,
+            vec![("path", at("link")), ("to", s("new"))],
+        ),
+        row("mv", &LINK, vec![("path", at("link")), ("to", s("new"))]),
+        row(
+            "cat",
+            &RANDOM_STRING,
+            vec![("length", Value::int(12)), ("path", at("file"))],
+        ),
+        row("stat", &EXEC, vec![("cmd", cmd()), ("creates", at("file"))]),
+        row("stat", &EXEC, vec![("cmd", cmd()), ("removes", at("file"))]),
+        row(
+            "stat",
+            &PROBE,
+            vec![("cmd", cmd()), ("creates", at("file"))],
+        ),
+    ]
+}
+
+/// The code and the outcome of a step whose tool hangs when its deadline
+/// passes, or when the run is canceled. Then its tool has to end too, and
+/// no new entry may be left.
+fn stop(shell: &Shell, row: &Row, timeout: bool) -> String {
+    let lit = |v: &Value| {
+        let v = v.clone();
+        Expr::new(Pos(0), move |_, _| Ok(v.clone()))
+    };
+    let mut step = Invocation::new(row.op, Pos(0));
+    for (name, value) in &row.args {
+        step = step.arg(name, lit(value)).unwrap();
+    }
+    let mut clock = ManualClock::new(SystemClock::new().now());
+    if timeout {
+        step = step.policy(Policy::Timeout, lit(&Value::duration(SECOND)));
+    } else {
+        clock = clock.canceling_at(SECOND);
+    }
+    let program = Program {
+        positions: vec![Position::new("main.rcl", 1, 1)],
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(0, vec![Step::Invoke(step)]),
+        },
+    };
+    hang(shell, row.tool);
+    let mut last = Last::default();
+    let (pid, took) = std::thread::scope(|scope| {
+        let hung = scope.spawn(|| {
+            let pid = hung(shell, row.tool);
+            clock.advance(SECOND);
+            (pid, Instant::now())
+        });
+        let mut env = Env {
+            clock: &clock,
+            sink: &mut last,
+            mode: &Run,
+            target: &shell.machine(true),
+            provider: &rcl_rt::session::Direct::default(),
+            settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: RunInfo::default(),
+        };
+        let _ = rcl_rt::engine::run(&program, &mut env, vec![]);
+        let ended = Instant::now();
+        let (pid, stopped) = hung.join().unwrap();
+        (pid, ended.saturating_duration_since(stopped))
+    });
+    let result = last.0.expect("the step ended");
+    let result = result.as_record().unwrap();
+    let error = result.field("error").and_then(Value::as_record);
+    let show = |v: Option<&Value>| v.map_or("-".to_owned(), notation::write);
+    let shown = format!(
+        "{} outcome={}",
+        show(error.and_then(|e| e.field("code"))),
+        show(result.field("outcome"))
+    );
+    let pid = pid.unwrap_or_else(|| panic!("nothing ran {}: {shown}", row.tool));
+    gone(&[pid], Duration::from_secs(8), row.tool);
+    assert!(took < Duration::from_secs(15), "{took:?}: {shown}");
+    // The script removes its new entry after its tool ended.
+    let until = Instant::now() + Duration::from_secs(8);
+    while !leftovers(&shell.dir).is_empty() {
+        assert!(Instant::now() < until, "{:?}", leftovers(&shell.dir));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    shown
+}
+
+/// Every call ends at the deadline of its step and at the cancellation of
+/// the run (execution.md, sections 3.5 and 8), also if a tool of the
+/// machine hangs (rnclang/runtime#233). A check of `creates` or `removes`
+/// that is ended starts nothing (operations.md, section 3.6).
+#[test]
+fn every_call_ends_at_the_deadline_and_at_the_cancellation() {
+    let mut threads = Vec::new();
+    for i in 0..rows(Path::new("/")).len() {
+        for (timeout, code) in [(true, Code::TIMEOUT), (false, Code::CANCELED)] {
+            for shell in shells(&format!("limits-{i}-{timeout}")) {
+                threads.push(std::thread::spawn(move || {
+                    fs::write(shell.dir.join("file"), "old").unwrap();
+                    symlink("file", shell.dir.join("link")).unwrap();
+                    let row = rows(&shell.dir).swap_remove(i);
+                    let name = format!("{} {} {}", shell.name, row.op.info().name, row.tool);
+                    let started = if matches!(row.op.info().name, "exec" | "probe") {
+                        "notStarted"
+                    } else {
+                        "unknown"
+                    };
+                    assert_eq!(
+                        stop(&shell, &row, timeout),
+                        format!("\"{code}\" outcome=\"{started}\""),
+                        "{name}"
+                    );
+                }));
+            }
+        }
+    }
+    let ended: Vec<_> = threads.into_iter().map(|t| t.join()).collect();
+    assert!(ended.iter().all(Result::is_ok), "a step went on");
+}
+
+/// The new file of a stream goes away when a stop comes after its content.
+#[test]
+fn a_write_that_is_stopped_after_its_content_leaves_no_new_file() {
+    for shell in shells("stopped") {
+        let file = shell.dir.join("file");
+        fs::write(&file, "old").unwrap();
+        hang(&shell, "cmp");
+        let clock = ManualClock::new(SystemClock::new().now());
+        let failure = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let pid = hung(&shell, "cmp");
+                clock.advance(SECOND);
+                assert!(pid.is_some(), "{}: nothing ran cmp", shell.name);
+            });
+            let request = WriteRequest {
+                path: file.to_str().unwrap().to_owned(),
+                ..WriteRequest::default()
+            };
+            let limits = Watch {
+                clock: &clock,
+                deadline: Some(SECOND),
+            };
+            let source = Source::Reader(Box::new(&b"new"[..]));
+            shell.machine(true).write_from(&request, source, &limits)
+        })
+        .unwrap_err();
+        assert_eq!(failure.code, Code::TIMEOUT, "{}: {failure}", shell.name);
+        assert_eq!(fs::read(&file).unwrap(), b"old", "{}", shell.name);
+        assert_eq!(leftovers(&shell.dir), [""; 0], "{}", shell.name);
     }
 }
 
@@ -740,7 +982,10 @@ fn a_link_that_cannot_be_replaced_stays() {
         for to in ["loop", "nothing", "."] {
             let link = dir.join("loop");
             symlink(to, &link).unwrap();
-            let failure = machine.link(link.to_str().unwrap(), "new").unwrap_err();
+            let clock = SystemClock::new();
+            let failure = machine
+                .link(link.to_str().unwrap(), "new", &watch(&clock, None))
+                .unwrap_err();
             assert_eq!(failure.code, Code::FILE_ERROR, "{}: {to}", shell.name);
             assert!(failure.message.contains("no room"), "{failure}");
             assert_eq!(fs::read_link(&link).unwrap(), Path::new(to));
@@ -748,6 +993,47 @@ fn a_link_that_cannot_be_replaced_stays() {
             fs::remove_file(&link).unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// A stop that comes while a link that leads to itself is gone does not end
+/// the script before the new one is there.
+#[test]
+fn a_link_that_is_being_replaced_does_not_get_lost() {
+    for shell in shells("slow-mv") {
+        let mv = shell.dir.join("mv");
+        // The first call refuses, as the mv of BusyBox. The second is slow.
+        let text = "#!/bin/sh\nif [ ! -e \"$0.first\" ]; then : >\"$0.first\"; exit 1; fi\n\
+                    echo $$ >\"$0.pid\"; sleep 1; exec /bin/mv \"$@\"\n";
+        fs::write(&mv, text).unwrap();
+        fs::set_permissions(&mv, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = shell.dir.join("loop");
+        symlink("loop", &link).unwrap();
+        let clock = ManualClock::new(SystemClock::new().now());
+        let (failure, pid) = std::thread::scope(|scope| {
+            let stopped = scope.spawn(|| {
+                let pid = hung(&shell, "mv");
+                clock.advance(SECOND);
+                pid
+            });
+            let limits = Watch {
+                clock: &clock,
+                deadline: Some(SECOND),
+            };
+            let result = shell
+                .machine(true)
+                .link(link.to_str().unwrap(), "new", &limits);
+            (result.unwrap_err(), stopped.join().unwrap())
+        });
+        assert_eq!(failure.code, Code::TIMEOUT, "{}: {failure}", shell.name);
+        gone(&[pid.unwrap()], Duration::from_secs(8), "mv");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("new"),
+            "{}",
+            shell.name
+        );
+        assert_eq!(leftovers(&shell.dir), [""; 0], "{}", shell.name);
     }
 }
 

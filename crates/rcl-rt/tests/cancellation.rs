@@ -493,6 +493,7 @@ impl rcl_rt::engine::Operation for SlowCheck {
         &self,
         _machine: &dyn rcl_rt::host::Machine,
         _args: &rcl_rt::engine::Args,
+        _watch: &rcl_rt::clock::Watch<'_>,
     ) -> Result<bool, rcl_rt::engine::Failure> {
         std::thread::sleep(Duration::from_millis(300));
         Ok(false)

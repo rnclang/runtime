@@ -6,6 +6,7 @@
 use super::download::wanted;
 use super::request::Http;
 use super::{CONNECT_TIMEOUT, Got, arg, redirects, upload};
+use crate::clock::Watch;
 use crate::diag::Code;
 use crate::engine::{Args, OpCx, OpInfo, Operation};
 use crate::host::{Answers, Failure, Progress};
@@ -73,7 +74,7 @@ pub(super) fn request(
         fields.push(("headers", Type::Map(Box::new(Type::String))));
         fields.push(("body", Type::Any));
     }
-    let answer = script.answer(&sent, &fields)?;
+    let answer = script.answer(&sent, &fields, &cx.watch())?;
     let missing = Value::MISSING;
     let field = |i: usize| answer.get(i).unwrap_or(&missing);
     let body = field(2);
@@ -107,6 +108,7 @@ pub(super) fn download(
     script: &dyn Answers,
     args: &Args,
     dry_run: bool,
+    watch: &Watch<'_>,
 ) -> Result<Option<bool>, Failure> {
     let info = &contract::NET_DOWNLOAD;
     let mode = arg(info, args, "mode");
@@ -128,12 +130,12 @@ pub(super) fn download(
         sent.push(("dryRun", Value::bool(true)));
     }
     let changed = Type::Nullable(Box::new(Type::Bool));
-    let answer = script.answer(&sent, &[("changed", changed)])?;
+    let answer = script.answer(&sent, &[("changed", changed)], watch)?;
     Ok(answer.first().and_then(Value::as_bool))
 }
 
 /// `net.upload`. A file that cannot be read stops it before it starts.
-pub(super) fn upload(script: &dyn Answers, args: &Args) -> Result<Got, Failure> {
+pub(super) fn upload(script: &dyn Answers, args: &Args, watch: &Watch<'_>) -> Result<Got, Failure> {
     let info = &contract::NET_UPLOAD;
     let mut sent = common(info, args, "to");
     sent.extend([
@@ -141,7 +143,7 @@ pub(super) fn upload(script: &dyn Answers, args: &Args) -> Result<Got, Failure> 
         ("method", Value::str(upload::method(args))),
     ]);
     let answer = script
-        .answer(&sent, &[("statusCode", Type::Int)])
+        .answer(&sent, &[("statusCode", Type::Int)], watch)
         .map_err(|f| match f.code {
             Code::FILE_NOT_FOUND | Code::PERMISSION_DENIED | Code::WRONG_FILE_KIND => Failure {
                 progress: Progress::NotStarted,

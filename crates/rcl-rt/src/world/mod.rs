@@ -121,7 +121,7 @@ impl World {
     /// The machine `name` of the case. `local` is the machine of the
     /// program, which needs no `open`.
     pub fn machine(&self, name: &str) -> Machine {
-        Machine::new(&self.channel, &self.clock, name)
+        Machine::new(&self.channel, name)
     }
 
     /// The terminal whose lines the harness gives.

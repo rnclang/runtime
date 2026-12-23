@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub(super) use call::not_started;
-use call::{Call, Done, Kind};
+use call::{Call, Done, Kind, Reader};
 use stream::Received;
 
 use super::feed::Feed;
@@ -277,24 +277,24 @@ impl Posix {
                 ),
             )
         };
-        let done = self
-            .run(KERNEL, Script::new(), empty(), Some(watch))
-            .map_err(|failure| match failure.code {
-                Code::SYSTEM_MISMATCH => not_named(failure.message),
-                Code::CONNECTION_LOST | Code::TIMEOUT | Code::CANCELED => Failure::new(
-                    Code::HOST_UNREACHABLE,
-                    Progress::NotStarted,
-                    say!(
-                        "the machine {} did not name its system in time: {}",
-                        public(&self.name),
-                        failure.message
+        let done =
+            self.run(KERNEL, Script::new(), empty(), watch)
+                .map_err(|failure| match failure.code {
+                    Code::SYSTEM_MISMATCH => not_named(failure.message),
+                    Code::CONNECTION_LOST | Code::TIMEOUT | Code::CANCELED => Failure::new(
+                        Code::HOST_UNREACHABLE,
+                        Progress::NotStarted,
+                        say!(
+                            "the machine {} did not name its system in time: {}",
+                            public(&self.name),
+                            failure.message
+                        ),
                     ),
-                ),
-                _ => Failure {
-                    progress: Progress::NotStarted,
-                    ..failure
-                },
-            })?;
+                    _ => Failure {
+                        progress: Progress::NotStarted,
+                        ..failure
+                    },
+                })?;
         let out = text(&done.stdout);
         match out.lines().next().map(str::trim) {
             Some(name) if !name.is_empty() => Ok(name.to_owned()),
@@ -302,21 +302,17 @@ impl Posix {
         }
     }
 
-    /// Runs a script of a call that is not `exec` or `read` to its end.
+    /// Runs a script of a call that is not `exec` or `read` to its end, or
+    /// ends it at the limits of `watch`.
     fn run(
         &self,
         body: &str,
         script: Script,
         input: Input,
-        watch: Option<&Watch<'_>>,
+        watch: &Watch<'_>,
     ) -> Result<Done, Failure> {
-        let call = Call::start(
-            &*self.transport,
-            &script.finish(body),
-            input,
-            Kind::Plain,
-            &|| watch.and_then(Watch::stop),
-        )?;
+        let script = script.finish(body);
+        let call = Call::start(&*self.transport, &script, input, Kind::Plain, watch)?;
         call.finish(&*self.transport, watch)
     }
 
@@ -367,14 +363,13 @@ impl Posix {
             &script.finish(EXEC),
             input,
             Kind::Program,
-            &|| watch.stop(),
+            watch,
         )?;
         Ok((name, call))
     }
 
-    /// Opens a regular file: its size, and a reader that waits for its
-    /// content, or with `polled` one that gives up after a moment.
-    fn content(&self, path: &str, polled: bool) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+    /// Opens a regular file: its size, and a reader of its content.
+    fn content(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Reader<'static>), Failure> {
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
         let call = Call::start(
@@ -382,10 +377,10 @@ impl Posix {
             &script.finish(READ),
             empty(),
             Kind::Content,
-            &|| None,
+            watch,
         )?;
         let (size, reader) = call
-            .reader(Arc::clone(&self.transport), polled, None)
+            .reader(Arc::clone(&self.transport), watch)
             .map_err(|f| about(f, path))?;
         let size = text(&size).trim_end().parse().ok();
         Ok((size.ok_or_else(|| unreadable(path))?, reader))
@@ -401,9 +396,9 @@ impl Posix {
             &script.finish(NET),
             empty(),
             Kind::Content,
-            &|| watch.stop(),
+            watch,
         )?;
-        let (head, content) = call.reader(Arc::clone(&self.transport), true, Some(watch))?;
+        let (head, content) = call.reader(Arc::clone(&self.transport), watch)?;
         let variables = head
             .split(|b| *b == b'\n')
             .filter_map(|line| {
@@ -434,11 +429,11 @@ impl Posix {
     }
 
     /// Describes `path` as the script `stat.sh` gives it.
-    fn entry(&self, path: &str) -> Result<Option<Entry>, Failure> {
+    fn entry(&self, path: &str, watch: &Watch<'_>) -> Result<Option<Entry>, Failure> {
         let mut script = Script::new();
         script.var("rcl_p", &operand(entry_path(path)));
         let done = self
-            .run(STAT, script, empty(), None)
+            .run(STAT, script, empty(), watch)
             .map_err(|f| about(f, path))?;
         let line = text(&done.stdout);
         let line = line.trim_end_matches('\n');
@@ -526,15 +521,15 @@ impl Machine for Posix {
         }
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
-        Ok(self.entry(path)?.map(|e| e.info(path)))
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        Ok(self.entry(path, watch)?.map(|e| e.info(path)))
     }
 
-    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
+    fn list(&self, path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
         let done = self
-            .run(LIST, script, empty(), None)
+            .run(LIST, script, empty(), watch)
             .map_err(|f| about(f, path))?;
         let mut infos = Vec::new();
         let mut rest = &done.stdout[..];
@@ -574,12 +569,18 @@ impl Machine for Posix {
         Ok(infos)
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
-        Ok(self.content(path, false)?.1)
+    fn read<'w>(
+        &self,
+        path: &str,
+        watch: &Watch<'w>,
+    ) -> Result<Box<dyn Read + Send + 'w>, Failure> {
+        let (_, reader) = self.content(path, watch)?;
+        Ok(Box::new(reader.within(watch)))
     }
 
-    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
-        self.content(path, true)
+    fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        let (size, reader) = self.content(path, watch)?;
+        Ok((size, Box::new(reader)))
     }
 
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
@@ -595,9 +596,9 @@ impl Machine for Posix {
         write(self, request, Some(content), watch)
     }
 
-    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
         let path = &request.path;
-        match self.entry(path).map_err(Failure::before_change)? {
+        match self.entry(path, watch).map_err(Failure::before_change)? {
             Some(entry) if entry.kind == FileKind::Directory => {
                 let change = Change::of(
                     &entry,
@@ -609,7 +610,7 @@ impl Machine for Posix {
                 if change.is_none() {
                     return Ok(false);
                 }
-                self.attributes(path, &change, None)?;
+                self.attributes(path, &change, watch)?;
                 Ok(true)
             }
             Some(entry) => Err(wrong_kind(path, entry.kind, "a directory")),
@@ -621,14 +622,14 @@ impl Machine for Posix {
                     "rcl_mode",
                     &format!("{:04o}", request.mode.unwrap_or(0o755)),
                 );
-                self.run(MKDIR, script, empty(), None)
+                self.run(MKDIR, script, empty(), watch)
                     .map_err(|f| about(f, path))?;
                 Ok(true)
             }
         }
     }
 
-    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+    fn remove(&self, path: &str, removal: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
         let path = match removal {
             Removal::File => path,
             Removal::Directory => entry_path(path),
@@ -643,22 +644,22 @@ impl Machine for Posix {
             },
         );
         let done = self
-            .run(REMOVE, script, empty(), None)
+            .run(REMOVE, script, empty(), watch)
             .map_err(|f| about(f, path))?;
         Ok(text(&done.stdout).trim_end() == "removed")
     }
 
-    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
-        self.create_file(request)
+    fn create(&self, request: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {
+        self.create_file(request, watch)
     }
 
-    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
         no_nul(target)?;
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
         script.var("rcl_to", target);
         let done = self
-            .run(LINK, script, empty(), None)
+            .run(LINK, script, empty(), watch)
             .map_err(|f| about(f, path))?;
         Ok(text(&done.stdout).trim_end() == "changed")
     }
@@ -666,16 +667,14 @@ impl Machine for Posix {
     fn boot_id(&self, watch: &Watch<'_>) -> Result<String, Failure> {
         let mut script = Script::new();
         script.var("rcl_p", &self.name);
-        let done = self
-            .run(BOOT_ID, script, empty(), Some(watch))
-            .map_err(cut_off)?;
+        let done = self.run(BOOT_ID, script, empty(), watch).map_err(cut_off)?;
         Ok(text(&done.stdout).trim_end().to_owned())
     }
 
     fn reboot(&self, watch: &Watch<'_>) -> Result<(), Failure> {
         let mut script = Script::new();
         script.var("rcl_p", &self.name);
-        match self.run(REBOOT, script, empty(), Some(watch)) {
+        match self.run(REBOOT, script, empty(), watch) {
             Ok(_) => Ok(()),
             // The script knows that nothing started only when the machine
             // has no program for it.
@@ -694,7 +693,7 @@ impl Machine for Posix {
 
 impl Posix {
     /// `create` (operations.md, section 5.2) with the script `create.sh`.
-    fn create_file(&self, request: &CreateRequest) -> Result<Created, Failure> {
+    fn create_file(&self, request: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {
         let path = &request.path;
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
@@ -703,7 +702,7 @@ impl Posix {
         script.var("rcl_mode", &format!("{:04o}", request.mode));
         let input: Input = Box::new(Cursor::new(request.content.clone()));
         let done = self
-            .run(CREATE, script, input, None)
+            .run(CREATE, script, input, watch)
             .map_err(|f| about(f, path))?;
         if let Some(content) = done.stdout.strip_prefix(b"exists\n") {
             return Ok(Created::Exists(content.to_vec()));
@@ -725,12 +724,7 @@ impl Posix {
     }
 
     /// Gives an entry the owner, the group and the mode of `change`.
-    fn attributes(
-        &self,
-        path: &str,
-        change: &Change,
-        watch: Option<&Watch<'_>>,
-    ) -> Result<(), Failure> {
+    fn attributes(&self, path: &str, change: &Change, watch: &Watch<'_>) -> Result<(), Failure> {
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
         script.owner(change.owner.as_deref(), change.group.as_deref())?;
@@ -757,7 +751,7 @@ fn write(
     script.var("rcl_p", &operand(path));
     script.var("rcl_size", &size);
     let done = machine
-        .run(LOOK, script, empty(), Some(watch))
+        .run(LOOK, script, empty(), watch)
         .map_err(|f| about(f, path).before_change())?;
     let look = Look::parse(&done.stdout).ok_or_else(|| unreadable(path))?;
     let target = look.target.as_str();
@@ -868,7 +862,7 @@ fn replace(
             return Ok(unchanged);
         }
         if !request.compare {
-            machine.attributes(target, &change, Some(watch))?;
+            machine.attributes(target, &change, watch)?;
         }
         return Ok(changed);
     }
@@ -954,15 +948,13 @@ impl New<'_> {
             script.var("rcl_bkmode", &format!("{:04o}", backup.mode));
             script.var("rcl_osize", &old.size.to_string());
         }
-        let done = machine
-            .run(WRITE, script, input, Some(watch))
-            .map_err(|f| {
-                let f = about(f, target);
-                match (&request.validate, f.code) {
-                    (Some(cmd), Code::VALIDATION_FAILED) => refused_by(cmd, f),
-                    _ => f,
-                }
-            })?;
+        let done = machine.run(WRITE, script, input, watch).map_err(|f| {
+            let f = about(f, target);
+            match (&request.validate, f.code) {
+                (Some(cmd), Code::VALIDATION_FAILED) => refused_by(cmd, f),
+                _ => f,
+            }
+        })?;
         let dir = parent(target);
         let mut warnings = Vec::new();
         for (kind, reason) in done.warnings {
