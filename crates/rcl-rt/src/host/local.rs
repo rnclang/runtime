@@ -367,13 +367,23 @@ impl Group {
 
 /// Sends `SIGTERM` to a process group, and `SIGKILL` [`GRACE`] later if a
 /// process of it is still there. The clock keeps the thread that waits.
-fn end_group(group: &Group, clock: &dyn Clock) {
+/// Only then `feed` closes the input: a program that goes on after
+/// `SIGTERM` must not see an end. A time alone would not do, because both
+/// threads can stand still until every time has passed.
+fn end_group(group: &Group, clock: &dyn Clock, feed: &Feed) {
     let _ = group.signal(libc::SIGTERM);
     let group = group.clone();
+    let feed = feed.clone();
     let ender = thread::spawn(move || {
         let start = std::time::Instant::now();
         while !group.gone() {
             if start.elapsed() >= GRACE {
+                // macOS gives a signal to the members of a group one after
+                // the other. A shell whose child is dead could run its next
+                // command before its own signal comes. A stopped one cannot.
+                if cfg!(target_os = "macos") {
+                    let _ = group.signal(libc::SIGSTOP);
+                }
                 let _ = group.signal(libc::SIGKILL);
                 // The group is gone when its processes have been waited
                 // for: the leader by the thread that waits for it.
@@ -381,10 +391,11 @@ fn end_group(group: &Group, clock: &dyn Clock) {
                 while !group.gone() && killed.elapsed() < DRAIN {
                     thread::sleep(POLL);
                 }
-                return;
+                break;
             }
             thread::sleep(POLL);
         }
+        feed.over();
     });
     clock.outlive(ender);
 }
@@ -421,8 +432,7 @@ fn collect(
                 got.unfed = feed.failure();
             }
             if got.stopped.is_some() || got.unfed.is_some() {
-                end_group(group, watch.clock);
-                feed.over(GRACE + DRAIN);
+                end_group(group, watch.clock, feed);
                 killed = Some(std::time::Instant::now());
             }
         }
@@ -614,8 +624,10 @@ impl Local {
             let _ = to.send(Report::Exited(status));
         });
         let got = collect(&group, &reports, &feed, watch, output);
-        // The process is gone, unless a stop ended it a moment ago.
-        feed.over(Duration::ZERO);
+        // The process is gone. After a stop, `end_group` says when it is.
+        if got.stopped.is_none() && got.unfed.is_none() {
+            feed.over();
+        }
         if let Some(failure) = got.unfed {
             return Err(failure);
         }

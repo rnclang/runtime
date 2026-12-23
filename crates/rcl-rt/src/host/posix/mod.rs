@@ -510,7 +510,7 @@ impl Machine for Posix {
                         call.exec(&*self.transport, &name, Some(&feed), watch, output)
                     });
                 // The process is gone, or it cannot be waited for any longer.
-                feed.over(Duration::ZERO);
+                feed.over();
                 result
             }
         }

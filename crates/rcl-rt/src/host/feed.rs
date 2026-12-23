@@ -10,7 +10,7 @@
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Failure, Progress};
 use crate::diag::Code;
@@ -22,8 +22,8 @@ const POLL: Duration = Duration::from_millis(20);
 #[derive(Debug, Default)]
 struct State {
     failure: Option<Failure>,
-    /// When the process is gone at the latest.
-    over: Option<Instant>,
+    /// Whether the process is gone.
+    over: bool,
 }
 
 /// What the call of a process and the thread that copies its input share.
@@ -41,14 +41,14 @@ impl Feed {
         self.state().failure.clone()
     }
 
-    /// Says that the process is gone after `wait` at the latest, so that
-    /// its input can be closed.
-    pub(super) fn over(&self, wait: Duration) {
-        self.state().over.get_or_insert(Instant::now() + wait);
+    /// Says that the process is gone, or that nothing can wait for it any
+    /// longer, so that its input can be closed.
+    pub(super) fn over(&self) {
+        self.state().over = true;
     }
 
     fn is_over(&self) -> bool {
-        self.state().over.is_some_and(|at| at <= Instant::now())
+        self.state().over
     }
 
     /// The input that reads `from`.
