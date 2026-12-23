@@ -94,6 +94,9 @@ impl SessionType for Remote {
 struct Lab {
     /// The failures of the next tries, by machine, in their order.
     script: Mutex<Vec<(&'static str, Code)>>,
+    /// The kernels that the next connections report, by machine, in
+    /// their order. A connection without an entry reports none.
+    kernels: Mutex<Vec<(&'static str, &'static str)>>,
     /// How long a try takes.
     takes: i64,
     /// The tries and the closings, in their order.
@@ -151,10 +154,16 @@ impl Provider for Lab {
                 Failure::new(code, Progress::NotStarted, "scripted"),
             );
         }
+        drop(script);
+        let mut kernels = self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut scripted = Scripted::new(&machine, vec![]);
+        if let Some(i) = kernels.iter().position(|(m, _)| *m == machine) {
+            scripted = scripted.with_kernel(kernels.remove(i).1);
+        }
         Opened {
             machine: machine.clone(),
             connection: Ok(Arc::new(Lane {
-                machine: Scripted::new(&machine, vec![]),
+                machine: scripted,
                 log: Arc::clone(&self.log),
             })),
         }
@@ -612,6 +621,128 @@ fn a_lost_connection_is_opened_again_at_the_next_need() {
             "close web01",
         ]
     );
+}
+
+/// A row that expects the kernel `Linux` of the profile `linux`.
+fn linux(name: &str) -> SessionRow {
+    remote(name).profile("linux", Some("Linux"))
+}
+
+impl Lab {
+    /// A lab whose next connections report the kernels of `kernels`.
+    fn reporting(kernels: &[(&'static str, &'static str)]) -> Lab {
+        Lab {
+            kernels: Mutex::new(kernels.to_vec()),
+            ..Lab::default()
+        }
+    }
+}
+
+/// A machine that reports another kernel than the profile of its session
+/// fails the opening with `RCL5307` and the outcome notStarted. Neither
+/// the tries of the opening nor `attempts` try it again, the connection
+/// is given up without a `closed` event, and the message names the
+/// machine, both kernels, the profile and the setting that names it
+/// (sessions.md, section 4.2; design/runtime.md, section 13.18).
+#[test]
+fn a_machine_of_another_system_fails_the_opening_with_5307() {
+    let p = program(steps(
+        vec![linux("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(
+                here(2)
+                    .target(row(0))
+                    .policy(Policy::Attempts, lit(at(2), Value::int(3))),
+            ),
+        ],
+    ));
+    let lab = Lab::reporting(&[("web01", "Darwin")]);
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(
+        error(&result),
+        (Code::SYSTEM_MISMATCH, "main.rcl:2:1".to_owned())
+    );
+    let message = &result.error.as_ref().unwrap().message;
+    for part in ["web01", "Darwin", "linux", "Linux", "setting host"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert_eq!(
+        lines,
+        [
+            "0s opening web web01 main.rcl:2:1",
+            "0s finished where main.rcl:2:1 - \"failed\" \"notStarted\"",
+        ]
+    );
+    assert_eq!(lab.log(), ["open web01"]);
+}
+
+/// `allowFail` covers `RCL5307`, and the next operation that needs the
+/// session opens it again and verifies it again, as after a lost
+/// connection (design/runtime.md, section 13.18).
+#[test]
+fn each_opening_verifies_the_system_again() {
+    let p = program(steps(
+        vec![linux("web")],
+        vec![
+            bind(0, 1, "web01"),
+            Step::Invoke(
+                here(2)
+                    .target(row(0))
+                    .policy(Policy::AllowFail, lit(at(2), Value::TRUE)),
+            ),
+            Step::Invoke(here(3).target(row(0))),
+            Step::Invoke(
+                failing(4, Code::CONNECTION_LOST)
+                    .target(row(0))
+                    .policy(Policy::AllowFail, lit(at(4), Value::TRUE)),
+            ),
+            Step::Invoke(here(5).target(row(0))),
+        ],
+    ));
+    let lab = Lab::reporting(&[("web01", "Darwin"), ("web01", "Linux"), ("web01", "Darwin")]);
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(
+        error(&result),
+        (Code::SYSTEM_MISMATCH, "main.rcl:5:1".to_owned()),
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lab.log(),
+        ["open web01", "open web01", "open web01"],
+        "{lines:#?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("closed")), "{lines:#?}");
+}
+
+/// Only a row with a kernel and a machine that gives one are compared, and
+/// the same names agree. A dry run verifies every session that it opens
+/// (dry-run.md, section 8).
+#[test]
+fn the_system_is_compared_only_when_both_name_one() {
+    let p = program(steps(
+        vec![linux("a"), remote("b"), linux("c")],
+        vec![
+            bind(0, 1, "a01"),
+            bind(1, 2, "b01"),
+            bind(2, 3, "c01"),
+            Step::Invoke(Invocation::new(&LOOK, at(4)).target(row(0))),
+            Step::Invoke(Invocation::new(&LOOK, at(5)).target(row(1))),
+            Step::Invoke(Invocation::new(&LOOK, at(6)).target(row(2))),
+        ],
+    ));
+    for mode in [&Run as &dyn Mode, &DryRun] {
+        let lab = Lab::reporting(&[("b01", "Darwin"), ("c01", "Linux")]);
+        let (result, lines) = go_in(&p, &lab, &Virtual::new(), mode);
+        assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+        let lab = Lab::reporting(&[("c01", "Darwin")]);
+        let (result, lines) = go_in(&p, &lab, &Virtual::new(), mode);
+        assert_eq!(
+            error(&result),
+            (Code::SYSTEM_MISMATCH, "main.rcl:6:1".to_owned()),
+            "{lines:#?}"
+        );
+    }
 }
 
 /// A type without the capability `reconnect` does not open a lost session

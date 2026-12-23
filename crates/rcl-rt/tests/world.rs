@@ -889,33 +889,30 @@ fn a_prompt_reads_the_lines_of_the_harness() {
     assert_eq!(t.requests, [typed]);
 }
 
-/// An opening whose machine reports another kernel than the profile fails
-/// with RCL5307 and sends no `close`; an opening that succeeds names its
-/// machine, and a failure of the harness is the failure of the try.
+/// An opening gives the machine that the answer names, with the kernel of
+/// the answer if it has one; the engine compares it with the profile of the
+/// session. A failure of the harness is the failure of the try.
 #[test]
-fn open_compares_the_kernel() {
+fn open_gives_the_machine_and_its_kernel() {
     let (world, harness) = start(Case {
         opens: vec![
             r#"{"machine":"web01","kernel":"Darwin"}"#,
-            r#"{"machine":"web01","kernel":"Linux"}"#,
+            r#"{"machine":"web02"}"#,
             r#"{"failure":{"code":"RCL5301"}}"#,
         ],
         ..Case::default()
     });
     let settings = [("host", Value::str("web01")), ("port", Value::MISSING)];
-    let open = |kernel| world.open("ssh", &settings, "local", kernel);
-    let failure = open(Some("Linux")).unwrap_err();
-    assert_eq!(
-        (failure.code, failure.progress),
-        (Code::SYSTEM_MISMATCH, Progress::NotStarted)
-    );
-    for part in ["web01", "Darwin", "Linux"] {
-        assert!(failure.message.contains(part), "{}", failure.message);
-    }
-    let machine = open(Some("Linux")).unwrap();
+    let open = || world.open("ssh", &settings, "local");
+    let machine = open().unwrap();
     assert_eq!(rcl_rt::host::Machine::name(&machine), "web01");
-    world.close("web01").unwrap();
-    let failure = open(None).unwrap_err();
+    assert_eq!(rcl_rt::host::Machine::kernel(&machine), Some("Darwin"));
+    // Dropping the machine sends nothing: only the engine closes a session.
+    drop(machine);
+    let machine = open().unwrap();
+    assert_eq!(rcl_rt::host::Machine::kernel(&machine), None);
+    world.close("web02").unwrap();
+    let failure = open().unwrap_err();
     assert_eq!(
         (failure.code, failure.progress),
         (Code::HOST_UNREACHABLE, Progress::NotStarted)
@@ -929,7 +926,7 @@ fn open_compares_the_kernel() {
         [
             opening,
             opening,
-            r#"{"request":"close","machine":"web01"}"#,
+            r#"{"request":"close","machine":"web02"}"#,
             opening
         ]
     );

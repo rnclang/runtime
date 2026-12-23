@@ -360,6 +360,8 @@ fn retried(code: Code) -> bool {
         Code::HOST_KEY_REJECTED,
         Code::AUTHENTICATION_FAILED,
         Code::ELEVATION_FAILED,
+        // The machine keeps its system.
+        Code::SYSTEM_MISMATCH,
         // The next try would find the same (network.md, section 9.2).
         Code::FORWARDING_REFUSED,
         Code::SERVER_NOT_TRUSTED,

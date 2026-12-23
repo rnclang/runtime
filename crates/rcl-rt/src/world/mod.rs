@@ -139,18 +139,18 @@ impl World {
 
     /// One try to open a session of the type `ty` with its `settings`,
     /// through the machine `via`: the request `open`. Gives the machine that
-    /// the answer names, or the failure of the answer.
+    /// the answer names, with the kernel that the answer gives, or the
+    /// failure of the answer.
     ///
-    /// `kernel` is the name of the kernel that the profile of the session
-    /// expects. If the answer names another one, the try fails with
-    /// `RCL5307` and no request `close` follows, because the session was
-    /// never open (design/runtime.md, section 13.18).
+    /// The engine compares the kernel with the profile of the session, as
+    /// for every type. After a difference it drops the machine and sends no
+    /// request `close`, because the session was never open
+    /// (design/runtime.md, section 13.18).
     pub fn open(
         &self,
         ty: &str,
         settings: &[(&str, Value)],
         via: &str,
-        kernel: Option<&str>,
     ) -> Result<Machine<'_>, Failure> {
         let request = Request::new("open")
             .text("type", ty)
@@ -185,18 +185,11 @@ impl World {
                 format!("the harness opened a session {ty} without naming its machine"),
             ));
         };
-        if let (Some(Json::String(reported)), Some(expected)) = (answer.get("kernel"), kernel)
-            && reported != expected
-        {
-            return Err(Failure::new(
-                Code::SYSTEM_MISMATCH,
-                Progress::NotStarted,
-                format!(
-                    "the machine {name} reports the kernel {reported}, and the profile of the session expects {expected}"
-                ),
-            ));
+        let mut machine = self.machine(name);
+        if let Some(Json::String(kernel)) = answer.get("kernel") {
+            machine.kernel = Some(kernel.clone());
         }
-        Ok(self.machine(name))
+        Ok(machine)
     }
 
     /// Closes the session of the machine `name`: the request `close`.

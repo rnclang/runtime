@@ -9,8 +9,11 @@
 //! An operation needs its session before each try. [`Engine::ready`] makes
 //! the session below ready first, then opens the session with up to three
 //! tries through the provider of the run, and reports `opening` after each
-//! try. Only `RCL5301` leads to a further try. Operations on other threads
-//! that need the same session wait for that one opening. A session of a
+//! try. Only `RCL5301` leads to a further try. After each try that gave
+//! a connection, it compares the kernel that the machine reports with the
+//! kernel of the row: a difference gives the connection up without a
+//! `closed` event and fails the opening with `RCL5307`. Operations on other
+//! threads that need the same session wait for that one opening. A session of a
 //! type with the profile `build` is the machine of the program: it is
 //! always ready, reports nothing and is never closed.
 //!
@@ -34,7 +37,7 @@ use crate::clock::{Clock, Waited, Watch};
 use crate::diag::{Code, Pos};
 use crate::event::{Event, StepInfo};
 use crate::host::{Failure, Machine, Progress};
-use crate::session::{Below, Connection, SessionType, Settings};
+use crate::session::{Below, Connection, Profile, SessionType, Settings};
 use crate::value::Value;
 
 /// The most tries of one opening (sessions.md, section 6.3).
@@ -67,10 +70,8 @@ pub(crate) struct Session {
     /// The session that it works through.
     below: Option<Arc<Session>>,
     /// The name of the profile of the session, for messages.
-    #[allow(dead_code)] // The check of the system reads it (rnclang/runtime#134).
     profile: Option<String>,
     /// The kernel that the machine must report.
-    #[allow(dead_code)] // The check of the system reads it (rnclang/runtime#134).
     kernel: Option<String>,
     /// The bound settings, or `None` before the step that binds them.
     settings: Mutex<Option<Settings>>,
@@ -615,6 +616,15 @@ impl Engine<'_, '_> {
             });
             match opened.connection {
                 Ok(connection) => {
+                    if let Some(failure) =
+                        mismatch(session, ty, &opened.machine, connection.machine())
+                    {
+                        // Gives the connection up: the type ends it with
+                        // its last reference. The session was never open,
+                        // so no `closed` event reports it.
+                        drop(connection);
+                        return Err((failure, false));
+                    }
                     return Ok(Arc::new(Open {
                         round,
                         connection,
@@ -695,4 +705,40 @@ impl Engine<'_, '_> {
             SessionAddr::Own(_) => unreachable!("only on names a row of its own group"),
         }
     }
+}
+
+/// The failure of a connection to `machine` whose machine reports another
+/// kernel than the profile of the session expects: `RCL5307`, which is never
+/// tried again (design/runtime.md, section 13.18). A row without a kernel,
+/// and a machine that gives none, compare nothing.
+fn mismatch(
+    session: &Session,
+    ty: &'static dyn SessionType,
+    machine: &str,
+    connected: &dyn Machine,
+) -> Option<Failure> {
+    let expected = session.kernel.as_deref()?;
+    let reported = connected.kernel()?;
+    if reported == expected {
+        return None;
+    }
+    let profile = session.profile.as_deref().unwrap_or(expected);
+    let mut message = format!(
+        "the machine {machine} reports the kernel {reported}, and the profile {profile} of the session {} expects {expected}",
+        session.name
+    );
+    let info = ty.info();
+    if let Profile::Argument(index) = info.profile
+        && let Some(setting) = info.settings.get(index)
+    {
+        message.push_str(&format!(
+            "; the setting {} of the session names its profile",
+            setting.name
+        ));
+    }
+    Some(Failure::new(
+        Code::SYSTEM_MISMATCH,
+        Progress::NotStarted,
+        message,
+    ))
 }

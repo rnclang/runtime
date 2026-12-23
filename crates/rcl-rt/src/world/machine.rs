@@ -46,6 +46,7 @@ use crate::value::{Type, Value, notation};
 pub struct Machine<'w> {
     world: &'w World,
     name: String,
+    pub(super) kernel: Option<String>,
 }
 
 /// What the harness answered to a call, before its time passed.
@@ -66,6 +67,7 @@ impl<'w> Machine<'w> {
         Machine {
             world,
             name: name.to_owned(),
+            kernel: None,
         }
     }
 
@@ -344,6 +346,10 @@ fn file_info(value: &Value) -> Option<FileInfo> {
 impl host::Machine for Machine<'_> {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn kernel(&self) -> Option<&str> {
+        self.kernel.as_deref()
     }
 
     fn scoped<'a>(&'a self, op: OpScope<'a>) -> Option<Box<dyn host::Machine + 'a>> {

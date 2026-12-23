@@ -951,6 +951,76 @@ fn commands(script: &str) -> Vec<String> {
     found
 }
 
+/// The kernel is the name that `uname -s` prints. A machine without
+/// `uname`, a `uname` that fails and one that prints nothing do not name
+/// their system: `RCL5307`. A `uname` that does not end in time is
+/// `RCL5301` (sessions.md, section 4.2).
+#[test]
+fn the_kernel_is_the_name_that_uname_prints() {
+    let local = std::process::Command::new("uname")
+        .arg("-s")
+        .output()
+        .unwrap();
+    let local = String::from_utf8(local.stdout).unwrap();
+    let clock = SystemClock::new();
+    for shell in shells("kernel") {
+        let machine = shell.machine(true);
+        let name = machine.read_kernel(&watch(&clock, Some(10 * SECOND)));
+        assert_eq!(name.unwrap(), local.trim(), "{}", shell.name);
+        let rows: [(&str, Option<&str>, &str); 3] = [
+            ("none", None, "it has no uname"),
+            ("fails", Some("exit 1"), "uname -s failed"),
+            ("empty", Some("exit 0"), "uname -s printed nothing"),
+        ];
+        for (case, body, why) in rows {
+            let dir = scratch(&format!("kernel-{}-{case}", shell.name));
+            if let Some(body) = body {
+                let uname = dir.join("uname");
+                fs::write(&uname, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&uname, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // Only the shell and the uname of the case.
+            let path = format!("{}:{}", shell.dir.display(), dir.display());
+            let bare = Posix::new(
+                "bare",
+                Arc::new(Spawn::new().leader(true).env("PATH", &path)),
+            );
+            let failure = bare
+                .read_kernel(&watch(&clock, Some(10 * SECOND)))
+                .unwrap_err();
+            assert_eq!(
+                (failure.code, failure.progress),
+                (Code::SYSTEM_MISMATCH, Progress::NotStarted),
+                "{} {case}: {failure}",
+                shell.name
+            );
+            assert!(
+                failure.message.contains("bare") && failure.message.contains(why),
+                "{} {case}: {failure}",
+                shell.name
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let dir = scratch(&format!("kernel-{}-slow", shell.name));
+        let uname = dir.join("uname");
+        fs::write(&uname, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&uname, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", dir.display(), shell.path());
+        let slow = Posix::new(
+            "slow",
+            Arc::new(Spawn::new().leader(true).env("PATH", &path)),
+        );
+        let failure = slow.read_kernel(&watch(&clock, Some(SECOND))).unwrap_err();
+        assert_eq!(
+            (failure.code, failure.progress),
+            (Code::HOST_UNREACHABLE, Progress::NotStarted),
+            "{} slow: {failure}",
+            shell.name
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn the_scripts_use_only_the_programs_of_sessions_md() {
     let sessions = fs::read_to_string(rcl_spec::dir().join("spec/sessions.md")).unwrap();

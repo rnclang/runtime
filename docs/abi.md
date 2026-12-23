@@ -747,7 +747,7 @@ required rows of the module, and `using` on an operation.
 | 4 | `via` | yes | The row of the session that the setting `via` names; null if the setting is not given. Then a type that works through the target, such as `sudo`, works through the target of the sequence, or of the steps for an undeclared row |
 | 5 | `profile` | yes | The name of the profile of the session, for a type whose contract names its profile with an argument, such as `ssh` |
 | 6 | `profile_len` | yes | The profile length in bytes |
-| 7 | `kernel` | yes | The key `kernel` of that profile, which the machine must report; null for none |
+| 7 | `kernel` | yes | The key `kernel` of that profile, which the machine must report; null for none. After each try that gives a connection, the engine compares it with the kernel that the machine reports, and a difference fails the opening with `RCL5307`, which is never tried again |
 | 8 | `kernel_len` | yes | The kernel length in bytes |
 
 ### `rcl_handler`
