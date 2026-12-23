@@ -20,12 +20,12 @@ use crate::engine::op::{
 };
 use crate::engine::output::Pieces;
 use crate::engine::repeat::{Limits, Place};
-use crate::engine::run::{Change, Engine, Fault, Scope, SeqEnd, Tally, aggregate};
+use crate::engine::run::{Change, Engine, Fault, Inside, Scope, SeqEnd, Tally, aggregate};
 use crate::engine::session::{Kept, Need, Session, Steps, Which};
 use crate::engine::{
     Body, Frame, Invocation, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step, sequence_result,
 };
-use crate::event::{DryEnd, Event, Position, Sink, StepInfo, StepState, Stream};
+use crate::event::{DryEnd, Event, Position, RunError, Sink, StepInfo, StepState, Stream};
 use crate::host::{Machine, OpScope};
 use crate::ops;
 use crate::session::Settings;
@@ -233,6 +233,9 @@ struct TryEnd {
     diff: Option<Diff>,
     /// A failure that a dry run let pass after left-out work.
     passed: Option<Failure>,
+    /// What the steps inside an operation that is a module have for its
+    /// event.
+    inside: Inside,
 }
 
 impl TryEnd {
@@ -247,6 +250,7 @@ impl TryEnd {
             state: None,
             diff: None,
             passed: None,
+            inside: Inside::default(),
         }
     }
 
@@ -270,6 +274,7 @@ impl TryEnd {
         };
         t.changed = end.tally.changed;
         t.state = state;
+        t.inside = end.tally.inside;
         t
     }
 
@@ -902,11 +907,16 @@ impl Engine<'_, '_> {
         }
         let changed = common.changed;
         let state = last.state;
-        let diff = last.diff.take();
-        let passed = last
-            .passed
-            .take()
-            .map(|f| op::error_value(f.code, &f.message));
+        // What a dry run found, here or in the steps inside an operation
+        // that is a module. An operation with `sensitive: true` has no diff
+        // (operations.md, section 4.5).
+        let mut inside = std::mem::take(&mut last.inside);
+        let mut diff = last.diff.take();
+        if !inv.sensitive.is_empty() {
+            diff = None;
+            inside.diffs.clear();
+        }
+        let passed = self.passed(inv, last.passed.take(), inside.failure.take());
         let r = record(shape.ty, common, output, last.outcome.fields);
         // The stop of the control decides whether `allowFail` covers a
         // failure: it is judged when the failure happened, before the
@@ -957,9 +967,12 @@ impl Engine<'_, '_> {
 
         // 9. The publication.
         let dry = DryEnd {
-            state,
+            // A step that failed is in no other state.
+            state: state.filter(|_| fault.is_none()),
             diff: diff.as_ref(),
+            diffs: &inside.diffs,
             failure: passed.as_ref(),
+            handler: None,
         };
         self.finished(
             inv,
@@ -972,6 +985,13 @@ impl Engine<'_, '_> {
             fault.as_ref(),
             dry,
         );
+        // A step inside an operation that is a module has no event. The
+        // event of the operation reports what was found.
+        if control.quiet {
+            inside.diffs.extend(diff);
+            inside.failure = passed;
+            tally.inside.merge(inside);
+        }
         tally.add(&r, state);
         // The failure that leaves carries the end of the cleanups that ran,
         // also when it is the failure of a hook step.
@@ -1118,6 +1138,34 @@ impl Engine<'_, '_> {
             }
             _ => end,
         }
+    }
+
+    /// The failure that a dry run let pass, as the event of `inv` reports
+    /// it: that of the operation, or the first one inside it. An operation
+    /// that is a module reports it at the invocation, as it does with a
+    /// failure that ends it.
+    fn passed(
+        &self,
+        inv: &Invocation,
+        own: Option<Failure>,
+        inside: Option<RunError>,
+    ) -> Option<RunError> {
+        let here = self.position(inv.pos);
+        let mut error = match own {
+            Some(f) => RunError {
+                code: f.code,
+                message: f.message,
+                at: Some(here.clone()),
+                frames: Vec::new(),
+            },
+            None => inside?,
+        };
+        if matches!(&inv.body, Body::Module(m) if m.operation)
+            && let Some(at) = error.at.replace(here.clone())
+        {
+            error.message = format!("{} (at {at})", error.message);
+        }
+        Some(error)
     }
 
     /// Steps 2 to 4 of execution.md, section 2: the title, the policies,

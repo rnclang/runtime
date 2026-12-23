@@ -377,12 +377,27 @@ pub trait Operation: Send + Sync {
     }
 }
 
-/// The difference of the content of a file in a dry run: the field `diff`
-/// of the event of its end (operations.md, section 4.5).
+/// The difference of the content of a file in a dry run (operations.md,
+/// section 4.5). An event shows it if both contents are text; the report
+/// for a person names the size and the digest of any other content.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Diff {
+    /// The path of the file.
+    pub path: String,
     /// The content of the file, or `None` if a run creates the file.
-    pub before: Option<String>,
+    pub before: Option<Vec<u8>>,
     /// The new content.
-    pub after: String,
+    pub after: Vec<u8>,
+}
+
+impl Diff {
+    /// The old and the new content as text: the field `diff` of the event
+    /// `finished`. `None` if one of them is not valid UTF-8.
+    pub fn texts(&self) -> Option<(Option<&str>, &str)> {
+        let before = match &self.before {
+            Some(before) => Some(std::str::from_utf8(before).ok()?),
+            None => None,
+        };
+        Some((before, std::str::from_utf8(&self.after).ok()?))
+    }
 }

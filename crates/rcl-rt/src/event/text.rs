@@ -3,7 +3,8 @@
 //! It writes, on standard error by default:
 //!
 //! - one line for each step that has a title, when it ends: its status
-//!   (`ok`, `changed`, `skipped`, `failed`), the title, and the duration if
+//!   (`ok`, `changed`, `skipped`, `failed`, and in a dry run also `planned`
+//!   or `unknown`, dry-run.md, section 4), the title, and the duration if
 //!   it is above one second. A step whose guard is false has no title,
 //!   because the title is evaluated after the guard (execution.md, section
 //!   2); it is only counted;
@@ -34,7 +35,7 @@
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 
-use super::{Event, Position, RunError, RunStatus, Sink, StepInfo};
+use super::{Event, Position, RunError, RunStatus, Sink, StepInfo, StepState};
 use crate::clock::Timestamp;
 use crate::value::{Kind, Value, json};
 
@@ -78,6 +79,8 @@ enum Status {
     Changed,
     Skipped,
     Failed,
+    Planned,
+    Unknown,
 }
 
 impl Status {
@@ -87,6 +90,8 @@ impl Status {
             Status::Changed => "changed",
             Status::Skipped => "skipped",
             Status::Failed => "failed",
+            Status::Planned => StepState::Planned.as_str(),
+            Status::Unknown => StepState::Unknown.as_str(),
         }
     }
 
@@ -96,10 +101,19 @@ impl Status {
             Status::Changed => "33",
             Status::Skipped => "36",
             Status::Failed => "1;31",
+            Status::Planned => "33",
+            Status::Unknown => "35",
         }
     }
 
-    fn of(result: &Value) -> Status {
+    /// The status of a step with the result `result`, in the state `state`
+    /// of a dry run.
+    fn of(result: &Value, state: Option<StepState>) -> Status {
+        match state {
+            Some(StepState::Planned) => return Status::Planned,
+            Some(StepState::Unknown) => return Status::Unknown,
+            None => {}
+        }
         let field = |name| result.as_record().and_then(|r| r.field(name).cloned());
         match field("status").as_ref().and_then(Value::as_str) {
             Some("skipped") => Status::Skipped,
@@ -130,7 +144,7 @@ pub struct Text<W: Write + Send> {
     style: Style,
     /// A running step is shown on the last line, without a line end.
     pending: bool,
-    counts: [u64; 4],
+    counts: [u64; 6],
     /// The failure that a block already showed: its code and position.
     shown: Option<(String, Position)>,
     /// The output of processes is shown.
@@ -196,7 +210,7 @@ impl<W: Write + Send> Text<W> {
             out,
             style,
             pending: false,
-            counts: [0; 4],
+            counts: [0; 6],
             shown: None,
             verbose: false,
             open_line: false,
@@ -312,10 +326,11 @@ impl<W: Write + Send> Text<W> {
         step: &StepInfo<'_>,
         result: &Value,
         error_at: Option<&Position>,
+        state: Option<StepState>,
     ) -> io::Result<()> {
         self.clear()?;
         self.running = None;
-        let status = Status::of(result);
+        let status = Status::of(result, state);
         self.counts[status as usize] += 1;
         let indent = "  ".repeat(step.depth);
         let field = |name| result.as_record().and_then(|r| r.field(name).cloned());
@@ -434,14 +449,19 @@ impl<W: Write + Send> Text<W> {
             let word = self.paint(Status::Changed.color(), "pending");
             writeln!(self.out, "{word} handler {name} at {at} on {machine}")?;
         }
-        let [ok, changed, skipped, failed] = self.counts;
+        let [ok, changed, skipped, failed, planned, unknown] = self.counts;
+        let left = if planned + unknown > 0 {
+            format!(", {planned} planned, {unknown} unknown")
+        } else {
+            String::new()
+        };
         let word = match status {
             RunStatus::Success => self.paint("1;32", "Success:"),
             RunStatus::Failed => self.paint("1;31", "Failed:"),
         };
         writeln!(
             self.out,
-            "{word} {ok} ok, {changed} changed, {skipped} skipped, {failed} failed in {}",
+            "{word} {ok} ok, {changed} changed, {skipped} skipped, {failed} failed{left} in {}",
             elapsed(duration)
         )?;
         self.out.flush()
@@ -459,8 +479,9 @@ impl<W: Write + Send> Text<W> {
                 step,
                 result,
                 error_at,
+                dry,
                 ..
-            } => self.finished(step, result, *error_at),
+            } => self.finished(step, result, *error_at, dry.state),
             Event::End {
                 status,
                 duration,

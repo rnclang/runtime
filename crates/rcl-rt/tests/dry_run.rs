@@ -1,6 +1,8 @@
 //! Dry runs (dry-run.md): which operations are performed, compared or left
 //! out, unknown values, the states of a step, failures after left-out work,
-//! and the handlers that would run or may run.
+//! the handlers that would run or may run, and what the events and the
+//! report show. Set `UPDATE_GOLDEN=1` to write the golden files again after
+//! a deliberate change.
 //!
 //! The scenarios follow the cases of conformance/run/dry-run.yaml that need
 //! only the operations of this runtime. A machine answers the calls that a
@@ -14,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use rcl_rt::clock::{ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{
-    Env, Expr, Frame, Invocation, Policy, Program, RESULT_SLOT, RunResult, Scenario, Sequence,
-    Settings, Step, Stop,
+    Diff, Env, Expr, Frame, Invocation, Level, Module, Param, Policy, Program, RESULT_SLOT,
+    RunResult, Scenario, Sequence, Settings, Step, Stop,
 };
+use rcl_rt::event::json::Json;
 use rcl_rt::event::{Event, Position, RunStatus, Sink, StepState};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::host::{
@@ -109,7 +112,7 @@ impl Machine for World {
 
 /// The end of a step as a conformance case compares it: the operation or
 /// the handler, the position, the machine, the arguments of its start, its
-/// state, `changed`, the diff and the failure that a dry run let pass.
+/// state, `changed`, the diffs and the failure that a dry run let pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Call {
     operation: String,
@@ -121,7 +124,14 @@ struct Call {
     changed: String,
     title: Option<String>,
     diff: Option<(Option<String>, String)>,
-    failure: Option<String>,
+    diffs: Vec<(String, Option<String>, String)>,
+    failure: Option<(Code, String)>,
+}
+
+/// The two texts of a diff.
+fn texts(d: &Diff) -> Option<(Option<String>, String)> {
+    let (before, after) = d.texts()?;
+    Some((before.map(str::to_owned), after.to_owned()))
 }
 
 #[derive(Default)]
@@ -160,7 +170,10 @@ impl Sink for Recorder {
                         .map_or_else(|| notation::write(result), notation::write)
                 };
                 self.calls.push(Call {
-                    operation: step.operation.to_owned(),
+                    operation: match dry.handler {
+                        Some(name) => format!("handler {name}"),
+                        None => step.operation.to_owned(),
+                    },
                     at: at
                         .rsplit_once(':')
                         .map_or(at.clone(), |(a, _)| a.to_owned()),
@@ -170,24 +183,18 @@ impl Sink for Recorder {
                     status: field("status"),
                     changed: field("changed"),
                     title: step.title.map(str::to_owned),
-                    diff: dry.diff.map(|d| (d.before.clone(), d.after.clone())),
-                    failure: dry.failure.map(|e| {
-                        notation::write(e.as_record().and_then(|r| r.field("code")).unwrap())
-                    }),
+                    diff: dry.diff.and_then(texts),
+                    diffs: dry
+                        .diffs
+                        .iter()
+                        .filter_map(|d| {
+                            let (before, after) = texts(d)?;
+                            Some((d.path.clone(), before, after))
+                        })
+                        .collect(),
+                    failure: dry.failure.map(|e| (e.code, e.message.clone())),
                 });
             }
-            Event::Handler { name, state, .. } => self.calls.push(Call {
-                operation: format!("handler {name}"),
-                at: String::new(),
-                machine: None,
-                args: String::new(),
-                state: (*state == "unknown").then_some(StepState::Unknown),
-                status: (*state).to_owned(),
-                changed: String::new(),
-                title: None,
-                diff: None,
-                failure: None,
-            }),
             _ => {}
         }
     }
@@ -520,7 +527,7 @@ fn sensitive_content_has_no_diff() {
                 .unwrap()
                 .arg(
                     "content",
-                    lit(4, Value::str("s3cr3t")).level(rcl_rt::engine::Level::Sensitive),
+                    lit(4, Value::str("s3cr3t")).level(Level::Sensitive),
                 )
                 .unwrap(),
         )],
@@ -581,7 +588,7 @@ fn a_handler_that_would_run_and_a_handler_that_may_run() {
             want("file", "main.rcl:7", true, PLANNED).changed("true"),
             want("exec", "main.rcl:11", false, PLANNED).changed(UNKNOWN_VALUE),
             want("exec", "main.rcl:2", false, PLANNED).changed("null"),
-            want("handler restart", "", false, UNKNOWN),
+            want("handler restart", "main.rcl:4", false, UNKNOWN),
         ],
     );
     assert_eq!(
@@ -631,7 +638,8 @@ fn a_read_that_fails_after_left_out_work_does_not_fail_the_dry_run() {
             want("message", "main.rcl:5", false, PLANNED),
         ],
     );
-    assert_eq!(calls[1].failure.as_deref(), Some(r#""RCL5201""#));
+    let failure = (Code::FILE_NOT_FOUND, "scripted".to_owned());
+    assert_eq!(calls[1].failure, Some(failure));
     assert_eq!(calls[1].status, r#""success""#);
     assert_eq!(calls[2].args, format!("text={UNKNOWN_VALUE}"));
     // The read was tried once.
@@ -771,7 +779,8 @@ fn a_group_with_planned_work_is_planned_and_its_hooks_follow_it() {
             want("group", "main.rcl:1", false, PLANNED).changed("null"),
         ],
     );
-    assert_eq!(calls[1].failure.as_deref(), Some(r#""RCL5201""#));
+    let failure = (Code::FILE_NOT_FOUND, "scripted".to_owned());
+    assert_eq!(calls[1].failure, Some(failure));
 }
 
 #[test]
@@ -854,8 +863,12 @@ fn the_command_line_makes_a_dry_run_that_writes_no_output() {
         Sequence::new(1, vec![Step::Invoke(exec(1, &["make", "install"]).slot(0))])
             .output(lit(2, Value::str("done"))),
     );
+    let report = "planned main.rcl:1:1 exec (changed: null)\n\
+                  Dry run: 1 operation planned, 0 steps unknown\n";
     for (argv, status, stdout) in [
-        (&["--dry-run"][..], 0, ""),
+        (&["--dry-run"][..], 0, report),
+        (&["--dry-run", "--exit-code"][..], 4, report),
+        (&["--dry-run", "--events=json"][..], 0, report),
         (&[][..], 0, "\"done\"\n"),
         (&["--dry-run=yes"][..], 2, ""),
     ] {
@@ -943,4 +956,403 @@ fn a_case_of_a_dry_run_writes_its_unknown_output() {
     assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
     assert_eq!(String::from_utf8_lossy(&out), format!("{UNKNOWN_VALUE}\n"));
     assert!(world.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_exit_status_says_if_work_is_left() {
+    use rcl_rt::cli::{self, secrets};
+    use rcl_rt::event::text::Style;
+
+    let read = |line: u32, path: &str| {
+        Invocation::new(&FS_READ, at(line))
+            .arg("path", lit(line, Value::str(path)))
+            .unwrap()
+    };
+    let unknown = exec(2, &["notify"]).guard(lit(2, Value::UNKNOWN));
+    for (name, steps, status, last) in [
+        (
+            "nothing to change",
+            vec![file(1, "/etc/app.conf", "a\n")],
+            0,
+            "Dry run: 0 operations planned, 0 steps unknown",
+        ),
+        (
+            "a planned step",
+            vec![file(1, "/etc/app.conf", "b\n")],
+            4,
+            "Dry run: 1 operation planned, 0 steps unknown",
+        ),
+        (
+            "an unknown step",
+            vec![unknown],
+            4,
+            "Dry run: 0 operations planned, 1 step unknown",
+        ),
+        (
+            "a dry run that failed",
+            vec![file(1, "/etc/app.conf", "b\n"), {
+                let fail = Invocation::new(&rcl_rt::op::FAIL, at(3));
+                fail.arg("text", lit(3, Value::str("stop"))).unwrap()
+            }],
+            1,
+            "Dry run: 1 operation planned, 0 steps unknown",
+        ),
+        (
+            "a read that finds the file",
+            vec![read(1, "/etc/app.conf")],
+            0,
+            "Dry run: 0 operations planned, 0 steps unknown",
+        ),
+    ] {
+        let p = program(Sequence::new(
+            0,
+            steps.into_iter().map(Step::Invoke).collect(),
+        ));
+        let world = World::new(vec![]).file("/etc/app.conf", Ok((0o644, "a\n")));
+        let argv: Vec<std::ffi::OsString> = vec!["--dry-run".into(), "--exit-code".into()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let got = cli::run_with(
+            "deploy",
+            &p,
+            &[],
+            &argv,
+            &world,
+            &secrets::System,
+            &mut out,
+            &mut err,
+            Style::default(),
+        );
+        assert_eq!(got, status, "{name}: {}", String::from_utf8_lossy(&err));
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.lines().last(), Some(last), "{name}: {out}");
+    }
+}
+
+/// An operation that is a module with one parameter `path`, whose steps
+/// read the file and write it with `content`.
+fn keep_line(content: Expr) -> Arc<Module> {
+    let path = |line: u32| Expr::new(at(line), |_, f| Ok(f.get(1, 0).clone()));
+    let read = Invocation::new(&FS_READ, at(21))
+        .arg("path", path(21))
+        .unwrap();
+    let write = Invocation::new(&FILE, at(22))
+        .arg("path", path(22))
+        .unwrap()
+        .arg("content", content)
+        .unwrap();
+    // The file stands in a group, whose diff the operation reports as well.
+    let group = Arc::new(Sequence::new(
+        0,
+        vec![Step::Invoke({
+            let path = Expr::new(at(24), |_, f| Ok(f.get(3, 0).clone()));
+            Invocation::new(&FILE, at(24))
+                .arg("path", path)
+                .unwrap()
+                .arg("content", lit(24, Value::str("in a group\n")))
+                .unwrap()
+        })],
+    ));
+    Arc::new(Module {
+        name: "file.line".to_owned(),
+        file: "std/prelude/file-line.rcl".to_owned(),
+        params: vec![Param::new("path", 0)],
+        seq: Arc::new(Sequence::new(
+            1,
+            vec![
+                Step::Invoke(read),
+                Step::Invoke(write),
+                Step::Invoke(Invocation::group(group, at(23)).title(lit(23, Value::str("Again")))),
+            ],
+        )),
+        operation: true,
+        timeout: None,
+        once: false,
+    })
+}
+
+fn invoke(m: &Arc<Module>, line: u32, path: &str) -> Invocation {
+    Invocation::module(Arc::clone(m), at(line))
+        .arg("path", lit(line, Value::str(path)))
+        .unwrap()
+}
+
+#[test]
+fn an_operation_that_is_a_module_reports_the_diffs_inside_it() {
+    let public = || lit(22, Value::str("new\n"));
+    let secret = || lit(22, Value::str("s3cr3t\n")).level(Level::Sensitive);
+    let written = |after: &str| {
+        (
+            "/etc/a".to_owned(),
+            Some("old\n".to_owned()),
+            after.to_owned(),
+        )
+    };
+    for (name, content, sensitive, diffs) in [
+        (
+            "public content",
+            public(),
+            vec![],
+            vec![written("new\n"), written("in a group\n")],
+        ),
+        (
+            "content that is not public",
+            secret(),
+            vec![],
+            vec![written("in a group\n")],
+        ),
+        (
+            "the operation has sensitive: true",
+            public(),
+            vec!["output".to_owned()],
+            vec![],
+        ),
+    ] {
+        let m = keep_line(content);
+        let p = program(Sequence::new(
+            0,
+            vec![Step::Invoke(invoke(&m, 1, "/etc/a").sensitive(sensitive))],
+        ));
+        let world = World::new(vec![]).file("/etc/a", Ok((0o644, "old\n")));
+        let (result, calls) = dry(&p, &world);
+        assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+        check(
+            &calls,
+            &[want("file.line", "main.rcl:1", false, PLANNED).changed("true")],
+        );
+        assert_eq!(calls[0].diffs, diffs, "{name}");
+        assert_eq!(calls[0].diff, None, "{name}");
+    }
+}
+
+#[test]
+fn an_operation_that_is_a_module_reports_a_failure_inside_it_that_passed() {
+    // exec ["useradd", "app"]
+    // file.line "/home/app/.profile"
+    let m = keep_line(lit(22, Value::str("new\n")));
+    let p = program(Sequence::new(
+        0,
+        vec![
+            Step::Invoke(exec(1, &["useradd", "app"])),
+            Step::Invoke(invoke(&m, 2, "/home/app/.profile")),
+        ],
+    ));
+    let (result, calls) = dry(&p, &World::new(vec![]));
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    check(
+        &calls,
+        &[
+            want("exec", "main.rcl:1", false, PLANNED),
+            want("file.line", "main.rcl:2", false, PLANNED),
+        ],
+    );
+    let failure = "no such file (at main.rcl:21:1)".to_owned();
+    assert_eq!(calls[1].failure, Some((Code::FILE_NOT_FOUND, failure)));
+}
+
+#[test]
+fn a_file_with_sensitive_true_has_no_diff() {
+    let p = program(Sequence::new(
+        0,
+        vec![Step::Invoke(
+            file(1, "/etc/app.key", "new\n").sensitive(vec!["output".to_owned()]),
+        )],
+    ));
+    let world = World::new(vec![]).file("/etc/app.key", Ok((0o600, "old\n")));
+    let (_, calls) = dry(&p, &world);
+    check(
+        &calls,
+        &[want("file", "main.rcl:1", true, PLANNED).changed("true")],
+    );
+    assert_eq!(calls[0].diff, None);
+}
+
+#[test]
+fn a_step_that_failed_after_left_out_work_is_not_planned() {
+    let steps = Arc::new(Sequence::new(
+        0,
+        vec![
+            Step::Invoke(exec(2, &["install"])),
+            Step::Invoke(
+                Invocation::new(&rcl_rt::op::FAIL, at(3))
+                    .arg("text", lit(3, Value::str("stop")))
+                    .unwrap(),
+            ),
+        ],
+    ));
+    let p = program(Sequence::new(
+        0,
+        vec![Step::Invoke(
+            Invocation::group(steps, at(1)).title(lit(1, Value::str("Install"))),
+        )],
+    ));
+    let (result, calls) = dry(&p, &World::new(vec![]));
+    assert_eq!(result.status, RunStatus::Failed);
+    check(
+        &calls,
+        &[
+            want("exec", "main.rcl:2", false, PLANNED),
+            want("fail", "main.rcl:3", false, PERFORMED),
+            want("group", "main.rcl:1", false, PERFORMED),
+        ],
+    );
+}
+
+fn golden(name: &str, got: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, got).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(got, want, "{}", path.display());
+}
+
+/// A scenario with a file of each kind of change, an unknown guard, work
+/// that follows left-out work, a handler that would run and one that may
+/// run, and the machine that it works on.
+fn deploy() -> (Program, World) {
+    let reload = Arc::new(Sequence::new(
+        0,
+        vec![Step::Invoke(
+            exec(2, &["nginx", "-s", "reload"]).title(lit(2, Value::str("Reload the server"))),
+        )],
+    ));
+    let restart = Arc::new(Sequence::new(
+        0,
+        vec![Step::Invoke(exec(4, &["systemctl", "restart", "app"]))],
+    ));
+    let large: &'static str = Box::leak("line\n".repeat(300_000).into_boxed_str());
+    let secret = Invocation::new(&FILE, at(12))
+        .arg("path", lit(12, Value::str("/etc/app/token")))
+        .unwrap()
+        .arg(
+            "content",
+            lit(12, Value::str("s3cr3t")).level(Level::Sensitive),
+        )
+        .unwrap();
+    let binary = Invocation::new(&FILE, at(11))
+        .arg("path", lit(11, Value::str("/opt/app/logo.png")))
+        .unwrap()
+        .arg("content", lit(11, Value::bytes(vec![0x89, 0x50, 0xff])))
+        .unwrap();
+    let every = Invocation::new(&FILE, at(14))
+        .arg(
+            "path",
+            Expr::new(at(14), |_, f| {
+                let name = f.get(0, 1).as_str().unwrap_or_default().to_owned();
+                Ok(Value::str(&format!("/srv/{name}")))
+            }),
+        )
+        .unwrap()
+        .arg("content", lit(14, Value::str("")))
+        .unwrap()
+        .each(lit(14, strs(&["a", "b"])));
+    let guard = Expr::new(at(16), |_, f| {
+        let out = field_of(f, 1, 0, "stdout")?;
+        Ok(Value::bool(out.as_str() != Some("")))
+    });
+    let group = Arc::new(Sequence::new(
+        0,
+        vec![Step::Invoke(
+            Invocation::new(&FS_READ, at(18))
+                .arg("path", lit(18, Value::str("/opt/app/VERSION")))
+                .unwrap(),
+        )],
+    ));
+    let line = keep_line(lit(22, Value::str("PermitRootLogin no\n")));
+    let steps = vec![
+        file(6, "/etc/nginx.conf", "user www;\nworkers 2;\nport 80;")
+            .title(lit(6, Value::str("Configure the server")))
+            .notify(0, 0),
+        file(8, "/etc/app.conf", "port=9090\n"),
+        file(9, "/etc/same.conf", "same\n"),
+        file(10, "/opt/app/words", "short\n"),
+        binary,
+        secret,
+        every,
+        exec(15, &["migrate"]).slot(0).notify(0, 1).policy(
+            Policy::ChangedWhen,
+            Expr::new(at(15), |_, f| {
+                let out = field_of(f, 0, RESULT_SLOT, "stdout")?;
+                Ok(Value::bool(out.as_str() != Some("")))
+            }),
+        ),
+        exec(16, &["notify", "done"]).guard(guard),
+        Invocation::group(group, at(17)).title(lit(17, Value::str("Look at the version"))),
+        invoke(&line, 19, "/etc/ssh/sshd_config"),
+    ];
+    let p = program(
+        Sequence::new(1, steps.into_iter().map(Step::Invoke).collect())
+            .handler("reload", at(1), reload)
+            .handler("restart", at(3), restart),
+    );
+    let world = World::new(vec![])
+        .file(
+            "/etc/nginx.conf",
+            Ok((0o644, "user www;\nworkers 1;\nport 80;\n")),
+        )
+        .file("/etc/same.conf", Ok((0o644, "same\n")))
+        .file("/opt/app/words", Ok((0o644, large)))
+        .file("/opt/app/logo.png", Ok((0o644, "old\n")))
+        .file("/etc/app/token", Ok((0o600, "old s3cr3t\n")))
+        .file("/etc/ssh/sshd_config", Ok((0o600, "Port 22\n")));
+    (p, world)
+}
+
+#[test]
+fn the_report_shows_what_a_run_would_do() {
+    use rcl_rt::cli::{self, secrets};
+    use rcl_rt::event::text::Style;
+
+    let (p, world) = deploy();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = cli::run_with(
+        "deploy",
+        &p,
+        &[],
+        &["--dry-run".into()],
+        &world,
+        &secrets::System,
+        &mut out,
+        &mut err,
+        Style::default(),
+    );
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert_eq!(status, 0, "{err}");
+    golden("dry-run-report.txt", &out);
+    assert!(!out.contains("s3cr3t"), "{out}");
+    assert!(err.contains("planned Configure the server\n"), "{err}");
+    assert!(err.contains("0 changed"), "{err}");
+}
+
+#[test]
+fn the_event_stream_of_a_dry_run() {
+    let (p, world) = deploy();
+    let clock = ManualClock::new(Timestamp::default());
+    let mut sink = Json::new(Vec::new());
+    let mut env = Env {
+        clock: &clock,
+        sink: &mut sink,
+        mode: &DryRun,
+        target: &world,
+        provider: &rcl_rt::session::Direct,
+        settings: Settings::default(),
+        terminal: &rcl_rt::terminal::NoTerminal,
+        run: rcl_rt::engine::RunInfo::default(),
+    };
+    rcl_rt::engine::run(&p, &mut env, vec![]);
+    let stream = String::from_utf8(sink.into_inner()).unwrap();
+    assert!(!stream.contains("s3cr3t"));
+    // The two contents of the large file are 1.5 MB of the stream.
+    let ends: String = stream
+        .lines()
+        .filter(|l| l.contains(r#""event":"finished""#) && l.len() < 100_000)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    golden("dry-run-events.jsonl", &ends);
 }

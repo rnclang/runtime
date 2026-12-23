@@ -593,6 +593,11 @@ the fields that the contract or the property `sensitive` marks, and
 public. No `output` event is reported for a sensitive `stdout` or
 `stderr`, and the event `finished` redacts each sensitive field.
 
+`sensitive: true` marks `output` too, also for an operation without result
+fields. An operation or a module with a sensitive field reports no diff in a
+dry run, so the row of `output` is what hides the diff of a `file` with
+`sensitive: true` (operations.md, section 4.5).
+
 ### `rcl_param`
 
 Describe a parameter of the entry scenario or of a module, its type and its default.

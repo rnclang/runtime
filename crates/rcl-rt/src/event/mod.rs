@@ -1,11 +1,14 @@
 //! Events of a run (events.md) and the sinks that receive them.
 //!
 //! The engine reports what happens to a sink. A sink for a person writes
-//! progress ([`text`]); a sink of JSON lines writes the event stream; a test
-//! records the events. The engine knows none of them.
+//! progress ([`text`]); a sink of JSON lines writes the event stream
+//! ([`json`]); the report of a dry run collects what a run would do
+//! ([`report`]); a test records the events. The engine knows none of them.
 
 pub mod json;
+pub mod report;
 pub mod text;
+mod unified;
 
 use std::fmt;
 use std::sync::Arc;
@@ -53,7 +56,7 @@ pub struct StepInfo<'a> {
     /// The position of the head of the step.
     pub at: &'a Position,
     /// The name of the operation, the head of a module invocation, or
-    /// `"group"`.
+    /// `"group"`. Empty for a handler ([`DryEnd::handler`]).
     pub operation: &'a str,
     /// The file that a module invocation runs.
     pub module: Option<&'a str>,
@@ -115,11 +118,17 @@ impl StepState {
 pub struct DryEnd<'a> {
     /// `planned` or `unknown`; `None` for a step in another state.
     pub state: Option<StepState>,
-    /// For `file`: the old and the new content.
+    /// For `file`: the old and the new content. An event has the field
+    /// `diff` only if both are text ([`Diff::texts`]).
     pub diff: Option<&'a Diff>,
-    /// For an operation that failed after left-out work: the failure, as
-    /// a value of the type `Error`.
-    pub failure: Option<&'a Value>,
+    /// For an operation that is a module: the diffs of the operations
+    /// `file` inside it, in their order.
+    pub diffs: &'a [Diff],
+    /// For an operation that failed after left-out work: the failure.
+    pub failure: Option<&'a RunError>,
+    /// The name of a handler that may run. The event then belongs to no
+    /// operation; its position is that of the name in the declaration.
+    pub handler: Option<&'a str>,
 }
 
 /// The status of a finished run.
@@ -306,6 +315,25 @@ pub trait Sink: Send {
     /// (design/runtime.md, section 9).
     fn beat(&mut self, now: Timestamp) {
         let _ = now;
+    }
+}
+
+/// Two sinks that both receive every event, the first one first. The output
+/// of processes and the time go to the first one only.
+pub struct Both<'a>(pub &'a mut dyn Sink, pub &'a mut dyn Sink);
+
+impl Sink for Both<'_> {
+    fn event(&mut self, event: &Event<'_>) {
+        self.0.event(event);
+        self.1.event(event);
+    }
+
+    fn wants_output(&self) -> bool {
+        self.0.wants_output()
+    }
+
+    fn beat(&mut self, now: Timestamp) {
+        self.0.beat(now);
     }
 }
 

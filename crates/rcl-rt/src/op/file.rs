@@ -211,8 +211,8 @@ impl Operation for File {
     }
 }
 
-/// The comparison of a dry run (operations.md, section 4.5), with the diff
-/// of any content.
+/// The comparison of a dry run (operations.md, section 4.5), with the two
+/// contents where they differ, public or not.
 fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
     if let Err(message) = combinations(args) {
         return (invalid(message), None);
@@ -238,16 +238,14 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
         };
     }
     let new = content(args);
-    let created = |new: &[u8]| {
-        let after = String::from_utf8(new.to_vec()).ok();
-        (
-            changed(Some(true)),
-            after.map(|after| Diff {
-                before: None,
-                after,
-            }),
-        )
+    let diff = |before: Option<Vec<u8>>, new: &[u8]| {
+        Some(Diff {
+            path: path.to_owned(),
+            before,
+            after: new.to_vec(),
+        })
     };
+    let created = |new: &[u8]| (changed(Some(true)), diff(None, new));
     let Some(found) = found else {
         return match &new {
             Some(new) => created(new),
@@ -267,16 +265,7 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
     if let Some(new) = &new {
         match read(cx, path, None) {
             Ok(old) if old == *new => {}
-            Ok(old) => {
-                let diff = match (String::from_utf8(old), String::from_utf8(new.clone())) {
-                    (Ok(before), Ok(after)) => Some(Diff {
-                        before: Some(before),
-                        after,
-                    }),
-                    _ => None,
-                };
-                return (changed(Some(true)), diff);
-            }
+            Ok(old) => return (changed(Some(true)), diff(Some(old), new)),
             Err(f) if f.code == Code::FILE_NOT_FOUND => return created(new),
             Err(f) if f.code == Code::NOT_TEXT => return (changed(Some(true)), None),
             Err(f) => return (failed(f), None),

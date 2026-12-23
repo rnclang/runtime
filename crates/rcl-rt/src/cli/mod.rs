@@ -37,8 +37,9 @@ use crate::clock::{Clock, SystemClock};
 use crate::engine::mode::{DryRun, Mode, Run};
 use crate::engine::{self, Env, Program, RunInfo, Settings};
 use crate::event::json::Json;
+use crate::event::report::Report;
 use crate::event::text::{Style, Text};
-use crate::event::{Event, RunStatus, Sink};
+use crate::event::{Both, Event, RunStatus, Sink};
 use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
@@ -191,6 +192,9 @@ pub struct Options {
     pub run_handlers: bool,
     /// `--dry-run`: make a dry run (dry-run.md).
     pub dry_run: bool,
+    /// `--exit-code`: a dry run that leaves work ends with
+    /// [`exit::WORK_LEFT`].
+    pub exit_code: bool,
     /// `--events`: what the run reports on standard error.
     pub events: Events,
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
@@ -354,7 +358,8 @@ pub fn bind(
                 "verbose" if inline.is_none() => options.verbose = true,
                 "run-handlers" if inline.is_none() => options.run_handlers = true,
                 "dry-run" if inline.is_none() => options.dry_run = true,
-                "help" | "version" | "verbose" | "run-handlers" | "dry-run" => {
+                "exit-code" if inline.is_none() => options.exit_code = true,
+                "help" | "version" | "verbose" | "run-handlers" | "dry-run" | "exit-code" => {
                     errors.push(ArgError::new(format!("the option --{name} takes no value")))
                 }
                 "events" => {
@@ -435,6 +440,10 @@ pub fn bind(
         }
         g.by_option = true;
         g.values.push(value);
+    }
+
+    if options.exit_code && !options.dry_run {
+        errors.push(ArgError::new("the option --exit-code needs --dry-run"));
     }
 
     if !positional.is_empty() {
@@ -890,7 +899,7 @@ fn run_bound(
     };
     let mut text;
     let mut stream;
-    let sink: &mut dyn Sink = match options.events {
+    let mut sink: &mut dyn Sink = match options.events {
         Events::Text => {
             text = Text::new(stderr, style).verbose(options.verbose);
             &mut text
@@ -900,6 +909,15 @@ fn run_bound(
             &mut stream
         }
     };
+    // A dry run of a tool reports on standard output what a run would do
+    // (tool.md, section "Dry run"). A program of cases writes the output of
+    // the scenario there, for the case to compare.
+    let mut report = (options.dry_run && written == Written::Json).then(Report::new);
+    let mut both;
+    if let Some(report) = &mut report {
+        both = Both(sink, report);
+        sink = &mut both;
+    }
     let settings = Settings {
         run_handlers: options.run_handlers,
         ..Settings::default()
@@ -908,11 +926,14 @@ fn run_bound(
     let result = run_beating(
         program, args, clock, terminal, sink, mode, target, settings, run,
     );
+    if let Some(report) = report {
+        let _ = stdout
+            .write_all(report.finish().as_bytes())
+            .and_then(|()| stdout.flush());
+    }
     match result.status {
         RunStatus::Success => {
-            // A dry run of a tool writes no output as a run does (tool.md,
-            // section "Dry run"). A program of cases writes it for the
-            // case to compare.
+            // The report takes the place of the output.
             let line = match written {
                 Written::Json if options.dry_run => None,
                 Written::Json => result.output.as_ref().map(json::encode),
@@ -922,7 +943,11 @@ fn run_bound(
                 let _ = writeln!(stdout, "{line}");
                 let _ = stdout.flush();
             }
-            exit::SUCCESS
+            if options.exit_code && result.work_left {
+                exit::WORK_LEFT
+            } else {
+                exit::SUCCESS
+            }
         }
         RunStatus::Failed => exit::FAILED,
     }
