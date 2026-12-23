@@ -1,0 +1,48 @@
+planned main.rcl:6:1 file on local: Configure the server (changed: true)
+  --- /etc/nginx.conf
+  +++ /etc/nginx.conf
+  @@ -1,3 +1,3 @@
+   user www;
+  -workers 1;
+  -port 80;
+  +workers 2;
+  +port 80;
+  \ No newline at end of file
+planned main.rcl:8:1 file on local (changed: true)
+  --- /dev/null
+  +++ /etc/app.conf
+  @@ -0,0 +1 @@
+  +port=9090
+planned main.rcl:10:1 file on local (changed: true)
+  --- /opt/app/words 1500000 bytes, SHA-256 d3e9d78a2fb3f3271877b573b73b7844ce944949fe096fe9d2238f298f2c5355
+  +++ /opt/app/words 6 bytes, SHA-256 c962fa1be311981f0f965857e89b000707f9cea07a069d073461308f3019200f
+planned main.rcl:11:1 file on local (changed: true)
+  --- /opt/app/logo.png 4 bytes, SHA-256 01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee
+  +++ /opt/app/logo.png 3 bytes, SHA-256 c36ee640e0a885a73726d67791afbe0632614780b1293f51972675aba3b4fe85
+planned main.rcl:12:1 file on local (changed: true)
+planned main.rcl:14:1 file[0] on local (changed: true)
+  --- /dev/null
+  +++ /srv/a
+planned main.rcl:14:1 file[1] on local (changed: true)
+  --- /dev/null
+  +++ /srv/b
+planned main.rcl:15:1 exec (changed: unknown)
+unknown main.rcl:16:1 exec (changed: unknown)
+planned main.rcl:18:1 fs.read on local (changed: false)
+  fails without the work that was left out: RCL5201 FileNotFound
+    no such file
+planned main.rcl:17:1 group: Look at the version (changed: false)
+planned main.rcl:19:1 file.line (changed: true)
+  --- /etc/ssh/sshd_config
+  +++ /etc/ssh/sshd_config
+  @@ -1 +1 @@
+  -Port 22
+  +PermitRootLogin no
+  --- /etc/ssh/sshd_config
+  +++ /etc/ssh/sshd_config
+  @@ -1 +1 @@
+  -Port 22
+  +in a group
+planned main.rcl:2:1 exec: Reload the server (changed: null)
+unknown main.rcl:3:1 handler restart: may run
+Dry run: 11 operations planned, 2 steps unknown

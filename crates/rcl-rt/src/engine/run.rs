@@ -7,14 +7,14 @@ use crate::clock::{Clock, Timestamp};
 use crate::diag::{Code, EvalError, Pos};
 use crate::engine::control::Control;
 use crate::engine::mode::Mode;
-use crate::engine::op::{self, Progress};
+use crate::engine::op::{self, Diff, Progress};
 use crate::engine::repeat::Limits;
 use crate::engine::session::{Session, Steps, Which};
 use crate::engine::{
     Binding, Cx, Expr, Frame, Handler, Match, Notify, Param, Program, STEP_SLOTS, Sequence, Step,
     Stop, sequence_result,
 };
-use crate::event::{Event, Position, RunError, RunStatus, Sink, StepState};
+use crate::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo, StepState};
 use crate::host::Machine;
 use crate::ops;
 use crate::session::{Provider, SessionType, Settings as Bound};
@@ -131,6 +131,9 @@ pub struct RunResult {
     pub output: Option<Value>,
     /// The duration of the run, in nanoseconds.
     pub duration: i64,
+    /// Whether a dry run left work: a step is in the state planned or
+    /// unknown (dry-run.md, section 4). False after a run.
+    pub work_left: bool,
 }
 
 /// Runs the entry scenario of `program`.
@@ -165,6 +168,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         "a run needs one argument for each parameter"
     );
     let mut frame = Frame::root(scenario.seq.slots);
+    let mut work_left = false;
     // The target of the entry scenario is a session of the type `local`,
     // which no table names (design/runtime.md, section 13.17).
     let control = Control::default().with_target(Session::program("local"));
@@ -172,6 +176,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         Err(e) => Err(engine.fault(e, Progress::NotStarted).into_run_error()),
         Ok(()) => {
             let end = engine.sequence(&scenario.seq, &mut frame, None, &control);
+            work_left = end.tally.left_out;
             end.result
                 .map(|output| scenario.seq.output.as_ref().map(|_| output))
                 .map_err(Fault::into_run_error)
@@ -194,6 +199,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         error,
         output,
         duration,
+        work_left,
     }
 }
 
@@ -344,11 +350,35 @@ impl Change {
 /// (language.md, section 13.14): the aggregate of `changed`, whether a
 /// step has another outcome than `notStarted`, and whether a step is in
 /// the state planned or unknown.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Tally {
     pub changed: Change,
     pub started: bool,
     pub left_out: bool,
+    /// What the steps inside an operation that is a module have for its
+    /// event: they report none of their own.
+    pub inside: Inside,
+}
+
+/// What a dry run found in the steps inside an operation that is a module,
+/// for the event of the operation (dry-run.md, section 9.1).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Inside {
+    /// The diffs of the operations `file`, in the order in which the
+    /// operations ended.
+    pub diffs: Vec<Diff>,
+    /// The first failure that the dry run let pass.
+    pub failure: Option<RunError>,
+}
+
+impl Inside {
+    /// Adds what later steps have.
+    pub fn merge(&mut self, other: Inside) {
+        self.diffs.extend(other.diffs);
+        if self.failure.is_none() {
+            self.failure = other.failure;
+        }
+    }
 }
 
 impl Tally {
@@ -357,6 +387,7 @@ impl Tally {
             changed: Change::False,
             started: false,
             left_out: false,
+            inside: Inside::default(),
         }
     }
 
@@ -383,6 +414,7 @@ impl Tally {
         self.changed = aggregate(self.changed, other.changed);
         self.started |= other.started;
         self.left_out |= other.left_out;
+        self.inside.merge(other.inside);
     }
 
     /// The outcome of an owner whose sequence failed with `fault`.
@@ -746,13 +778,13 @@ impl Engine<'_, '_> {
         // made run, is a step in the state unknown (dry-run.md, section 7).
         if result.is_ok() {
             for index in scope.only_possible() {
-                self.handler_event(&seq.handlers[index], "unknown", control);
+                self.unknown_handler(&seq.handlers[index], control);
                 tally.add(&Value::UNKNOWN, Some(StepState::Unknown));
             }
         }
         if result.is_err() {
             for index in scope.rest(next) {
-                self.handler_event(&seq.handlers[index], "pending", control);
+                self.pending_handler(&seq.handlers[index], control);
             }
         }
         let result = result.and_then(|()| match &seq.output {
@@ -765,9 +797,32 @@ impl Engine<'_, '_> {
         SeqEnd { tally, result }
     }
 
-    /// Reports a handler that did not run: `pending` after a failure, or
-    /// `unknown` for a handler that may run in a dry run.
-    fn handler_event(&mut self, handler: &Handler, state: &str, control: &Control) {
+    /// Reports a handler that may run in a dry run: the end of a step in
+    /// the state unknown, with the name of the handler in the place of an
+    /// operation (events.md, section 3).
+    fn unknown_handler(&mut self, handler: &Handler, control: &Control) {
+        if control.quiet {
+            return;
+        }
+        let time = self.env.clock.now();
+        let at = self.position(handler.pos).clone();
+        self.env.event(&Event::Finished {
+            time,
+            step: StepInfo::new(&at, "", control.depth),
+            attempt: 0,
+            result: &Value::UNKNOWN,
+            error_at: None,
+            dry: DryEnd {
+                state: Some(StepState::Unknown),
+                handler: Some(&handler.name),
+                ..DryEnd::default()
+            },
+        });
+    }
+
+    /// Reports a handler that was notified and did not run, because its
+    /// scope failed.
+    fn pending_handler(&mut self, handler: &Handler, control: &Control) {
         let time = self.env.clock.now();
         let at = self.position(handler.pos).clone();
         // The machine of the target of the scope of the handler, if it is
@@ -780,7 +835,7 @@ impl Engine<'_, '_> {
             time,
             at: &at,
             name: &handler.name,
-            state,
+            state: "pending",
             machine: &machine,
         });
     }
@@ -982,6 +1037,7 @@ impl Engine<'_, '_> {
             output,
         );
         tally.add(&r, state);
+        tally.inside.merge(end.tally.inside);
         (r, fault.map_or(Ok(()), Err))
     }
 

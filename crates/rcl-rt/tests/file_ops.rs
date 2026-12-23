@@ -1162,11 +1162,12 @@ fn compare(rows: Vec<CompareRow>) {
         if row.failure.is_none() {
             assert_eq!(outcome.changed, row.changed, "{}: changed", row.name);
         }
-        let want = row.diff.map(|(before, after)| Diff {
-            before: before.map(str::to_owned),
-            after: after.to_owned(),
-        });
-        assert_eq!(diff, want, "{}: diff", row.name);
+        // Contents that are not both text have no diff in an event.
+        let texts = diff.as_ref().and_then(Diff::texts);
+        assert_eq!(texts, row.diff, "{}: diff", row.name);
+        if let Some(diff) = &diff {
+            assert_eq!(args.get(0).as_str(), Some(diff.path.as_str()));
+        }
     }
 }
 

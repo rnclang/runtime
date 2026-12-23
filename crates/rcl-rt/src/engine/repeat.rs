@@ -186,7 +186,7 @@ impl Engine<'_, '_> {
                 return (r, Err(fault));
             }
         };
-        let (done, stop) = self.work(
+        let (mut done, stop) = self.work(
             elements.len(),
             limits,
             |_| inv.pos,
@@ -205,8 +205,8 @@ impl Engine<'_, '_> {
                 Done { result, end, tally }
             },
         );
-        for d in &done {
-            tally.merge(d.tally);
+        for d in &mut done {
+            tally.merge(std::mem::replace(&mut d.tally, Tally::new()));
         }
         let fault = done
             .iter()

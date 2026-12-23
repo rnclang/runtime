@@ -12,8 +12,9 @@
 
 use std::io::{self, Write};
 
-use super::{Event, Position, RunError, Sink, StepInfo};
+use super::{DryEnd, Event, Position, RunError, Sink, StepInfo};
 use crate::clock::Timestamp;
+use crate::engine::Diff;
 use crate::value::{format_datetime, format_duration, json, notation};
 
 /// The version of the format of the stream.
@@ -123,7 +124,9 @@ fn head(kind: &str, t: Timestamp, at: Option<&Position>) -> Object {
 fn step(kind: &str, t: Timestamp, step: &StepInfo<'_>, attempt: u32) -> Object {
     let mut o = head(kind, t, Some(step.at));
     o.raw("depth", &step.depth.to_string());
-    o.str("operation", step.operation);
+    if !step.operation.is_empty() {
+        o.str("operation", step.operation);
+    }
     if let Some(module) = step.module {
         o.str("module", module);
     }
@@ -150,7 +153,45 @@ fn step(kind: &str, t: Timestamp, step: &StepInfo<'_>, attempt: u32) -> Object {
     o
 }
 
-/// The error of the event `end`: `code`, `message` and `at`.
+/// The field `diff` of a dry run, or an element of `diffs` with its `path`.
+/// `None` for content that is not text, which has no diff (operations.md,
+/// section 4.5).
+fn diff(diff: &Diff, path: bool) -> Option<String> {
+    let (before, after) = diff.texts()?;
+    let mut o = Object::new();
+    if path {
+        o.str("path", &diff.path);
+    }
+    match before {
+        Some(before) => o.str("before", before),
+        None => o.raw("before", "null"),
+    }
+    o.str("after", after);
+    Some(o.end())
+}
+
+/// What a dry run adds to the event `finished` (dry-run.md, section 9.1).
+fn dry_end(o: &mut Object, dry: &DryEnd<'_>) {
+    if let Some(state) = dry.state {
+        o.str("state", state.as_str());
+    }
+    if let Some(d) = dry.diff.and_then(|d| diff(d, false)) {
+        o.raw("diff", &d);
+    }
+    let diffs: Vec<String> = dry.diffs.iter().filter_map(|d| diff(d, true)).collect();
+    if !diffs.is_empty() {
+        o.raw("diffs", &format!("[{}]", diffs.join(",")));
+    }
+    if let Some(failure) = dry.failure {
+        o.raw("failure", &error(failure));
+    }
+    if let Some(handler) = dry.handler {
+        o.str("handler", handler);
+    }
+}
+
+/// The error of the event `end`, and the field `failure` of a dry run:
+/// `code`, `message` and `at`.
 fn error(e: &RunError) -> String {
     let mut o = Object::new();
     o.str("code", &e.code.to_string());
@@ -212,10 +253,12 @@ pub fn line(event: &Event<'_>) -> String {
             step: s,
             attempt,
             result,
+            dry,
             ..
         } => {
             let mut o = step("finished", *time, s, *attempt);
             notation::write_to(o.key("result"), result);
+            dry_end(&mut o, dry);
             o.end()
         }
         Event::Opening {
