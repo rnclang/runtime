@@ -26,7 +26,7 @@ if [ -L "$rcl_p" ]; then
 		[ -e "$rcl_p" ] || rcl_gone "$rcl_p"
 		trap '' TERM HUP INT
 		if [ "$rcl_y" != 5204 ] || ! rm -f "$rcl_p"; then
-			rcl_fail 5204 "cannot be replaced by the new link: ${rcl_w%%"$rcl_nl"*}"
+			rcl_fail 5204 'cannot be replaced by the new link' "$rcl_w"
 		fi
 		if ! mv "$rcl_o" "$rcl_nt" "$rcl_p"; then
 			ln -s -- "${rcl_was%?}" "$rcl_p"

@@ -39,7 +39,11 @@ if [ "$rcl_val" = 1 ]; then
 	# exec takes no function and no command of the shell itself.
 	(exec "$rcl_x" "$@" "$rcl_nt") </dev/null >/dev/null
 	rcl_e=$?
-	[ $rcl_e = 0 ] || rcl_fail 5206 "refused the new file: it ended with the exit code $rcl_e"
+	# A shell gives 128 plus the number for a signal, and a program can exit
+	# with the same number.
+	rcl_how="exit code $rcl_e"
+	[ $rcl_e -le 128 ] || rcl_how="status $rcl_e of the shell"
+	[ $rcl_e = 0 ] || rcl_fail 5206 "refused the new file: it ended with the $rcl_how"
 fi
 rcl_blind "$rcl_mode" || sync "$rcl_nt" || rcl_fail 5204 'cannot flush a new file'
 if [ -n "$rcl_bk" ]; then

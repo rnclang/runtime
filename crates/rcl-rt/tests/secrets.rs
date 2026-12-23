@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 use rcl_rt::cli::secrets::{self, Outside, Source};
@@ -512,7 +513,9 @@ fn a_refused_file_quotes_standard_error_only_if_all_is_public() {
             let what = format!("{name}, {content:?}, {validate:?}, {mark:?}");
             let (events, error) = events(&program(vec![mark.step(inv, &["output"])]), machine);
             assert_eq!(error, Some(Code::VALIDATION_FAILED), "{what}: {events}");
-            assert!(events.contains(text), "{what}: {events}");
+            // The whole message, so that nothing can follow the quote.
+            let message = format!("\"message\":\"{text}\"");
+            assert!(events.contains(&message), "{what}: {events}");
             assert!(!path.exists(), "{what}");
         }
     });
@@ -546,13 +549,46 @@ fn a_message_names_a_program_only_if_its_word_is_public() {
             let (events, error) = events(&program(vec![mark.step(inv, &output)]), machine);
             assert_eq!(error, Some(Code::PROGRAM_NOT_FOUND), "{what}: {events}");
             let message = if named {
-                format!("{SECRET} is not in PATH")
+                format!("\"message\":\"{SECRET} is not in PATH\"")
             } else {
-                "the program is not in PATH".to_owned()
+                "\"message\":\"the program is not in PATH\"".to_owned()
             };
             assert!(events.contains(&message), "{what}: {events}");
         }
     });
+}
+
+/// A script of a machine can name what it found in a file, such as the
+/// interpreter in the first line of a program. That is a quote too.
+#[test]
+fn a_message_names_an_interpreter_only_if_all_is_public() {
+    let dir = std::env::temp_dir().join(format!("rcl-secrets-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tool");
+    std::fs::write(&path, format!("#!/no/{SECRET}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = path.to_str().unwrap();
+    on_both(|name, machine| {
+        for mark in [Mark::None, Mark::Step] {
+            let cmd = Value::list(vec![Value::str(path)]);
+            let inv = Invocation::new(&EXEC, Pos(0))
+                .arg("cmd", constant(1, cmd))
+                .unwrap();
+            let step = mark.step(inv, &["stdout", "stderr", "text"]);
+            let (events, error) = events(&program(vec![step]), machine);
+            assert_eq!(
+                error,
+                Some(Code::START_FAILED),
+                "{name}, {mark:?}: {events}"
+            );
+            let text = format!("{path} cannot be started: its interpreter ");
+            assert!(events.contains(&text), "{name}, {mark:?}: {events}");
+            // This machine does not say which interpreter it is.
+            let shown = mark == Mark::None && name == "posix";
+            assert_eq!(events.contains(SECRET), shown, "{name}, {mark:?}: {events}");
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The key of an iteration has the level of the collection, and the index

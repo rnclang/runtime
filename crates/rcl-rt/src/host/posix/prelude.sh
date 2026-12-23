@@ -1,11 +1,15 @@
 # The functions of every script of host::posix. The bootstrap has set rcl_m
 # to the mark of the call. A failure is one line on the standard error: the
 # mark, "fail", the code, whether the script changed something (rcl_c), and a
-# text that the runtime puts after the path of the call.
+# text that the runtime puts after the path of the call. The text can name
+# paths and settings. What a tool said or a file holds can be a secret, so it
+# is a third argument: its first line goes before the mark, where the runtime
+# takes everything for a quote (secrets.md, section 7).
 rcl_c=0
 rcl_nl='
 '
 rcl_fail() {
+	[ -z "$3" ] || printf '%s\n' "${3%%"$rcl_nl"*}" >&2
 	printf '%s fail %s %s %s\n' "$rcl_m" "$1" "$rcl_c" "$2" >&2
 	exit 1
 }
