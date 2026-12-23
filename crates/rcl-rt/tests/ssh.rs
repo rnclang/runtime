@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -257,6 +257,8 @@ struct Lines {
     lines: Vec<String>,
     /// Called at each `waiting` event of a session.
     on_wait: Box<dyn FnMut() + Send>,
+    /// Called at the end of the first `exec`.
+    on_first: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Lines {
@@ -265,6 +267,7 @@ impl Lines {
             start: Instant::now(),
             lines: Vec::new(),
             on_wait: Box::new(|| {}),
+            on_first: None,
         }
     }
 }
@@ -288,6 +291,9 @@ impl Sink for Lines {
                 session, machine, ..
             } => format!("closed {session} {machine}"),
             Event::Finished { step, result, .. } if step.operation == "exec" => {
+                if let Some(first) = self.on_first.take() {
+                    first();
+                }
                 let stdout = result
                     .as_record()
                     .and_then(|r| r.field("stdout"))
@@ -774,8 +780,10 @@ fn real_through_a_jump_host() {
 /// passing data and keep them open.
 struct Forward {
     port: u16,
+    /// Two for each connection.
     streams: Arc<Mutex<Vec<TcpStream>>>,
-    frozen: Arc<AtomicBool>,
+    /// How many of the streams are frozen, from the first.
+    frozen: Arc<AtomicUsize>,
 }
 
 impl Forward {
@@ -786,7 +794,7 @@ impl Forward {
     fn on(listener: TcpListener, server: &Server) -> Forward {
         let port = listener.local_addr().unwrap().port();
         let streams = Arc::new(Mutex::new(Vec::new()));
-        let frozen = Arc::new(AtomicBool::new(false));
+        let frozen = Arc::new(AtomicUsize::new(0));
         let to = (server.host.clone(), server.port);
         {
             let streams = Arc::clone(&streams);
@@ -797,6 +805,7 @@ impl Forward {
                         continue;
                     };
                     let mut all = streams.lock().unwrap();
+                    let index = all.len();
                     all.push(client.try_clone().unwrap());
                     all.push(upstream.try_clone().unwrap());
                     for (from, into) in [
@@ -804,7 +813,9 @@ impl Forward {
                         (upstream, client),
                     ] {
                         let frozen = Arc::clone(&frozen);
-                        thread::spawn(move || pump(from, into, &frozen));
+                        thread::spawn(move || {
+                            pump(from, into, &|| index < frozen.load(Ordering::SeqCst));
+                        });
                     }
                 }
             });
@@ -823,25 +834,27 @@ impl Forward {
         }
     }
 
-    /// Holds back what comes from now on, in both directions.
+    /// Holds back what comes from now on through the connections that are
+    /// open, in both directions. A new connection works.
     fn freeze(&self) {
-        self.frozen.store(true, Ordering::SeqCst);
+        let open = self.streams.lock().unwrap().len();
+        self.frozen.store(open, Ordering::SeqCst);
     }
 
     /// Passes on what was held back, and what comes from now on.
     fn thaw(&self) {
-        self.frozen.store(false, Ordering::SeqCst);
+        self.frozen.store(0, Ordering::SeqCst);
     }
 }
 
-fn pump(mut from: TcpStream, mut into: TcpStream, frozen: &AtomicBool) {
+fn pump(mut from: TcpStream, mut into: TcpStream, frozen: &dyn Fn() -> bool) {
     let mut buf = [0; 16 * 1024];
     loop {
         let n = match from.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        while frozen.load(Ordering::SeqCst) {
+        while frozen() {
             thread::sleep(Duration::from_millis(10));
         }
         if into.write_all(&buf[..n]).is_err() {
@@ -1094,6 +1107,68 @@ fn real_sessions_in_the_engine() {
             format!("closed jump {host}"),
         ]
     );
+}
+
+/// The connection stops answering after the first step, and a new one works.
+/// The step on `root` loses the connection below `sudo` and opens both
+/// sessions again (sessions.md, section 6.3; rnclang/runtime#224), also if
+/// the test of `sudo` finds the loss. The limit of that test is longer than
+/// that of the connection: when it ends first, `sudo` failed.
+#[test]
+fn real_sudo_recovers_from_a_connection_that_goes_quiet() {
+    let server = server_or_skip!();
+    let dir = Dir::new("below");
+    for (first, keep_alive) in [(1, 0), (1, 30), (0, 0)] {
+        let forward = Forward::start(&server);
+        let mut web = server.row("127.0.0.1", forward.port, &dir.join("known_hosts"));
+        web.retain(|(name, _)| *name != session_ssh::CONNECT_TIMEOUT);
+        web.push((session_ssh::CONNECT_TIMEOUT, Value::duration(3 * SECOND)));
+        web.push((
+            session_ssh::KEEP_ALIVE,
+            Value::duration(keep_alive * SECOND),
+        ));
+        let root = vec![
+            (session_sudo::PASSWORD, Value::str(&server.password)),
+            (session_sudo::CONNECT_TIMEOUT, Value::duration(9 * SECOND)),
+        ];
+        let Step::Invoke(id) = exec_on(1, 4, &["id", "-un"]) else {
+            unreachable!()
+        };
+        let id = id
+            .arg("readOnly", lit(at(4), Value::TRUE))
+            .unwrap()
+            .policy(Policy::Attempts, lit(at(4), Value::int(4)));
+        let mut sink = Lines::new();
+        sink.on_first = Some(Box::new(move || forward.freeze()));
+        let result = run_program(
+            vec![
+                ssh_row("web"),
+                SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(SessionAddr::Row {
+                    outward: 0,
+                    index: 0,
+                }),
+            ],
+            vec![
+                bind(0, 1, web),
+                bind(1, 2, root),
+                exec_on(first, 3, &["true"]),
+                Step::Invoke(id),
+            ],
+            &mut sink,
+        );
+        let row = format!("first step on {first}, keepAlive {keep_alive}s");
+        assert_eq!(
+            result.status,
+            RunStatus::Success,
+            "{row}: {:?} {:#?}",
+            result.error,
+            sink.lines
+        );
+        let last = sink.lines.iter().rfind(|l| l.starts_with("finished"));
+        assert_eq!(last.unwrap(), "finished main.rcl:4:1 root@127.0.0.1 root");
+        let opened = sink.lines.iter().filter(|l| l.contains("opening web"));
+        assert_eq!(opened.count(), 2, "{row}: {:#?}", sink.lines);
+    }
 }
 
 /// A session with `os: "darwin"` to the Linux machine of the server fails

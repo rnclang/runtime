@@ -79,7 +79,7 @@ impl SystemSession for Target<'_, '_, '_> {
                 Err(failure)
             }
             _ => {
-                self.session.lose_system(&ready);
+                self.session.lose(&ready);
                 Ok(())
             }
         }
