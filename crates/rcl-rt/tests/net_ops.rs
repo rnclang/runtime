@@ -455,14 +455,104 @@ fn only_a_get_follows_redirections_up_to_its_limit() {
         }
         assert_eq!(lines(&server).len(), 4, "{status}");
     }
+}
 
-    // A redirection that names no URL of a server is the answer.
-    for headers in [&[][..], &[("Location", "ftp://127.0.0.1/")]] {
-        let server = Server::new(None, |_| answer(302, headers, b""));
-        let ran = call(&HTTP_GET).text("url", url(&server, "/")).run(&machine);
-        assert_eq!(ran.code(), Some(Code::UNACCEPTED_STATUS));
-        assert_eq!(server.got().len(), 1);
+/// The message of a redirection that is not followed says why, and quotes
+/// nothing of the answer (network.md, section 4.3).
+#[test]
+fn a_redirection_that_is_not_followed_says_why() {
+    let machine = TestMachine::default();
+    for op in [&HTTP_GET as &'static dyn Operation, &NET_DOWNLOAD] {
+        // The header `Location`, the argument `redirects`, and a word of the
+        // reason.
+        for (location, redirects, why) in [
+            (None, "10", "no header Location"),
+            (Some("ftp://secret/"), "10", "scheme"),
+            (Some("http://secret:x/"), "10", "port"),
+            (Some("http://secret@127.0.0.1/"), "10", "user name"),
+            (Some("/secret"), "0", "redirects"),
+        ] {
+            let s = Scratch::new("reasons");
+            let server = Server::new(None, move |_| {
+                let headers: Vec<_> = location.iter().map(|to| ("Location", *to)).collect();
+                answer(302, &headers, b"")
+            });
+            let mut call = call(op)
+                .text("url", url(&server, "/"))
+                .arg("redirects", redirects);
+            if op.info().name == "net.download" {
+                call = call.text("to", s.path("file"));
+            }
+            let (code, _, message) = call.run(&machine).error.unwrap();
+            let name = format!("{} {location:?}: {message}", op.info().name);
+            assert_eq!(code, Code::UNACCEPTED_STATUS, "{name}");
+            assert!(message.contains("302") && message.contains(why), "{name}");
+            assert!(!message.contains("secret"), "{name}");
+            assert_eq!(server.got().len(), 1, "{name}");
+        }
     }
+    // An answer that is no redirection has no such reason.
+    let server = always(404, "");
+    let ran = call(&HTTP_GET).text("url", url(&server, "/")).run(&machine);
+    assert!(ran.error.unwrap().2.ends_with("the status 404"));
+}
+
+/// Nobody verifies what comes over `http`, so a server with a verified
+/// certificate cannot send a request there (network.md, section 4.3).
+#[test]
+fn a_redirection_does_not_leave_https() {
+    let authority = Authority::new();
+    let machine = TestMachine::default().trusting(&authority.pem);
+    let plain = always(200, "plain");
+    let to = url(&plain, "/x");
+    let secure = Server::new(Some(authority.server("localhost", 2099)), move |got| {
+        if got.line.contains(" /down ") {
+            answer(302, &[("Location", &to)], b"down")
+        } else {
+            answer(200, &[], b"secure")
+        }
+    });
+    let port = secure.port;
+    // A server on http that sends every request to the server on https.
+    let up = Server::new(None, move |got| {
+        let path = got.line.split(' ').nth(1).unwrap();
+        let to = format!("https://localhost:{port}{path}");
+        answer(302, &[("Location", &to)], b"")
+    });
+    for (start, end) in [
+        (format!("https://localhost:{port}/down"), None),
+        (url(&up, "/down"), None),
+        (url(&up, "/up"), Some("secure")),
+    ] {
+        let got = call(&HTTP_GET).text("url", &start).run(&machine);
+        let s = Scratch::new("https");
+        let file = s.path("file");
+        let stored = call(&NET_DOWNLOAD)
+            .text("url", &start)
+            .text("to", &file)
+            .run(&machine);
+        match end {
+            Some(end) => {
+                assert_eq!(got.fields("statusCode body"), format!("200 \"{end}\""));
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), end);
+            }
+            None => {
+                assert_eq!(got.fields("statusCode body"), "302 \"down\"", "{start}");
+                for ran in [got, stored] {
+                    let (code, _, message) = ran.error.unwrap();
+                    assert_eq!(code, Code::UNACCEPTED_STATUS, "{start}");
+                    assert!(message.contains("from https to http"), "{message}");
+                }
+                assert!(!std::path::Path::new(&file).exists());
+            }
+        }
+    }
+    let expected = call(&HTTP_GET)
+        .text("url", format!("https://localhost:{port}/down"))
+        .arg("expect", "302")
+        .run(&machine);
+    assert_eq!(expected.error, None);
+    assert_eq!(plain.got(), []);
 }
 
 /// The values of the headers `Authorization`, `Cookie`, `X-Other` and

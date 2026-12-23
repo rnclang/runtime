@@ -79,9 +79,9 @@ impl Url {
 
     /// The URL that `reference`, the header `Location` of an answer to this
     /// URL, names (RFC 3986, section 5). It has no login: that of this URL
-    /// does not go over to it, and a reference with one is an error
-    /// (network.md, section 4.3). An error says why the reference cannot be
-    /// followed.
+    /// does not go over to it, and a reference with one is an error. So is a
+    /// reference from `https` to `http` (network.md, section 4.3). An error
+    /// says why the reference cannot be followed.
     pub fn join(&self, reference: &str) -> Result<Url, &'static str> {
         let reference = reference.split('#').next().unwrap_or_default();
         let scheme = if self.secure { "https" } else { "http" };
@@ -93,10 +93,13 @@ impl Url {
             None
         };
         if let Some(url) = absolute {
-            return match url.login {
-                None => Ok(url),
-                Some(_) => Err("it has a user name or a password"),
-            };
+            if url.login.is_some() {
+                return Err("its address has a user name or a password");
+            }
+            if self.secure && !url.secure {
+                return Err("it goes from https to http");
+            }
+            return Ok(url);
         }
         if reference.chars().any(char::is_control) {
             return Err("it has a control character");
@@ -376,7 +379,7 @@ mod tests {
             ("/x/../y//z", "https h:81", "/y//z"),
             ("d?../e", "https h:81", "/a/b/d?../e"),
             ("//Other/x", "https other:443", "/x"),
-            ("http://other", "http other:80", "/"),
+            ("https://other", "https other:443", "/"),
             ("/a:b", "https h:81", "/a:b"),
         ] {
             let url = base.join(reference).unwrap();
@@ -397,8 +400,14 @@ mod tests {
             "//me@other/",
             "//:pass@other/",
             "//@other/",
+            "http://h:81/a",
+            "HTTP://other/",
         ] {
             assert!(base.join(reference).is_err(), "{reference:?}");
+        }
+        let base = Url::parse("http://h/a").unwrap();
+        for (reference, secure) in [("http://other/", false), ("https://h/a", true)] {
+            assert_eq!(base.join(reference).unwrap().secure, secure, "{reference}");
         }
     }
 

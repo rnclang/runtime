@@ -1,6 +1,6 @@
 # The pinned data of the specification. Written by `cargo xtask spec update`.
 repository https://github.com/rnclang/rnclang
-commit 4cd1cbdda2fe16e4762e31f13bcca43f56d5d5f9
+commit bbf919de927296e6a6c41a91e3ecc59e04a7cb61
 take spec std conformance examples
 file 3f079e08d64dad830b2249c552b56b54f73606b7de3d96a9893870063b9bb39b conformance/README.md
 file 75e5136e13dd2223ad20d80f419a834e5c5573dde414825e9d1ab3d7d062978f conformance/check/accepted.yaml
@@ -158,7 +158,7 @@ file f04f6c311d319ea787ddbfb1157db614e60059c6960398bcada4e64db9c18bef spec/histo
 file bb03b8204e1860e8346549479b90d0ba350dc0e6db006d0af4f43e9cf9b9f550 spec/history/step.schema.json
 file c0f5839fbd5ebf6d8a8cee0929683735e3cf94b856feaae323ad5d6635b04586 spec/inventory.md
 file 0e2f37472713a601fa79fe3074f7a30da331a505c8bc9d50d2d636ed6887a6e8 spec/language.md
-file 5ee6fc7ba2339eaadbb99f877da742f93487a059cfce1b8ed9685f59ec33c4a3 spec/network.md
+file fea423be9efc99f8df26bf3f0b2936c00b06e802e58f1b4537a58bed60c9e1e0 spec/network.md
 file 0186623873beeaa3dfdc3c32dba80eec19d8601ea49ac945190cd7e021a04e22 spec/operations.md
 file 326bc0485a5bc2aef5107584d2c2a85e1c6a66ed5db460f18ca042d17b8e5f67 spec/profiles/README.md
 file 0759a7e8db0aff14b7e66ef6514d3d7a47073a6815f1b173cdcd950909700b97 spec/profiles/darwin.yaml
