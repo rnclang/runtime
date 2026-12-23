@@ -56,6 +56,27 @@ file gets the one that the policy has for its path (operations.md, section
   in enforcing mode, and fail there if `RCL_TEST_SELINUX` is not empty. The
   section "A real system in a virtual machine" says how to start one.
 
+## A file system that hangs
+
+A call on a file of `local` that waits for a file system that stopped
+answering is given up at the limits of its step (design/runtime.md, section
+4.2). `crates/rcl-rt/tests/hanging.rs` has two tests for it:
+
+- One lets each step of a write wait until the test lets it go on. It runs on
+  any host, and shows that a call that was given up takes no further step.
+- One mounts a real file system that never answers: a FUSE mount whose server
+  is a shell that reads no request. It makes every call on a file and starts
+  a program there. The test needs Linux and a `sudo` that asks for no
+  password, and says `skipped` unless `RCL_TEST_HANGING_FS` is set. CI sets
+  it in `Check` on Linux.
+
+```sh
+RCL_TEST_HANGING_FS=1 cargo test -p rcl-rt --test hanging
+```
+
+`crates/rcl-rt/tests/signals.rs` runs a program with such a call, which has
+to end although the thread of the call never does.
+
 ## The shells of `posix`
 
 `crates/rcl-rt/tests/posix.rs` runs the scripts of the machine `posix`

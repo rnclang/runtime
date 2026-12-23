@@ -61,6 +61,8 @@ jobs:
         env:
           RCL_TEST_SHELLS: ${{ runner.os == 'Linux' && 'all' || '' }}
           RCL_TEST_MACHINES: ${{ runner.os == 'Linux' && 'local dash bash busybox' || 'local' }}
+          # Mounts a file system that never answers. See docs/testing.md.
+          RCL_TEST_HANGING_FS: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test --workspace --all-features
 
       - name: A JSON consumer links no YAML parser

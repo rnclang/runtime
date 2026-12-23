@@ -13,7 +13,11 @@
 //!
 //! A [`System`] answers the questions that depend on the machine, and is
 //! asked before each step. Tests give their own to watch the steps, to make
-//! one of them fail, and to stand in for SELinux.
+//! one of them fail or hang, and to stand in for SELinux.
+//!
+//! A helper thread makes the calls, because a file system can hang
+//! (`aside`). They ask their [`Caller`] whether they may go on before each
+//! step that changes something, and before each piece of a long one.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
@@ -24,6 +28,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::aside::{Caller, PIECE};
 use super::{Local, ids};
 use crate::clock::Watch;
 use crate::diag::Code;
@@ -36,9 +41,6 @@ use crate::say;
 
 /// The most symbolic links that `write` follows, as `SYMLOOP_MAX` of Linux.
 const LINKS: usize = 40;
-
-/// The size of the pieces in which content moves.
-const PIECE: usize = 64 * 1024;
 
 /// How much of the standard error of `validate` its failure shows.
 const TAIL: usize = 2048;
@@ -207,8 +209,12 @@ fn fail(code: Code, message: Message) -> Failure {
 }
 
 /// A failure of the system: `RCL5202` if it does not allow the call,
-/// otherwise `RCL5204`.
+/// otherwise `RCL5204`. An error that was made from a [`Failure`] is that
+/// one: the call has to end.
 fn system(e: &io::Error, what: impl Into<Message>, path: &Path) -> Failure {
+    if let Some(stopped) = e.get_ref().and_then(|e| e.downcast_ref::<Failure>()) {
+        return stopped.clone();
+    }
     let code = match e.raw_os_error() {
         Some(libc::EACCES | libc::EPERM) => Code::PERMISSION_DENIED,
         _ => Code::FILE_ERROR,
@@ -334,9 +340,8 @@ pub(super) fn stat(path: &str) -> Result<Option<FileInfo>, Failure> {
     }
 }
 
-/// Describes the entries of a directory. The limits of `watch` end the call
-/// between two entries.
-pub(super) fn list(path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
+/// Describes the entries of a directory.
+pub(super) fn list(path: &str, caller: &Caller) -> Result<Vec<FileInfo>, Failure> {
     let dir = Path::new(path);
     let entries = fs::read_dir(dir).map_err(|e| match fs::metadata(dir) {
         Ok(metadata) if !metadata.is_dir() => wrong_kind(dir, &metadata, "a directory"),
@@ -345,9 +350,7 @@ pub(super) fn list(path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failu
     })?;
     let mut infos = Vec::new();
     for entry in entries {
-        if let Some(code) = watch.stop() {
-            return Err(Failure::ended(code));
-        }
+        caller.check()?;
         let entry = entry.map_err(|e| system(&e, "list", dir))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -480,6 +483,7 @@ fn set_attributes(
     wanted: &Wanted,
     bits: u32,
     compare: bool,
+    caller: &Caller,
 ) -> Result<bool, Failure> {
     let uid = wanted.uid.filter(|u| *u != metadata.uid());
     let gid = wanted.gid.filter(|g| *g != metadata.gid());
@@ -494,6 +498,7 @@ fn set_attributes(
     let mut changed = false;
     let mut now = metadata.mode();
     if uid.is_some() || gid.is_some() {
+        caller.check()?;
         std::os::unix::fs::chown(path, uid, gid)
             .map_err(|e| system(&e, "change the owner or the group of", path))?;
         changed = true;
@@ -503,6 +508,7 @@ fn set_attributes(
     }
     if now & bits != mode {
         let full = (now & 0o7777 & !bits) | mode;
+        caller.check().map_err(|f| f.after_change(changed))?;
         fs::set_permissions(path, fs::Permissions::from_mode(full))
             .map_err(|e| system(&e, "change the mode of", path).after_change(changed))?;
         changed = true;
@@ -510,22 +516,27 @@ fn set_attributes(
     Ok(changed)
 }
 
+/// Where the content of a new file comes from.
+pub(super) enum Content {
+    /// The bytes of the request.
+    Bytes(Vec<u8>),
+    /// A file of this machine.
+    File(File),
+    /// The source that the calling thread reads.
+    Caller,
+}
+
 /// `write` with the content of the request, or `write_from` with what
 /// `from` gives.
-pub(super) fn write<'a>(
+pub(super) fn write(
     sys: &dyn System,
-    request: &'a WriteRequest,
-    from: Option<&'a mut (dyn Read + 'a)>,
-    watch: &Watch<'_>,
+    mut request: WriteRequest,
+    from: Option<Content>,
+    caller: &Caller,
 ) -> Result<Written, Failure> {
     let unseen = from.is_some();
-    let bytes = request.content.as_deref();
-    let mut rest = bytes.unwrap_or_default();
-    let content: Option<&mut dyn Read> = match from {
-        Some(from) => Some(from),
-        None if bytes.is_some() => Some(&mut rest),
-        None => None,
-    };
+    let content = from.or_else(|| request.content.take().map(Content::Bytes));
+    let request = &request;
     let (target, linked) = follow(&request.path)?;
     let old = match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.is_file() => Some(metadata),
@@ -567,20 +578,20 @@ pub(super) fn write<'a>(
             unseen,
             copy: false,
         };
-        return new.write(sys, content, request, None, watch);
+        return new.write(sys, content, request, None, caller);
     };
-    let same = match bytes {
-        _ if unseen => {
+    let same = match &content {
+        Some(Content::Bytes(bytes)) => same_content(&target, &old, bytes, caller)?,
+        Some(_) => {
             // A file that may not be read is `RCL5202` here too, before
             // the content is asked for.
             File::open(&target).map_err(|e| system(&e, "read", &target))?;
             false
         }
-        Some(bytes) => same_content(&target, &old, bytes)?,
         None => true,
     };
     let Some(content) = content.filter(|_| !same) else {
-        let changed = set_attributes(&target, &old, &wanted, 0o7777, request.compare)?;
+        let changed = set_attributes(&target, &old, &wanted, 0o7777, request.compare, caller)?;
         return Ok(Written {
             changed,
             warnings: Vec::new(),
@@ -605,57 +616,56 @@ pub(super) fn write<'a>(
         path,
         private: linked,
     });
-    let written = new.write(sys, content, request, backup, watch)?;
+    let written = new.write(sys, content, request, backup, caller)?;
     if !written.changed {
         // The reader gave the content that the target has.
-        let changed = set_attributes(&target, &old, &wanted, 0o7777, false)?;
+        let changed = set_attributes(&target, &old, &wanted, 0o7777, false, caller)?;
         return Ok(Written { changed, ..written });
     }
     Ok(written)
 }
 
-/// Writes what a reader gives to the new file at `path`, piece by piece,
-/// until its end or a stop of `watch`. The target is as it was after a
-/// stop, and the new file goes away.
-fn pour(from: &mut dyn Read, to: &mut File, path: &Path, watch: &Watch<'_>) -> Result<(), Failure> {
-    let mut piece = vec![0u8; PIECE];
-    loop {
-        if let Some(code) = watch.stop() {
-            let why = if code == Code::CANCELED {
-                "the run was canceled"
-            } else {
-                "the deadline passed"
-            };
-            return Err(Failure::new(
-                code,
-                Progress::Unknown,
-                say!(
-                    "{} before the whole content arrived; the target is unchanged",
-                    public(why)
-                ),
-            ));
-        }
-        let n = match from.read(&mut piece) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            // A source that has to wait: look at the limits and ask again.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => return Err(Failure::of_content(e)),
+impl Content {
+    /// Writes the content to the new file at `path`, piece by piece, until
+    /// its end or a stop of the call.
+    fn pour(self, to: &mut File, path: &Path, caller: &Caller) -> Result<(), Failure> {
+        let mut write = |piece: &[u8]| {
+            caller.check()?;
+            to.write_all(piece).map_err(|e| system(&e, "write", path))
         };
-        to.write_all(&piece[..n])
-            .map_err(|e| system(&e, "write", path))?;
+        match self {
+            Content::Bytes(bytes) => bytes.chunks(PIECE).try_for_each(write),
+            Content::File(mut from) => {
+                let mut buf = vec![0; PIECE];
+                loop {
+                    match from.read(&mut buf) {
+                        Ok(0) => return Ok(()),
+                        Ok(n) => write(&buf[..n])?,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(Failure::of_content(e)),
+                    }
+                }
+            }
+            Content::Caller => {
+                let mut pieces = caller.pieces();
+                loop {
+                    let Some((buf, read)) = pieces.next() else {
+                        caller.check()?;
+                        return Err(fail(Code::FILE_ERROR, "nobody gives the content".into()));
+                    };
+                    match read.map_err(Failure::of_content)? {
+                        0 => return Ok(()),
+                        n => write(&buf[..n])?,
+                    }
+                    pieces.again(buf);
+                }
+            }
+        }
     }
 }
 
 /// Whether two regular files have the same content.
-fn same_files(a: &Path, b: &Path) -> Result<bool, Failure> {
+fn same_files(a: &Path, b: &Path, caller: &Caller) -> Result<bool, Failure> {
     let open = |path: &Path| {
         let file = File::open(path).map_err(|e| system(&e, "read", path))?;
         let size = file.metadata().map_err(|e| system(&e, "examine", path))?;
@@ -668,6 +678,7 @@ fn same_files(a: &Path, b: &Path) -> Result<bool, Failure> {
     let (mut a_piece, mut b_piece) = (vec![0u8; PIECE], vec![0u8; PIECE]);
     let mut left = a_size;
     while left > 0 {
+        caller.check()?;
         let n = usize::try_from(left).unwrap_or(PIECE).min(PIECE);
         // A file that got shorter meanwhile is another content.
         for (file, piece, path) in [
@@ -690,7 +701,12 @@ fn same_files(a: &Path, b: &Path) -> Result<bool, Failure> {
 
 /// Reads a file that exists and compares it with `content`. The file is
 /// opened whatever its size is: a file that may not be read is `RCL5202`.
-fn same_content(path: &Path, metadata: &Metadata, content: &[u8]) -> Result<bool, Failure> {
+fn same_content(
+    path: &Path,
+    metadata: &Metadata,
+    content: &[u8],
+    caller: &Caller,
+) -> Result<bool, Failure> {
     let mut file = File::open(path).map_err(|e| system(&e, "read", path))?;
     if metadata.len() != content.len() as u64 {
         return Ok(false);
@@ -698,6 +714,7 @@ fn same_content(path: &Path, metadata: &Metadata, content: &[u8]) -> Result<bool
     let mut rest = content;
     let mut buf = vec![0u8; PIECE];
     loop {
+        caller.check()?;
         let n = file.read(&mut buf).map_err(|e| system(&e, "read", path))?;
         if n == 0 {
             return Ok(rest.is_empty());
@@ -740,30 +757,45 @@ impl New<'_> {
     fn write(
         &self,
         sys: &dyn System,
-        content: &mut dyn Read,
+        content: Content,
         request: &WriteRequest,
         backup: Option<Backup<'_>>,
-        watch: &Watch<'_>,
+        caller: &Caller,
+    ) -> Result<Written, Failure> {
+        caller.check()?;
+        let mut temp = Temp::create(sys, parent(self.target), self.target)?;
+        self.put(&mut temp, sys, content, request, backup, caller)
+            .map_err(|failure| Failure {
+                untouched: temp.discard() && failure.untouched,
+                ..failure
+            })
+    }
+
+    /// Fills the new file `temp` and lets it take the place of the target.
+    /// It is still there after a failure.
+    fn put(
+        &self,
+        temp: &mut Temp,
+        sys: &dyn System,
+        content: Content,
+        request: &WriteRequest,
+        backup: Option<Backup<'_>>,
+        caller: &Caller,
     ) -> Result<Written, Failure> {
         let target = self.target;
         let dir = parent(target);
-        let mut temp = Temp::create(sys, dir, target)?;
-        let step = |step: Step, temp: &Temp| sys.before(step, &temp.path);
+        let step = |step: Step, temp: &Temp| before(sys, step, &temp.path, caller);
 
-        step(Step::Content, &temp).map_err(|e| system(&e, "write", &temp.path))?;
-        if self.unseen {
-            pour(content, &mut temp.file, &temp.path, watch).map_err(|failure| Failure {
-                untouched: temp.discard(),
-                ..failure
-            })?;
-            if self.old.is_some() && same_files(&temp.path, target)? {
-                return Ok(Written::default());
-            }
-        } else {
-            io::copy(content, &mut temp.file).map_err(|e| system(&e, "write", &temp.path))?;
+        step(Step::Content, temp).map_err(|e| system(&e, "write", &temp.path))?;
+        // Whatever ends this changed nothing but the new file.
+        content
+            .pour(&mut temp.file, &temp.path, caller)
+            .map_err(Failure::before_change)?;
+        if self.unseen && self.old.is_some() && same_files(&temp.path, target, caller)? {
+            return Ok(Written::default());
         }
 
-        let owned = step(Step::Owner, &temp).and_then(|()| {
+        let owned = step(Step::Owner, temp).and_then(|()| {
             let now = temp.file.metadata()?;
             let uid = self.uid.filter(|u| *u != now.uid());
             let gid = self.gid.filter(|g| *g != now.gid());
@@ -784,14 +816,14 @@ impl New<'_> {
             }
         };
 
-        step(Step::Mode, &temp)
+        step(Step::Mode, temp)
             .and_then(|()| temp.file.set_permissions(fs::Permissions::from_mode(mode)))
             .map_err(|e| system(&e, "change the mode of", &temp.path))?;
 
         if sys.selinux()
             && let Some(_) = self.old
         {
-            step(Step::Label, &temp)
+            step(Step::Label, temp)
                 .and_then(|()| match sys.label(target)? {
                     // A file system such as vfat, or a mount with the option
                     // context, gives every file one label and refuses to set
@@ -810,24 +842,32 @@ impl New<'_> {
                 })?;
         }
 
-        if let Some(cmd) = &request.validate {
-            step(Step::Validate, &temp).map_err(|e| system(&e, "validate", &temp.path))?;
-            validate(cmd, request, &temp.path, watch)?;
+        if request.validate.is_some() {
+            step(Step::Validate, temp).map_err(|e| system(&e, "validate", &temp.path))?;
+            caller.validate(&temp.path)?;
         }
 
-        step(Step::FlushFile, &temp)
+        step(Step::FlushFile, temp)
             .and_then(|()| flush(&temp.file))
             .map_err(|e| system(&e, "flush", &temp.path))?;
 
         let mut warnings = Vec::new();
+        let saved = backup.is_some();
         if let (Some(backup), Some(old)) = (backup, self.old) {
-            step(Step::Backup, &temp).map_err(|e| system(&e, "copy", target))?;
-            warnings.extend(copy(sys, target, old, &backup, watch)?);
+            step(Step::Backup, temp).map_err(|e| system(&e, "copy", target))?;
+            warnings.extend(copy(sys, target, old, &backup, caller)?);
         }
 
-        step(Step::Rename, &temp)
+        step(Step::Rename, temp)
             .and_then(|()| fs::rename(&temp.path, target))
-            .map_err(|e| system(&e, "replace", target))?;
+            .map_err(|e| {
+                let failure = system(&e, "replace", target);
+                Failure {
+                    // The copy for `backup` is there.
+                    untouched: failure.untouched && !saved,
+                    ..failure
+                }
+            })?;
         temp.keep = true;
 
         // The rename was the point of success: what follows only warns.
@@ -857,6 +897,12 @@ impl New<'_> {
     }
 }
 
+/// Asks before a step whether the call may go on, and then `sys`.
+fn before(sys: &dyn System, step: Step, path: &Path, caller: &Caller) -> io::Result<()> {
+    caller.check()?;
+    sys.before(step, path)
+}
+
 /// Copies the old content of `target` to `backup.path`, as a write of its
 /// own: a new file next to it, flushed, then renamed. A path that is a
 /// link or another kind of entry is not written through. The copy gets the
@@ -869,7 +915,7 @@ fn copy(
     target: &Path,
     metadata: &Metadata,
     backup: &Backup<'_>,
-    watch: &Watch<'_>,
+    caller: &Caller,
 ) -> Result<Vec<Message>, Failure> {
     let path = Path::new(backup.path);
     let old = match fs::symlink_metadata(path) {
@@ -903,7 +949,7 @@ fn copy(
             Err(e) => return Err(system(&e, "examine", parent(path))),
         }
     }
-    let mut source = File::open(target).map_err(|e| system(&e, "read", target))?;
+    let source = File::open(target).map_err(|e| system(&e, "read", target))?;
     // The file that is copied says who may read the copy, also if another
     // one took its place since it was examined.
     let copied = source
@@ -929,15 +975,14 @@ fn copy(
         copy: true,
     };
     let plain = WriteRequest::default();
-    new.write(sys, &mut source, &plain, None, watch)
+    new.write(sys, Content::File(source), &plain, None, caller)
         .map(|written| written.warnings)
 }
 
 /// Runs the command of `validate` with the path of the new file as its
 /// last argument (operations.md, section 4.2). Its standard error is a
 /// quote: it can show the content (secrets.md, section 7).
-fn validate(
-    cmd: &[String],
+pub(super) fn validate(
     request: &WriteRequest,
     path: &Path,
     watch: &Watch<'_>,
@@ -951,7 +996,7 @@ fn validate(
             ),
         ));
     };
-    let mut argv = cmd.to_vec();
+    let mut argv = request.validate.clone().unwrap_or_default();
     argv.push(file.to_owned());
     let program = request.validating();
     let request = ExecRequest {
@@ -1114,7 +1159,11 @@ impl Drop for Temp {
 /// with its content, owner, group and mode, flushed, and then a hard link
 /// to the path. The new file is removed under its own name after the link,
 /// and after a failure.
-pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Created, Failure> {
+pub(super) fn create(
+    sys: &dyn System,
+    request: CreateRequest,
+    caller: &Caller,
+) -> Result<Created, Failure> {
     let path = Path::new(&request.path);
     if let Some(content) = existing(path)? {
         return Ok(Created::Exists(content));
@@ -1134,8 +1183,9 @@ pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Create
         request.group.as_deref(),
         Some(request.mode),
     )?;
+    caller.check()?;
     let mut temp = Temp::create(sys, dir, path)?;
-    let step = |step: Step, temp: &Temp| sys.before(step, &temp.path);
+    let step = |step: Step, temp: &Temp| before(sys, step, &temp.path, caller);
 
     step(Step::Content, &temp)
         .and_then(|()| temp.file.write_all(&request.content))
@@ -1192,7 +1242,7 @@ pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Create
         warnings.push(unflushed(dir, path, &e));
     }
     Ok(Created::New {
-        content: request.content.clone(),
+        content: request.content,
         warnings,
     })
 }
@@ -1227,25 +1277,29 @@ fn bare(path: &str) -> &str {
     if entry.is_empty() { path } else { entry }
 }
 
-pub(super) fn directory(request: &DirectoryRequest) -> Result<bool, Failure> {
+pub(super) fn directory(request: &DirectoryRequest, caller: &Caller) -> Result<bool, Failure> {
     let path = Path::new(bare(&request.path));
     let wanted = Wanted::resolve(
         request.owner.as_deref(),
         request.group.as_deref(),
         request.mode,
     )?;
-    match existing_directory(path, &wanted)? {
+    match existing_directory(path, &wanted, caller)? {
         Some(changed) => Ok(changed),
-        None => create_directory(path, &wanted),
+        None => create_directory(path, &wanted, caller),
     }
 }
 
 /// Gives the directory at `path` its owner, its group and its mode, and says
 /// whether that changed something. `None` if nothing has the path.
-fn existing_directory(path: &Path, wanted: &Wanted) -> Result<Option<bool>, Failure> {
+fn existing_directory(
+    path: &Path,
+    wanted: &Wanted,
+    caller: &Caller,
+) -> Result<Option<bool>, Failure> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
-            set_attributes(path, &metadata, wanted, 0o777, false).map(Some)
+            set_attributes(path, &metadata, wanted, 0o777, false, caller).map(Some)
         }
         Ok(metadata) => Err(wrong_kind(path, &metadata, "a directory")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1257,8 +1311,12 @@ fn existing_directory(path: &Path, wanted: &Wanted) -> Result<Option<bool>, Fail
 /// Creates the directory `dir` and those on the way that do not exist, and
 /// sets `changed` when it created one. Another writer can create the same
 /// directories at the same time.
-fn create_way(dir: &Path, changed: &mut bool) -> io::Result<()> {
-    let mut create = |dir: &Path| match fs::create_dir(dir) {
+fn create_way(dir: &Path, changed: &mut bool, caller: &Caller) -> io::Result<()> {
+    let mut create = |dir: &Path| match caller
+        .check()
+        .map_err(io::Error::from)
+        .and_then(|()| fs::create_dir(dir))
+    {
         Ok(()) => {
             *changed = true;
             Ok(())
@@ -1294,20 +1352,22 @@ fn file_on_the_way(path: &Path) -> Failure {
 /// Creates a directory and those on the way. The directory itself is
 /// created so that only the user of the session can use it, then gets its
 /// owner and group, then its mode.
-fn create_directory(path: &Path, wanted: &Wanted) -> Result<bool, Failure> {
+fn create_directory(path: &Path, wanted: &Wanted, caller: &Caller) -> Result<bool, Failure> {
     let dir = parent(path);
     let mut changed = false;
-    create_way(dir, &mut changed).map_err(|e| {
+    create_way(dir, &mut changed, caller).map_err(|e| {
         match e.kind() {
             io::ErrorKind::NotADirectory | io::ErrorKind::AlreadyExists => file_on_the_way(path),
             _ => system(&e, "create", dir),
         }
         .after_change(changed)
     })?;
+    caller.check().map_err(|f| f.after_change(changed))?;
     if let Err(e) = DirBuilder::new().mode(0o700).create(path) {
         // Another writer made something at the path since the look.
         if e.kind() == io::ErrorKind::AlreadyExists {
-            let found = existing_directory(path, wanted).map_err(|f| f.after_change(changed))?;
+            let found =
+                existing_directory(path, wanted, caller).map_err(|f| f.after_change(changed))?;
             if let Some(set) = found {
                 return Ok(changed || set);
             }
@@ -1324,11 +1384,12 @@ fn create_directory(path: &Path, wanted: &Wanted) -> Result<bool, Failure> {
         mode: Some(wanted.mode.unwrap_or(0o755)),
         ..*wanted
     };
-    set_attributes(path, &metadata, &wanted, 0o777, false).map_err(|f| f.after_change(true))?;
+    set_attributes(path, &metadata, &wanted, 0o777, false, caller)
+        .map_err(|f| f.after_change(true))?;
     Ok(true)
 }
 
-pub(super) fn remove(path: &str, removal: Removal) -> Result<bool, Failure> {
+pub(super) fn remove(path: &str, removal: Removal, caller: &Caller) -> Result<bool, Failure> {
     let p = match removal {
         Removal::File => Path::new(path),
         Removal::Directory => Path::new(bare(path)),
@@ -1339,6 +1400,7 @@ pub(super) fn remove(path: &str, removal: Removal) -> Result<bool, Failure> {
         Err(e) => return Err(system(&e, "examine", p)),
     };
     let kind = kind_of(&metadata);
+    caller.check()?;
     let removed = match (removal, kind) {
         (Removal::File, FileKind::File | FileKind::Link) => fs::remove_file(p),
         (Removal::File, _) => return Err(wrong_kind(p, &metadata, "a file or a link")),
@@ -1356,7 +1418,7 @@ pub(super) fn remove(path: &str, removal: Removal) -> Result<bool, Failure> {
     }
 }
 
-pub(super) fn link(path: &str, to: &str) -> Result<bool, Failure> {
+pub(super) fn link(path: &str, to: &str, caller: &Caller) -> Result<bool, Failure> {
     let p = Path::new(path);
     match fs::symlink_metadata(p) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -1364,7 +1426,8 @@ pub(super) fn link(path: &str, to: &str) -> Result<bool, Failure> {
             if now.as_os_str().as_bytes() == to.as_bytes() {
                 return Ok(false);
             }
-            replace_link(p, to)?;
+            caller.check()?;
+            replace_link(p, to, caller)?;
             Ok(true)
         }
         Ok(metadata) => Err(wrong_kind(p, &metadata, "a symbolic link")),
@@ -1372,6 +1435,7 @@ pub(super) fn link(path: &str, to: &str) -> Result<bool, Failure> {
             Err(no_directory(p))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            caller.check()?;
             std::os::unix::fs::symlink(to, p).map_err(|e| {
                 if missing(&e) || !parent(p).is_dir() {
                     no_directory(p)
@@ -1388,12 +1452,13 @@ pub(super) fn link(path: &str, to: &str) -> Result<bool, Failure> {
 
 /// Makes a new link next to `path` and renames it over the old one, so
 /// that the path always names a link.
-fn replace_link(path: &Path, to: &str) -> Result<(), Failure> {
+fn replace_link(path: &Path, to: &str, caller: &Caller) -> Result<(), Failure> {
     let dir = parent(path);
     for temp in temp_names(dir, path) {
         match std::os::unix::fs::symlink(to, &temp) {
             Ok(()) => {
-                return fs::rename(&temp, path).map_err(|e| {
+                let renamed = caller.check().map_err(io::Error::from);
+                return renamed.and_then(|()| fs::rename(&temp, path)).map_err(|e| {
                     let _ = fs::remove_file(&temp);
                     system(&e, "replace the link", path)
                 });

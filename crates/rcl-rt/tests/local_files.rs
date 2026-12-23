@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rcl_rt::Code;
 use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
@@ -227,11 +227,11 @@ fn a_failed_step_leaves_the_target_and_no_new_file() {
         (Step::Rename, libc::EXDEV, Code::FILE_ERROR),
     ];
     for (step, errno, want) in rows {
-        let recorder = Recorder {
+        let recorder = Arc::new(Recorder {
             fail: Some((step, errno)),
             ..Recorder::default()
-        };
-        let failure = write_on(&Traced(&recorder), &content(&file, "new")).unwrap_err();
+        });
+        let failure = write_on(&Traced(recorder.clone()), &content(&file, "new")).unwrap_err();
         assert_eq!(failure.code, want, "{step:?}: {failure}");
         assert!(!failure.changed, "{step:?}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "old", "{step:?}");
@@ -252,12 +252,12 @@ fn after_the_rename_a_problem_is_a_warning() {
         ),
     ];
     for (name, errno, warnings) in rows {
-        let recorder = Recorder {
+        let recorder = Arc::new(Recorder {
             fail: Some((Step::FlushDirectory, errno)),
             ..Recorder::default()
-        };
+        });
         let text = format!("new {errno}");
-        let written = write_on(&Traced(&recorder), &content(&file, &text)).unwrap();
+        let written = write_on(&Traced(recorder.clone()), &content(&file, &text)).unwrap();
         assert!(written.changed, "{name}");
         assert_eq!(
             written.warnings.len(),
@@ -274,12 +274,12 @@ fn after_the_rename_a_problem_is_a_warning() {
 fn the_steps_of_a_write_in_their_order() {
     let s = Scratch::new("order");
     let file = s.put("file", "old", 0o644);
-    let recorder = Recorder::default();
+    let recorder = Arc::new(Recorder::default());
     let request = WriteRequest {
         validate: Some(strs(&["true"])),
         ..content(&file, "new")
     };
-    write_on(&Traced(&recorder), &request).unwrap();
+    write_on(&Traced(recorder.clone()), &request).unwrap();
     assert_eq!(
         recorder.log(),
         strs(&[
@@ -430,8 +430,12 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
         ),
     ];
     for (n, (name, path, recorder, log, want)) in rows.into_iter().enumerate() {
+        let recorder = Arc::new(recorder);
         s.put("old", "old", 0o644);
-        let result = write_on(&Traced(&recorder), &content(&path, &format!("content {n}")));
+        let result = write_on(
+            &Traced(recorder.clone()),
+            &content(&path, &format!("content {n}")),
+        );
         assert_eq!(recorder.log(), log, "{name}");
         match (result, want) {
             (Ok(written), Ok(warnings)) => {
@@ -508,13 +512,17 @@ fn the_new_file_is_private_until_it_has_its_group() {
     std::os::unix::fs::chown(&dir, None, Some(other)).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o2775)).unwrap();
     let file = format!("{dir}/app.conf");
-    let recorder = Recorder::default();
+    let recorder = Arc::new(Recorder::default());
     let request = WriteRequest {
         group: Some(own.to_string()),
         mode: Some(0o640),
         ..content(&file, "password = x\n")
     };
-    assert!(write_on(&Traced(&recorder), &request).unwrap().changed);
+    assert!(
+        write_on(&Traced(recorder.clone()), &request)
+            .unwrap()
+            .changed
+    );
     let seen = recorder.seen.lock().unwrap().clone();
     let content_step = seen.iter().find(|(s, _, _)| *s == Step::Content).unwrap();
     assert_eq!(
@@ -558,15 +566,19 @@ fn backup_gives_the_copy_the_group_and_the_mode_of_the_old_file() {
             s.put("app.conf.bak", "older", 0o600);
             set(&copy, own, 0o666);
         }
-        let recorder = Recorder {
+        let recorder = Arc::new(Recorder {
             copy_without_owner: refused,
             ..Recorder::default()
-        };
+        });
         let request = WriteRequest {
             backup: Some(copy.clone()),
             ..content(&file, "new")
         };
-        assert!(write_on(&Traced(&recorder), &request).unwrap().changed);
+        assert!(
+            write_on(&Traced(recorder.clone()), &request)
+                .unwrap()
+                .changed
+        );
         assert_eq!(fs::read_to_string(&copy).unwrap(), "password", "{name}");
         assert_eq!(mode(&copy), want, "{name}");
         if !refused {

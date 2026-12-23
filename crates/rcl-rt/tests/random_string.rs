@@ -440,7 +440,7 @@ fn a_file_that_another_run_made_first() {
     }
     let dir = Scratch::new("race");
     let ran = run(
-        &Traced(&Racer),
+        &Traced(Arc::new(Racer)),
         &[
             ("length", Value::int(16)),
             ("path", Value::str(&dir.path("db.password"))),

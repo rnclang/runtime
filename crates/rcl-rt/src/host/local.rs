@@ -14,14 +14,17 @@
 //! five seconds later (design/runtime.md, section 5).
 //!
 //! The calls on files are in the module `files`, the lookup of owners and
-//! groups by name in `ids`, and the connections in `connect`.
+//! groups by name in `ids`, and the connections in `connect`. A file system
+//! can hang, so a helper thread makes the calls on files and starts the
+//! processes, and the calling thread gives up the wait at the limits
+//! (`aside`).
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Cursor, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -36,12 +39,17 @@ use super::{
 
 use super::feed::Feed;
 
+mod aside;
 mod connect;
 mod files;
+mod helper;
 mod ids;
+mod line;
 pub(crate) use ids::user_name;
 pub mod spawn;
 
+use aside::{Ask, Caller, Within, call, call_with};
+use files::Content;
 pub use files::{Os, Step, System};
 
 /// How long the outputs may stay open after the process group got
@@ -60,19 +68,20 @@ use crate::say;
 
 /// The machine that runs the program.
 ///
-/// Its calls on files are system calls, and one that waits for a file
-/// system that stopped answering cannot be ended. Such a call can outlast
-/// its limits (rnclang/runtime#234).
+/// Its calls on files are system calls, and nothing can end one that waits
+/// for a file system that stopped answering. The machine then gives up the
+/// wait, and the call can still finish later (design/runtime.md, section
+/// 4.2).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Local;
 
 /// The machine that runs the program, with another [`System`] for its
-/// writes: a test watches the steps, makes one fail, or stands in for
-/// SELinux.
-#[derive(Clone, Copy)]
-pub struct Traced<'a>(pub &'a dyn System);
+/// writes: a test watches the steps, makes one fail or hang, or stands in
+/// for SELinux.
+#[derive(Clone)]
+pub struct Traced(pub Arc<dyn System>);
 
-impl Machine for Traced<'_> {
+impl Machine for Traced {
     fn name(&self) -> &str {
         Local.name()
     }
@@ -109,7 +118,7 @@ impl Machine for Traced<'_> {
     }
 
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
-        files::write(self.0, request, None, watch)
+        write(&self.0, request, None, watch)
     }
 
     fn write_from(
@@ -118,7 +127,7 @@ impl Machine for Traced<'_> {
         content: Source<'_>,
         watch: &Watch<'_>,
     ) -> Result<Written, Failure> {
-        files::write(self.0, request, Some(&mut *reader(content)?), watch)
+        write(&self.0, request, Some(content), watch)
     }
 
     fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
@@ -133,8 +142,8 @@ impl Machine for Traced<'_> {
         Local.link(path, target, watch)
     }
 
-    fn create(&self, request: &CreateRequest, _: &Watch<'_>) -> Result<Created, Failure> {
-        files::create(self.0, request)
+    fn create(&self, request: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {
+        create(&self.0, request, watch)
     }
 
     fn network(&self) -> Result<Route<'_>, Failure> {
@@ -316,12 +325,87 @@ fn write_input(mut pipe: ChildStdin, mut input: impl Read) -> std::io::Result<()
     }
 }
 
-/// The reader of a source. A file is opened here, on this machine.
-fn reader(source: Source<'_>) -> Result<Box<dyn Read + Send + '_>, Failure> {
-    match source {
-        Source::Reader(reader) => Ok(reader),
-        Source::File(path) => Ok(Box::new(files::open(&path)?.1)),
+/// `write`, or `write_from` with the content of `from`.
+fn write(
+    sys: &Arc<dyn System>,
+    request: &WriteRequest,
+    from: Option<Source<'_>>,
+    watch: &Watch<'_>,
+) -> Result<Written, Failure> {
+    let (mut source, file) = match from {
+        None => (None, None),
+        Some(Source::Reader(reader)) => (Some(reader), None),
+        Some(Source::File(path)) => (None, Some(path)),
+    };
+    let given = source.is_some();
+    let mut answer = |ask| match ask {
+        Ask::Piece(mut buf, to) => {
+            let read = source
+                .as_mut()
+                .map_or(Ok(0), |from| next_piece(&mut **from, &mut buf, watch));
+            // A source is read once, to its end.
+            if !read.as_ref().is_ok_and(|n| *n > 0) {
+                source = None;
+            }
+            to.send((buf, read));
+        }
+        Ask::Validate(path, to) => {
+            to.send(files::validate(request, &path, watch));
+        }
+    };
+    let (sys, owned) = (Arc::clone(sys), request.clone());
+    let path = &request.path;
+    call_with(&|| aside::on(path), watch, &mut answer, move |caller| {
+        let from = match file {
+            Some(path) => Some(Content::File(files::open(&path)?.1)),
+            None => given.then_some(Content::Caller),
+        };
+        files::write(&*sys, owned, from, caller)
+    })
+}
+
+/// Reads a piece of the content of a file from its source, or fails at the
+/// limits of `watch`.
+fn next_piece(from: &mut dyn Read, buf: &mut [u8], watch: &Watch<'_>) -> std::io::Result<usize> {
+    loop {
+        if let Some(code) = watch.stop() {
+            let why = if code == Code::CANCELED {
+                "the run was canceled"
+            } else {
+                "the deadline passed"
+            };
+            return Err(Failure::new(
+                code,
+                Progress::Unknown,
+                say!(
+                    "{} before the whole content arrived; the target is unchanged",
+                    public(why)
+                ),
+            )
+            .before_change()
+            .into());
+        }
+        match from.read(buf) {
+            // A source that has to wait: look at the limits and ask again.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) => {}
+            read => return read,
+        }
     }
+}
+
+fn create(
+    sys: &Arc<dyn System>,
+    request: &CreateRequest,
+    watch: &Watch<'_>,
+) -> Result<Created, Failure> {
+    let (sys, owned) = (Arc::clone(sys), request.clone());
+    call(&request.path, watch, move |_, caller| {
+        files::create(&*sys, owned, caller)
+    })
 }
 
 /// Both outputs and the status of a process.
@@ -503,21 +587,34 @@ impl Machine for Local {
         "local"
     }
 
-    fn stat(&self, path: &str, _: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
-        files::stat(path)
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        call(path, watch, |path, _| files::stat(path)).map_err(Failure::before_change)
     }
 
     fn list(&self, path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
-        files::list(path, watch)
+        call(path, watch, files::list).map_err(Failure::before_change)
     }
 
-    fn open(&self, path: &str, _: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
-        let (size, file) = files::open(path)?;
+    fn read<'w>(
+        &self,
+        path: &str,
+        watch: &Watch<'w>,
+    ) -> Result<Box<dyn Read + Send + 'w>, Failure> {
+        let (_, from) = aside::open(path, watch)?;
+        Ok(Box::new(Within {
+            from,
+            path: path.to_owned(),
+            watch: *watch,
+        }))
+    }
+
+    fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        let (size, file) = aside::open(path, watch)?;
         Ok((size, Box::new(file)))
     }
 
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
-        files::write(&Os, request, None, watch)
+        write(&os(), request, None, watch)
     }
 
     fn write_from(
@@ -526,23 +623,31 @@ impl Machine for Local {
         content: Source<'_>,
         watch: &Watch<'_>,
     ) -> Result<Written, Failure> {
-        files::write(&Os, request, Some(&mut *reader(content)?), watch)
+        write(&os(), request, Some(content), watch)
     }
 
-    fn directory(&self, request: &DirectoryRequest, _: &Watch<'_>) -> Result<bool, Failure> {
-        files::directory(request)
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
+        let owned = request.clone();
+        call(&request.path, watch, move |_, caller| {
+            files::directory(&owned, caller)
+        })
     }
 
-    fn remove(&self, path: &str, removal: Removal, _: &Watch<'_>) -> Result<bool, Failure> {
-        files::remove(path, removal)
+    fn remove(&self, path: &str, removal: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
+        call(path, watch, move |path, caller| {
+            files::remove(path, removal, caller)
+        })
     }
 
-    fn link(&self, path: &str, target: &str, _: &Watch<'_>) -> Result<bool, Failure> {
-        files::link(path, target)
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
+        let target = target.to_owned();
+        call(path, watch, move |path, caller| {
+            files::link(path, &target, caller)
+        })
     }
 
-    fn create(&self, request: &CreateRequest, _: &Watch<'_>) -> Result<Created, Failure> {
-        files::create(&Os, request)
+    fn create(&self, request: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {
+        create(&os(), request, watch)
     }
 
     fn network(&self) -> Result<Route<'_>, Failure> {
@@ -567,8 +672,29 @@ impl Machine for Local {
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
-        let input = reader(input).map_err(Failure::before_start)?;
+        let input = match input {
+            Source::Reader(reader) => reader,
+            Source::File(path) => self.open(&path, watch).map_err(Failure::before_start)?.1,
+        };
         Local::run(request, Some(input), watch, output)
+    }
+}
+
+/// The operating system, for the calls that ask it.
+fn os() -> Arc<dyn System> {
+    Arc::new(Os)
+}
+
+/// A process that was started. One that nobody takes, because its start
+/// took longer than the limits of the call, is ended at once.
+struct Started(Option<Child>);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = Group::new(child.id()).signal(libc::SIGKILL);
+            thread::spawn(move || child.wait());
+        }
     }
 }
 
@@ -581,67 +707,22 @@ impl Local {
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
-        let Some(name) = request.cmd.first() else {
-            return Err(not_found("the command is empty".into()));
-        };
         let called = request.program();
-        let workdir = match &request.workdir {
-            Some(dir) => PathBuf::from(dir),
-            None => std::env::current_dir()
-                .map_err(|e| start_failed(say!("the working directory is not usable: {}", e)))?,
+        let owned = ExecRequest {
+            cmd: request.cmd.clone(),
+            env: request.env.clone(),
+            workdir: request.workdir.clone(),
+            stdin: Vec::new(),
+            name: request.name.clone(),
         };
-        if !workdir.metadata().is_ok_and(|m| m.is_dir()) {
-            return Err(start_failed(say!(
-                "the working directory {} does not exist or is not a directory",
-                public(workdir.display())
-            )));
-        }
-        let path: Option<OsString> = match request.env.iter().rev().find(|(k, _)| k == "PATH") {
-            Some((_, v)) => Some(v.into()),
-            None => std::env::var_os("PATH"),
+        let what = || match &request.workdir {
+            Some(dir) => say!("the start of {} in {}", called, public(dir)),
+            None => say!("the start of {}", called),
         };
-        let program = find_program(name, path.as_deref(), &workdir).ok_or_else(|| {
-            not_found(if name.contains('/') {
-                say!("{} does not exist", called)
-            } else {
-                say!("{} is not in PATH", called)
-            })
+        let mut started = call_with(&what, watch, &mut |_| {}, move |caller| {
+            Local::start(&owned, caller)
         })?;
-        let no_format = || {
-            start_failed(say!(
-                "{} cannot be started: it has no line #! and is no binary of the system. \
-                 Name its interpreter, as in [\"sh\", \"script\"]",
-                called
-            ))
-        };
-        // The execvp of glibc and of macOS, which Command calls, gives a file
-        // that the system refuses to sh. That of musl does not.
-        if !cfg!(target_env = "musl") && !has_format(&program) {
-            return Err(no_format());
-        }
-
-        let mut command = Command::new(&program);
-        without_secrets(&mut command);
-        command
-            .arg0(name)
-            .args(&request.cmd[1..])
-            .envs(request.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(&workdir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
-        empty_signal_mask(&mut command);
-        let mut child = command.spawn().map_err(|e| match e.kind() {
-            // The program is there, so what is missing is the interpreter
-            // that its first line names.
-            std::io::ErrorKind::NotFound if program.exists() => start_failed(say!(
-                "{} cannot be started: its interpreter does not exist",
-                called
-            )),
-            _ if e.raw_os_error() == Some(libc::ENOEXEC) => no_format(),
-            _ => start_failed(say!("{} cannot be started: {}", called, e)),
-        })?;
+        let mut child = started.0.take().expect("a process that was started");
 
         let feed = Feed::default();
         let input = child.stdin.take().zip(input).map(|(pipe, input)| {
@@ -722,6 +803,74 @@ impl Local {
             alone: false,
         })
     }
+
+    /// Starts the process of `request`. What is on the way to it can hang:
+    /// its working directory, the directories of `PATH`, and its file.
+    fn start(request: &ExecRequest, caller: &Caller) -> Result<Started, Failure> {
+        let Some(name) = request.cmd.first() else {
+            return Err(not_found("the command is empty".into()));
+        };
+        let called = request.program();
+        let workdir = match &request.workdir {
+            Some(dir) => PathBuf::from(dir),
+            None => std::env::current_dir()
+                .map_err(|e| start_failed(say!("the working directory is not usable: {}", e)))?,
+        };
+        if !workdir.metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(start_failed(say!(
+                "the working directory {} does not exist or is not a directory",
+                public(workdir.display())
+            )));
+        }
+        let path: Option<OsString> = match request.env.iter().rev().find(|(k, _)| k == "PATH") {
+            Some((_, v)) => Some(v.into()),
+            None => std::env::var_os("PATH"),
+        };
+        let program = find_program(name, path.as_deref(), &workdir).ok_or_else(|| {
+            not_found(if name.contains('/') {
+                say!("{} does not exist", called)
+            } else {
+                say!("{} is not in PATH", called)
+            })
+        })?;
+        let no_format = || {
+            start_failed(say!(
+                "{} cannot be started: it has no line #! and is no binary of the system. \
+                 Name its interpreter, as in [\"sh\", \"script\"]",
+                called
+            ))
+        };
+        // The execvp of glibc and of macOS, which Command calls, gives a file
+        // that the system refuses to sh. That of musl does not.
+        if !cfg!(target_env = "musl") && !has_format(&program) {
+            return Err(no_format());
+        }
+
+        let mut command = Command::new(&program);
+        without_secrets(&mut command);
+        command
+            .arg0(name)
+            .args(&request.cmd[1..])
+            .envs(request.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        empty_signal_mask(&mut command);
+        caller.check()?;
+        let child = command.spawn().map_err(|e| match e.kind() {
+            // The program is there, so what is missing is the interpreter
+            // that its first line names.
+            std::io::ErrorKind::NotFound if program.exists() => start_failed(say!(
+                "{} cannot be started: its interpreter does not exist",
+                called
+            )),
+            _ if e.raw_os_error() == Some(libc::ENOEXEC) => no_format(),
+            _ => start_failed(say!("{} cannot be started: {}", called, e)),
+        })?;
+        Ok(Started(Some(child)))
+    }
 }
 
 impl Network for Local {
@@ -735,8 +884,12 @@ impl Network for Local {
         connect::connect(host, port, limit, watch)
     }
 
-    fn settings(&self, _: &Watch<'_>) -> Result<NetSettings, Failure> {
-        Ok(connect::settings(&|name| std::env::var_os(name)))
+    fn settings(&self, watch: &Watch<'_>) -> Result<NetSettings, Failure> {
+        let what = || "the read of the certificates of the machine".into();
+        call_with(&what, watch, &mut |_| {}, |_| {
+            Ok(connect::settings(&|name| std::env::var_os(name)))
+        })
+        .map_err(Failure::before_start)
     }
 }
 
@@ -777,9 +930,29 @@ pub(crate) fn empty_signal_mask(command: &mut Command) {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::MetadataExt;
+    use std::time::Instant;
 
     use super::*;
     use crate::host::FileKind;
+
+    /// The start of a process can return after its call was given up. Nobody
+    /// takes the process then.
+    #[test]
+    fn a_process_that_nobody_takes_is_ended() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        drop(Started(Some(child)));
+        let start = Instant::now();
+        // SAFETY: the signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "{pid} goes on");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn stat_describes_the_entry_and_preserves_the_path() {
