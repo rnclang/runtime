@@ -9,7 +9,7 @@
 %record = type { ptr, i64, ptr, i64 }
 %member = type { ptr, i64, ptr, i64 }
 %type = type { i64, ptr, ptr, ptr }
-%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64 }
+%param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64 }
 
 @inventory = private constant [9 x i8] c"inventory"
@@ -56,7 +56,7 @@
 
 @param = private constant %param {
   ptr @inventory, i64 9, ptr @inventory, i64 9, ptr @type.inventory, ptr @display, i64 9,
-  ptr null, i64 0, ptr null, i64 0, i64 0, i64 0, ptr null, ptr null, i64 0, i64 0
+  ptr null, i64 0, ptr null, i64 0, i64 0, i64 0, ptr null, ptr null, i64 0, i64 0, i64 0, ptr null, i64 0
 }
 @program = private constant %program {
   ptr null, i64 0, ptr @param, i64 1, i64 1, ptr null, i64 0, ptr @output, ptr null, i64 0,

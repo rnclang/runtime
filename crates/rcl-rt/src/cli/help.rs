@@ -10,7 +10,7 @@
 
 use std::fmt::Write;
 
-use super::{Parameter, base, element, inventory, on_command_line};
+use super::{Origin, Parameter, base, element, inventory, on_command_line};
 use crate::value::Type;
 
 /// The help text of a program with the parameters `params`.
@@ -29,8 +29,9 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     }
     out.push('\n');
 
+    let limits = params.iter().any(|p| matches!(p.origin, Origin::Forks));
     let (secrets, params): (Vec<&Parameter>, Vec<&Parameter>) =
-        params.iter().partition(|p| p.secret);
+        params.iter().filter(|p| p.named()).partition(|p| p.secret);
     if !params.is_empty() {
         out.push_str("\nParameters:\n");
     }
@@ -56,6 +57,9 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
             notes.push("positional".to_owned());
         }
         match &p.default {
+            None if matches!(p.origin, Origin::Host) => {
+                notes.push("required here or in vars of each host".to_owned());
+            }
             None => notes.push("required".to_owned()),
             Some(d) => notes.push(format!("default: {d}")),
         }
@@ -85,6 +89,9 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     out.push_str("  --dry-run           Go through the scenario and change nothing\n");
     out.push_str("  --events <format>   Report the run as text, or as JSON lines with json\n");
     out.push_str("  --exit-code         With --dry-run: end with 4 if work is left\n");
+    if limits {
+        out.push_str("  --forks <n>         How many hosts work at the same time\n");
+    }
     out.push_str("  -h, --help          Print this help\n");
     out.push_str("  --history <path>    Write the record of the run into this directory\n");
     if hosts {
@@ -94,6 +101,9 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         out.push_str(
             "                      groups, separated by commas; !name leaves a name out\n",
         );
+    }
+    if limits {
+        out.push_str("  --max-failures <n>  After how many failed hosts no new host starts\n");
     }
     out.push_str("  --no-history        Write no record of the run\n");
     out.push_str("  --run-handlers      Make every handler of the run count as notified\n");

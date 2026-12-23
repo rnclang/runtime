@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::FromRawFd;
 
-use super::{ArgError, Parameter, base};
+use super::{ArgError, Origin, Parameter, base};
 use crate::secure::{self, Wiped};
 use crate::value::{Type, Value};
 
@@ -182,6 +182,9 @@ pub fn obtain(
             }
             continue;
         }
+        // A secret of the wrapper has a question and no other source.
+        let question = p.doc.as_deref().unwrap_or(name);
+        let asked = matches!(p.origin, Origin::Prompt);
         let got = match given.iter().find(|(i, _)| *i == index).map(|(_, s)| s) {
             Some(Source::Env(var)) => match outside.var(var) {
                 None => Err(format!("the variable {var} is not set")),
@@ -197,13 +200,17 @@ pub fn obtain(
                 .and_then(|raw| value(&p.ty, Kind::Bytes, raw)),
             None => {
                 let var = format!("{ENV_PREFIX}{name}");
-                match outside.var(&var) {
+                match outside.var(&var).filter(|_| !asked) {
                     Some(v) => text_of(v)
                         .and_then(|raw| value(&p.ty, Kind::Text, raw))
                         .map_err(|e| format!("{var}: {e}")),
-                    None => match outside.prompt(&format!("Secret {name}")) {
+                    None => match outside.prompt(&match asked {
+                        true => question.to_owned(),
+                        false => format!("Secret {name}"),
+                    }) {
                         Some(Ok(raw)) => value(&p.ty, Kind::Text, raw),
                         Some(Err(e)) => Err(format!("the prompt failed: {e}")),
+                        None if asked => Err("the program has no terminal to ask on".to_owned()),
                         None => Err(format!(
                             "no source gives it: use --secret-env, --secret-file or \
                              --secret-fd, set {var}, or run the program on a terminal"
@@ -214,6 +221,7 @@ pub fn obtain(
         };
         match got {
             Ok(v) => values.push((index, v)),
+            Err(e) if asked => errors.push(ArgError::new(format!("{question}: {e}"))),
             Err(e) => errors.push(ArgError::new(format!("the secret {name}: {e}"))),
         }
     }

@@ -209,7 +209,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
             },
             attempt: 0,
             result: &skipped,
-            error_at: None,
+            error: None,
             dry: DryEnd::default(),
         },
         Event::Handler {
@@ -276,7 +276,7 @@ fn only_the_end_of_a_run_has_the_frames_of_a_failure() {
         step: StepInfo::new(&at, "file.line", 0),
         attempt: 1,
         result: &Value::NULL,
-        error_at: None,
+        error: None,
         dry: DryEnd {
             failure: Some(&inside),
             ..DryEnd::default()

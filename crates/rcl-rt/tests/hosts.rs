@@ -1,0 +1,508 @@
+//! A run over an inventory (inventory.md, sections 5 to 7): the values of
+//! the parameters of the wrapper, the outcome of every host, the error of
+//! the run and the record. The program has the shape that the generator
+//! gives the wrapper: a group that checks the hosts, and a group that
+//! invokes the scenario on those that passed.
+
+mod common;
+
+use std::ffi::OsString;
+use std::fs;
+use std::sync::Arc;
+
+use common::{PING, seq, var};
+use rcl_rt::cli::secrets::System;
+use rcl_rt::cli::{Origin, Parameter, case, exit, run_with, with_inventory};
+use rcl_rt::engine::{
+    ELEMENT_SLOT, Expr, Frame, Invocation, Module, Param, Policy, Program, Scenario, Sequence,
+    Step, Stop,
+};
+use rcl_rt::event::Position;
+use rcl_rt::event::record::Sources;
+use rcl_rt::event::text::Style;
+use rcl_rt::host::scripted::Scripted;
+use rcl_rt::op::fail::FAIL;
+use rcl_rt::value::{Field, Kind, RecordType, Type, Value};
+use rcl_rt::{Code, EvalError, Pos};
+
+const CHECK: Pos = Pos(0);
+const CHECKED: Pos = Pos(1);
+const RUN: Pos = Pos(2);
+const ENTRY: Pos = Pos(3);
+const END: Pos = Pos(4);
+const STEP: Pos = Pos(5);
+
+/// The slots of the frame of the wrapper.
+const HOSTS: usize = 0;
+const GIVEN: usize = 1;
+const FORKS: usize = 2;
+const LIMIT: usize = 3;
+const USER: usize = 4;
+const FAILED: usize = 5;
+const READY: usize = 6;
+const RESULT: usize = 7;
+
+fn inventory() -> Type {
+    let field = |ty: &str, optional: bool| Field {
+        ty: Type::parse(ty).unwrap(),
+        optional,
+        default: None,
+    };
+    let names = &["name", "address", "port", "user", "groups", "vars"];
+    let host = Type::Record(
+        RecordType::leak("core/Host", names),
+        vec![
+            field("string", false),
+            field("string", true),
+            field("int", false),
+            field("string", true),
+            field("list[string]", false),
+            field("map[any]", false),
+        ],
+    );
+    Type::Record(
+        RecordType::leak("core/Inventory", &["hosts"]),
+        vec![Type::List(Box::new(host)).into()],
+    )
+}
+
+fn parameter(name: &str, ty: &str, default: Option<&str>, origin: Origin) -> Parameter {
+    Parameter {
+        default: default.map(str::to_owned),
+        origin,
+        ..Parameter::new(name, Type::parse(ty).unwrap())
+    }
+}
+
+/// The parameters of the wrapper of a scenario with a required parameter
+/// `release` and a parameter `keep`.
+fn params() -> Vec<Parameter> {
+    let rows = vec![
+        parameter("release", "string", None, Origin::Host),
+        parameter("keep", "int", Some("3"), Origin::Host),
+    ];
+    with_inventory(vec![
+        Parameter::new("inventory", inventory()),
+        parameter("given", "map[any]", None, Origin::Given(rows)),
+        parameter("parallel", "int", Some("5"), Origin::Forks),
+        parameter("failureLimit", "int", Some("1"), Origin::MaxFailures),
+        parameter("localUser", "string", None, Origin::User),
+    ])
+}
+
+/// An entry of `vars` of a host.
+fn entry(host: &Value, name: &str) -> Option<Value> {
+    let vars = host.as_record()?.field("vars")?.as_map()?;
+    vars.get(name).cloned()
+}
+
+/// `name: expr` of a `values` block.
+fn value(slot: usize, expr: impl Fn(&Frame<'_>) -> Value + Send + Sync + 'static) -> Step {
+    Step::Value {
+        slot,
+        expr: Expr::new(CHECKED, move |_, f| Ok(expr(f))),
+    }
+}
+
+/// The check of a host fails with the code that its variable `check` gives,
+/// or with RCL6103 without a release that fits.
+fn check(f: &Frame<'_>) -> Result<Value, Stop> {
+    let host = f.get(1, ELEMENT_SLOT);
+    let fail = |code, text: &str| Err(Stop::Error(EvalError::new(code, CHECKED, text)));
+    if let Some(code) = entry(host, "check").and_then(|v| v.as_int()) {
+        return fail(Code(u16::try_from(code).unwrap()), "the check failed");
+    }
+    let given = f.get(2, GIVEN).as_map().unwrap().get("release").cloned();
+    match given.or_else(|| entry(host, "release")) {
+        Some(v) if v.kind() == Kind::String => Ok(host.clone()),
+        _ => fail(Code::INVALID_EXTERNAL_DATA, "a text about the wrapper"),
+    }
+}
+
+/// The scenario: one step that does what the variable `run` of its host
+/// says.
+fn site() -> Module {
+    let says = |word: &'static str| {
+        Expr::new(STEP, move |_, f| {
+            let run = entry(f.get(1, 0), "run");
+            Ok(Value::bool(
+                run.and_then(|v| Some(v.as_str()? == word)) == Some(true),
+            ))
+        })
+    };
+    let name = Expr::new(STEP, |_, f| {
+        Ok(f.get(1, 0)
+            .as_record()
+            .unwrap()
+            .field("name")
+            .unwrap()
+            .clone())
+    });
+    let mut step = Invocation::new(&PING, STEP).arg("name", name).unwrap();
+    step = step.arg("fail", says("fail")).unwrap();
+    step = step.arg("changed", says("change")).unwrap();
+    step.title = Some(Expr::new(STEP, |_, _| Ok(Value::str("Ping"))));
+    Module {
+        name: "entry".to_owned(),
+        file: "site.rcl".to_owned(),
+        params: vec![param("host", 0, None)],
+        seq: Arc::new(seq(1, vec![step])),
+        operation: false,
+        timeout: None,
+        once: false,
+    }
+}
+
+fn param(name: &str, slot: usize, default: Option<i64>) -> Param {
+    Param {
+        name: name.to_owned(),
+        secret: false,
+        slot,
+        default: default.map(|n| Expr::new(CHECK, move |_, _| Ok(Value::int(n)))),
+        reads: Vec::new(),
+    }
+}
+
+fn items(f: &Frame<'_>, slot: usize) -> Value {
+    f.get(0, slot)
+        .as_record()
+        .unwrap()
+        .field("items")
+        .unwrap()
+        .clone()
+}
+
+fn len(v: &Value) -> i64 {
+    i64::try_from(v.as_list().unwrap().len()).unwrap()
+}
+
+fn wrapper() -> Program {
+    let hosts = |f: &Frame<'_>, depth| {
+        f.get(depth, HOSTS)
+            .as_record()
+            .unwrap()
+            .field("hosts")
+            .unwrap()
+            .clone()
+    };
+    let each = Expr::new(CHECK, move |_, f| Ok(hosts(f, 1)));
+    let checked = Sequence::new(
+        1,
+        vec![Step::Value {
+            slot: 0,
+            expr: Expr::new(CHECKED, |_, f| check(f)),
+        }],
+    )
+    .output(var(CHECKED, 0, 0));
+    let checking = Invocation::group(Arc::new(checked), CHECK)
+        .each(each)
+        .concurrency(var(CHECK, 1, FORKS))
+        .policy(Policy::AllowFail, Expr::new(CHECK, |_, _| Ok(Value::TRUE)))
+        .slot(RESULT);
+    let host = var(ENTRY, 2, ELEMENT_SLOT);
+    let invoke = Invocation::module(Arc::new(site()), ENTRY)
+        .arg("host", host)
+        .unwrap();
+    let running = Invocation::group(Arc::new(seq(0, vec![invoke])), RUN)
+        .each(var(RUN, 1, READY))
+        .concurrency(var(RUN, 1, FORKS))
+        .max_failures(Expr::new(RUN, |_, f| {
+            let left = f.get(1, LIMIT).as_int().unwrap() - f.get(1, FAILED).as_int().unwrap();
+            Ok(Value::int(left.max(1)))
+        }));
+    let mut end = Invocation::new(&FAIL, END)
+        .arg(
+            "text",
+            Expr::new(END, |_, _| Ok(Value::str("Hosts failed the check"))),
+        )
+        .unwrap();
+    end.guard = Some(Expr::new(END, |_, f| {
+        Ok(Value::bool(f.get(1, FAILED).as_int().unwrap() > 0))
+    }));
+    let steps = vec![
+        Step::Invoke(checking),
+        value(FAILED, move |f| {
+            Value::int(len(&hosts(f, 0)) - len(&items(f, RESULT)))
+        }),
+        value(READY, |f| {
+            match f.get(0, FAILED).as_int() < f.get(0, LIMIT).as_int() {
+                true => items(f, RESULT),
+                false => Value::list(Vec::new()),
+            }
+        }),
+        Step::Invoke(running),
+        Step::Invoke(end),
+    ];
+    let positions = [1, 3, 9, 11, 20].map(|line| Position::new("<inventory>", line, 1));
+    let user = Expr::new(CHECK, |_, f| {
+        assert!(!f.get(0, USER).as_str().unwrap().is_empty());
+        Ok(f.get(0, GIVEN).clone())
+    });
+    Program {
+        positions: [&positions[..], &[Position::new("site.rcl", 2, 1)]].concat(),
+        scenario: Scenario {
+            params: vec![
+                param("inventory", HOSTS, None),
+                param("given", GIVEN, None),
+                param("parallel", FORKS, Some(5)),
+                param("failureLimit", LIMIT, Some(1)),
+                param("localUser", USER, None),
+            ],
+            seq: Sequence::new(8, steps).output(user),
+        },
+    }
+}
+
+/// The exit status, standard output and standard error of a run over the
+/// inventory `file` with the options `argv`.
+fn run(file: &str, argv: &[&str]) -> (i32, String, String) {
+    let id = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("rcl-hosts-{}-{id:?}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hosts.yaml");
+    fs::write(&path, file).unwrap();
+    let argv: Vec<OsString> = [format!("--inventory={}", path.display()).into()]
+        .into_iter()
+        .chain(argv.iter().map(OsString::from))
+        .collect();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let status = run_with(
+        "site",
+        &wrapper(),
+        &params(),
+        &argv,
+        &Scripted::new("local", Vec::new()),
+        &System,
+        &mut stdout,
+        &mut stderr,
+        Style::default(),
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    let text = |bytes| {
+        let text = String::from_utf8(bytes).unwrap();
+        text.replace(&format!("{}/", dir.display()), "")
+    };
+    (status, text(stdout), text(stderr))
+}
+
+/// The part of the progress from the list of the hosts on, without the last
+/// line, which has a time.
+fn list(stderr: &str) -> &str {
+    let from = stderr
+        .find("Hosts:\n")
+        .unwrap_or_else(|| panic!("no list: {stderr}"));
+    let to = stderr.trim_end().rfind('\n').unwrap();
+    &stderr[from..=to]
+}
+
+const OK: &str = "release: \"1\"";
+
+#[test]
+fn every_selected_host_is_in_the_list() {
+    let file = format!(
+        "hosts:
+  a: {{vars: {{{OK}, run: change}}}}
+  b: {{vars: {{{OK}}}}}
+  c: {{vars: {{{OK}, run: fail}}}}
+  d: {{vars: {{{OK}, check: 5301}}}}
+  e: {{vars: {{{OK}, check: 5307}}}}
+  f: {{vars: {{{OK}}}}}
+"
+    );
+    // Two hosts fail the check, so the third failure ends the run.
+    let (status, _, stderr) = run(&file, &["--max-failures=3", "--forks=1"]);
+    assert_eq!(status, exit::FAILED);
+    let want = "Hosts:
+  changed      a
+  unchanged    b
+  failed       c (RCL5101)
+  failed       e (RCL5307)
+  not reached  d (RCL5301)
+  not started  f
+Run again on the rest: --limit=c,d,e,f
+";
+    assert_eq!(list(&stderr), want, "{stderr}");
+    let (status, _, stderr) = run(&file, &["--max-failures=3", "--limit=b,a"]);
+    assert_eq!(status, exit::SUCCESS, "{stderr}");
+    let want = "Hosts:\n  changed      a\n  unchanged    b\n";
+    assert_eq!(list(&stderr), want, "{stderr}");
+}
+
+#[test]
+fn no_host_changes_when_as_many_fail_the_check_as_the_limit_allows() {
+    let file = format!(
+        "hosts:
+  a: {{vars: {{{OK}, run: change}}}}
+  b: {{vars: {{{OK}, check: 5303}}}}
+  c: {{vars: {{{OK}, run: change}}}}
+"
+    );
+    for argv in [&[][..], &["--max-failures=1"], &["--forks=1"]] {
+        let (status, _, stderr) = run(&file, argv);
+        assert_eq!(status, exit::FAILED);
+        let want = "Hosts:
+  not reached  b (RCL5303)
+  not started  a
+  not started  c
+Run again on the rest: --limit=a,b,c
+";
+        assert_eq!(list(&stderr), want, "{argv:?}: {stderr}");
+        let block =
+            "not reached b\n  RCL5303 AuthenticationFailed at hosts.yaml:3:3\n  the check failed\n";
+        assert!(stderr.contains(block), "{stderr}");
+        assert!(!stderr.contains("Ping"), "{stderr}");
+    }
+}
+
+/// The error of the run is that of the first host that failed, in the
+/// order of the names, with its place outside the wrapper.
+#[test]
+fn the_error_of_the_run_is_that_of_the_first_host() {
+    let rows = [
+        // A host that failed the check has the place of its name.
+        (
+            format!("  a: {{vars: {{{OK}}}}}\n  b: {{vars: {{{OK}, check: 5302}}}}\n"),
+            r#""error":{"code":"RCL5302","message":"the check failed","at":"hosts.yaml:3:3"}"#,
+        ),
+        // A value that does not fit has its own place.
+        (
+            "  a: {vars: {release: 1.20}}\n".to_owned(),
+            r#""error":{"code":"RCL6103","message":"the parameter release: expected string, found Float: put the value in quotes","at":"hosts.yaml:2:23"}"#,
+        ),
+        (
+            "  a: {groups: [g]}\ngroups:\n  g: {vars: {release: 7}}\n".to_owned(),
+            r#""error":{"code":"RCL6103","message":"the parameter release: expected string, found Int: put the value in quotes","at":"hosts.yaml:4:23"}"#,
+        ),
+        // So has a host without a value for a required parameter.
+        (
+            "  a: {}\n".to_owned(),
+            r#""error":{"code":"RCL6103","message":"the parameter release has no value: give it with an option, or in vars of a or of a group of it","at":"hosts.yaml:2:3"}"#,
+        ),
+        // A failure of the scenario keeps its place, and the invocation by
+        // the wrapper is no frame.
+        (
+            format!("  a: {{vars: {{{OK}, run: fail}}}}\n  b: {{vars: {{{OK}, check: 5301}}}}\n"),
+            r#""error":{"code":"RCL5101","message":"exit code 1","at":"site.rcl:2:1"}"#,
+        ),
+    ];
+    for (hosts, want) in rows {
+        let file = format!("hosts:\n{hosts}");
+        let argv = ["--events=json", "--max-failures=2"];
+        let (status, _, stderr) = run(&file, &argv);
+        assert_eq!(status, exit::FAILED);
+        let last = stderr.lines().last().unwrap();
+        assert!(last.contains(want), "{hosts}: {last}");
+        let fail = stderr.lines().find(|l| l.contains(r#""operation":"fail""#));
+        assert_eq!(fail, None);
+    }
+}
+
+#[test]
+fn the_values_of_the_command_line_reach_the_scenario() {
+    let file = "hosts:\n  a: {vars: {release: 1.20}}\n";
+    // An option wins over vars. A default stays out.
+    let (status, stdout, stderr) = run(file, &["--release=2"]);
+    assert_eq!(
+        (status, &*stdout),
+        (exit::SUCCESS, "{\"release\":\"2\"}\n"),
+        "{stderr}"
+    );
+    let (_, stdout, _) = run(file, &["--release", "2", "--keep=4"]);
+    assert_eq!(stdout, "{\"keep\":4,\"release\":\"2\"}\n");
+}
+
+#[test]
+fn with_verbose_the_run_says_where_the_values_come_from() {
+    let file = "hosts:
+  a: {vars: {release: \"1\", keep: 5}}
+  b: {groups: [g]}
+groups:
+  g: {vars: {release: \"2\"}}
+";
+    let from = |argv: &[&str]| {
+        let (status, _, stderr) = run(file, argv);
+        assert_eq!(status, exit::SUCCESS, "{stderr}");
+        let lines = stderr.lines().filter(|l| l.contains(" from "));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let want = [
+        "a: release from the host, keep from the host",
+        "b: release from the group g, keep from the default",
+    ];
+    assert_eq!(from(&["--verbose", "--forks=1"]), want);
+    let want = ["b: release from the command line, keep from the default"];
+    assert_eq!(from(&["--verbose", "--limit=b", "--release=3"]), want);
+    assert_eq!(from(&[]), [""; 0]);
+    assert_eq!(from(&["--verbose", "--events=json"]), [""; 0]);
+}
+
+#[test]
+fn the_options_of_the_wrapper() {
+    let file = "hosts:\n  a: {}\n";
+    let limit = |name| format!("site: the option --{name} takes an integer of at least 1\n");
+    let rows = [
+        ("--forks=0", limit("forks")),
+        ("--forks=x", limit("forks")),
+        ("--forks", limit("forks")),
+        ("--max-failures=-1", limit("max-failures")),
+        // No name of the wrapper is an option.
+        (
+            "--parallel=2",
+            "site: unknown option --parallel\n".to_owned(),
+        ),
+        ("--given=x", "site: unknown option --given\n".to_owned()),
+        (
+            "--local-user=x",
+            "site: unknown option --local-user\n".to_owned(),
+        ),
+        (
+            "--keep=x",
+            "site: --keep: \"x\" is not a value of the type int\n".to_owned(),
+        ),
+    ];
+    for (option, want) in rows {
+        let (status, _, stderr) = run(file, &[option]);
+        let want = format!("{want}Run site --help for the options.\n");
+        assert_eq!((status, stderr), (exit::USAGE, want), "{option}");
+    }
+    let (_, stdout, _) = run(file, &["--help"]);
+    for line in [
+        "  --release <string>  (required here or in vars of each host)\n",
+        "  --keep <int>  (default: 3)\n",
+        "  --inventory <path>  (required)\n",
+        "  --forks <n>         How many hosts work at the same time\n",
+        "  --max-failures <n>  After how many failed hosts no new host starts\n",
+    ] {
+        assert!(stdout.contains(line), "{line:?} in {stdout}");
+    }
+    assert!(!stdout.contains("given"), "{stdout}");
+}
+
+#[test]
+fn a_case_of_the_wrapper() {
+    let dir = std::env::temp_dir().join(format!("rcl-hosts-case-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hosts.yaml");
+    fs::write(&path, "hosts:\n  a: {}\n").unwrap();
+    let argv = [
+        OsString::from(format!("--inventory={}", path.display())),
+        "--forks=1".into(),
+    ];
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let status = case::run_with(
+        "cases",
+        1,
+        &|_| (Sources::default(), wrapper(), params()),
+        &argv,
+        &mut br#"{"case": 0, "args": {"release": "2"}}"#.as_slice(),
+        &Scripted::new("local", Vec::new()),
+        &System,
+        &mut stdout,
+        &mut stderr,
+        Style::default(),
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert_eq!(status, exit::SUCCESS, "{stderr}");
+    assert_eq!(stdout, b"{\"$map\":{\"release\":\"2\"}}\n");
+}

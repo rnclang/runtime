@@ -75,6 +75,7 @@ fn pack() -> Value {
         "kinds": {"value": 0, "invocation": 1},
         "properties": {"when": 0, "policy.attempts": 4},
         "type_kinds": {"int": 3, "list": 9},
+        "param_origins": {"option": 0, "forks": 3},
         "results": {"sequence": LEADING_FIELDS},
         "step_frame": {"first": 0, "result": 2}
     })
@@ -92,6 +93,7 @@ fn the_readme_lists_named_parameters_operations_and_word_offsets() {
         "`invocation = 1`",
         "Property keys in `rcl_prop.key` are `policy.attempts = 4`, `when = 0`.",
         "Type kinds in `rcl_type.kind` are `int = 3`, `list = 9`.",
+        "Parameter origins in `rcl_param.origin` are `forks = 3`, `option = 0`.",
         "Session kinds in `rcl_session.kind` are `managed = 0`, `required = 1`.",
         "| `rcl_session_hop` | `core/hop` | `via`, `user` | `via` | Hop to a user. |",
         "| `sequence` | `output` | The result of a group. |",

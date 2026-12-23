@@ -31,8 +31,9 @@ use std::io::{Read, Write};
 
 use super::history::{Choice, History, Surroundings};
 use super::{
-    ArgError, Bound, Input, Output, Parameter, Written, bind, bind_over, exit, read_input,
-    run_bound, scrub_environment, secrets, settle, signals, with_inventory,
+    ArgError, Bound, Input, Output, Parameter, Written, bind, bind_over, exit, over_hosts,
+    read_input, run_bound, scrub_environment, secrets, settle, signals, with_inventory,
+    with_secrets,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::engine::Program;
@@ -98,7 +99,7 @@ pub fn bind_args(
     let mut errors = Vec::new();
     let mut values: Vec<Option<Value>> = vec![None; params.len()];
     for (name, doc) in args {
-        let Some(index) = params.iter().position(|p| &p.name == name) else {
+        let Some(index) = params.iter().position(|p| p.named() && &p.name == name) else {
             errors.push(ArgError::new(format!(
                 "args: the scenario has no parameter {name:?}"
             )));
@@ -361,29 +362,27 @@ fn run_on(
     }
     let (sources, program, params) = load(request.case);
     let params = with_inventory(params);
-    let given = match bind_args(&params, &request.args) {
+    let shown = over_hosts(&params).and_then(|over| over.shown(&params));
+    let shown = shown.as_deref().unwrap_or(&params);
+    let given = match bind_args(shown, &request.args) {
         Ok(given) => given,
         Err(errors) => return usage(out.stderr, &errors),
     };
-    let run = bind_over(&params, given, argv, &read);
-    let run = settle(program_name, &params, run, out.stdout, out.stderr);
-    let (mut args, options) = match run {
+    let run = bind_over(shown, given, argv, &read);
+    let run = settle(program_name, shown, run, out.stdout, out.stderr);
+    let (args, options) = match run {
         Ok(bound) => bound,
         Err(status) => return status,
     };
-    match secrets::obtain(&params, &[], outside) {
-        Ok(values) => {
-            for (index, value) in values {
-                args[index] = Some(value);
-            }
-        }
+    let args = match with_secrets(&params, shown, args, &options, outside) {
+        Ok(args) => args,
         Err(errors) => return usage(out.stderr, &errors),
-    }
+    };
     bound();
     let surroundings = matches!(options.history, Choice::Directory(_)).then(Surroundings::system);
     let history = surroundings.as_ref().map(|surroundings| History {
         surroundings,
         sources: &sources,
     });
-    run_bound(clock, &program, args, options, history, out)
+    run_bound(clock, &program, &params, args, options, history, out)
 }

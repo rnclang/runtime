@@ -1,0 +1,444 @@
+//! A run over an inventory (inventory.md, sections 5 to 7).
+//!
+//! `runcil run` compiles a wrapper around the entry scenario: a scenario
+//! with two groups over the hosts, the check of every host and the run on
+//! every host that passed. The program is that of any scenario. This module
+//! gives the parameters of the wrapper their values, and turns the events of
+//! the two groups into the outcome of each host.
+//!
+//! A person sees the entry scenario and the hosts, never the wrapper: no
+//! error has a position in it, and a step of it is marked, so that only the
+//! event stream shows it.
+
+use std::sync::Arc;
+
+use super::history::Surroundings;
+use super::{ArgError, Origin, OverHosts, Parameter, Selected, Selection, base, inventory};
+use crate::clock::Timestamp;
+use crate::diag::Code;
+use crate::engine::{Body, Program, Step};
+use crate::event::{Event, Outcome, Position, RunError, Sink, StepInfo};
+use crate::func::conversion;
+use crate::func::document::Place;
+use crate::value::{Type, Value};
+
+/// The groups and the module invocation around a step of the entry
+/// scenario: they do not count for its depth.
+const DEPTH: usize = 2;
+
+/// The code of a run over hosts.
+#[derive(Debug)]
+pub(super) struct Wrapper;
+
+impl OverHosts for Wrapper {
+    fn read(
+        &self,
+        ty: &Type,
+        path: &str,
+        text: &str,
+        limit: Option<&str>,
+    ) -> Result<(Value, Selection), Vec<ArgError>> {
+        inventory::read(ty, path, text, limit)
+    }
+
+    fn shown(&self, params: &[Parameter]) -> Option<Vec<Parameter>> {
+        let rows = params.iter().find_map(|p| match &p.origin {
+            Origin::Given(rows) => Some(rows),
+            _ => None,
+        })?;
+        Some([rows.as_slice(), params].concat())
+    }
+
+    fn limit(
+        &self,
+        params: &[Parameter],
+        option: &str,
+        value: Option<&str>,
+        values: &mut [Option<Value>],
+    ) -> Result<(), ArgError> {
+        let index = params.iter().position(|p| match p.origin {
+            Origin::Forks => option == "forks",
+            Origin::MaxFailures => option == "max-failures",
+            _ => false,
+        });
+        // A scenario that takes the hosts itself has no such option.
+        let index = index.ok_or_else(|| ArgError::new(format!("unknown option --{option}")))?;
+        if values[index].is_some() {
+            let message = format!("the option --{option} is given twice");
+            return Err(ArgError::new(message));
+        }
+        let n = value.and_then(|v| v.parse().ok()).filter(|n| *n >= 1);
+        let n = n.ok_or_else(|| {
+            ArgError::new(format!(
+                "the option --{option} takes an integer of at least 1"
+            ))
+        })?;
+        values[index] = Some(Value::int(n));
+        Ok(())
+    }
+
+    fn arguments(
+        &self,
+        params: &[Parameter],
+        mut values: Vec<Option<Value>>,
+    ) -> Vec<Option<Value>> {
+        let mut own = values.split_off(values.len() - params.len());
+        for (p, own) in params.iter().zip(&mut own) {
+            match &p.origin {
+                Origin::Given(rows) => {
+                    let given = rows.iter().zip(&values);
+                    let given = given.filter_map(|(p, v)| Some((Value::str(&p.name), v.clone()?)));
+                    *own = Some(Value::map(given.collect()).expect("a name stands once"));
+                }
+                Origin::User => *own = Some(Value::string(Surroundings::system().user_name())),
+                _ => {}
+            }
+        }
+        own
+    }
+
+    fn given<'p, 'v>(
+        &self,
+        params: &'p [Parameter],
+        args: &'v [Option<Value>],
+    ) -> Option<(&'p [Parameter], &'v Value)> {
+        params.iter().zip(args).find_map(|(p, v)| match &p.origin {
+            Origin::Given(rows) => Some((rows.as_slice(), v.as_ref()?)),
+            _ => None,
+        })
+    }
+
+    fn sink<'a>(
+        &self,
+        program: &Program,
+        params: &'a [Parameter],
+        given: Value,
+        selection: Selection,
+        sink: &'a mut dyn Sink,
+    ) -> Box<dyn Sink + 'a> {
+        Box::new(Hosts::new(program, params, given, selection, sink))
+    }
+}
+
+/// A host of the run and what is known about it.
+struct Host {
+    row: Selected,
+    /// Whether the check of the host succeeded.
+    passed: bool,
+    outcome: Option<Outcome>,
+    error: Option<RunError>,
+}
+
+/// The sink of [`OverHosts::sink`].
+struct Hosts<'a> {
+    sink: &'a mut dyn Sink,
+    /// The parameters of the entry scenario.
+    params: &'a [Parameter],
+    /// The values that the command line gave them, a map.
+    given: Value,
+    /// The heads of the groups that check the hosts and run on them.
+    check: Position,
+    run: Position,
+    /// The inventory file.
+    file: Arc<str>,
+    hosts: Vec<Host>,
+}
+
+impl<'a> Hosts<'a> {
+    fn new(
+        program: &Program,
+        params: &'a [Parameter],
+        given: Value,
+        selection: Selection,
+        sink: &'a mut dyn Sink,
+    ) -> Hosts<'a> {
+        let mut groups = program.scenario.seq.steps.iter().filter_map(|s| match s {
+            Step::Invoke(inv) if matches!(inv.body, Body::Group(_)) => program.position(inv.pos),
+            _ => None,
+        });
+        let (check, run) = (groups.next(), groups.next());
+        let hosts = selection.hosts.into_iter().map(|row| Host {
+            row,
+            passed: false,
+            outcome: None,
+            error: None,
+        });
+        Hosts {
+            sink,
+            params,
+            given,
+            check: check.expect("the group of the check").clone(),
+            run: run.expect("the group of the run").clone(),
+            file: selection.path.into(),
+            hosts: hosts.collect(),
+        }
+    }
+
+    /// Whether a position is in the wrapper.
+    fn inside(&self, at: &Position) -> bool {
+        at.file == self.check.file
+    }
+
+    /// A step as the other sinks see it.
+    fn step<'s>(&self, step: &StepInfo<'s>) -> StepInfo<'s> {
+        let wrapper = self.inside(step.at);
+        StepInfo {
+            wrapper,
+            depth: match wrapper {
+                true => step.depth,
+                false => step.depth.saturating_sub(DEPTH),
+            },
+            ..*step
+        }
+    }
+
+    fn at(&self, place: Place) -> Position {
+        Position::new(Arc::clone(&self.file), place.line, place.column)
+    }
+
+    /// The end of an iteration of one of the two groups: the check of a
+    /// host, or the run on it.
+    fn finished(
+        &mut self,
+        time: Timestamp,
+        step: &StepInfo<'_>,
+        result: &Value,
+        error: Option<&RunError>,
+    ) {
+        let Some(index) = step.index else { return };
+        let checking = *step.at == self.check;
+        let host = if checking {
+            index
+        } else if *step.at == self.run {
+            // The second group has the hosts that passed, in their order.
+            let mut passed = (0..self.hosts.len()).filter(|&i| self.hosts[i].passed);
+            passed.nth(index).expect("a host that passed the check")
+        } else {
+            return;
+        };
+        let field = |name| result.as_record().and_then(|r| r.field(name));
+        if field("status").and_then(Value::as_str) != Some("failed") {
+            if checking {
+                self.hosts[host].passed = true;
+                if self.sink.wants_output() {
+                    self.sources(time, host);
+                }
+                return;
+            }
+            let outcome = match field("changed") {
+                Some(changed) if *changed == Value::FALSE => Outcome::Unchanged,
+                _ => Outcome::Changed,
+            };
+            return self.known(time, host, outcome, None);
+        }
+        let error = error.expect("a failed step has an error");
+        let outcome = match error.code {
+            // The host was not reached and not refused: the run ended first.
+            Code::CANCELED if checking => return,
+            Code::HOST_UNREACHABLE
+            | Code::HOST_KEY_REJECTED
+            | Code::AUTHENTICATION_FAILED
+            | Code::ELEVATION_FAILED
+                if checking =>
+            {
+                Outcome::NotReached
+            }
+            _ => Outcome::Failed,
+        };
+        let error = self.placed(host, error.clone());
+        self.known(time, host, outcome, Some(error));
+    }
+
+    /// The error of a host with its position: that in the entry scenario,
+    /// or a place in the inventory file.
+    fn placed(&self, host: usize, mut error: RunError) -> RunError {
+        error.frames.retain(|at| !self.inside(at));
+        if error.at.as_ref().is_some_and(|at| !self.inside(at)) {
+            return error;
+        }
+        error.frames.clear();
+        let row = &self.hosts[host].row;
+        error.at = Some(self.at(row.at));
+        if error.code == Code::INVALID_EXTERNAL_DATA
+            && let Some((place, message)) = self.unfit(row)
+        {
+            error.at = Some(self.at(place));
+            error.message = message;
+        }
+        error
+    }
+
+    /// The parameters of the scenario that a host does not fill itself.
+    fn rows(&self) -> impl Iterator<Item = &'a Parameter> + use<'a> {
+        let host = |ty: &Type| matches!(ty, Type::Record(r, _) if r.name() == inventory::HOST);
+        self.params.iter().filter(move |p| !host(&p.ty))
+    }
+
+    /// Says for each parameter where its value on a host comes from.
+    fn sources(&mut self, time: Timestamp, host: usize) {
+        let row = &self.hosts[host].row;
+        let given = self.given.as_map().expect("the values are a map");
+        let source = |p: &Parameter| {
+            let var = row.vars.iter().find(|v| v.name == p.name);
+            let source = match (given.get(&p.name), var.map(|v| &v.group)) {
+                (Some(_), _) => "the command line".to_owned(),
+                (None, Some(Some(group))) => format!("the group {group}"),
+                (None, Some(None)) => "the host".to_owned(),
+                (None, None) => "the default".to_owned(),
+            };
+            format!("{} from {source}", p.name)
+        };
+        let sources: Vec<String> = self.rows().map(source).collect();
+        if !sources.is_empty() {
+            let text = &format!("{}: {}", row.name, sources.join(", "));
+            self.sink.event(&Event::Detail { time, text });
+        }
+    }
+
+    /// The first parameter that has no value on a host, or whose value in
+    /// `vars` does not fit: the place and the message.
+    fn unfit(&self, row: &Selected) -> Option<(Place, String)> {
+        let given = self.given.as_map()?;
+        for p in self.rows().filter(|p| given.get(&p.name).is_none()) {
+            let Some(var) = row.vars.iter().find(|v| v.name == p.name) else {
+                if p.required() {
+                    let message = format!(
+                        "the parameter {} has no value: give it with an option, or in vars of \
+                         {} or of a group of it",
+                        p.name, row.name
+                    );
+                    return Some((row.at, message));
+                }
+                continue;
+            };
+            if let Err(e) = conversion::bind(&var.value, &p.ty) {
+                let quote = match base(&p.ty) {
+                    Type::String if e.at.is_empty() => ": put the value in quotes",
+                    _ => "",
+                };
+                let within = match e.at.as_str() {
+                    "" => String::new(),
+                    at => format!(" at {at}"),
+                };
+                let message = format!("the parameter {}{within}: {}{quote}", p.name, e.message);
+                return Some((var.at, message));
+            }
+        }
+        None
+    }
+
+    /// The outcome of a host is known: it is reported once.
+    fn known(&mut self, time: Timestamp, host: usize, outcome: Outcome, error: Option<RunError>) {
+        let host = &mut self.hosts[host];
+        host.outcome = Some(outcome);
+        host.error = error;
+        self.sink.event(&Event::Host {
+            time,
+            name: &host.row.name,
+            outcome,
+            error: host.error.as_ref(),
+        });
+    }
+
+    /// Reports the hosts by outcome. The hosts of the run are in ascending
+    /// order of their names.
+    fn list(&mut self) {
+        let of = |outcome| {
+            self.hosts
+                .iter()
+                .filter(move |h| h.outcome == Some(outcome))
+        };
+        let hosts: Vec<_> = Outcome::ALL
+            .into_iter()
+            .flat_map(|outcome| {
+                of(outcome).map(move |h| (&*h.row.name, outcome, h.error.as_ref().map(|e| e.code)))
+            })
+            .collect();
+        let left = self.hosts.iter().filter(|h| {
+            let done = [Some(Outcome::Changed), Some(Outcome::Unchanged)];
+            !done.contains(&h.outcome)
+        });
+        let left: Vec<&str> = left.map(|h| &*h.row.name).collect();
+        let limit = left.join(",");
+        self.sink.event(&Event::Hosts {
+            hosts: &hosts,
+            limit: (!left.is_empty()).then_some(&limit),
+        });
+    }
+
+    /// The end of the run. Its error is that of the first host that failed.
+    fn end(&mut self, event: &Event<'_>) {
+        let Event::End {
+            time,
+            status,
+            duration,
+            error,
+        } = *event
+        else {
+            return;
+        };
+        for host in 0..self.hosts.len() {
+            if self.hosts[host].outcome.is_none() {
+                self.known(time, host, Outcome::NotStarted, None);
+            }
+        }
+        self.list();
+        let first = self.hosts.iter().find_map(|h| h.error.clone());
+        let error = first.or_else(|| {
+            // The run was canceled before a host failed.
+            let mut error = error?.clone();
+            error.at = error.at.filter(|at| !self.inside(at));
+            error.frames.retain(|at| !self.inside(at));
+            Some(error)
+        });
+        self.sink.event(&Event::End {
+            time,
+            status,
+            duration,
+            error: error.as_ref(),
+        });
+    }
+}
+
+impl Sink for Hosts<'_> {
+    fn event(&mut self, event: &Event<'_>) {
+        let mut event = *event;
+        match &mut event {
+            Event::End { .. } => return self.end(&event),
+            Event::Finished {
+                time,
+                step,
+                result,
+                error,
+                ..
+            } => {
+                let (time, inner, result, error) = (*time, *step, *result, *error);
+                // The step `fail` of the wrapper only ends the run.
+                if self.inside(inner.at) && inner.operation == "fail" {
+                    return;
+                }
+                *step = self.step(&inner);
+                self.sink.event(&event);
+                return self.finished(time, &inner, result, error);
+            }
+            Event::Started { step, .. }
+            | Event::Output { step, .. }
+            | Event::Waiting { step, .. } => {
+                if self.inside(step.at) && step.operation == "fail" {
+                    return;
+                }
+                *step = self.step(step);
+            }
+            _ => {}
+        }
+        self.sink.event(&event);
+    }
+
+    fn wants_output(&self) -> bool {
+        self.sink.wants_output()
+    }
+
+    fn beat(&mut self, now: Timestamp) {
+        self.sink.beat(now);
+    }
+}

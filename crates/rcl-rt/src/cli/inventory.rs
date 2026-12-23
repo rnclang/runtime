@@ -18,19 +18,57 @@ use crate::value::{Type, Value};
 /// The type `Inventory` of the prelude, by its name in a plan.
 const INVENTORY: &str = "core/Inventory";
 
+/// The type `Host` of the prelude.
+pub(super) const HOST: &str = "core/Host";
+
 /// Whether `--inventory` and `--limit` bind a parameter of the type `ty`.
 pub(super) fn binds(ty: &Type) -> bool {
     matches!(ty, Type::Record(record, _) if record.name() == INVENTORY)
 }
 
+/// The selected hosts with their places in the file, for a run through the
+/// wrapper (inventory.md, section 7.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selection {
+    /// The path of the file, as `--inventory` gives it.
+    pub path: String,
+    /// The hosts in ascending order of their names.
+    pub hosts: Vec<Selected>,
+}
+
+/// A selected host.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selected {
+    /// Its name.
+    pub name: String,
+    /// The place of the name under `hosts`.
+    pub at: Place,
+    /// The entries of `vars`, of the host and of its groups.
+    pub vars: Vec<Var>,
+}
+
+/// An entry of `vars`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Var {
+    /// The name of the entry.
+    pub name: String,
+    /// Its value.
+    pub value: Value,
+    /// The place of the value.
+    pub at: Place,
+    /// The group that gives it. `None` for an entry of the host itself.
+    pub group: Option<String>,
+}
+
 /// The value of the type `ty`, `Inventory`: the hosts that `limit` selects
-/// from the file at `path` with the content `text`.
+/// from the file at `path` with the content `text`. The places of the hosts
+/// come with it.
 pub(super) fn read(
     ty: &Type,
     path: &str,
     text: &str,
     limit: Option<&str>,
-) -> Result<Value, Vec<ArgError>> {
+) -> Result<(Value, Selection), Vec<ArgError>> {
     let mut file = File {
         path,
         errors: Vec::new(),
@@ -58,16 +96,24 @@ pub(super) fn read(
     let Type::List(host) = &fields[0].ty else {
         unreachable!("an Inventory has the field hosts, a list");
     };
-    let hosts = selected.into_iter().map(|h| h.value(host)).collect();
-    Ok(Value::record(inventory, vec![Value::list(hosts)]))
+    let hosts = selected.iter().map(|h| h.value(host)).collect();
+    let selection = Selection {
+        path: path.to_owned(),
+        hosts: selected.iter().map(|h| h.selected()).collect(),
+    };
+    Ok((
+        Value::record(inventory, vec![Value::list(hosts)]),
+        selection,
+    ))
 }
 
-/// `vars` of a host or of a group.
-type Vars<'a> = BTreeMap<&'a str, Value>;
+/// `vars` of a host or of a group by the names.
+type Vars<'a> = BTreeMap<&'a str, Var>;
 
 /// A host of the file, with the values of `defaults` and of its groups.
 struct Host<'a> {
     name: &'a str,
+    at: Place,
     address: Option<Value>,
     port: Value,
     user: Option<Value>,
@@ -87,11 +133,19 @@ impl Host<'_> {
             "port" => self.port.clone(),
             "user" => self.user.clone().unwrap_or(Value::MISSING),
             "groups" => Value::list(self.groups.iter().map(|g| Value::str(g)).collect()),
-            "vars" => map(self.vars.iter().map(|(name, v)| (*name, v.clone()))),
+            "vars" => map(self.vars.iter().map(|(name, v)| (*name, v.value.clone()))),
             _ => unreachable!("a Host has no field {name}"),
         };
         let fields = host.fields().iter().map(|f| field(f.as_str()));
         Value::record(host, fields.collect())
+    }
+
+    fn selected(&self) -> Selected {
+        Selected {
+            name: self.name.to_owned(),
+            at: self.at,
+            vars: self.vars.values().cloned().collect(),
+        }
     }
 }
 
@@ -152,7 +206,7 @@ impl File<'_> {
         for (name, at, group) in self.mapping(parts.get("groups")) {
             self.group(name, at, &names);
             let group = self.keys(group, &["vars"]);
-            groups.insert(name, self.vars(group.get("vars")));
+            groups.insert(name, self.vars(group.get("vars"), Some(name)));
         }
         let mut decoded = BTreeMap::new();
         for (name, at, host) in hosts {
@@ -163,9 +217,10 @@ impl File<'_> {
             for group in &own {
                 vars.extend(groups.entry(*group).or_default().clone());
             }
-            vars.extend(self.vars(host.get("vars")));
+            vars.extend(self.vars(host.get("vars"), None));
             let host = Host {
                 name,
+                at,
                 address: host.get("address").map(|a| self.string(*a)),
                 port: (host.get("port").map(|p| self.port(*p)))
                     .or_else(|| port.clone())
@@ -259,9 +314,18 @@ impl File<'_> {
         groups
     }
 
-    fn vars<'a>(&mut self, node: Option<&Located<'a>>) -> Vars<'a> {
+    fn vars<'a>(&mut self, node: Option<&Located<'a>>, group: Option<&str>) -> Vars<'a> {
         let members = self.mapping(node).into_iter();
-        members.map(|(name, _, v)| (name, self.any(v))).collect()
+        let entries = members.map(|(name, _, v)| {
+            let entry = Var {
+                name: name.to_owned(),
+                value: self.any(v),
+                at: v.place(),
+                group: group.map(str::to_owned),
+            };
+            (name, entry)
+        });
+        entries.collect()
     }
 
     /// A value of `vars`. Each error in it is reported.

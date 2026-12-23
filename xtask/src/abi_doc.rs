@@ -156,6 +156,7 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
         ("kinds", "Step kinds", "rcl_step.kind"),
         ("properties", "Property keys", "rcl_prop.key"),
         ("type_kinds", "Type kinds", "rcl_type.kind"),
+        ("param_origins", "Parameter origins", "rcl_param.origin"),
         ("session_kinds", "Session kinds", "rcl_session.kind"),
     ] {
         let kinds = abi[field]
