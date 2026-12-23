@@ -15,12 +15,14 @@ use crate::clock::{Cancellation, Clock, InCleanup, Waited, Watch};
 use crate::diag::{Code, EvalError};
 use crate::engine::control::Control;
 use crate::engine::mode::Action;
+use crate::engine::op::SystemSession;
 use crate::engine::op::{
     self, ArgError, Args, COMMON_FIELDS, Changed, DEFAULT_TIMEOUT, Diff, Failure, OpCx, OpInfo,
     Operation, Outcome, Progress,
 };
 use crate::engine::output::Pieces;
 use crate::engine::repeat::{Limits, Place};
+use crate::engine::restart::Target;
 use crate::engine::run::{Change, Engine, Fault, Inside, Scope, SeqEnd, Tally, aggregate};
 use crate::engine::session::{Kept, Need, Session, Steps, Which};
 use crate::engine::stream::TryStreams;
@@ -632,7 +634,8 @@ impl Engine<'_, '_> {
             // The session of an operation is made ready before each try,
             // after its arguments are bound (design/runtime.md, section
             // 13.18), unless a dry run leaves the operation out without a
-            // look at the machine. A failure there is a try without
+            // look at the machine, or the operation refuses a session on
+            // the machine of the program. A failure there is a try without
             // `started`, with the outcome notStarted.
             let opened = match (&inv.body, &places.target, &bind) {
                 (
@@ -645,7 +648,8 @@ impl Engine<'_, '_> {
                         ..
                     },
                 ) if op.needs_session()
-                    && (*action != Action::LeaveOut || (*known && op.checks_machine(args))) =>
+                    && (*action != Action::LeaveOut || (*known && op.checks_machine(args)))
+                    && !(op.refuses_program() && session.on_program()) =>
                 {
                     // Inside an operation that is a module, the events of
                     // the session name the invocation of that operation.
@@ -1520,17 +1524,23 @@ impl Engine<'_, '_> {
                     values: args.values(),
                     watch,
                 });
+                let need = || Need {
+                    at: control.operation().unwrap_or(inv.pos),
+                    watch,
+                    control,
+                    step: info,
+                };
                 let streams = TryStreams {
                     engine: &*self,
                     target: places.target.as_ref(),
-                    need: Need {
-                        at: control.operation().unwrap_or(inv.pos),
-                        watch,
-                        control,
-                        step: info,
-                    },
+                    need: need(),
                     lost: Arc::new(AtomicBool::new(false)),
                 };
+                let session = places
+                    .target
+                    .as_ref()
+                    .filter(|s| !s.on_program())
+                    .map(|session| Target::new(self, session, need()));
                 let mut cx = OpCx {
                     clock: try_clock,
                     machine: scoped.as_deref().unwrap_or(target),
@@ -1540,6 +1550,7 @@ impl Engine<'_, '_> {
                     terminal: self.env.terminal,
                     streams: &streams,
                     sensitive: !inv.sensitive.is_empty(),
+                    session: session.as_ref().map(|s| s as &dyn SystemSession),
                 };
                 let (mut outcome, diff) = match action {
                     Action::Compare => op.compare(&mut cx, args),

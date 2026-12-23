@@ -29,7 +29,7 @@ use rcl_rt::event::{Event, RunStatus, Sink};
 use rcl_rt::host::Progress;
 use rcl_rt::op::{
     EXEC, FILE, FS_BYTES, FS_READ, FS_STREAM, HTTP_CHECK, HTTP_GET, HTTP_POST, HTTP_PUT,
-    NET_DOWNLOAD, NET_UPLOAD, PROMPT_SECRET, RANDOM_STRING,
+    NET_DOWNLOAD, NET_UPLOAD, PROMPT_SECRET, RANDOM_STRING, REBOOT,
 };
 use rcl_rt::session::ssh::SSH;
 use rcl_rt::session::sudo::SUDO;
@@ -81,6 +81,8 @@ struct Case {
     terminal: Option<Vec<&'static str>>,
     /// The answers to the requests `open`, in their order.
     opens: Vec<&'static str>,
+    /// The answers to the reads of a boot id, in their order.
+    boots: Vec<&'static str>,
     /// The number of the request that the harness answers with a line that
     /// is not JSON, and then stops.
     garbage_at: Option<usize>,
@@ -141,6 +143,7 @@ fn serve(case: Case, mut requests: impl BufRead, mut answers: impl Write) -> Tra
     let mut canceled = false;
     let mut lines = case.terminal.map(Vec::into_iter);
     let mut opens = case.opens.into_iter();
+    let mut boots = case.boots.into_iter();
     loop {
         let mut line = String::new();
         if requests.read_line(&mut line).unwrap_or(0) == 0 {
@@ -157,6 +160,15 @@ fn serve(case: Case, mut requests: impl BufRead, mut answers: impl Write) -> Tra
             break;
         };
         let answer = match text(&request, "request") {
+            "call" if text(&request, "operation") == "bootId" => {
+                match (boots.next(), member(&request, "args")) {
+                    (Some(answer), None) => answer.to_owned(),
+                    _ => {
+                        t.error = Some(format!("not a read of the boot id of the case: {line}"));
+                        break;
+                    }
+                }
+            }
             "call" => {
                 let found =
                     (0..case.world.len()).find(|&i| !used[i] && fits(&case.world[i], &request));
@@ -1793,4 +1805,362 @@ fn a_broken_channel_ends_the_run() {
     assert_eq!(error_code(&result), Some(Code::CANCELED));
     assert_eq!(elapsed, 0);
     assert_eq!(t.requests, [call("exec", r#"{"cmd":["slow"]}"#), sleep(5)]);
+}
+
+/// The requests of a run as short lines: the type of an opening with its
+/// `via`, and the machine and the operation of a call.
+fn short(requests: &[String]) -> Vec<String> {
+    let line = |request: &String| {
+        let Ok(Json::Object(r)) = json::parse(request) else {
+            panic!("not a JSON object: {request}");
+        };
+        match text(&r, "request") {
+            "open" => match text(&r, "via") {
+                "" => format!("open {}", text(&r, "type")),
+                via => format!("open {} via {via}", text(&r, "type")),
+            },
+            "call" => format!("{} {}", text(&r, "machine"), text(&r, "operation")),
+            "close" => format!("close {}", text(&r, "machine")),
+            "sleep" => {
+                let duration = member(&r, "duration").expect("a duration");
+                let duration = notation::from_json(duration, &Type::Duration).unwrap();
+                format!("sleep {}", duration.as_duration().unwrap() / SECOND)
+            }
+            _ => request.clone(),
+        }
+    };
+    requests.iter().map(line).collect()
+}
+
+/// Keeps the outcome and `changed` of the operation `reboot`.
+#[derive(Default)]
+struct Rebooted(Vec<String>);
+
+impl Sink for Rebooted {
+    fn event(&mut self, event: &Event<'_>) {
+        match event {
+            Event::Started { step, .. } if step.operation == "reboot" => {
+                self.0
+                    .push(format!("started on {}", step.machine.unwrap_or("-")));
+            }
+            Event::Finished { step, result, .. } if step.operation == "reboot" => {
+                let result = result.as_record().expect("a result");
+                let field = |name| result.field(name).map(notation::write).unwrap_or_default();
+                self.0.push(format!(
+                    "{} {} changed {}",
+                    field("status"),
+                    field("outcome"),
+                    field("changed")
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+const ID_1: &str = r#"{"result":{"output":"boot-1"}}"#;
+const ID_2: &str = r#"{"result":{"output":"boot-2"}}"#;
+const LOST: &str = r#"{"failure":{"code":"RCL5304"}}"#;
+const ROOT: &str = r#"{"machine":"web01-root"}"#;
+const DOWN: &str = r#"{"machine":"web01","failure":{"code":"RCL5301"}}"#;
+
+/// A row of [`a_reboot_waits_for_another_boot_id`].
+struct Restart {
+    name: &'static str,
+    /// The row of the session that `reboot` works on: 0 is `web`, and 1 is
+    /// the `sudo` through it.
+    target: usize,
+    /// Whether an operation runs on the `sudo` before the reboot.
+    before: bool,
+    timeout: Option<i64>,
+    cancel_at: Option<i64>,
+    /// The answer to the call `reboot`.
+    answer: &'static str,
+    opens: &'static [&'static str],
+    boots: &'static [&'static str],
+    requests: &'static [&'static str],
+    /// The status, the outcome and `changed` of the operation.
+    result: &'static str,
+    error: Option<Code>,
+}
+
+/// `reboot` starts the reboot and then makes one try every five seconds: it
+/// opens the session, or reads the boot id if the session is open
+/// (operations.md, section 5.3). Every row has `attempts: 2`: no failure
+/// after the start of the reboot restarts the system once more.
+#[test]
+fn a_reboot_waits_for_another_boot_id() {
+    const UNKNOWN: &str = "\"failed\" \"unknown\" changed null";
+    let web = Restart {
+        name: "a new boot id",
+        target: 0,
+        before: false,
+        timeout: None,
+        cancel_at: None,
+        answer: r#"{}"#,
+        opens: &[LINUX, LINUX],
+        boots: &[ID_1, ID_2],
+        requests: &[
+            "open ssh",
+            "web01 bootId",
+            "web01 reboot",
+            "sleep 5",
+            "open ssh",
+            "sleep 5",
+            "web01 bootId",
+            "close web01",
+        ],
+        result: "\"success\" \"completed\" changed true",
+        error: None,
+    };
+    let rows = [
+        Restart {
+            name: "losses, the old boot id and a machine that is down",
+            answer: LOST,
+            opens: &[LINUX, LINUX, DOWN, LINUX],
+            boots: &[ID_1, ID_1, LOST, ID_2],
+            requests: &[
+                "open ssh",
+                "web01 bootId",
+                "web01 reboot",
+                "sleep 5",
+                "open ssh",
+                "sleep 5",
+                "web01 bootId",
+                "sleep 5",
+                "web01 bootId",
+                "sleep 5",
+                "open ssh",
+                "sleep 5",
+                "open ssh",
+                "sleep 5",
+                "web01 bootId",
+                "close web01",
+            ],
+            ..web
+        },
+        Restart {
+            name: "through sudo",
+            target: 1,
+            opens: &[LINUX, ROOT, LINUX, ROOT],
+            requests: &[
+                "open ssh",
+                "open sudo via web01",
+                "web01-root bootId",
+                "web01-root reboot",
+                "sleep 5",
+                "open ssh",
+                "open sudo via web01",
+                "sleep 5",
+                "web01-root bootId",
+                "close web01-root",
+                "close web01",
+            ],
+            ..web
+        },
+        Restart {
+            name: "a session through the target is opened again",
+            before: true,
+            opens: &[LINUX, ROOT, LINUX, ROOT],
+            requests: &[
+                "open ssh",
+                "open sudo via web01",
+                "web01-root exec",
+                "web01 bootId",
+                "web01 reboot",
+                "sleep 5",
+                "open ssh",
+                "sleep 5",
+                "web01 bootId",
+                "open sudo via web01",
+                "close web01-root",
+                "close web01",
+            ],
+            ..web
+        },
+        Restart {
+            name: "a session through the target that cannot be opened again",
+            before: true,
+            opens: &[
+                LINUX,
+                ROOT,
+                LINUX,
+                r#"{"machine":"web01-root","failure":{"code":"RCL5305"}}"#,
+            ],
+            requests: &[
+                "open ssh",
+                "open sudo via web01",
+                "web01-root exec",
+                "web01 bootId",
+                "web01 reboot",
+                "sleep 5",
+                "open ssh",
+                "sleep 5",
+                "web01 bootId",
+                "open sudo via web01",
+                "close web01",
+            ],
+            result: "\"failed\" \"unknown\" changed true",
+            error: Some(Code::ELEVATION_FAILED),
+            ..web
+        },
+        Restart {
+            name: "the old boot id until the deadline",
+            timeout: Some(12 * SECOND),
+            boots: &[ID_1, ID_1],
+            requests: &[
+                "open ssh",
+                "web01 bootId",
+                "web01 reboot",
+                "sleep 5",
+                "open ssh",
+                "sleep 5",
+                "web01 bootId",
+                "sleep 2",
+                "close web01",
+            ],
+            result: UNKNOWN,
+            error: Some(Code::TIMEOUT),
+            ..web
+        },
+        Restart {
+            name: "a cancellation",
+            cancel_at: Some(7 * SECOND),
+            boots: &[ID_1],
+            requests: &[
+                "open ssh",
+                "web01 bootId",
+                "web01 reboot",
+                "sleep 5",
+                "open ssh",
+                "sleep 5",
+                "close web01",
+            ],
+            result: UNKNOWN,
+            error: Some(Code::CANCELED),
+            ..web
+        },
+        Restart {
+            name: "a machine with another key",
+            opens: &[LINUX, r#"{"machine":"web01","failure":{"code":"RCL5302"}}"#],
+            boots: &[ID_1],
+            requests: &[
+                "open ssh",
+                "web01 bootId",
+                "web01 reboot",
+                "sleep 5",
+                "open ssh",
+            ],
+            result: UNKNOWN,
+            error: Some(Code::HOST_KEY_REJECTED),
+            ..web
+        },
+        Restart {
+            name: "a reboot that the machine refuses",
+            answer: r#"{"failure":{"code":"RCL5006"}}"#,
+            opens: &[LINUX],
+            boots: &[ID_1],
+            requests: &["open ssh", "web01 bootId", "web01 reboot", "close web01"],
+            result: UNKNOWN,
+            error: Some(Code::OPERATION_FAILED),
+            ..web
+        },
+        web,
+    ];
+    for r in rows {
+        let mut steps = vec![bind(0, 1, &SSH, &deploy()), bind(1, 2, &SUDO, &[])];
+        if r.before {
+            steps.push(Step::Invoke(on(1, 3, "true")));
+        }
+        let mut reboot = Invocation::new(&REBOOT, at(4))
+            .target(row(r.target))
+            .policy(Policy::Attempts, lit(at(4), Value::int(2)));
+        if let Some(timeout) = r.timeout {
+            reboot = reboot.policy(Policy::Timeout, lit(at(4), Value::duration(timeout)));
+        }
+        steps.push(Step::Invoke(reboot));
+        let p = with_sessions(
+            vec![
+                self::web(),
+                SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(row(0)),
+            ],
+            steps,
+        );
+        let mut world = vec![entry("reboot", "{}", r.answer).on(if r.target == 0 {
+            "web01"
+        } else {
+            "web01-root"
+        })];
+        if r.before {
+            world.push(entry("exec", r#"{"cmd":["true"]}"#, DONE).on("web01-root"));
+        }
+        let (world, harness) = start(Case {
+            world,
+            cancel_at: r.cancel_at,
+            opens: r.opens.to_vec(),
+            boots: r.boots.to_vec(),
+            ..Case::default()
+        });
+        let mut sink = Rebooted::default();
+        let result = run_into(&p, &world, &Run, &mut sink);
+        drop(world);
+        let t = harness.join().unwrap();
+        assert_eq!(t.error, None, "{}", r.name);
+        assert_eq!(error_code(&result), r.error, "{}", r.name);
+        assert_eq!(short(&t.requests), r.requests, "{}", r.name);
+        let machine = if r.target == 0 { "web01" } else { "web01-root" };
+        assert_eq!(
+            sink.0,
+            [format!("started on {machine}"), r.result.to_owned()],
+            "{}",
+            r.name
+        );
+    }
+}
+
+/// `reboot` refuses the machine of the program, also through a `sudo`,
+/// before a session opens. A dry run leaves it out: it reads no boot id and
+/// opens no session (operations.md, section 5.3).
+#[test]
+fn a_reboot_of_the_machine_of_the_program_is_refused() {
+    let sudo = || SessionRow::new(SessionKind::Undeclared, "sudo", Some(&SUDO));
+    let rows: [(Vec<SessionRow>, &str); 2] = [(vec![], "local"), (vec![sudo()], "-")];
+    for (sessions, machine) in rows {
+        let through = !sessions.is_empty();
+        let mut reboot = Invocation::new(&REBOOT, at(1));
+        if through {
+            reboot = reboot.target(row(0));
+        }
+        let p = with_sessions(sessions, vec![Step::Invoke(reboot)]);
+        let (world, harness) = start(Case::default());
+        let mut sink = Rebooted::default();
+        let result = run_into(&p, &world, &Run, &mut sink);
+        drop(world);
+        let t = harness.join().unwrap();
+        assert_eq!(
+            error_code(&result),
+            Some(Code::OPERATION_FAILED),
+            "{machine}"
+        );
+        assert_eq!(t.requests, [""; 0], "{machine}");
+        assert_eq!(
+            sink.0,
+            [
+                format!("started on {machine}"),
+                "\"failed\" \"notStarted\" changed false".to_owned()
+            ]
+        );
+    }
+    let p = with_sessions(
+        vec![web()],
+        vec![
+            bind(0, 1, &SSH, &deploy()),
+            Step::Invoke(Invocation::new(&REBOOT, at(2)).target(row(0))),
+        ],
+    );
+    let (world, harness) = start(Case::default());
+    let result = run_as(&p, &world, &DryRun);
+    drop(world);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(harness.join().unwrap().requests, [""; 0]);
 }

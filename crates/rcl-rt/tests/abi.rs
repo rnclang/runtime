@@ -824,7 +824,7 @@ fn the_tables_name_their_fields() {
 /// `output`.
 #[test]
 fn the_operations_name_their_arguments_and_results() {
-    let want: [(&str, &str, &[&str], &[&str]); 24] = [
+    let want: [(&str, &str, &[&str], &[&str]); 25] = [
         ("rcl_op_message", "core/message", &["text"], &[]),
         (
             "rcl_op_exec",
@@ -880,6 +880,7 @@ fn the_operations_name_their_arguments_and_results() {
             &["length", "alphabet", "path", "owner", "group", "mode"],
             &[],
         ),
+        ("rcl_op_reboot", "core/reboot", &[], &[]),
         (
             "rcl_op_http_get",
             "net/http.get",

@@ -320,6 +320,8 @@ pub struct OpCx<'a> {
     /// Whether the step marks a field of its result as sensitive. A message
     /// then quotes nothing of the result (secrets.md, section 3).
     pub sensitive: bool,
+    /// The session of the try, or `None` on the machine of the program.
+    pub session: Option<&'a dyn SystemSession>,
 }
 
 impl<'a> OpCx<'a> {
@@ -330,6 +332,32 @@ impl<'a> OpCx<'a> {
             deadline: self.deadline,
         }
     }
+}
+
+/// The session of a try, for `reboot`: the operation that works on a session
+/// and not only on its machine (design/runtime.md, section 13.18).
+pub trait SystemSession {
+    /// Reads the boot id of the system through the connection that the
+    /// session has now. A connection that is lost during the call is lost
+    /// for the session too.
+    fn boot_id(&self) -> Result<String, Failure>;
+
+    /// Starts the restart of the system. The connection is lost then, with
+    /// those of the sessions on the same system: the session below a `sudo`,
+    /// and every session that works through one of them. The loss of the
+    /// connection during the call is no failure.
+    fn restart(&self) -> Result<(), Failure>;
+
+    /// Whether the session is open now.
+    fn is_open(&self) -> bool;
+
+    /// Makes one try to open the session, with the sessions that it works
+    /// through.
+    fn open(&self) -> Result<(), Failure>;
+
+    /// Opens the sessions again that worked through the connection of the
+    /// session when the restart began.
+    fn reopen(&self) -> Result<(), Failure>;
 }
 
 /// An operation: the primitive work of a step.
@@ -371,6 +399,13 @@ pub trait Operation: Send + Sync {
     /// has the session of its step without opening it.
     fn needs_session(&self) -> bool {
         self.info().host
+    }
+
+    /// Whether the operation refuses the machine of the program: a session
+    /// of the type `local`, and one that works through it. The engine then
+    /// opens nothing for a try there, and the try has no session.
+    fn refuses_program(&self) -> bool {
+        false
     }
 
     /// Whether the invocation only reads, so that its `changed` is always

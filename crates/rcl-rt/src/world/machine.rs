@@ -16,6 +16,7 @@
 //! | `create` | `random.string` with the arguments of the scope |
 //! | `existing` | `random.string` with the arguments of the scope and `dryRun: true` |
 //! | `network` | The network operation of the scope, with the arguments that reach a machine ([`Answers`](host::Answers)) |
+//! | `boot_id`, `reboot` | `bootId` without `args`, and `reboot`, inside a scope or not: the operation `reboot` reads the boot id again on the machine of the session that it opened again |
 //!
 //! A stream among the arguments is `{$stream: {file: …}}` if its file is on
 //! the machine of the call, and otherwise the bytes that the engine read
@@ -23,8 +24,8 @@
 //! `fs.open` can have `content` and a `failure`: the bytes that arrived, and
 //! then the failure of the read.
 //!
-//! Outside a scope only `stat` and `read` can be asked; every other call
-//! fails with `RCL5006`.
+//! Outside a scope only `stat`, `read`, `boot_id` and `reboot` can be asked;
+//! every other call fails with `RCL5006`.
 //!
 //! A call takes the `duration` of its answer on the clock of the case. If
 //! the deadline of the try or the cancellation of the run comes first, the
@@ -105,6 +106,11 @@ impl Machine {
             .text("machine", &self.name)
             .text("operation", operation)
             .object("args", args);
+        self.reply(operation, request)
+    }
+
+    /// Sends the request `call` for `operation` and reads its answer.
+    fn reply(&self, operation: &str, request: Request) -> Result<Reply, Failure> {
         let Some(answer) = self.channel.request(request) else {
             return Err(protocol(format!(
                 "the harness did not answer the call of {operation} on {}",
@@ -411,6 +417,26 @@ impl host::Machine for Machine {
     fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
         self.read_file(path, &self.unscoped())
     }
+
+    fn boot_id(&self, watch: &Watch<'_>) -> Result<String, Failure> {
+        let request = Request::new("call")
+            .text("machine", &self.name)
+            .text("operation", "bootId");
+        let reply = self.reply("bootId", request)?;
+        let fields = self.finish("bootId", reply, watch)?;
+        match fields.value("output", &Type::String)?.as_str() {
+            Some(id) => Ok(id.to_owned()),
+            None => Err(protocol("the result of bootId has no output")),
+        }
+    }
+
+    /// The entry of `world` for `reboot` has no result (sessions.md,
+    /// section 9).
+    fn reboot(&self, watch: &Watch<'_>) -> Result<(), Failure> {
+        let mut reply = self.call("reboot", [])?;
+        reply.result.get_or_insert_default();
+        self.finish("reboot", reply, watch).map(|_| ())
+    }
 }
 
 /// The machine inside the try of one operation.
@@ -536,6 +562,14 @@ impl host::Machine for Scoped<'_> {
 
     fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
         self.machine.stat_in(path, &self.op.watch)
+    }
+
+    fn boot_id(&self, watch: &Watch<'_>) -> Result<String, Failure> {
+        self.machine.boot_id(watch)
+    }
+
+    fn reboot(&self, watch: &Watch<'_>) -> Result<(), Failure> {
+        self.machine.reboot(watch)
     }
 
     fn list(&self, _: &str) -> Result<Vec<FileInfo>, Failure> {

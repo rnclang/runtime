@@ -1361,6 +1361,129 @@ fn the_kernel_is_the_name_that_uname_prints() {
     }
 }
 
+/// Writes the program `name` with the lines `body` into `dir`.
+fn stub(dir: &Path, name: &str, body: &str) {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The boot id is the one of the kernel on Linux, and the second of
+/// `kern.boottime` on macOS (operations.md, section 5.3).
+#[test]
+fn the_boot_id_is_the_one_of_the_system() {
+    let clock = SystemClock::new();
+    for shell in shells("boot") {
+        let machine = shell.machine(true);
+        let id = machine
+            .boot_id(&watch(&clock, Some(10 * SECOND)))
+            .unwrap_or_else(|f| panic!("{}: {f}", shell.name));
+        if cfg!(target_os = "linux") {
+            let file = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+            assert_eq!(id, file.trim_end(), "{}", shell.name);
+            continue;
+        }
+        assert!(id.parse::<u64>().is_ok(), "{}: {id:?}", shell.name);
+        let rows = [
+            (
+                "echo '{ sec = 1700000000, usec = 123456 } Tue Nov 14 22:13:20 2023'",
+                Ok("1700000000"),
+            ),
+            ("exit 1", Err("sysctl does not know kern.boottime")),
+            ("exit 0", Err("is empty")),
+        ];
+        for (body, want) in rows {
+            let dir = scratch(&format!("boot-programs-{}", shell.name));
+            stub(&dir, "sysctl", body);
+            let path = format!("{}:{}", dir.display(), shell.path());
+            let machine = Posix::new("m", Arc::new(Spawn::new().leader(true).env("PATH", &path)));
+            match (machine.boot_id(&watch(&clock, Some(10 * SECOND))), want) {
+                (Ok(id), Ok(want)) => assert_eq!(id, want, "{}", shell.name),
+                (Err(f), Err(want)) => {
+                    assert_eq!(f.code, Code::OPERATION_FAILED, "{}: {f}", shell.name);
+                    assert!(f.message.contains(want), "{}: {f}", shell.name);
+                }
+                (got, _) => panic!("{} {body}: {got:?}", shell.name),
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// `reboot` starts `systemctl reboot`, or `shutdown -r now` without
+/// `systemctl` (sessions.md, section 5.3). The programs here only write down
+/// how they were started: a row whose program is not one of the test does
+/// not run.
+#[test]
+fn a_reboot_starts_the_program_of_the_system() {
+    // The script searches these directories after those of PATH.
+    let real = ["/usr/sbin/systemctl", "/sbin/systemctl"]
+        .iter()
+        .any(|p| Path::new(p).exists());
+    const NOTE: &str = "echo \"${0##*/} $*\" >>\"${0%/*}/log\"";
+    // What the program does after its note, the programs of the machine, the
+    // note, and the failure.
+    type Row = (
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        Option<(Code, Progress)>,
+    );
+    let rows: [Row; 4] = [
+        ("", &["systemctl", "shutdown"], "systemctl reboot\n", None),
+        ("", &["shutdown"], "shutdown -r now\n", None),
+        (
+            "echo 'Access denied' >&2; exit 1",
+            &["systemctl", "shutdown"],
+            "systemctl reboot\n",
+            Some((Code::OPERATION_FAILED, Progress::Unknown)),
+        ),
+        // The shutdown ends the shell of the call too.
+        (
+            "kill -KILL 0",
+            &["systemctl", "shutdown"],
+            "systemctl reboot\n",
+            Some((Code::CONNECTION_LOST, Progress::Unknown)),
+        ),
+    ];
+    let clock = SystemClock::new();
+    for shell in shells("reboot") {
+        for (then, programs, log, want) in &rows {
+            if real && !programs.contains(&"systemctl") {
+                eprintln!("skipped: this machine has systemctl in /usr/sbin or /sbin");
+                continue;
+            }
+            let dir = scratch(&format!("reboot-programs-{}", shell.name));
+            for program in *programs {
+                stub(&dir, program, &format!("{NOTE}\n{then}"));
+            }
+            // Only the shell and the programs of the test. The shell of the
+            // call leads a group of its own, so the signal of the last row
+            // stays in it.
+            let path = format!("{}:{}", shell.dir.display(), dir.display());
+            let machine = Posix::new("m", Arc::new(Spawn::new().leader(true).env("PATH", &path)));
+            let failure = machine.reboot(&watch(&clock, Some(10 * SECOND))).err();
+            assert_eq!(
+                fs::read_to_string(dir.join("log")).unwrap_or_default(),
+                *log,
+                "{} {then:?}: {failure:?}",
+                shell.name
+            );
+            assert_eq!(
+                failure.as_ref().map(|f| (f.code, f.progress)),
+                *want,
+                "{} {then:?}: {failure:?}",
+                shell.name
+            );
+            if then.starts_with("echo") {
+                let message = failure.unwrap().message;
+                assert!(message.contains("Access denied"), "{message}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 #[test]
 fn the_scripts_use_only_the_programs_of_sessions_md() {
     let sessions = fs::read_to_string(rcl_spec::dir().join("spec/sessions.md")).unwrap();
@@ -1380,6 +1503,12 @@ fn the_scripts_use_only_the_programs_of_sessions_md() {
     // Used only where it is there: same.sh looks for it first, and the
     // runtime compares the files itself on a machine without it.
     allowed.push("cmp".into());
+    // The programs of `reboot`, in a paragraph of their own.
+    let reboot = sessions
+        .lines()
+        .find(|l| l.starts_with("`reboot` ([operations.md]"))
+        .expect("the paragraph of reboot in section 5.3");
+    allowed.extend(reboot.split('`').skip(1).step_by(2).map(str::to_owned));
     // Built into every POSIX shell, and the words of its grammar.
     let builtins = [
         "[", "break", "case", "cd", "command", "continue", "esac", "eval", "exec", "exit",

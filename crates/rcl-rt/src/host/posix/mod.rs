@@ -74,7 +74,7 @@ pub const BOOTSTRAP: &str = concat!(
 pub const COMMAND: [&str; 5] = ["sh", "-c", "eval \"$1\"", "rcl", BOOTSTRAP];
 
 /// The scripts, by name, for tests that read them.
-pub const SCRIPTS: [(&str, &str); 16] = [
+pub const SCRIPTS: [(&str, &str); 18] = [
     ("prelude.sh", PRELUDE),
     ("stat.sh", STAT),
     ("list.sh", LIST),
@@ -91,6 +91,8 @@ pub const SCRIPTS: [(&str, &str); 16] = [
     ("exec.sh", EXEC),
     ("kill.sh", KILL),
     ("kernel.sh", KERNEL),
+    ("bootid.sh", BOOT_ID),
+    ("reboot.sh", REBOOT),
 ];
 
 const PRELUDE: &str = include_str!("prelude.sh");
@@ -109,6 +111,8 @@ const CREATE: &str = include_str!("create.sh");
 const EXEC: &str = include_str!("exec.sh");
 const KILL: &str = include_str!("kill.sh");
 const KERNEL: &str = include_str!("kernel.sh");
+const BOOT_ID: &str = include_str!("bootid.sh");
+const REBOOT: &str = include_str!("reboot.sh");
 
 /// The input of a command: the transport copies it to the standard input
 /// and then closes that.
@@ -545,6 +549,34 @@ impl Machine for Posix {
             .run(LINK, script, empty(), None)
             .map_err(|f| about(f, path))?;
         Ok(text(&done.stdout).trim_end() == "changed")
+    }
+
+    fn boot_id(&self, watch: &Watch<'_>) -> Result<String, Failure> {
+        let mut script = Script::new();
+        script.var("rcl_p", &self.name);
+        let done = self
+            .run(BOOT_ID, script, empty(), Some(watch))
+            .map_err(cut_off)?;
+        Ok(text(&done.stdout).trim_end().to_owned())
+    }
+
+    fn reboot(&self, watch: &Watch<'_>) -> Result<(), Failure> {
+        let mut script = Script::new();
+        script.var("rcl_p", &self.name);
+        match self.run(REBOOT, script, empty(), Some(watch)) {
+            Ok(_) => Ok(()),
+            // The script knows that nothing started only when the machine
+            // has no program for it.
+            Err(f) if f.progress == Progress::Completed => Err(Failure {
+                progress: if f.code == Code::START_FAILED {
+                    Progress::NotStarted
+                } else {
+                    Progress::Unknown
+                },
+                ..f
+            }),
+            Err(f) => Err(cut_off(f)),
+        }
     }
 }
 
@@ -1171,6 +1203,19 @@ fn about(failure: Failure, path: &str) -> Failure {
     }
     Failure {
         message: format!("{path} {}", failure.message),
+        ..failure
+    }
+}
+
+/// The failure of a script of `reboot`: a system that goes down can end the
+/// shell of the call before the connection, and the connection is lost with
+/// it.
+fn cut_off(failure: Failure) -> Failure {
+    if failure.code != Code::FILE_ERROR || failure.progress != Progress::Unknown {
+        return failure;
+    }
+    Failure {
+        code: Code::CONNECTION_LOST,
         ..failure
     }
 }

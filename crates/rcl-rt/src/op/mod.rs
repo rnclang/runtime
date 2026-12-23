@@ -21,6 +21,7 @@ pub mod net;
 pub mod probe;
 pub mod prompt;
 pub mod random;
+pub mod reboot;
 pub mod sleep;
 
 pub use directory::DIRECTORY;
@@ -36,4 +37,5 @@ pub use net::{
 pub use probe::PROBE;
 pub use prompt::{PROMPT, PROMPT_SECRET};
 pub use random::RANDOM_STRING;
+pub use reboot::REBOOT;
 pub use sleep::SLEEP;

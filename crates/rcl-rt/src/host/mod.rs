@@ -690,6 +690,23 @@ pub trait Machine: Send + Sync {
         Ok(Some(content))
     }
 
+    /// Reads the boot id: a value that the system makes new at every start
+    /// (operations.md, section 5.3). A machine that a session of another
+    /// type than `local` reaches has one.
+    fn boot_id(&self, watch: &Watch<'_>) -> Result<String, Failure> {
+        let _ = watch;
+        Err(unsupported(self.name(), "boot ids"))
+    }
+
+    /// Starts the restart of the system, without waiting for it
+    /// (operations.md, section 5.3). A connection that is lost during the
+    /// call is `RCL5304`, with the outcome `unknown` if the machine may have
+    /// got the command.
+    fn reboot(&self, watch: &Watch<'_>) -> Result<(), Failure> {
+        let _ = watch;
+        Err(unsupported(self.name(), "reboot"))
+    }
+
     /// Says where the machine opens its connections.
     ///
     /// `connect` and `settings` are not calls of this trait, because every

@@ -139,6 +139,11 @@ pub static rcl_op_prompt_secret: OpRef = &crate::op::PROMPT_SECRET;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_random_string: OpRef = &crate::op::RANDOM_STRING;
 
+/// The operation `reboot`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_reboot: OpRef = &crate::op::REBOOT;
+
 /// The operation `http.get`.
 #[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 #[allow(non_upper_case_globals)] // The name of a C symbol.
@@ -211,7 +216,7 @@ pub fn sessions() -> [(&'static str, &'static SessionInfo); 3] {
 /// The symbols of the operations with their facts, for `abi.json` of a
 /// pack. `cargo xtask pack` checks that the bitcode defines these symbols
 /// and those of [`sessions`], and no other.
-pub fn operations() -> [(&'static str, &'static OpInfo); 24] {
+pub fn operations() -> [(&'static str, &'static OpInfo); 25] {
     [
         ("rcl_op_message", rcl_op_message.info()),
         ("rcl_op_exec", rcl_op_exec.info()),
@@ -229,6 +234,7 @@ pub fn operations() -> [(&'static str, &'static OpInfo); 24] {
         ("rcl_op_prompt", rcl_op_prompt.info()),
         ("rcl_op_prompt_secret", rcl_op_prompt_secret.info()),
         ("rcl_op_random_string", rcl_op_random_string.info()),
+        ("rcl_op_reboot", rcl_op_reboot.info()),
         ("rcl_op_http_get", rcl_op_http_get.info()),
         ("rcl_op_http_post", rcl_op_http_post.info()),
         ("rcl_op_http_put", rcl_op_http_put.info()),
