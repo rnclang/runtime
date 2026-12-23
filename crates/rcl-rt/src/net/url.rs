@@ -76,6 +76,59 @@ impl Url {
         })
     }
 
+    /// The URL that `reference`, the header `Location` of an answer to this
+    /// URL, names (RFC 3986, section 5). The login of this URL does not go
+    /// over to it. An error says why the reference cannot be followed.
+    pub fn join(&self, reference: &str) -> Result<Url, &'static str> {
+        let reference = reference.split('#').next().unwrap_or_default();
+        let scheme = if self.secure { "https" } else { "http" };
+        if has_scheme(reference) {
+            return Url::parse(reference);
+        }
+        if reference.starts_with("//") {
+            return Url::parse(&format!("{scheme}:{reference}"));
+        }
+        if reference.chars().any(char::is_control) {
+            return Err("it has a control character");
+        }
+        let (path, _) = split_query(&self.target);
+        let reference = encode(reference);
+        let target = match reference.chars().next() {
+            None => self.target.clone(),
+            Some('?') => format!("{path}{reference}"),
+            Some(_) => {
+                let (to, query) = split_query(&reference);
+                let to = if to.starts_with('/') {
+                    without_dots(to)
+                } else {
+                    let directory = &path[..=path.rfind('/').unwrap_or(0)];
+                    without_dots(&format!("{directory}{to}"))
+                };
+                format!("{to}{query}")
+            }
+        };
+        Ok(Url {
+            login: None,
+            target,
+            ..self.clone()
+        })
+    }
+
+    /// Whether both URLs have the scheme, the host and the port of each
+    /// other.
+    pub fn same_place(&self, other: &Url) -> bool {
+        (self.secure, &self.host, self.port) == (other.secure, &other.host, other.port)
+    }
+
+    /// Adds `name` to the path if the path ends with `/`.
+    pub fn complete(&mut self, name: &str) {
+        let (path, _) = split_query(&self.target);
+        if path.ends_with('/') {
+            let at = path.len();
+            self.target.insert_str(at, &encode_segment(name));
+        }
+    }
+
     /// The host as a URL writes it: an IPv6 address in brackets.
     pub fn host_text(&self) -> String {
         if self.host.contains(':') {
@@ -101,6 +154,47 @@ impl Url {
     }
 }
 
+/// Whether a reference starts with a scheme.
+fn has_scheme(reference: &str) -> bool {
+    let Some((scheme, _)) = reference.split_once(':') else {
+        return false;
+    };
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+}
+
+/// Splits a target into the path and the rest, which starts with `?` or is
+/// empty.
+fn split_query(target: &str) -> (&str, &str) {
+    target.split_at(target.find('?').unwrap_or(target.len()))
+}
+
+/// Resolves the segments `.` and `..` of an absolute path (RFC 3986,
+/// section 5.2.4).
+fn without_dots(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut segments = path.split('/').skip(1).peekable();
+    while let Some(segment) = segments.next() {
+        let last = segments.peek().is_none();
+        match segment {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => {
+                out.push(segment);
+                continue;
+            }
+        }
+        if last {
+            out.push("");
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
 /// Splits `host:port`. The host keeps its brackets, and an empty port is
 /// none. `None` for a port that is no number up to 65535.
 pub(super) fn split_port(place: &str) -> Option<(&str, Option<u16>)> {
@@ -124,6 +218,20 @@ fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_graphic() && !b"\"<>".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Encodes a name as one segment of a path: only the characters that no URL
+/// gives a meaning to stay.
+fn encode_segment(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             out.push(char::from(byte));
         } else {
             let _ = write!(out, "%{byte:02X}");
@@ -230,6 +338,65 @@ mod tests {
         ] {
             let error = Url::parse(text).unwrap_err();
             assert!(!error.contains("secret"), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_reference_is_joined_with_its_url() {
+        let base = Url::parse("https://me:pass@h:81/a/b/c?q=1").unwrap();
+        for (reference, place, target) in [
+            ("", "https h:81", "/a/b/c?q=1"),
+            ("#part", "https h:81", "/a/b/c?q=1"),
+            ("?x", "https h:81", "/a/b/c?x"),
+            ("d", "https h:81", "/a/b/d"),
+            ("./d?y", "https h:81", "/a/b/d?y"),
+            ("../d/", "https h:81", "/a/d/"),
+            ("../../../d", "https h:81", "/d"),
+            ("..", "https h:81", "/a/"),
+            ("/x y", "https h:81", "/x%20y"),
+            ("/x/../y//z", "https h:81", "/y//z"),
+            ("d?../e", "https h:81", "/a/b/d?../e"),
+            ("//Other/x", "https other:443", "/x"),
+            ("http://other", "http other:80", "/"),
+            ("/a:b", "https h:81", "/a:b"),
+        ] {
+            let url = base.join(reference).unwrap();
+            let scheme = if url.secure { "https" } else { "http" };
+            assert_eq!(format!("{scheme} {}", url.place()), place, "{reference}");
+            assert_eq!(url.target, target, "{reference}");
+            assert_eq!(url.login, None, "{reference}");
+        }
+        for reference in ["ftp://h/", "mailto:a@b", "http:/x", "/a\r\nb", "//:x/"] {
+            assert!(base.join(reference).is_err(), "{reference:?}");
+        }
+    }
+
+    #[test]
+    fn the_same_place_has_scheme_host_and_port() {
+        let url = Url::parse("https://h/a").unwrap();
+        for (other, same) in [
+            ("https://H:443/b", true),
+            ("https://me@h/", true),
+            ("http://h:443/", false),
+            ("https://h:444/", false),
+            ("https://www.h/", false),
+        ] {
+            assert_eq!(url.same_place(&Url::parse(other).unwrap()), same, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_name_completes_a_path_that_ends_with_a_slash() {
+        for (text, name, target) in [
+            ("http://h/in/", "db.sql.gz", "/in/db.sql.gz"),
+            ("http://h", "a b?c#d%/\u{e9}", "/a%20b%3Fc%23d%25%2F%C3%A9"),
+            ("http://h/in/?key=1/", "x", "/in/x?key=1/"),
+            ("http://h/in", "x", "/in"),
+            ("http://h/in?key=1/", "x", "/in?key=1/"),
+        ] {
+            let mut url = Url::parse(text).unwrap();
+            url.complete(name);
+            assert_eq!(url.target, target, "{text}");
         }
     }
 

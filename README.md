@@ -60,7 +60,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-129 functions, 15 operation symbols, 2 session type symbols and 20 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+129 functions, 23 operation symbols, 2 session type symbols and 20 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -297,6 +297,14 @@ Pass the address of the operation symbol in a step. Each result starts with `sta
 | `rcl_op_prompt` | `core/prompt` | `text`, `default`, `allowEmpty` | | Ask `text` on the terminal of the program and give the line as `output`. An empty line gives `default`, the empty string with `allowEmpty`, or asks again. Without a terminal give `default`, or fail with `RCL5009` before the operation starts. Ask one prompt at a time, and have no default deadline. |
 | `rcl_op_prompt_secret` | `core/prompt.secret` | `text`, `default`, `confirm` | | Ask as `prompt` with the echo of the terminal off. With `confirm`, ask twice and ask both again if the answers differ. |
 | `rcl_op_random_string` | `core/random.string` | `length`, `alphabet`, `path`, `owner`, `group`, `mode` | | Give `length` characters of `alphabet` from the source of randomness of the system as `output`. With `path`, give the value of the file at the path, or create the file with the value and a line feed in one step through a new file and a hard link, with the mode `0o600` without `mode`. Fail with `RCL4005` at the operation for `owner`, `group` or `mode` without `path`. |
+| `rcl_op_http_get` | `net/http.get` | `url`, `headers`, `expect`, `maxBody`, `redirects`, `user`, `password`, `ca`, `connectTimeout` | `statusCode`, `headers`, `body` | Send a GET request and give the answer: its status, its headers with their names in lower case, and its body as text. Follow at most `redirects` redirections, and send `Authorization`, `Cookie` and the login only to the scheme, host and port of `url`. Accept a status from 200 to 299, or the one that `expect` names, and fail with `RCL5503` for another one. Fail with `RCL5008` and without the body for a body of more than `maxBody` bytes. |
+| `rcl_op_http_post` | `net/http.post` | `url`, `headers`, `body`, `expect`, `maxBody`, `readOnly`, `user`, `password`, `ca`, `connectTimeout` | `statusCode`, `headers`, `body` | Send a POST request with `body`, a string in UTF-8 or bytes, and give the answer as `http.get` does. Follow no redirection. `changed` is null, or false with `readOnly`, which also lets a dry run send the request and a failure with an unknown outcome be tried again. |
+| `rcl_op_http_put` | `net/http.put` | `url`, `headers`, `body`, `expect`, `maxBody`, `readOnly`, `user`, `password`, `ca`, `connectTimeout` | `statusCode`, `headers`, `body` | Send a PUT request as `http.post` does. A failure with an unknown outcome is tried again. |
+| `rcl_op_http_patch` | `net/http.patch` | `url`, `headers`, `body`, `expect`, `maxBody`, `readOnly`, `user`, `password`, `ca`, `connectTimeout` | `statusCode`, `headers`, `body` | Send a PATCH request as `http.post` does. |
+| `rcl_op_http_delete` | `net/http.delete` | `url`, `headers`, `expect`, `maxBody`, `readOnly`, `user`, `password`, `ca`, `connectTimeout` | `statusCode`, `headers`, `body` | Send a DELETE request without a body as `http.put` does. |
+| `rcl_op_http_check` | `net/http.check` | `url`, `headers`, `expect`, `user`, `password`, `ca`, `connectTimeout` | `statusCode` | Send a GET request, follow no redirection, and check the status without reading the body. |
+| `rcl_op_net_download` | `net/net.download` | `url`, `to`, `sha256`, `mode`, `headers`, `redirects`, `user`, `password`, `ca`, `connectTimeout` | | Make the file `to` have the content that `url` gives, in one step, as the write of `file` does. Send no request if the file has the digest `sha256` already. Fail with `RCL5506`, without another try, if the content has another digest. A failure leaves the old file. |
+| `rcl_op_net_upload` | `net/net.upload` | `path`, `to`, `method`, `headers`, `expect`, `user`, `password`, `ca`, `connectTimeout` | `statusCode` | Send the file `path` with its length to the URL `to` with the method `PUT` or `POST`. A URL whose path ends with `/` gets the name of the file. A failure before the request, such as a file that does not exist, sends nothing. |
 
 ### Session types
 

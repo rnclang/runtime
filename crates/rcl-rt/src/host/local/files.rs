@@ -5,7 +5,8 @@
 //! next to the target that only the user of the session can read; the
 //! content; the owner and the group; the final mode; the SELinux label;
 //! the command of `validate`; a flush of the new file; the copy for
-//! `backup`; the rename over the target. The rename is the point of
+//! `backup`; the rename over the target. Content from a reader is compared
+//! after it was written to the new file. The rename is the point of
 //! success. Every failure comes before it and removes the new file, so the
 //! target stays as it was. After it, `restorecon` for a path that had no
 //! file and the flush of the directory can only add warnings.
@@ -33,6 +34,9 @@ use crate::host::{
 
 /// The most symbolic links that `write` follows, as `SYMLOOP_MAX` of Linux.
 const LINKS: usize = 40;
+
+/// The size of the pieces in which content moves.
+const PIECE: usize = 64 * 1024;
 
 /// How much of the standard error of `validate` its failure shows.
 const TAIL: usize = 2048;
@@ -342,7 +346,8 @@ pub(super) fn list(path: &str) -> Result<Vec<FileInfo>, Failure> {
     Ok(infos)
 }
 
-pub(super) fn read(path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+/// Opens a regular file and says how many bytes it has.
+pub(super) fn open(path: &str) -> Result<(u64, File), Failure> {
     let p = Path::new(path);
     let opened = |e: io::Error| {
         if missing(&e) {
@@ -367,7 +372,7 @@ pub(super) fn read(path: &str) -> Result<Box<dyn Read + Send>, Failure> {
         return Err(wrong_kind(p, &metadata, "a regular file"));
     }
     blocking(&file).map_err(|e| system(&e, "read", p))?;
-    Ok(Box::new(file))
+    Ok((metadata.len(), file))
 }
 
 /// Clears `O_NONBLOCK`.
@@ -470,11 +475,22 @@ fn set_attributes(
     Ok(changed)
 }
 
-pub(super) fn write(
+/// `write` with the content of the request, or `write_from` with what
+/// `from` gives.
+pub(super) fn write<'a>(
     sys: &dyn System,
-    request: &WriteRequest,
+    request: &'a WriteRequest,
+    from: Option<&'a mut (dyn Read + 'a)>,
     watch: &Watch<'_>,
 ) -> Result<Written, Failure> {
+    let unseen = from.is_some();
+    let bytes = request.content.as_deref();
+    let mut rest = bytes.unwrap_or_default();
+    let content: Option<&mut dyn Read> = match from {
+        Some(from) => Some(from),
+        None if bytes.is_some() => Some(&mut rest),
+        None => None,
+    };
     let (target, linked) = follow(&request.path)?;
     let old = match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.is_file() => Some(metadata),
@@ -496,7 +512,7 @@ pub(super) fn write(
             Err(e) if missing(&e) => return Err(no_directory(&target)),
             Err(e) => return Err(system(&e, "examine", dir)),
         }
-        let Some(content) = &request.content else {
+        let Some(content) = content else {
             return Err(not_found(Path::new(&request.path)));
         };
         if request.compare {
@@ -513,23 +529,27 @@ pub(super) fn write(
             mode: wanted
                 .mode
                 .unwrap_or(if request.sensitive { 0o600 } else { 0o644 }),
+            unseen,
         };
-        return new.write(sys, &mut content.as_slice(), request, None, watch);
+        return new.write(sys, content, request, None, watch);
     };
-    let Some(content) = &request.content else {
+    let same = match bytes {
+        _ if unseen => {
+            // A file that may not be read is `RCL5202` here too, before
+            // the content is asked for.
+            File::open(&target).map_err(|e| system(&e, "read", &target))?;
+            false
+        }
+        Some(bytes) => same_content(&target, &old, bytes)?,
+        None => true,
+    };
+    let Some(content) = content.filter(|_| !same) else {
         let changed = set_attributes(&target, &old, &wanted, 0o7777, request.compare)?;
         return Ok(Written {
             changed,
             warnings: Vec::new(),
         });
     };
-    if same_content(&target, &old, content)? {
-        let changed = set_attributes(&target, &old, &wanted, 0o7777, request.compare)?;
-        return Ok(Written {
-            changed,
-            warnings: Vec::new(),
-        });
-    }
     if request.compare {
         return Ok(Written {
             changed: true,
@@ -542,12 +562,92 @@ pub(super) fn write(
         uid: wanted.uid.or(Some(old.uid())),
         gid: wanted.gid.or(Some(old.gid())),
         mode: wanted.mode.unwrap_or(old.mode() & 0o7777),
+        unseen,
     };
     let backup = request.backup.as_deref().map(|path| Backup {
         path,
         mode: if linked { 0o600 } else { old.mode() & 0o7777 },
     });
-    new.write(sys, &mut content.as_slice(), request, backup, watch)
+    let written = new.write(sys, content, request, backup, watch)?;
+    if !written.changed {
+        // The reader gave the content that the target has.
+        let changed = set_attributes(&target, &old, &wanted, 0o7777, false)?;
+        return Ok(Written { changed, ..written });
+    }
+    Ok(written)
+}
+
+/// Writes what a reader gives to the new file at `path`, piece by piece,
+/// until its end or a stop of `watch`.
+fn pour(from: &mut dyn Read, to: &mut File, path: &Path, watch: &Watch<'_>) -> Result<(), Failure> {
+    let mut piece = vec![0u8; PIECE];
+    loop {
+        if let Some(code) = watch.stop() {
+            let why = if code == Code::CANCELED {
+                "the run was canceled"
+            } else {
+                "the deadline passed"
+            };
+            return Err(fail(
+                code,
+                format!("{why} before the whole content arrived; the target is unchanged"),
+            ));
+        }
+        let n = match from.read(&mut piece) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(match Failure::from_io(e) {
+                    // The target is as it was, however far the source got.
+                    Ok(f) if f.progress == Progress::Unknown && f.code != Code::CONNECTION_LOST => {
+                        Failure {
+                            progress: Progress::Completed,
+                            ..f
+                        }
+                    }
+                    Ok(f) => f,
+                    Err(e) => fail(Code::FILE_ERROR, format!("the content cannot be read: {e}")),
+                });
+            }
+        };
+        to.write_all(&piece[..n])
+            .map_err(|e| system(&e, "write", path))?;
+    }
+}
+
+/// Whether two regular files have the same content.
+fn same_files(a: &Path, b: &Path) -> Result<bool, Failure> {
+    let open = |path: &Path| {
+        let file = File::open(path).map_err(|e| system(&e, "read", path))?;
+        let size = file.metadata().map_err(|e| system(&e, "examine", path))?;
+        Ok((file, size.len()))
+    };
+    let ((mut a_file, a_size), (mut b_file, b_size)) = (open(a)?, open(b)?);
+    if a_size != b_size {
+        return Ok(false);
+    }
+    let (mut a_piece, mut b_piece) = (vec![0u8; PIECE], vec![0u8; PIECE]);
+    let mut left = a_size;
+    while left > 0 {
+        let n = usize::try_from(left).unwrap_or(PIECE).min(PIECE);
+        // A file that got shorter meanwhile is another content.
+        for (file, piece, path) in [
+            (&mut a_file, &mut a_piece, a),
+            (&mut b_file, &mut b_piece, b),
+        ] {
+            match file.read_exact(&mut piece[..n]) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(e) => return Err(system(&e, "read", path)),
+            }
+        }
+        if a_piece[..n] != b_piece[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
 }
 
 /// Reads a file that exists and compares it with `content`. The file is
@@ -558,7 +658,7 @@ fn same_content(path: &Path, metadata: &Metadata, content: &[u8]) -> Result<bool
         return Ok(false);
     }
     let mut rest = content;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; PIECE];
     loop {
         let n = file.read(&mut buf).map_err(|e| system(&e, "read", path))?;
         if n == 0 {
@@ -584,9 +684,15 @@ struct New<'a> {
     uid: Option<u32>,
     gid: Option<u32>,
     mode: u32,
+    /// The content comes from a reader of the caller, so nobody compared it
+    /// with that of the target yet.
+    unseen: bool,
 }
 
 impl New<'_> {
+    /// Writes the new file and lets it take the place of the target. If the
+    /// content is `unseen` and turns out to be the one that the target has,
+    /// the target stays, and nothing changed.
     fn write(
         &self,
         sys: &dyn System,
@@ -600,9 +706,15 @@ impl New<'_> {
         let mut temp = Temp::create(sys, dir, target)?;
         let step = |step: Step, temp: &Temp| sys.before(step, &temp.path);
 
-        step(Step::Content, &temp)
-            .and_then(|()| io::copy(content, &mut temp.file).map(drop))
-            .map_err(|e| system(&e, "write", &temp.path))?;
+        step(Step::Content, &temp).map_err(|e| system(&e, "write", &temp.path))?;
+        if self.unseen {
+            pour(content, &mut temp.file, &temp.path, watch)?;
+            if self.old.is_some() && same_files(&temp.path, target)? {
+                return Ok(Written::default());
+            }
+        } else {
+            io::copy(content, &mut temp.file).map_err(|e| system(&e, "write", &temp.path))?;
+        }
 
         step(Step::Owner, &temp)
             .and_then(|()| {
@@ -751,6 +863,7 @@ fn copy(
         uid: old.as_ref().map(MetadataExt::uid),
         gid: old.as_ref().map(MetadataExt::gid),
         mode: backup.mode,
+        unseen: false,
     };
     let plain = WriteRequest::default();
     new.write(sys, &mut source, &plain, None, watch)

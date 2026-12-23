@@ -19,7 +19,7 @@
 //!
 //! A `failure` that the harness answers gets the outcome of its code, as
 //! operations.md, section 7, sessions.md, section 6.1, and network.md,
-//! section 3, give it ([`progress`]). For `exec`, a failure can stand next
+//! section 9.1, give it ([`progress`]). For `exec`, a failure can stand next
 //! to a result: `RCL5104` is a process that a signal ended, with its
 //! outputs; `RCL5003`, `RCL5004` and `RCL5304` are a process that the
 //! machine ended, with what arrived; any other code is the failure of the
@@ -63,12 +63,12 @@ pub const ENV: &str = "RUNCIL_WORLD";
 
 /// The outcome of a failure that the harness reports, by its code: the
 /// tables of operations.md, section 7, of sessions.md, section 6.1, and of
-/// network.md, section 3. A code that none of them lists has the outcome of
+/// network.md, section 9.1. A code that none of them lists has the outcome of
 /// `RCL5006`, `unknown`.
 pub fn progress(code: Code) -> Progress {
     match code.0 {
-        5009 | 5102 | 5103 | 5301..=5303 | 5305..=5307 => Progress::NotStarted,
-        5001 | 5005 | 5007 | 5008 | 5101 | 5104 | 5201..=5206 => Progress::Completed,
+        5009 | 5102 | 5103 | 5301..=5303 | 5305..=5307 | 5501 | 5502 => Progress::NotStarted,
+        5001 | 5005 | 5007 | 5008 | 5101 | 5104 | 5201..=5206 | 5503 | 5506 => Progress::Completed,
         _ => Progress::Unknown,
     }
 }

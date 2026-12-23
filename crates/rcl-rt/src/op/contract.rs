@@ -1,6 +1,7 @@
-//! The facts of the operations of `contracts/core.yaml`.
+//! The facts of the operations of `contracts/core.yaml` and
+//! `contracts/net.yaml`.
 //!
-//! The build script writes this module from the pinned contract file
+//! The build script writes this module from the pinned contract files
 //! (design/runtime.md, section 3.3): the record types of the contract, such
 //! as [`FILE_INFO_TYPE`], an [`OpInfo`] for every operation, with its result
 //! type, and a module of argument indexes in the order of the contract, such
@@ -14,3 +15,4 @@ use crate::session::{Constant, Profile, SessionInfo, Setting, SettingType};
 use crate::value::{RecordType, StrRef};
 
 include!(concat!(env!("OUT_DIR"), "/core.rs"));
+include!(concat!(env!("OUT_DIR"), "/net.rs"));

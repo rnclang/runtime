@@ -28,7 +28,7 @@ use crate::diag::Code;
 use crate::host::local::Local;
 use crate::host::{Connection, Failure, Machine, NetSettings, Network, Progress, Route};
 
-pub use message::{Answer, Body};
+pub use message::{Answer, Body, basic};
 pub use url::Url;
 
 /// What a request sends. The headers of the caller come after those of the
@@ -53,6 +53,9 @@ pub enum Content<'a> {
     /// The bytes of a reader to its end, in chunks. An error of the reader
     /// that was made from a [`Failure`] is the failure of the request.
     Stream(&'a mut dyn Read),
+    /// This many bytes of a reader, with their length. A reader that ends
+    /// earlier fails the request.
+    Sized(u64, &'a mut dyn Read),
 }
 
 /// A client for the requests of one try of an operation.
@@ -82,6 +85,14 @@ impl<'a> Client<'a> {
         let network = match machine.network()? {
             Route::Program => &Local,
             Route::Session(network) => network,
+            #[cfg(feature = "world")]
+            Route::Answered(_) => {
+                return Err(Failure::new(
+                    Code::OPERATION_FAILED,
+                    Progress::NotStarted,
+                    "a scripted machine has no network",
+                ));
+            }
         };
         Ok(Client {
             network,

@@ -1,0 +1,292 @@
+//! The network operations (network.md): the requests `http.get` to
+//! `http.delete` and `http.check`, `net.download` and `net.upload`.
+//!
+//! The client is the module [`net`](crate::net). The operations check the
+//! arguments, follow redirections, keep the credentials at the first
+//! server, and judge the answer. No message holds more of a URL than its
+//! host and its port, and that only if the URL is public.
+
+mod download;
+mod request;
+#[cfg(feature = "world")]
+mod scripted;
+mod upload;
+
+use std::time::Duration;
+
+pub use download::{Download, NET_DOWNLOAD};
+pub use request::{HTTP_CHECK, HTTP_DELETE, HTTP_GET, HTTP_PATCH, HTTP_POST, HTTP_PUT, Http};
+pub use upload::{NET_UPLOAD, Upload};
+
+use crate::diag::Code;
+use crate::engine::op::ArgError;
+use crate::engine::{Args, OpCx, OpInfo, Outcome};
+use crate::host::{Failure, Progress};
+use crate::net::{Answer, Client, Content, Request, Url, basic};
+use crate::op::fs::check_range;
+use crate::value::Value;
+
+/// `connectTimeout` without the argument: 30 seconds.
+const CONNECT_TIMEOUT: i64 = 30_000_000_000;
+
+/// How many redirections are followed without the argument.
+const REDIRECTS: i64 = 10;
+
+/// The argument `name`, or Missing if the contract has none.
+fn arg<'a>(info: &OpInfo, args: &'a Args, name: &str) -> &'a Value {
+    const MISSING: &Value = &Value::MISSING;
+    info.arg_index(name).map_or(MISSING, |i| args.get(i))
+}
+
+/// The argument `redirects`, or 0 for an operation that follows none.
+fn redirects(info: &OpInfo, args: &Args) -> i64 {
+    if info.arg_index("redirects").is_none() {
+        return 0;
+    }
+    arg(info, args, "redirects").as_int().unwrap_or(REDIRECTS)
+}
+
+/// Whether `text` is a token of HTTP: a name that a header can have.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Checks the arguments that the network operations share (network.md,
+/// section 4). `url` is the name of the argument that holds the URL.
+fn check(info: &OpInfo, args: &Args, url: &str) -> Result<(), ArgError> {
+    let bad = |name: &str, why: &str| {
+        Err(ArgError {
+            index: info.arg_index(name).unwrap_or_default(),
+            message: format!("{name} of {} {why}", info.name),
+        })
+    };
+    match arg(info, args, url).as_str().map(Url::parse) {
+        Some(Ok(_)) => {}
+        Some(Err(why)) => return bad(url, &format!("is not a usable URL: {why}")),
+        None => return bad(url, "is required"),
+    }
+    if let Some(headers) = arg(info, args, "headers").as_map() {
+        // The names are public, the values are not (network.md, section 4.2).
+        for (name, value) in headers.iter() {
+            if !is_token(name) {
+                return bad(
+                    "headers",
+                    &format!("has the name {name:?}, which HTTP does not allow"),
+                );
+            }
+            if value
+                .as_str()
+                .is_some_and(|v| v.contains(['\r', '\n', '\0']))
+            {
+                return bad(
+                    "headers",
+                    &format!("has a line break or U+0000 in the value of {name}"),
+                );
+            }
+        }
+    }
+    if arg(info, args, "user")
+        .as_str()
+        .is_some_and(|user| user.contains(':'))
+    {
+        return bad("user", "has a colon, which ends a user name in a request");
+    }
+    if arg(info, args, "connectTimeout")
+        .as_duration()
+        .is_some_and(|limit| limit < 1)
+    {
+        return bad("connectTimeout", "must be above 0s");
+    }
+    for (name, range) in [
+        ("expect", 100..=599),
+        ("maxBody", 0..=i64::MAX),
+        ("redirects", 0..=i64::MAX),
+        ("mode", 0..=0o7777),
+    ] {
+        if let Some(index) = info.arg_index(name) {
+            check_range(info, args, index, range)?;
+        }
+    }
+    Ok(())
+}
+
+/// The requests of one try: the client with the first URL, the headers and
+/// the credentials of the author.
+struct Requests<'a> {
+    client: Client<'a>,
+    first: Url,
+    headers: Vec<(String, String)>,
+    login: Option<(String, String)>,
+}
+
+impl<'a> Requests<'a> {
+    /// The requests to the URL in the argument `url`, whose value passed
+    /// [`check`].
+    fn new(
+        cx: &'a OpCx<'_>,
+        info: &OpInfo,
+        args: &'a Args,
+        url: &str,
+    ) -> Result<Requests<'a>, Failure> {
+        let text = |name| arg(info, args, name).as_str();
+        let mut first = Url::parse(text(url).unwrap_or_default()).map_err(|why| {
+            Failure::new(
+                Code::INVALID_ARGUMENT,
+                Progress::NotStarted,
+                format!("{url} of {} is not a usable URL: {why}", info.name),
+            )
+        })?;
+        let in_url = first.login.take();
+        let login = match (text("user"), text("password")) {
+            (None, None) => in_url,
+            (user, password) => Some((
+                user.unwrap_or_default().to_owned(),
+                password.unwrap_or_default().to_owned(),
+            )),
+        };
+        let headers = arg(info, args, "headers")
+            .as_map()
+            .map(|headers| {
+                headers
+                    .iter()
+                    .map(|(name, value)| {
+                        let value = value.as_str().unwrap_or_default();
+                        (name.to_owned(), value.to_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let limit = arg(info, args, "connectTimeout")
+            .as_duration()
+            .unwrap_or(CONNECT_TIMEOUT);
+        let public = info.arg_index(url).is_some_and(|i| args.public(i));
+        Ok(Requests {
+            client: Client::new(
+                cx.machine,
+                cx.watch(),
+                text("ca"),
+                Duration::from_nanos(limit.unsigned_abs()),
+                public,
+            )?,
+            first,
+            headers,
+            login,
+        })
+    }
+
+    /// Sends one request to `url`. What belongs to the server of the first
+    /// URL goes to no other place: the user, the password and the headers
+    /// `Authorization` and `Cookie` (network.md, section 4.2), and a `Host`
+    /// of the author, which names the first server.
+    fn send(&mut self, method: &str, url: &Url, body: Content<'_>) -> Result<Answer<'a>, Failure> {
+        let home = url.same_place(&self.first);
+        let own = ["authorization", "cookie", "host"];
+        let mut headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| home || !own.iter().any(|o| name.eq_ignore_ascii_case(o)))
+            .cloned()
+            .collect();
+        let login = url.login.as_ref().or(self.login.as_ref().filter(|_| home));
+        if let Some((user, password)) = login
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        {
+            headers.push(("Authorization".to_owned(), basic(user, password)));
+        }
+        self.client.send(Request {
+            method,
+            url,
+            headers: &headers,
+            body,
+        })
+    }
+
+    /// Sends a `GET` to the first URL and follows up to `most`
+    /// redirections. A redirection that is not followed, because there were
+    /// too many or because it names no URL of a server, is the answer.
+    fn get(&mut self, most: i64) -> Result<Answer<'a>, Failure> {
+        let mut url = self.first.clone();
+        let mut left = most;
+        loop {
+            let answer = self.send("GET", &url, Content::None)?;
+            if left <= 0 || !matches!(answer.status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(answer);
+            }
+            let next = answer
+                .headers
+                .iter()
+                .find(|(name, _)| name == "location")
+                .and_then(|(_, to)| url.join(to).ok());
+            let Some(next) = next else {
+                return Ok(answer);
+            };
+            url = next;
+            left -= 1;
+        }
+    }
+}
+
+/// What a server answered, as far as the result of an operation needs it.
+#[derive(Default)]
+struct Got {
+    status: i64,
+    /// The headers in their order, with names in lower case.
+    headers: Vec<(String, String)>,
+    /// The body: at most one byte more than `maxBody`.
+    body: Vec<u8>,
+}
+
+impl Got {
+    /// The headers as a value. Headers with one name are joined with `, `.
+    fn headers(&self) -> Value {
+        let mut joined: Vec<(&str, String)> = Vec::new();
+        for (name, value) in &self.headers {
+            match joined.iter_mut().find(|(n, _)| n == name) {
+                Some((_, all)) => {
+                    all.push_str(", ");
+                    all.push_str(value);
+                }
+                None => joined.push((name, value.clone())),
+            }
+        }
+        let entries = joined
+            .into_iter()
+            .map(|(name, value)| (Value::str(name), Value::string(value)))
+            .collect();
+        Value::map(entries).unwrap_or(Value::NULL)
+    }
+
+    /// The failure `RCL5503`, unless the status is `expect`, or from 200 to
+    /// 299 without that argument.
+    fn judge(&self, info: &OpInfo, args: &Args) -> Option<Failure> {
+        let accepted = match arg(info, args, "expect").as_int() {
+            Some(expect) => self.status == expect,
+            None => (200..=299).contains(&self.status),
+        };
+        (!accepted).then(|| unaccepted(self.status))
+    }
+}
+
+/// An answer whose status is not accepted.
+fn unaccepted(status: i64) -> Failure {
+    Failure::new(
+        Code::UNACCEPTED_STATUS,
+        Progress::Completed,
+        format!("the server answered with the status {status}"),
+    )
+}
+
+/// The end of a try that has no answer: `changed` as after a success,
+/// unless nothing started.
+fn unanswered(failure: Failure, changed: Option<bool>) -> Outcome {
+    let changed = match failure.progress {
+        Progress::NotStarted => Some(false),
+        _ => changed,
+    };
+    Outcome::failure(failure, changed)
+}

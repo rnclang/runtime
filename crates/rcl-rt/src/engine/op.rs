@@ -11,7 +11,7 @@ use crate::value::{RecordType, Value};
 /// The facts about an operation that the engine needs. Each operation has
 /// one constant of this type next to its code. The contract file of the
 /// operation is the source of these facts: the build script generates the
-/// constants of `contracts/core.yaml` into [`crate::op::contract`]. The
+/// constants of the contracts `core` and `net` into [`crate::op::contract`]. The
 /// engine has no list of names.
 #[derive(Debug)]
 pub struct OpInfo {

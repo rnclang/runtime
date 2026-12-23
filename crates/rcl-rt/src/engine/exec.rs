@@ -360,6 +360,10 @@ fn retried(code: Code) -> bool {
         Code::HOST_KEY_REJECTED,
         Code::AUTHENTICATION_FAILED,
         Code::ELEVATION_FAILED,
+        // The next try would find the same (network.md, section 9.2).
+        Code::FORWARDING_REFUSED,
+        Code::SERVER_NOT_TRUSTED,
+        Code::DIGEST_MISMATCH,
     ]
     .contains(&code)
 }
@@ -751,17 +755,17 @@ impl Engine<'_, '_> {
                 before = aggregate(before, previous.changed);
             }
 
-            // `failedWhen` judges a try that did its work: a success, or a
-            // process whose exit code is not accepted (execution.md,
-            // section 3.3). `fail` with the code of that failure is not a
-            // process. A dry run does not judge what it left out, and an
-            // unknown condition leaves the judgment as it is.
+            // `failedWhen` judges a try that did its work: a success, a
+            // process whose exit code is not accepted, or a server whose
+            // status is not (execution.md, section 3.3). `fail` with the
+            // code of such a failure is neither. A dry run does not judge
+            // what it left out, and an unknown condition leaves the
+            // judgment as it is.
             let did_work = end.state.is_none()
-                && end
-                    .outcome
-                    .failure
-                    .as_ref()
-                    .is_none_or(|f| f.code == Code::UNACCEPTED_EXIT_CODE && !f.explicit);
+                && end.outcome.failure.as_ref().is_none_or(|f| {
+                    matches!(f.code, Code::UNACCEPTED_EXIT_CODE | Code::UNACCEPTED_STATUS)
+                        && !f.explicit
+                });
             if did_work {
                 let r = record(
                     shape.ty,
@@ -1892,6 +1896,20 @@ mod tests {
             assert!(!retried(code), "{code}");
         }
         assert!(retried(Code::UNACCEPTED_EXIT_CODE));
+    }
+
+    #[test]
+    fn a_failure_that_stays_the_same_is_not_tried_again() {
+        for (code, again) in [
+            (Code::FORWARDING_REFUSED, false),
+            (Code::SERVER_NOT_TRUSTED, false),
+            (Code::DIGEST_MISMATCH, false),
+            (Code::SERVER_UNREACHABLE, true),
+            (Code::UNACCEPTED_STATUS, true),
+            (Code::TRANSFER_INTERRUPTED, true),
+        ] {
+            assert_eq!(retried(code), again, "{code}");
+        }
     }
 
     #[test]
