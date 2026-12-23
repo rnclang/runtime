@@ -203,7 +203,9 @@ impl Drop for Mount<'_> {
 pub fn s4_2_a_file_system_whose_files_have_one_label(on: &On) {
     let selinux = enforcing(on);
     on.sh("mkdir mount", &[]);
-    let vfat = "truncate -s 8M image && mkfs.vfat image >/dev/null 2>&1 \
+    // A container has no /dev/loop-control. The mount of BusyBox then tries a
+    // million loop devices one after the other, for up to a minute.
+    let vfat = "[ -c /dev/loop-control ] && truncate -s 8M image && mkfs.vfat image >/dev/null 2>&1 \
                 && mount -t vfat -o \"loop,uid=$1,gid=$2\" image mount 2>/dev/null";
     let context =
         "mount -t tmpfs -o \"uid=$1,gid=$2,context=system_u:object_r:etc_t:s0\" none mount";

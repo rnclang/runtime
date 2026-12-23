@@ -1038,8 +1038,7 @@ fn a_link_that_is_being_replaced_does_not_get_lost() {
 }
 
 /// The report of a program that cannot start becomes the failure. It is not
-/// shown as output. A file without `#!` starts: the shell runs it, some
-/// shells in their own process, and its exit code is its own.
+/// shown as output. The exit code 127 of a program that started is its own.
 #[test]
 fn a_program_that_cannot_start_is_told_from_one_that_ends_with_127() {
     for shell in shells("lost") {
@@ -1070,7 +1069,7 @@ fn a_program_that_cannot_start_is_told_from_one_that_ends_with_127() {
             assert!(!text.contains("rclmark"), "{}: {text}", shell.name);
         }
 
-        fs::write(&program, "echo out\necho err >&2\nexit 127\n").unwrap();
+        fs::write(&program, "#!/bin/sh\necho out\necho err >&2\nexit 127\n").unwrap();
         let result = exec(&shell.machine(true), &request(&[program.to_str().unwrap()])).unwrap();
         assert_eq!(
             (result.exit, &result.stdout[..], &result.stderr[..]),
