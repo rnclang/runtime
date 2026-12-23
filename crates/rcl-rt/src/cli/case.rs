@@ -35,6 +35,7 @@ use crate::engine::Program;
 use crate::event::text::Style;
 use crate::host::Machine;
 use crate::host::local::Local;
+use crate::session::Direct;
 use crate::terminal::Tty;
 use crate::value::json::{self, Json};
 use crate::value::{Kind, Type, Value, notation};
@@ -225,6 +226,7 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
                 Output {
                     program_name,
                     target: &world.machine("local"),
+                    provider: world,
                     terminal: &world.terminal(),
                     history: None,
                     stdout: &mut std::io::stdout(),
@@ -251,6 +253,7 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
         Output {
             program_name,
             target: &Local,
+            provider: &Direct::default(),
             terminal: &Tty::controlling(),
             history: None,
             stdout: &mut std::io::stdout(),
@@ -291,6 +294,7 @@ pub fn run_with(
         Output {
             program_name,
             target,
+            provider: &Direct::default(),
             terminal: &Tty::controlling(),
             history: None,
             stdout,

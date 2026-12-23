@@ -47,6 +47,7 @@ use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
 use crate::host::local::Local;
+use crate::session::{Direct, Provider};
 use crate::terminal::{Terminal, Tty};
 use crate::value::{Type, Value, notation};
 
@@ -766,6 +767,7 @@ pub fn main(
                 params,
                 argv,
                 &local,
+                world,
                 &world.secrets(),
                 // The run of a case changes no machine, so it has no record.
                 None,
@@ -791,6 +793,7 @@ pub fn main(
         params,
         argv,
         &Local,
+        &Direct::default(),
         &secrets::System,
         Some(History {
             surroundings: &Surroundings::system(),
@@ -825,7 +828,8 @@ fn scrub_environment() {
 
 /// [`main`] with the machine, the sources of secrets, the outputs and the
 /// style of the progress given, for tests and for hosts that embed a
-/// program. It writes no record of the run.
+/// program. The sessions are those of a program: [`Direct`] opens them. It
+/// writes no record of the run.
 #[allow(clippy::too_many_arguments)] // One parameter for each thing a host replaces.
 pub fn run_with(
     program_name: &str,
@@ -848,6 +852,7 @@ pub fn run_with(
         params,
         argv,
         target,
+        &Direct::default(),
         outside,
         None,
         stdout,
@@ -861,7 +866,7 @@ pub fn run_with(
 /// Binds the arguments, obtains the secrets, calls `bound`, and runs.
 /// `main` removes the variables of secrets from its environment and starts
 /// the signal thread in `bound`: the program still has one thread there.
-#[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock, the terminal and `bound`.
+#[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock, the terminal, the provider of sessions and `bound`.
 fn run_on(
     clock: &dyn Clock,
     terminal: &dyn Terminal,
@@ -871,6 +876,7 @@ fn run_on(
     params: &[Parameter],
     argv: &[OsString],
     target: &dyn Machine,
+    provider: &dyn Provider,
     outside: &dyn secrets::Outside,
     history: Option<History<'_>>,
     stdout: &mut dyn Write,
@@ -898,6 +904,7 @@ fn run_on(
     let output = Output {
         program_name,
         target,
+        provider,
         terminal,
         history,
         stdout,
@@ -919,12 +926,13 @@ enum Written {
 }
 
 /// Where a run goes after its arguments are bound: the name of the
-/// program for messages, the machine, the terminal, what the record of the
-/// run needs if it has one, the outputs, the style of the progress and the
-/// form of the output.
+/// program for messages, the machine, the provider of sessions, the
+/// terminal, what the record of the run needs if it has one, the outputs,
+/// the style of the progress and the form of the output.
 struct Output<'a> {
     program_name: &'a str,
     target: &'a dyn Machine,
+    provider: &'a dyn Provider,
     terminal: &'a dyn Terminal,
     history: Option<History<'a>>,
     stdout: &'a mut dyn Write,
@@ -945,6 +953,7 @@ fn run_bound(
     let Output {
         program_name,
         target,
+        provider,
         terminal,
         history,
         stdout,
@@ -1010,7 +1019,7 @@ fn run_bound(
     };
     let mode: &dyn Mode = if options.dry_run { &DryRun } else { &Run };
     let result = run_beating(
-        program, args, clock, terminal, sink, mode, target, settings, run,
+        program, args, clock, terminal, sink, mode, target, provider, settings, run,
     );
     if let Some(report) = report {
         let _ = stdout
@@ -1102,6 +1111,7 @@ fn run_beating(
     sink: &mut dyn Sink,
     mode: &dyn Mode,
     target: &dyn Machine,
+    provider: &dyn Provider,
     settings: Settings,
     run: RunInfo,
 ) -> engine::RunResult {
@@ -1120,7 +1130,7 @@ fn run_beating(
             sink: &mut Locked(shared),
             mode,
             target,
-            provider: &crate::session::Direct::default(),
+            provider,
             settings,
             terminal,
             run,
