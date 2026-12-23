@@ -126,6 +126,10 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         Variant::Test => Some(assemble(&bin, &pack, &manifest, &dir, "world")?),
     };
 
+    if variant == Variant::Normal {
+        check_message(&bin, &pack, &manifest, &lean, &dir)?;
+    }
+
     let mut programs = Vec::new();
     for mode in MODES {
         let program = link(&bin, &pack, &manifest, mode, &sample, &dir)?;
@@ -491,6 +495,13 @@ const MODULES: [&str; 9] = [
     "ssh",
 ];
 
+/// The largest program with one `message`, linked as runcil links it. The
+/// limit is a little above the size when it was set, on `linux/amd64`, whose
+/// program is the largest, so that a change that makes every program larger
+/// shows. The limit of the design is 1.05 MB (design/runtime.md, section
+/// 10).
+const MESSAGE_LIMIT: u64 = 1_010_000;
+
 /// The largest program with `ssh` and `sudo`, linked as runcil links it:
 /// 3.5 MB (design/runtime.md, section 10).
 const SSH_LIMIT: u64 = 3_500_000;
@@ -612,10 +623,50 @@ fn assemble(bin: &Path, pack: &Path, manifest: &Value, dir: &Path, name: &str) -
     Ok(out)
 }
 
+/// Links the program with one `message` in the mode `merged`, as runcil
+/// does by default, and checks its size.
+fn check_message(
+    bin: &Path,
+    pack: &Path,
+    manifest: &Value,
+    input: &Path,
+    dir: &Path,
+) -> Result<()> {
+    let size = stripped_size(bin, pack, manifest, "merged", input, dir)?;
+    if size > MESSAGE_LIMIT {
+        return Err(format!(
+            "a program with one message has {size} bytes, more than {MESSAGE_LIMIT}: \
+             make the runtime smaller, or raise MESSAGE_LIMIT in xtask/src/abi_test.rs \
+             and give the reason in the pull request"
+        ));
+    }
+    println!("ok   a program with one message has {size} bytes, the limit is {MESSAGE_LIMIT}");
+    Ok(())
+}
+
+/// Links `input` without symbols and debug information, as runcil links
+/// every program (`--strip-all` for ELF, `-S -x` for Mach-O), and gives the
+/// size of the program.
+fn stripped_size(
+    bin: &Path,
+    pack: &Path,
+    manifest: &Value,
+    mode: &str,
+    input: &Path,
+    dir: &Path,
+) -> Result<u64> {
+    let strip: &[&str] = match manifest["link"]["flavor"].as_str() {
+        Some("darwin") => &["-S", "-x"],
+        _ => &["--strip-all"],
+    };
+    let program = link_with(bin, pack, manifest, mode, input, dir, "-stripped", strip)?;
+    let meta = fs::metadata(&program).map_err(|e| format!("{}: {e}", program.display()))?;
+    Ok(meta.len())
+}
+
 /// Links the program of `ssh.ll` in a link mode, checks that it holds the
-/// ssh client, and links it again without symbols and debug information,
-/// as runcil links every program (`--strip-all` for ELF, `-S -x` for
-/// Mach-O), to check its size. Gives the program with its symbols.
+/// ssh client, and checks the size that it has as runcil links it. Gives
+/// the program with its symbols.
 fn check_ssh(
     bin: &Path,
     pack: &Path,
@@ -632,14 +683,7 @@ fn check_ssh(
             program.display()
         ));
     }
-    let strip: &[&str] = match manifest["link"]["flavor"].as_str() {
-        Some("darwin") => &["-S", "-x"],
-        _ => &["--strip-all"],
-    };
-    let stripped = link_with(bin, pack, manifest, mode, input, dir, "-stripped", strip)?;
-    let size = fs::metadata(&stripped)
-        .map_err(|e| format!("{}: {e}", stripped.display()))?
-        .len();
+    let size = stripped_size(bin, pack, manifest, mode, input, dir)?;
     if size > SSH_LIMIT {
         return Err(format!(
             "{mode}: the program with ssh and sudo has {size} bytes, more than {SSH_LIMIT}"
