@@ -8,6 +8,7 @@ mod common;
 use std::ffi::OsString;
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{SECOND, at, calls, execute, lit, ping};
 use rcl_rt::cli::secrets::{Outside, System};
@@ -23,10 +24,12 @@ use rcl_rt::event::record::Sources;
 use rcl_rt::event::text::Style;
 use rcl_rt::event::{Position, RunStatus};
 use rcl_rt::host::scripted::Scripted;
+use rcl_rt::op::EXEC;
 use rcl_rt::ops;
 use rcl_rt::secure::Wiped;
 use rcl_rt::session::sudo::SUDO;
 use rcl_rt::value::{Type, Value};
+use rcl_rt::{Code, EvalError, Pos};
 
 /// The tags of every program of this file, in the order of their bytes.
 const TAGS: [&str; 6] = ["always", "config", "deploy", "never", "patch", "rollback"];
@@ -1303,9 +1306,75 @@ fn a_selection_that_cannot_run_ends_the_program_before_the_run() {
         assert!(!stderr.contains("\"event\""), "{option}: {stderr}");
         assert!(!dir.exists(), "{option}");
     }
+    let argv = ["--runcil:check", "--events=json", &history].map(str::to_owned);
+    assert_eq!(
+        run_case(&argv, &NoSecret),
+        (exit::SUCCESS, String::new(), String::new())
+    );
+    assert!(!dir.exists());
     let (status, stdout, stderr) = run_case(&["--list-tags".to_owned()], &NoSecret);
     assert_eq!((status, &*stderr), (exit::SUCCESS, ""));
     assert_eq!(stdout, "always\nconfig\ndeploy\nnever\npatch\nrollback\n");
+}
+
+/// The option with which `runcil run` checks the command line of a program.
+#[test]
+fn a_check_of_the_command_line_opens_no_session() {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&opened);
+    // The setting fails, so no `sudo` of this machine starts.
+    let user = Expr::new(at(1), move |_, _| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let error = EvalError::new(Code(4001), Pos(1), "no user".to_owned());
+        Err(Stop::Error(error))
+    });
+    // session root: sudo, user: error
+    // exec ["true"], target: root
+    let cmd = Value::list(vec![Value::str("true")]);
+    let exec = Invocation::new(&EXEC, at(2))
+        .arg("cmd", lit(at(2), cmd))
+        .unwrap();
+    let mut steps = sequence(
+        0,
+        vec![
+            Row::of(Step::Session(Binding {
+                row: 0,
+                pos: at(1),
+                args: vec![(0, user)],
+            })),
+            Row::of(Step::Invoke(exec.target(SessionAddr::Row {
+                outward: 0,
+                index: 0,
+            }))),
+        ],
+    );
+    steps.sessions = vec![SessionRow::new(SessionKind::Managed, "root", Some(&SUDO))];
+    let p = program(steps);
+    let run = |argv: &[&str]| {
+        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let status = run_with(
+            "site",
+            &p,
+            &[],
+            &argv,
+            &Scripted::new("local", Vec::new()),
+            &NoSecret,
+            &mut stdout,
+            &mut stderr,
+            Style::default(),
+        );
+        (
+            status,
+            String::from_utf8([stdout, stderr].concat()).unwrap(),
+        )
+    };
+    assert_eq!(run(&["--runcil:check"]), (exit::SUCCESS, String::new()));
+    assert_eq!(opened.load(Ordering::Relaxed), 0);
+    // The same program without the option gets as far as the session.
+    let (status, text) = run(&[]);
+    assert_eq!(status, exit::FAILED, "{text}");
+    assert_eq!(opened.load(Ordering::Relaxed), 1, "{text}");
 }
 
 /// The secret of a run.

@@ -70,6 +70,15 @@ Each of these functions first opens `/dev/null` for each of the descriptors
 0, 1 and 2 that is closed, so that no file of the program gets one of these
 numbers. `main` opens nothing before the call.
 
+With the option `--runcil:check` a program of a scenario only checks its
+command line. It binds the arguments, checks the selection of `--tags` and
+`--skip-tags`, reports the errors and ends with status 0 or 2. It obtains no
+secret, opens no session, performs no step and writes no record. `--help`,
+`--version` and `--list-tags` come first, as without the option. The option
+is internal: `runcil run` uses it before it runs a command that gives a
+secret, and no help names it. A program without the option reports it as an
+unknown option and runs nothing.
+
 A program of cases holds all evaluate or run cases of a conformance file,
 one entry scenario for each case (conformance/README.md, "Starting a
 case"). `rcl_run_case` takes an array of `count` pointers to `rcl_program`

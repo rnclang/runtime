@@ -39,9 +39,13 @@ fn main() {
         }
         _ => {}
     }
-    let tests: [(&str, fn()); 5] = [
+    let tests: [(&str, fn()); 6] = [
         ("the_place_of_the_record", the_place_of_the_record),
         ("a_run_without_a_record", a_run_without_a_record),
+        (
+            "a_check_of_the_command_line_runs_nothing",
+            a_check_of_the_command_line_runs_nothing,
+        ),
         (
             "a_failure_to_write_keeps_the_exit_status",
             a_failure_to_write_keeps_the_exit_status,
@@ -303,6 +307,38 @@ fn a_run_without_a_record() {
             "{args:?}: {}",
             stderr(&out)
         );
+        assert!(dir.files().is_empty(), "{args:?}: {:?}", dir.files());
+    }
+}
+
+/// With the internal option the program asks for no secret, starts no step and
+/// writes no record, whatever the command line is.
+fn a_check_of_the_command_line_runs_nothing() {
+    let rows: [(&[&str], i32, &str); 7] = [
+        (&[], 0, ""),
+        (&["--dry-run"], 0, ""),
+        (&["--nope"], 2, "unknown option --nope"),
+        (&["--last"], 2, "the option --last is given twice"),
+        (&["--tags=pach"], 2, "names the tag pach"),
+        (&["--args-file=none.yaml"], 2, "none.yaml cannot be read"),
+        (&["--runcil:check=1"], 2, "unknown option --runcil:check"),
+    ];
+    for (args, status, want) in rows {
+        let dir = Dir::new("check");
+        let mut program = dir.program(&[], &["--runcil:check", "--history=a"]);
+        program
+            .args(["--last=touch ran", "--events=json"])
+            .args(args);
+        if args == ["--last"] {
+            program.arg("exit 0");
+        }
+        let out = program.env_remove("RUNCIL_SECRET_token").output().unwrap();
+        let text = stderr(&out);
+        assert_eq!(out.status.code(), Some(status), "{args:?}: {text}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(text.contains(want), "{args:?}: {text}");
+        assert_eq!(text.is_empty(), status == 0, "{args:?}: {text}");
+        assert!(!text.contains("token"), "{args:?}: {text}");
         assert!(dir.files().is_empty(), "{args:?}: {:?}", dir.files());
     }
 }
