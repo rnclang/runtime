@@ -13,6 +13,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -85,10 +86,18 @@ impl Fake {
         let dir = std::env::temp_dir().join(format!("rcl-sudo-{test}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let sudo = dir.join("sudo");
-        fs::write(&sudo, FAKE).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).unwrap();
+        // Another program writes the file that the test runs. A process that
+        // another test forks at the same time inherits the files that this
+        // program has open, and Linux does not run a file while a process
+        // has it open for writing (ETXTBSY).
+        let text = dir.join("sudo.sh");
+        fs::write(&text, FAKE).unwrap();
+        let made = Command::new("install")
+            .args(["-m", "755"])
+            .args([&text, &dir.join("sudo")])
+            .status()
+            .unwrap();
+        assert!(made.success(), "install: {made}");
         Fake { dir }
     }
 
