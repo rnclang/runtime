@@ -2056,6 +2056,15 @@ fn a_reboot_waits_for_another_boot_id() {
             ..web
         },
         Restart {
+            name: "a connection lost before the reboot starts",
+            opens: &[LINUX],
+            boots: &[LOST],
+            requests: &["open ssh", "web01 bootId"],
+            result: "\"failed\" \"unknown\" changed false",
+            error: Some(Code::CONNECTION_LOST),
+            ..web
+        },
+        Restart {
             name: "a reboot that the machine refuses",
             answer: r#"{"failure":{"code":"RCL5006"}}"#,
             opens: &[LINUX],

@@ -82,6 +82,10 @@ pub struct Failure {
     /// Whether a change was made before the failure (operations.md,
     /// chapter 4): the field `changed` of the result.
     pub changed: bool,
+    /// Whether no call that can change the machine was sent before the
+    /// failure. Then nothing changed for certain, also if the outcome is
+    /// unknown.
+    pub untouched: bool,
 }
 
 impl Failure {
@@ -93,6 +97,7 @@ impl Failure {
             progress,
             explicit: false,
             changed: false,
+            untouched: false,
         }
     }
 
@@ -107,6 +112,14 @@ impl Failure {
     #[must_use]
     pub fn after_change(mut self, changed: bool) -> Failure {
         self.changed |= changed;
+        self
+    }
+
+    /// The failure of a call that only reads, before the first call that can
+    /// change the machine.
+    #[must_use]
+    pub fn before_change(mut self) -> Failure {
+        self.untouched = true;
         self
     }
 }

@@ -588,7 +588,7 @@ impl Machine for Posix {
 
     fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
         let path = &request.path;
-        match self.entry(path)? {
+        match self.entry(path).map_err(Failure::before_change)? {
             Some(entry) if entry.kind == FileKind::Directory => {
                 let change = Change::of(
                     &entry,
@@ -751,7 +751,7 @@ fn write(
     script.var("rcl_size", &size);
     let done = machine
         .run(LOOK, script, empty(), Some(watch))
-        .map_err(|f| about(f, path))?;
+        .map_err(|f| about(f, path).before_change())?;
     let look = Look::parse(&done.stdout).ok_or_else(|| unreadable(path))?;
     let target = look.target.as_str();
     match &look.entry {

@@ -766,13 +766,14 @@ impl Engine<'_, '_> {
                     if let (Body::Op(op), Bind::Op { args, action, .. }) = (&inv.body, &bind) {
                         // A try with an unknown outcome may have changed
                         // the machine, unless the operation only reads
-                        // (execution.md, section 3.2).
+                        // (execution.md, section 3.2) or failed before its
+                        // first call that can change something.
                         if end.changed == Change::False
                             && end
                                 .outcome
                                 .failure
                                 .as_ref()
-                                .is_some_and(|f| f.progress == Progress::Unknown)
+                                .is_some_and(|f| f.progress == Progress::Unknown && !f.untouched)
                             && *action == Action::Perform
                             && op.info().changed != Changed::False
                             && !op.read_only(args)

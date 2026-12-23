@@ -176,8 +176,8 @@ fn download(cx: &OpCx<'_>, args: &Args) -> Result<Outcome, Failure> {
     let wanted = wanted(args);
     let request = target(args);
     let watch = cx.watch();
-    let written = if !wanted.is_empty() && digest(cx.machine, args, &watch)? == Some(wanted.clone())
-    {
+    let digest = || digest(cx.machine, args, &watch).map_err(Failure::before_change);
+    let written = if !wanted.is_empty() && digest()? == Some(wanted.clone()) {
         cx.machine.write(&request, &watch)?
     } else {
         let info = &contract::NET_DOWNLOAD;
