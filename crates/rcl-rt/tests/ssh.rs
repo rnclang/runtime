@@ -743,7 +743,8 @@ fn real_the_types_that_the_file_has_for_a_machine() {
             settings.host_key = host_key;
             let result = open_with(&driver, &settings, via);
             let failure = assert_failure(result, Code::HOST_KEY_REJECTED, says);
-            let (_, offered) = failure.message.split_once(says).unwrap();
+            let message = failure.message.to_string();
+            let (_, offered) = message.split_once(says).unwrap();
             let mut offered: Vec<&str> = offered.split(", ").collect();
             offered.sort_unstable();
             assert_eq!(offered, ["ssh-ed25519", "ssh-rsa"], "{failure}");

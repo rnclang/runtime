@@ -558,7 +558,7 @@ const MODULES: [&str; 10] = [
 /// limit is a little above the size when it was set, on `linux/amd64`, whose
 /// program is the largest, so that a change that makes every program larger
 /// shows. The limit of the design is higher (design/runtime.md, section 10).
-const MESSAGE_LIMIT: u64 = 930_000;
+const MESSAGE_LIMIT: u64 = 945_000;
 
 /// The largest program with `ssh` and `sudo`, linked as runcil links it:
 /// 3.5 MB (design/runtime.md, section 10).

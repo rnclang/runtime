@@ -741,7 +741,7 @@ fn files(name: &str, machine: &dyn Machine, dir: &Path) {
     let refused = validate(&["sh", "-c", "echo no >&2; exit 3", "x"]).unwrap_err();
     assert_eq!(refused.code, Code::VALIDATION_FAILED, "{name}");
     assert!(
-        refused.message.contains('3') && refused.message.contains("no"),
+        refused.message.contains("3") && refused.message.contains("no"),
         "{name}: {refused}"
     );
     assert_eq!(fs::read(p("a")).unwrap(), b"three\n", "{name}");

@@ -10,6 +10,8 @@ use rustls::time_provider::TimeProvider;
 use rustls::{CertificateError, ClientConfig, RootCertStore};
 
 use crate::clock::Timestamp;
+use crate::message::Message;
+use crate::say;
 
 /// The configuration of the connections to `https` servers at the moment
 /// `now`: TLS 1.2 and 1.3 with the cryptography of `ring`. It trusts the
@@ -61,22 +63,20 @@ impl TimeProvider for Now {
 
 /// Why a certificate is not trusted, by the kind of the error. The texts of
 /// rustls can hold the name of the server, which can be a secret.
-pub(super) fn why(error: &CertificateError) -> String {
+pub(super) fn why(error: &CertificateError) -> Message {
     use CertificateError as E;
     match error {
         // A root with the same name and another key gives a bad signature.
-        E::UnknownIssuer | E::BadSignature => {
-            "it leads to no certificate that is trusted".to_owned()
-        }
+        E::UnknownIssuer | E::BadSignature => "it leads to no certificate that is trusted".into(),
         E::NotValidForName | E::NotValidForNameContext { .. } => {
-            "it is not for the name of the server".to_owned()
+            "it is not for the name of the server".into()
         }
-        E::Expired | E::ExpiredContext { .. } => "it has expired".to_owned(),
-        E::NotValidYet | E::NotValidYetContext { .. } => "it is not valid yet".to_owned(),
-        E::Revoked => "it was revoked".to_owned(),
-        E::BadEncoding => "it cannot be read".to_owned(),
-        E::InvalidPurpose | E::InvalidPurposeContext { .. } => "it is not for a server".to_owned(),
-        E::Other(other) => format!("it is not usable: {other}"),
-        _ => "it is not usable".to_owned(),
+        E::Expired | E::ExpiredContext { .. } => "it has expired".into(),
+        E::NotValidYet | E::NotValidYetContext { .. } => "it is not valid yet".into(),
+        E::Revoked => "it was revoked".into(),
+        E::BadEncoding => "it cannot be read".into(),
+        E::InvalidPurpose | E::InvalidPurposeContext { .. } => "it is not for a server".into(),
+        E::Other(other) => say!("it is not usable: {}", other.to_string()),
+        _ => "it is not usable".into(),
     }
 }

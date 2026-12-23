@@ -42,6 +42,8 @@ use std::time::Duration;
 
 use crate::clock::Watch;
 use crate::diag::Code;
+use crate::engine::Level;
+use crate::message::{Message, Shown};
 use crate::value::Value;
 
 /// How far an operation got: the field `outcome` of its result.
@@ -68,12 +70,15 @@ impl Progress {
 
 /// A failure of a machine or of an operation: a code of operations.md,
 /// section 7, a message, and how far the work got.
+///
+/// Its [`Message`] can quote what the call got. The engine makes the failure
+/// of a step from it with [`Failure::judged`], whose message can be shown.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Failure {
+pub struct Failure<M = Message> {
     /// The code.
     pub code: Code,
     /// A text for people.
-    pub message: String,
+    pub message: M,
     /// The value of `outcome`.
     pub progress: Progress,
     /// Whether this is the failure of the operation `fail`, which is never
@@ -85,8 +90,12 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// A failure.
-    pub fn new(code: Code, progress: Progress, message: impl Into<String>) -> Failure {
+    /// A failure. A message that is a `String` can quote anything, so it is
+    /// redacted in a step with a value that is not public; [`say!`] makes
+    /// one that says what it quotes.
+    ///
+    /// [`say!`]: crate::say
+    pub fn new(code: Code, progress: Progress, message: impl Into<Message>) -> Failure {
         Failure {
             code,
             message: message.into(),
@@ -112,6 +121,18 @@ impl Failure {
 }
 
 impl Failure {
+    /// The failure for a step. `level` is the highest level of what the step
+    /// gave.
+    pub fn judged(self, level: Level) -> Failure<Shown> {
+        Failure {
+            message: self.message.shown(level),
+            code: self.code,
+            progress: self.progress,
+            explicit: self.explicit,
+            changed: self.changed,
+        }
+    }
+
     /// The same failure, of something that has to succeed before the
     /// operation starts.
     #[must_use]

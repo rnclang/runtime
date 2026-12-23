@@ -26,14 +26,11 @@ impl Operation for Sleep {
     fn check(&self, args: &Args) -> Result<(), ArgError> {
         match args.get(0).as_duration() {
             Some(d) if d >= 0 => Ok(()),
-            Some(_) => Err(ArgError {
-                index: 0,
-                message: "the duration of sleep must not be negative".to_owned(),
-            }),
-            None => Err(ArgError {
-                index: 0,
-                message: "sleep needs a duration".to_owned(),
-            }),
+            Some(_) => Err(ArgError::new(
+                0,
+                "the duration of sleep must not be negative",
+            )),
+            None => Err(ArgError::new(0, "sleep needs a duration")),
         }
     }
 

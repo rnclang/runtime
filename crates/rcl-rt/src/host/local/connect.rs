@@ -16,6 +16,8 @@ use crate::diag::Code;
 use crate::host::{
     CERTIFICATE_STORES, Connection, Failure, NetSettings, PROXY_VARIABLES, Progress, STORE_MAX,
 };
+use crate::message::{Message, public};
+use crate::say;
 
 /// How long a read or a write of a connection waits before its caller
 /// looks at the deadline and the cancellation.
@@ -32,8 +34,14 @@ pub(super) fn connect(
     limit: Duration,
     watch: &Watch<'_>,
 ) -> Result<Box<dyn Connection>, Failure> {
-    let unreachable = |why: &str| Failure::new(Code::SERVER_UNREACHABLE, Progress::NotStarted, why);
-    let late = || unreachable(&format!("no connection within {limit:?}"));
+    let unreachable =
+        |why: Message| Failure::new(Code::SERVER_UNREACHABLE, Progress::NotStarted, why);
+    let late = || {
+        unreachable(say!(
+            "no connection within {}",
+            public(format!("{limit:?}"))
+        ))
+    };
     let start = Instant::now();
     let (to, result) = mpsc::channel();
     let name = host.to_owned();
@@ -52,11 +60,11 @@ pub(super) fn connect(
         match result.recv_timeout(left.min(POLL)) {
             Ok(Ok(stream)) => return Ok(Box::new(stream)),
             Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut => return Err(late()),
-            Ok(Err(e)) => return Err(unreachable(&e.to_string())),
+            Ok(Err(e)) => return Err(unreachable(say!("{}", e))),
             Err(RecvTimeoutError::Timeout) if left.is_zero() => return Err(late()),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(unreachable("the thread that connects ended"));
+                return Err(unreachable("the thread that connects ended".into()));
             }
         }
     }
@@ -64,7 +72,11 @@ pub(super) fn connect(
 
 /// Resolves the name and connects to it.
 fn open(host: &str, port: u16, start: Instant, limit: Duration) -> io::Result<TcpStream> {
-    first(by_turns((host, port).to_socket_addrs()?), start, limit)
+    // The texts of the resolver are a fixed list. They do not quote the name.
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| io::Error::new(e.kind(), say!("{}", public(&e))))?;
+    first(by_turns(addresses), start, limit)
 }
 
 /// Tries the addresses one after the other. Each one gets an equal part of
@@ -73,7 +85,10 @@ fn open(host: &str, port: u16, start: Instant, limit: Duration) -> io::Result<Tc
 fn first(addresses: Vec<SocketAddr>, start: Instant, limit: Duration) -> io::Result<TcpStream> {
     let count = u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
     let each = (limit / count).max(LEAST);
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "the name has no address");
+    let mut last = io::Error::new(
+        io::ErrorKind::NotFound,
+        Message::from("the name has no address"),
+    );
     for address in addresses {
         let left = limit.saturating_sub(start.elapsed());
         if left.is_zero() {

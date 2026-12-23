@@ -18,6 +18,7 @@ use super::json::{Object, error, step, time};
 use super::{Event, RunStatus, Sink, StepInfo};
 use crate::clock::Timestamp;
 use crate::engine::RunInfo;
+use crate::message::{Shown, public};
 use crate::value::{Value, format_datetime, notation, parse_datetime};
 
 /// The version of the format of the record.
@@ -251,7 +252,7 @@ impl<'a> Recorded<'a> {
             Err(message) => {
                 sink.event(&Event::Warning {
                     time: start.run.started,
-                    message: &message,
+                    message: &Shown::from(public(message)),
                 });
                 None
             }
@@ -398,7 +399,7 @@ impl<'a> Recorded<'a> {
             Ok(()) => None,
         };
         if let Some(message) = warning {
-            let message = &message;
+            let message = &Shown::from(public(message));
             self.sink.event(&Event::Warning { time, message });
         }
     }

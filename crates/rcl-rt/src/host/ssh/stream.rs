@@ -19,6 +19,8 @@ use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::posix::POLL;
 use crate::host::{self, Failure, Progress};
+use crate::message::{Message, public};
+use crate::say;
 
 /// Opens a connection from the machine to `host` and `port` within `limit`.
 pub(super) fn connect(
@@ -29,7 +31,7 @@ pub(super) fn connect(
     watch: &Watch<'_>,
 ) -> Result<Box<dyn host::Connection>, Failure> {
     let machine = through.open.label.as_str();
-    let failed = |code, why: String| Failure::new(code, Progress::NotStarted, why);
+    let failed = |code, why: Message| Failure::new(code, Progress::NotStarted, why);
     let to = Some((host.to_owned(), port));
     let channel = match through.open_channel(to, limit, &|| watch.stop())? {
         Some(Ok(channel)) => channel,
@@ -38,23 +40,34 @@ pub(super) fn connect(
         ))) => {
             return Err(failed(
                 Code::FORWARDING_REFUSED,
-                format!("the machine {machine} does not allow forwarded connections"),
+                say!(
+                    "the machine {} does not allow forwarded connections",
+                    public(machine)
+                ),
             ));
         }
         Some(Err(russh::Error::ChannelOpenFailure(reason))) => {
             let why = match reason {
                 ChannelOpenFailure::ConnectFailed => {
-                    format!("the machine {machine} cannot connect to it")
+                    say!("the machine {} cannot connect to it", public(machine))
                 }
-                other => format!("the machine {machine} refused to connect to it: {other:?}"),
+                other => say!(
+                    "the machine {} refused to connect to it: {}",
+                    public(machine),
+                    public(format_args!("{other:?}"))
+                ),
             };
             return Err(failed(Code::SERVER_UNREACHABLE, why));
         }
-        Some(Err(e)) => return Err(lost(machine, &e.to_string())),
+        Some(Err(e)) => return Err(lost(machine, say!("{}", e))),
         None => {
             return Err(failed(
                 Code::SERVER_UNREACHABLE,
-                format!("no connection from the machine {machine} within {limit:?}"),
+                say!(
+                    "no connection from the machine {} within {}",
+                    public(machine),
+                    public(format_args!("{limit:?}"))
+                ),
             ));
         }
     };
@@ -109,7 +122,7 @@ impl Read for Stream {
                 Some(None) => {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
-                        "the connection to the machine ended",
+                        Message::from("the connection to the machine ended"),
                     ));
                 }
             }
@@ -127,7 +140,7 @@ impl Write for Stream {
         if self.held.closed() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "the server closed the connection",
+                Message::from("the server closed the connection"),
             ));
         }
         let writer = &mut self.writer;

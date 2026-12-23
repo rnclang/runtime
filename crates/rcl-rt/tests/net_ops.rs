@@ -211,9 +211,13 @@ fn run(inv: Invocation, machine: &dyn Machine, mode: &dyn Mode) -> Ran {
         vec![],
     );
     Ran {
-        error: result
-            .error
-            .map(|e| (e.code, e.at.expect("a position").line, e.message)),
+        error: result.error.map(|e| {
+            (
+                e.code,
+                e.at.expect("a position").line,
+                e.message.to_string(),
+            )
+        }),
         result: sink.result.expect("a finished event"),
         state: sink.state,
     }
@@ -900,21 +904,29 @@ fn an_argument_outside_its_limits_starts_nothing() {
     }
 }
 
-/// The names of the headers are public, the values are not (network.md,
-/// section 4.2).
+/// A block of headers that is written in place has public names (secrets.md,
+/// section 4), and its values can be secrets (network.md, section 4.2). A
+/// map that is not public as a whole, such as one from `json.decode`, has no
+/// public part, so the error quotes neither.
 #[test]
-fn the_error_of_a_header_quotes_its_name_only() {
+fn the_error_of_a_header_quotes_its_name_only_if_that_is_public() {
     let machine = TestMachine::default();
-    for level in [Level::Public, Level::Sensitive] {
+    for (level, in_place, named) in [
+        (Level::Public, false, true),
+        (Level::Sensitive, true, true),
+        (Level::Sensitive, false, false),
+    ] {
         for (name, value) in [("a name", "hidden"), ("name", "first\nhidden")] {
             let headers = Value::map(vec![(Value::str(name), Value::str(value))]).unwrap();
+            let secret = [name];
             let ran = call(&HTTP_GET)
                 .text("url", "http://127.0.0.1:1/")
                 .value("headers", headers, level)
+                .parts(if in_place { &secret } else { &[] })
                 .run(&machine);
             let (code, line, message) = ran.error.unwrap();
             assert_eq!((code, line), (Code::INVALID_ARGUMENT, 3));
-            assert!(message.contains(name), "{message}");
+            assert_eq!(message.contains(&format!("{name:?}")), named, "{message}");
             assert!(!message.contains("hidden"), "{message}");
         }
     }

@@ -33,11 +33,13 @@ use std::time::Duration;
 
 use super::control::Control;
 use super::run::{Change, Engine, Scope};
-use super::{SessionAddr, SessionKind, SessionRow};
+use super::{Level, SessionAddr, SessionKind, SessionRow};
 use crate::clock::{Clock, Waited, Watch};
 use crate::diag::{Code, Pos};
 use crate::event::{Event, StepInfo};
 use crate::host::{Failure, Machine, Progress};
+use crate::message::{Message, public};
+use crate::say;
 use crate::session::{Below, Connection, Profile, SessionType, Settings};
 use crate::value::Value;
 
@@ -300,6 +302,15 @@ impl Session {
         own || self.below.as_ref().is_some_and(|b| b.unknown())
     }
 
+    /// The highest level of the settings of the session and of the sessions
+    /// below it: what a failure of its opening can quote.
+    fn level(&self) -> Level {
+        let own = lock(&self.settings)
+            .as_ref()
+            .map_or(Level::Public, Settings::level);
+        own.max(self.below.as_ref().map_or(Level::Public, |b| b.level()))
+    }
+
     /// The type of the session, or `None` for the machine of the program.
     pub fn ty(&self) -> Option<&'static dyn SessionType> {
         self.ty
@@ -498,9 +509,9 @@ impl Engine<'_, '_> {
             return Err(Failure::new(
                 Code::OPERATION_FAILED,
                 Progress::NotStarted,
-                format!(
+                say!(
                     "the session {} cannot be opened: its settings were not bound",
-                    session.name
+                    public(&session.name)
                 ),
             ));
         }
@@ -526,9 +537,9 @@ impl Engine<'_, '_> {
                         return Err(Failure::new(
                             Code::CONNECTION_LOST,
                             Progress::NotStarted,
-                            format!(
+                            say!(
                                 "the connection of the session {} was lost, and its type cannot connect again",
-                                session.name
+                                public(&session.name)
                             ),
                         ));
                     }
@@ -620,16 +631,11 @@ impl Engine<'_, '_> {
     /// section 13.20). Nothing of the operation started.
     fn stopped(&self, session: &Session, need: &Need<'_>) -> Failure {
         let code = self.stop_of(need.control).unwrap_or(Code::TIMEOUT);
+        let name = public(&session.name);
         let message = if code == Code::TIMEOUT {
-            format!(
-                "the deadline passed while the session {} was opened",
-                session.name
-            )
+            say!("the deadline passed while the session {} was opened", name)
         } else {
-            format!(
-                "the run was canceled while the session {} was opened",
-                session.name
-            )
+            say!("the run was canceled while the session {} was opened", name)
         };
         Failure::new(code, Progress::NotStarted, message)
     }
@@ -708,8 +714,10 @@ impl Engine<'_, '_> {
                 Err(mut failure) => {
                     let own = failure.code == Code::HOST_UNREACHABLE && tries < TRIES;
                     // The failure of an opening has the outcome notStarted
-                    // (sessions.md, section 6.1).
+                    // (sessions.md, section 6.1). Its message belongs to the
+                    // settings, whose level the operation does not know.
                     failure.progress = Progress::NotStarted;
+                    failure.message = failure.message.shown(session.level()).into();
                     return Err((failure, own));
                 }
             }
@@ -752,12 +760,16 @@ impl Engine<'_, '_> {
                 continue;
             }
             let machine = open.connection.machine().name().to_owned();
-            let result = open.connection.close();
+            let error = open
+                .connection
+                .close()
+                .err()
+                .map(|why| Message::from(why).shown(session.level()));
             self.env.event(&Event::Closed {
                 time: self.env.clock.now(),
                 session: &session.name,
                 machine: &machine,
-                error: result.as_ref().err().map(String::as_str),
+                error: error.as_ref(),
             });
         }
     }
@@ -794,18 +806,23 @@ fn mismatch(
         return None;
     }
     let profile = session.profile.as_deref().unwrap_or(expected);
-    let mut message = format!(
-        "the machine {machine} reports the kernel {reported}, and the profile {profile} of the session {} expects {expected}",
-        session.name
+    let mut message = say!(
+        "the machine {} reports the kernel {}, and the profile {} of the session {} expects {}",
+        public(machine),
+        public(reported),
+        public(profile),
+        public(&session.name),
+        public(expected)
     );
     let info = ty.info();
     if let Profile::Argument(index) = info.profile
         && let Some(setting) = info.settings.get(index)
     {
-        message.push_str(&format!(
-            "; the setting {} of the session names its profile",
-            setting.name
-        ));
+        message = say!(
+            "{}; the setting {} of the session names its profile",
+            message,
+            public(setting.name)
+        );
     }
     Some(Failure::new(
         Code::SYSTEM_MISMATCH,

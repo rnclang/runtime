@@ -120,7 +120,7 @@ fn perform(inv: Invocation, clock: &ManualClock, mode: &dyn Mode, machine: &dyn 
             .error
             .as_ref()
             .map(|e| (e.code, e.at.as_ref().expect("a position").line)),
-        message: result.error.map(|e| e.message),
+        message: result.error.map(|e| e.message.to_string()),
         events: sink.events,
         result: sink.result.expect("a finished event"),
         elapsed: clock.elapsed(),

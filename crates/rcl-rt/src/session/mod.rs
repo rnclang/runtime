@@ -27,9 +27,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::clock::Watch;
 use crate::diag::Code;
-use crate::engine::Sensitive;
+use crate::engine::{Level, Sensitive};
 use crate::host::posix::Transport;
 use crate::host::{Failure, Machine, Progress};
+use crate::message::{Message, Quote, public};
+use crate::say;
 use crate::value::{Kind, Value};
 
 /// The facts of a session type that the engine needs: what its contract
@@ -159,7 +161,7 @@ pub struct Setting {
 impl Setting {
     /// Checks a value against the limits of the contract (`RCL4005` at the
     /// value, contracts/README.md). Gives a text for people.
-    pub fn check(&self, value: &Value) -> Result<(), String> {
+    pub fn check(&self, value: &Value) -> Result<(), Message> {
         let number = match self.ty {
             SettingType::Int => value.as_int(),
             SettingType::Duration => value.as_duration(),
@@ -167,16 +169,16 @@ impl Setting {
         };
         if let Some(n) = number {
             if let Some(min) = self.minimum.filter(|&min| n < min) {
-                return Err(format!(
+                return Err(say!(
                     "the setting {} must be at least {}",
-                    self.name,
+                    public(self.name),
                     self.limit(min)
                 ));
             }
             if let Some(max) = self.maximum.filter(|&max| n > max) {
-                return Err(format!(
+                return Err(say!(
                     "the setting {} must be at most {}",
-                    self.name,
+                    public(self.name),
                     self.limit(max)
                 ));
             }
@@ -185,19 +187,20 @@ impl Setting {
             && let Some(s) = value.as_str()
             && !self.choices.contains(&s)
         {
-            return Err(format!(
+            return Err(say!(
                 "the setting {} must be one of {}",
-                self.name,
-                self.choices.join(", ")
+                public(self.name),
+                public(self.choices.join(", "))
             ));
         }
         Ok(())
     }
 
-    fn limit(&self, n: i64) -> String {
+    /// A limit of the contract, for a message.
+    fn limit(&self, n: i64) -> Quote {
         match self.ty {
-            SettingType::Duration => crate::value::notation::write(&Value::duration(n)).to_string(),
-            _ => n.to_string(),
+            SettingType::Duration => public(crate::value::notation::write(&Value::duration(n))),
+            _ => public(n),
         }
     }
 }
@@ -209,6 +212,8 @@ impl Setting {
 #[derive(Clone, Debug)]
 pub struct Settings {
     values: Vec<Value>,
+    /// The highest level of the values.
+    level: Level,
 }
 
 impl Settings {
@@ -220,6 +225,7 @@ impl Settings {
                 .iter()
                 .map(|s| s.default.map_or(Value::MISSING, Constant::value))
                 .collect(),
+            level: Level::Public,
         }
     }
 
@@ -228,9 +234,16 @@ impl Settings {
         &self.values[index]
     }
 
-    /// Sets the setting at `index`.
-    pub fn set(&mut self, index: usize, value: Value) {
+    /// Sets the setting at `index` to the value of an expression with the
+    /// level `level`.
+    pub fn set(&mut self, index: usize, value: Value, level: Level) {
         self.values[index] = value;
+        self.level = self.level.max(level);
+    }
+
+    /// The highest level of the settings.
+    pub fn level(&self) -> Level {
+        self.level
     }
 
     /// The text of the setting at `index`, if it is a string.
@@ -407,7 +420,11 @@ pub(crate) fn unusable(ty: &str, machine: &str) -> Failure {
     Failure::new(
         Code::OPERATION_FAILED,
         Progress::NotStarted,
-        format!("a session of the type {ty} cannot work through the machine {machine}"),
+        say!(
+            "a session of the type {} cannot work through the machine {}",
+            public(ty),
+            public(machine)
+        ),
     )
 }
 

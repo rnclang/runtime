@@ -50,6 +50,8 @@ use super::{
 };
 use crate::clock::Watch;
 use crate::diag::Code;
+use crate::message::{Message, public};
+use crate::say;
 
 /// The bootstrap: the script that every call starts with. It holds no line
 /// feed, no `!`, no single quote and no `\\` followed by `\\` or a quote, so
@@ -262,23 +264,28 @@ impl Posix {
     /// fails with `RCL5301`, which may be tried again. Every failure has
     /// the outcome notStarted: the session is not open yet.
     pub fn read_kernel(&self, watch: &Watch<'_>) -> Result<String, Failure> {
-        let not_named = |why: &str| {
+        let not_named = |why: Message| {
             Failure::new(
                 Code::SYSTEM_MISMATCH,
                 Progress::NotStarted,
-                format!("the machine {} did not name its system: {why}", self.name),
+                say!(
+                    "the machine {} did not name its system: {}",
+                    public(&self.name),
+                    why
+                ),
             )
         };
         let done = self
             .run(KERNEL, Script::new(), empty(), Some(watch))
             .map_err(|failure| match failure.code {
-                Code::SYSTEM_MISMATCH => not_named(&failure.message),
+                Code::SYSTEM_MISMATCH => not_named(failure.message),
                 Code::CONNECTION_LOST | Code::TIMEOUT | Code::CANCELED => Failure::new(
                     Code::HOST_UNREACHABLE,
                     Progress::NotStarted,
-                    format!(
+                    say!(
                         "the machine {} did not name its system in time: {}",
-                        self.name, failure.message
+                        public(&self.name),
+                        failure.message
                     ),
                 ),
                 _ => Failure {
@@ -289,7 +296,7 @@ impl Posix {
         let out = text(&done.stdout);
         match out.lines().next().map(str::trim) {
             Some(name) if !name.is_empty() => Ok(name.to_owned()),
-            _ => Err(not_named("uname -s printed nothing")),
+            _ => Err(not_named("uname -s printed nothing".into())),
         }
     }
 
@@ -982,7 +989,8 @@ impl New<'_> {
 /// The failure of `validate` with the command that refused the file.
 fn refused_by(cmd: &[String], failure: Failure) -> Failure {
     let program = cmd.first().map_or("validate", String::as_str);
-    let Some(rest) = failure.message.split_once(" status ").map(|(_, r)| r) else {
+    let text = failure.message.to_string();
+    let Some(rest) = text.split_once(" status ").map(|(_, r)| r) else {
         return failure;
     };
     let (status, said) = rest.split_once(": ").unwrap_or((rest, ""));
@@ -991,7 +999,10 @@ fn refused_by(cmd: &[String], failure: Failure) -> Failure {
     } else {
         format!("{program} refused the new file: it ended with the exit status {status}: {said}")
     };
-    Failure { message, ..failure }
+    Failure {
+        message: message.into(),
+        ..failure
+    }
 }
 
 /// What the script `look.sh` found.
@@ -1314,7 +1325,7 @@ fn about(failure: Failure, path: &str) -> Failure {
         return failure;
     }
     Failure {
-        message: format!("{path} {}", failure.message),
+        message: say!("{} {}", public(path), failure.message),
         ..failure
     }
 }

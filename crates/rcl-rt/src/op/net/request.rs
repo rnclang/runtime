@@ -11,6 +11,7 @@ use crate::host::{Failure, Progress, Source};
 use crate::net::Content;
 use crate::op::contract;
 use crate::op::fs::{as_bytes, check_stream};
+use crate::say;
 use crate::value::Value;
 
 /// `maxBody` without the argument: 1 MiB.
@@ -119,7 +120,7 @@ impl Http {
                         Failure::new(
                             Code::TRANSFER_INTERRUPTED,
                             Progress::Unknown,
-                            format!("the answer cannot be read: {e}"),
+                            say!("the answer cannot be read: {}", e),
                         )
                     })
                 })?;
@@ -173,7 +174,7 @@ impl Operation for Http {
                 failure = Some(Failure::new(
                     Code::DATA_TOO_LARGE,
                     Progress::Completed,
-                    format!("the answer has more than {max} bytes, the limit maxBody"),
+                    say!("the answer has more than {} bytes, the limit maxBody", max),
                 ));
             } else {
                 fields.push(Value::string(

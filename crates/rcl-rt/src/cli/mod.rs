@@ -51,6 +51,7 @@ use crate::event::{Both, Event, RunStatus, Sink};
 use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
+use crate::message::{Shown, public};
 use crate::session::{Direct, Provider};
 use crate::terminal::{Terminal, Tty};
 use crate::value::{Type, Value, notation};
@@ -1333,8 +1334,10 @@ fn place(
     sink: &mut dyn Sink,
     time: Timestamp,
 ) -> Option<(PathBuf, u64)> {
+    // The message is about the environment of the program, not about a value
+    // of the scenario.
     let mut warn = |message: String| {
-        let message = &message;
+        let message = &Shown::from(public(message));
         sink.event(&Event::Warning { time, message });
     };
     let dir = match surroundings.directory(choice) {

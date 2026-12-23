@@ -22,6 +22,7 @@ use rcl_rt::event::json::Json;
 use rcl_rt::event::record::{Recorded, Sources, Start};
 use rcl_rt::event::{DryEnd, Event, Outcome, Position, RunError, RunStatus, Sink, StepInfo};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
+use rcl_rt::message::Message;
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::{RecordType, StrRef, Value, parse_datetime};
 
@@ -185,7 +186,7 @@ fn the_record_of_the_example_of_the_specification() {
             duration: 0,
             error: Some(&RunError {
                 code: Code(5101),
-                message: message.to_owned(),
+                message: Message::from(message.to_owned()).shown(Level::Public),
                 at: Some(exec.clone()),
                 frames: Vec::new(),
             }),
@@ -204,7 +205,7 @@ fn the_outcome_of_a_host_has_a_line() {
     let at = Position::new("<inventory>", 1, 1);
     let error = RunError {
         code: Code(5301),
-        message: "db01 does not answer".to_owned(),
+        message: "db01 does not answer".into(),
         at: Some(Position::new("hosts.yaml", 2, 3)),
         frames: Vec::new(),
     };

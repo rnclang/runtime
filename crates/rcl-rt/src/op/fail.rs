@@ -9,6 +9,8 @@ use crate::diag::Code;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, Progress};
+use crate::message::Quote;
+use crate::say;
 
 use crate::op::contract::fail::{CODE, TEXT};
 
@@ -40,10 +42,10 @@ impl Operation for Fail {
         if given.is_missing() || given.as_str().and_then(code).is_some() {
             return Ok(());
         }
-        Err(ArgError {
-            index: CODE,
-            message: "code must name a code RCL4xxx or RCL5xxx of the language".to_owned(),
-        })
+        Err(ArgError::new(
+            CODE,
+            "code must name a code RCL4xxx or RCL5xxx of the language",
+        ))
     }
 
     fn perform(&self, _: &mut OpCx<'_>, args: &Args) -> Outcome {
@@ -53,7 +55,8 @@ impl Operation for Fail {
             .and_then(code)
             .unwrap_or(Code::EXPLICIT_FAILURE);
         let text = args.get(TEXT).as_str().unwrap_or_default();
-        let failure = Failure::new(code, Progress::Completed, text).explicit();
+        let message = say!("{}", Quote::new(text, args.public(TEXT)));
+        let failure = Failure::new(code, Progress::Completed, message).explicit();
         Outcome::failure(failure, Some(false))
     }
 }

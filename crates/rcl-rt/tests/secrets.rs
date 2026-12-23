@@ -11,12 +11,13 @@ use rcl_rt::cli::{self, ArgError, Bound, Input, Parameter};
 use rcl_rt::clock::{ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
-    Env, Expr, Invocation, Level, Module, Param, Part, Program, Scenario, Sequence, Settings, Step,
+    Env, Expr, Invocation, Level, Match, Module, Param, Part, Program, Scenario, Sequence,
+    Settings, Step,
 };
 use rcl_rt::event::Position;
 use rcl_rt::event::json::Json;
 use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Stream};
-use rcl_rt::op::EXEC;
+use rcl_rt::op::{EXEC, HTTP_GET};
 use rcl_rt::secure::Wiped;
 use rcl_rt::value::{Type, Value};
 use rcl_rt::{Code, Pos};
@@ -214,6 +215,91 @@ fn an_error_of_a_sensitive_value_quotes_nothing() {
         let (events, error) = events(&p, &Recorder::default());
         assert_eq!(error, Some(Code(4001)));
         assert_eq!(events.contains(SECRET), quoted, "{level:?}: {events}");
+    }
+}
+
+/// A message that a step makes itself names a public value and leaves out
+/// one that is not public.
+#[test]
+fn a_message_names_only_a_public_value() {
+    let matching = |level: Level| {
+        Step::Match(Match {
+            pos: Pos(0),
+            subject: secret(1, 0, level),
+            cases: vec![(
+                constant(2, Value::str("other")),
+                Arc::new(Sequence::new(0, vec![])),
+            )],
+            otherwise: None,
+            slot: None,
+        })
+    };
+    // A map whose name is the secret and `more`, as `json.decode` can give
+    // it for a text that is a secret.
+    let named = |more: &'static str, level: Level| {
+        Expr::new(Pos(2), move |_, frame| {
+            let name = format!("{}{more}", frame.get(1, 0).as_str().unwrap());
+            Value::map(vec![(Value::string(name), Value::str("x"))])
+                .map_err(|_| unreachable!("one key"))
+        })
+        .level(level)
+    };
+    let env = |level: Level| {
+        let cmd = Value::list(vec![Value::str("true")]);
+        Step::Invoke(
+            Invocation::new(&EXEC, Pos(0))
+                .arg("cmd", constant(1, cmd))
+                .unwrap()
+                .arg("env", named("=", level))
+                .unwrap(),
+        )
+    };
+    let headers = |level: Level| {
+        Step::Invoke(
+            Invocation::new(&HTTP_GET, Pos(0))
+                .arg("url", constant(1, Value::str("http://127.0.0.1:1/")))
+                .unwrap()
+                .arg("headers", named(" x", level))
+                .unwrap(),
+        )
+    };
+    type Make<'a> = &'a dyn Fn(Level) -> Step;
+    let rows: [(Make<'_>, Code, &str, &str); 3] = [
+        (
+            &matching,
+            Code::NO_MATCHING_CASE,
+            "no case fits the subject \"s3cr3t-Value-42\"",
+            "no case fits the subject <redacted>",
+        ),
+        (
+            &env,
+            Code::INVALID_ARGUMENT,
+            "the name \"s3cr3t-Value-42=\" of env contains = or U+0000",
+            "the name <redacted> of env contains = or U+0000",
+        ),
+        (
+            &headers,
+            Code::INVALID_ARGUMENT,
+            "headers of http.get has the name \"s3cr3t-Value-42 x\", which HTTP does not allow",
+            "headers of http.get has the name <redacted>, which HTTP does not allow",
+        ),
+    ];
+    for (make, code, public, sensitive) in rows {
+        for (level, text) in [
+            (Level::Public, public),
+            (Level::Marked, sensitive),
+            (Level::Sensitive, sensitive),
+        ] {
+            let (events, error) = events(&program(vec![make(level)]), &Recorder::default());
+            assert_eq!(error, Some(code), "{events}");
+            let message = text.replace('"', "\\\"");
+            assert!(events.contains(&message), "{level:?}, {text}: {events}");
+            assert_eq!(
+                events.contains(SECRET),
+                level == Level::Public,
+                "{level:?}, {text}: {events}"
+            );
+        }
     }
 }
 

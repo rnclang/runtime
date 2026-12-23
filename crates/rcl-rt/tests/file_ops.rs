@@ -255,7 +255,7 @@ impl Sink for Recorder {
                 self.started.push(format!("{} {attempt}", step.operation));
             }
             Event::Finished { result, .. } => self.result = Some((*result).clone()),
-            Event::Warning { message, .. } => self.warnings.push((*message).to_owned()),
+            Event::Warning { message, .. } => self.warnings.push(message.to_string()),
             _ => {}
         }
     }

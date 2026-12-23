@@ -20,6 +20,8 @@ use super::known::{self, Key, Verdict};
 use super::{Open, Settings, Verify, label};
 use crate::diag::Code;
 use crate::host::{Failure, Progress};
+use crate::message::{Message, Quote, public};
+use crate::say;
 
 /// The most of the output of `uname -s` that a try keeps.
 const KERNEL_MAX: usize = 256;
@@ -58,28 +60,32 @@ impl Target {
     /// with `RCL5302`, before any try.
     pub(super) fn new(settings: &Settings, lock: &Arc<Mutex<()>>) -> Result<Target, Failure> {
         let machine = label(&settings.host, settings.port);
-        let refuse = |why: String| {
+        // `why` is a text of this file: the settings here are secrets.
+        let refuse = |why: &'static str| {
             Failure::new(
                 Code::AUTHENTICATION_FAILED,
                 Progress::NotStarted,
-                format!("cannot log in as {} on {machine}: {why}", settings.user),
+                say!(
+                    "cannot log in as {} on {}: {}",
+                    public(&settings.user),
+                    public(&machine),
+                    public(why)
+                ),
             )
         };
         if settings.identity.is_none() && !settings.agent && settings.password.is_none() {
-            return Err(refuse(
-                "neither identity nor agent nor password is given".to_owned(),
-            ));
+            return Err(refuse("neither identity nor agent nor password is given"));
         }
         let key = match &settings.identity {
             None => None,
             Some(text) => {
                 let text = std::str::from_utf8(text)
-                    .map_err(|_| refuse("the key of identity is not text".to_owned()))?;
+                    .map_err(|_| refuse("the key of identity is not text"))?;
                 let passphrase = match &settings.passphrase {
                     None => None,
                     Some(p) => Some(Zeroizing::new(
                         String::from_utf8(p.to_vec())
-                            .map_err(|_| refuse("the passphrase is not text".to_owned()))?,
+                            .map_err(|_| refuse("the passphrase is not text"))?,
                     )),
                 };
                 let key = russh::keys::decode_secret_key(text, passphrase.as_deref().map(|s| &**s))
@@ -90,8 +96,7 @@ impl Target {
         let password = match &settings.password {
             None => None,
             Some(p) => Some(Zeroizing::new(
-                String::from_utf8(p.to_vec())
-                    .map_err(|_| refuse("the password is not text".to_owned()))?,
+                String::from_utf8(p.to_vec()).map_err(|_| refuse("the password is not text"))?,
             )),
         };
         let check = match &settings.host_key {
@@ -99,7 +104,10 @@ impl Target {
                 Failure::new(
                     Code::HOST_KEY_REJECTED,
                     Progress::NotStarted,
-                    format!("hostKey of {machine} is not a key type followed by the key in base64"),
+                    say!(
+                        "hostKey of {} is not a key type followed by the key in base64",
+                        public(&machine)
+                    ),
                 )
             })?),
             None => Check::File {
@@ -150,13 +158,13 @@ impl Target {
 }
 
 /// Why a key cannot be used, by the kind of the error.
-fn unusable(error: &russh::keys::Error, passphrase: bool) -> String {
+fn unusable(error: &russh::keys::Error, passphrase: bool) -> &'static str {
     match (error, passphrase) {
         (russh::keys::Error::KeyIsEncrypted, false) => {
-            "the key of identity is encrypted, and no passphrase is given".to_owned()
+            "the key of identity is encrypted, and no passphrase is given"
         }
-        (_, true) => "the key of identity cannot be read with the passphrase".to_owned(),
-        (_, false) => "identity is not a private key in the OpenSSH or the PEM format".to_owned(),
+        (_, true) => "the key of identity cannot be read with the passphrase",
+        (_, false) => "identity is not a private key in the OpenSSH or the PEM format",
     }
 }
 
@@ -188,16 +196,22 @@ fn no_known_type(target: &Target, name: &str, kinds: &[String], offered: &[Strin
     }
     let kinds = kinds.join(", ");
     let known = match &target.check {
-        Check::Key(_) => format!("hostKey is {kinds}"),
-        Check::File { path, .. } => format!("{} has {kinds} for {name}", path.display()),
+        Check::Key(_) => say!("hostKey is {}", public(kinds)),
+        Check::File { path, .. } => say!(
+            "{} has {} for {}",
+            public(path.display()),
+            public(kinds),
+            public(name)
+        ),
     };
     Failure::new(
         Code::HOST_KEY_REJECTED,
         Progress::NotStarted,
-        format!(
-            "the machine {} offers no key of a known type: {known}, the machine offers {}",
-            target.label(),
-            types.join(", ")
+        say!(
+            "the machine {} offers no key of a known type: {}, the machine offers {}",
+            public(target.label()),
+            known,
+            public(types.join(", "))
         ),
     )
 }
@@ -212,7 +226,7 @@ pub(super) struct Client {
 }
 
 impl Client {
-    fn refuse(&self, message: String) -> Result<bool, russh::Error> {
+    fn refuse(&self, message: Message) -> Result<bool, russh::Error> {
         *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(Failure::new(
             Code::HOST_KEY_REJECTED,
             Progress::NotStarted,
@@ -229,86 +243,98 @@ impl client::Handler for Client {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let machine = self.machine.clone();
-        let PublicKeyOrCertificate::PublicKey { key: public, .. } = server_public_key else {
-            return self.refuse(format!(
-                "the machine {machine} shows a certificate, and certificates of machines are not used"
+        let machine = public(&self.machine);
+        let PublicKeyOrCertificate::PublicKey { key: offered, .. } = server_public_key else {
+            return self.refuse(say!(
+                "the machine {} shows a certificate, and certificates of machines are not used",
+                machine
             ));
         };
-        let Some(key) = public.to_bytes().ok().and_then(Key::from_blob) else {
-            return self.refuse(format!(
-                "the key of the machine {machine} cannot be encoded"
-            ));
+        let Some(key) = offered.to_bytes().ok().and_then(Key::from_blob) else {
+            return self.refuse(say!("the key of the machine {} cannot be encoded", machine));
         };
         let (path, add, lock) = match &self.check {
             Check::Key(want) => {
                 if *want == key {
                     return Ok(true);
                 }
-                return self.refuse(format!(
-                    "the key of the machine {machine} is not hostKey: hostKey is {} {}, the machine shows {} {}",
-                    want.kind,
-                    want.fingerprint(),
-                    key.kind,
-                    key.fingerprint()
+                return self.refuse(say!(
+                    "the key of the machine {} is not hostKey: hostKey is {}, the machine shows {}",
+                    machine,
+                    shown(want),
+                    shown(&key)
                 ));
             }
             Check::File { path, add, lock } => (path.clone(), *add, Arc::clone(lock)),
         };
         let name = self.name.clone();
         let file = path.clone();
-        let shown = key.clone();
+        let shows = key.clone();
         let found = tokio::task::spawn_blocking(move || -> io::Result<(Verdict, bool)> {
-            let verdict = known::check(&known::read(&file)?, &name, &shown);
+            let verdict = known::check(&known::read(&file)?, &name, &shows);
             if verdict != Verdict::Unknown || !add {
                 return Ok((verdict, false));
             }
             let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = known::add(&file, &name, &shown)?;
+            let before = known::add(&file, &name, &shows)?;
             Ok((before.clone(), before == Verdict::Unknown))
         })
         .await;
-        let path = path.display();
+        let path = public(path.display());
         let (verdict, added) = match found {
             Ok(Ok(found)) => found,
             Ok(Err(e)) => {
-                return self.refuse(format!(
-                    "the key of the machine {machine} cannot be checked: the file of known hosts {path} cannot be used: {e}"
+                return self.refuse(say!(
+                    "the key of the machine {} cannot be checked: the file of known hosts {} cannot be used: {}",
+                    machine,
+                    path,
+                    e
                 ));
             }
             Err(e) => {
-                return self.refuse(format!(
-                    "the key of the machine {machine} cannot be checked: {e}"
+                return self.refuse(say!(
+                    "the key of the machine {} cannot be checked: {}",
+                    machine,
+                    e.to_string()
                 ));
             }
         };
         match verdict {
             Verdict::Known => Ok(true),
             Verdict::Unknown if added => Ok(true),
-            Verdict::Unknown => self.refuse(format!(
-                "the machine {machine} is not known: {path} has no key for {}; the machine shows {} {}",
-                self.name,
-                key.kind,
-                key.fingerprint()
+            Verdict::Unknown => self.refuse(say!(
+                "the machine {} is not known: {} has no key for {}; the machine shows {}",
+                machine,
+                path,
+                public(&self.name),
+                shown(&key)
             )),
-            Verdict::Differs(line, expected) => self.refuse(format!(
-                "the key of the machine {machine} differs from {path}:{line}: the file has {} {}, the machine shows {} {}",
-                expected.kind,
-                expected.fingerprint(),
-                key.kind,
-                key.fingerprint()
+            Verdict::Differs(line, expected) => self.refuse(say!(
+                "the key of the machine {} differs from {}:{}: the file has {}, the machine shows {}",
+                machine,
+                path,
+                line,
+                shown(&expected),
+                shown(&key)
             )),
-            Verdict::Revoked(line) => self.refuse(format!(
-                "the key {} {} of the machine {machine} is revoked in {path}:{line}",
-                key.kind,
-                key.fingerprint()
+            Verdict::Revoked(line) => self.refuse(say!(
+                "the key {} of the machine {} is revoked in {}:{}",
+                shown(&key),
+                machine,
+                path,
+                line
             )),
         }
     }
 }
 
+/// A key of a machine for a message: its type and its fingerprint.
+fn shown(key: &Key) -> Quote {
+    public(format_args!("{} {}", key.kind, key.fingerprint()))
+}
+
 /// A failure of the kind "the machine cannot be reached".
-fn unreachable(message: String) -> Failure {
+fn unreachable(message: Message) -> Failure {
     Failure::new(Code::HOST_UNREACHABLE, Progress::NotStarted, message)
 }
 
@@ -372,8 +398,10 @@ pub(super) async fn attempt(
                     theirs,
                     ..
                 } if !kinds.is_empty() => no_known_type(&target, &name, &kinds, theirs),
-                _ => unreachable(format!(
-                    "the connection to the machine {machine} ended before the login: {e}"
+                _ => unreachable(say!(
+                    "the connection to the machine {} ended before the login: {}",
+                    public(&machine),
+                    e
                 )),
             })
     })?;
@@ -386,16 +414,25 @@ pub(super) async fn attempt(
 fn through(via: &str, machine: &str, error: &russh::Error) -> Failure {
     let why = match error {
         russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed) => {
-            format!("{via} cannot connect to it")
+            say!("{} cannot connect to it", public(via))
         }
         russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited) => {
-            format!("{via} does not allow forwarded connections")
+            say!("{} does not allow forwarded connections", public(via))
         }
-        russh::Error::ChannelOpenFailure(other) => format!("{via} refused: {other:?}"),
-        _ => format!("the connection to {via} was lost"),
+        russh::Error::ChannelOpenFailure(other) => {
+            say!(
+                "{} refused: {}",
+                public(via),
+                public(format_args!("{other:?}"))
+            )
+        }
+        _ => say!("the connection to {} was lost", public(via)),
     };
-    unreachable(format!(
-        "the machine {machine} cannot be reached through {via}: {why}"
+    unreachable(say!(
+        "the machine {} cannot be reached through {}: {}",
+        public(machine),
+        public(via),
+        why
     ))
 }
 
@@ -409,9 +446,9 @@ async fn reach(target: &Target) -> Result<TcpStream, Failure> {
             Err(_) => Vec::new(),
         };
     if addresses.is_empty() {
-        return Err(unreachable(format!(
+        return Err(unreachable(say!(
             "the name {} does not resolve",
-            target.host
+            public(&target.host)
         )));
     }
     let until = Instant::now() + target.connect_timeout;
@@ -431,13 +468,14 @@ async fn reach(target: &Target) -> Result<TcpStream, Failure> {
         }
     }
     if refused == addresses.len() {
-        return Err(unreachable(format!(
-            "the machine {machine} refuses the connection"
+        return Err(unreachable(say!(
+            "the machine {} refuses the connection",
+            public(machine)
         )));
     }
     Err(unreachable(match other {
-        Some(e) => format!("the machine {machine} does not answer: {e}"),
-        None => format!("the machine {machine} does not answer"),
+        Some(e) => say!("the machine {} does not answer: {}", public(machine), e),
+        None => say!("the machine {} does not answer", public(machine)),
     }))
 }
 
@@ -449,19 +487,22 @@ async fn log_in(
     machine: &str,
 ) -> Result<(), Failure> {
     let user = target.user.as_str();
-    let mut refused: Vec<String> = Vec::new();
-    let lost = |refused: &[String]| {
-        if refused.is_empty() {
-            unreachable(format!(
-                "the connection to the machine {machine} ended during the login"
+    let mut refused = Refusals::default();
+    let lost = |refused: &Refusals| {
+        if refused.0.is_empty() {
+            unreachable(say!(
+                "the connection to the machine {} ended during the login",
+                public(machine)
             ))
         } else {
             Failure::new(
                 Code::AUTHENTICATION_FAILED,
                 Progress::NotStarted,
-                format!(
-                    "the machine {machine} closed the connection after it refused {} for the user {user}",
-                    refused.join(", ")
+                say!(
+                    "the machine {} closed the connection after it refused {} for the user {}",
+                    public(machine),
+                    refused.list(),
+                    public(user)
                 ),
             )
         }
@@ -483,16 +524,18 @@ async fn log_in(
         if result.success() {
             return Ok(());
         }
-        refused.push("the key of identity".to_owned());
+        refused.0.push("the key of identity".into());
     }
     if target.agent {
         match &target.agent_socket {
-            None => refused.push("the agent, because SSH_AUTH_SOCK is not set".to_owned()),
+            None => refused
+                .0
+                .push("the agent, because SSH_AUTH_SOCK is not set".into()),
             Some(socket) => match agent(handle, user, socket).await {
                 Ok(true) => return Ok(()),
-                Ok(false) => refused.push("the keys of the agent".to_owned()),
+                Ok(false) => refused.0.push("the keys of the agent".into()),
                 Err(Agent::Lost) => return Err(lost(&refused)),
-                Err(Agent::Unusable(why)) => refused.push(format!("the agent, because {why}")),
+                Err(Agent::Unusable(why)) => refused.0.push(say!("the agent, because {}", why)),
             },
         }
     }
@@ -504,16 +547,35 @@ async fn log_in(
         if result.success() {
             return Ok(());
         }
-        refused.push("the password".to_owned());
+        refused.0.push("the password".into());
     }
     Err(Failure::new(
         Code::AUTHENTICATION_FAILED,
         Progress::NotStarted,
-        format!(
-            "the machine {machine} refuses the login of the user {user}: it did not accept {}",
-            refused.join(", ")
+        say!(
+            "the machine {} refuses the login of the user {}: it did not accept {}",
+            public(machine),
+            public(user),
+            refused.list()
         ),
     ))
+}
+
+/// The methods that a machine refused, for messages.
+#[derive(Default)]
+struct Refusals(Vec<Message>);
+
+impl Refusals {
+    fn list(&self) -> Message {
+        let mut list = Message::default();
+        for (i, method) in self.0.iter().enumerate() {
+            if i > 0 {
+                list.push(", ");
+            }
+            list.push(method.clone());
+        }
+        list
+    }
 }
 
 /// Why the agent gave no login.
@@ -521,7 +583,7 @@ enum Agent {
     /// The connection ended.
     Lost,
     /// The agent cannot be reached or did not answer.
-    Unusable(String),
+    Unusable(Message),
 }
 
 /// Tries each key of the agent at `socket`. Gives whether one was accepted.
@@ -530,13 +592,17 @@ async fn agent(
     user: &str,
     socket: &std::path::Path,
 ) -> Result<bool, Agent> {
-    let mut agent = AgentClient::connect_uds(socket)
-        .await
-        .map_err(|e| Agent::Unusable(format!("{} cannot be reached: {e}", socket.display())))?;
+    let mut agent = AgentClient::connect_uds(socket).await.map_err(|e| {
+        Agent::Unusable(say!(
+            "{} cannot be reached: {}",
+            public(socket.display()),
+            e.to_string()
+        ))
+    })?;
     let identities = agent
         .request_identities()
         .await
-        .map_err(|e| Agent::Unusable(format!("it does not list its keys: {e}")))?;
+        .map_err(|e| Agent::Unusable(say!("it does not list its keys: {}", e.to_string())))?;
     let mut rsa_hash = None;
     for identity in identities {
         let AgentIdentity::PublicKey { key, .. } = identity else {
@@ -564,7 +630,7 @@ async fn agent(
             Ok(_) => {}
             Err(russh::AgentAuthError::Send(_)) => return Err(Agent::Lost),
             Err(russh::AgentAuthError::Key(e)) => {
-                return Err(Agent::Unusable(format!("it did not sign: {e}")));
+                return Err(Agent::Unusable(say!("it did not sign: {}", e.to_string())));
             }
         }
     }
@@ -577,15 +643,20 @@ async fn agent(
 /// `RCL5301`.
 async fn kernel(handle: &client::Handle<Client>, machine: &str) -> Result<String, Failure> {
     let lost = || {
-        unreachable(format!(
-            "the connection to the machine {machine} ended before it named its system"
+        unreachable(say!(
+            "the connection to the machine {} ended before it named its system",
+            public(machine)
         ))
     };
-    let no_name = |why: &str| {
+    let no_name = |why: Message| {
         Failure::new(
             Code::SYSTEM_MISMATCH,
             Progress::NotStarted,
-            format!("the machine {machine} did not name its system: {why}"),
+            say!(
+                "the machine {} did not name its system: {}",
+                public(machine),
+                why
+            ),
         )
     };
     let mut channel = handle.channel_open_session().await.map_err(|_| lost())?;
@@ -614,12 +685,10 @@ async fn kernel(handle: &client::Handle<Client>, machine: &str) -> Result<String
     let text = String::from_utf8_lossy(&out);
     let name = text.lines().next().unwrap_or_default().trim();
     match status {
-        _ if refused => Err(no_name("it refused to run uname -s")),
+        _ if refused => Err(no_name("it refused to run uname -s".into())),
         Some(0) if !name.is_empty() => Ok(name.to_owned()),
-        Some(0) => Err(no_name("uname -s printed nothing")),
-        Some(code) => Err(no_name(&format!(
-            "uname -s ended with the exit code {code}"
-        ))),
-        None => Err(no_name("uname -s ended without an exit code")),
+        Some(0) => Err(no_name("uname -s printed nothing".into())),
+        Some(code) => Err(no_name(say!("uname -s ended with the exit code {}", code))),
+        None => Err(no_name("uname -s ended without an exit code".into())),
     }
 }

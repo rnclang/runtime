@@ -1,13 +1,14 @@
 //! The interface of an operation, and the result record that the engine
 //! builds around what an operation does (operations.md, section 1).
 
-use super::Part;
 use super::stream::Streams;
+use super::{Arg, Level, Part};
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
 use crate::event::report;
 pub use crate::host::{Failure, Progress};
 use crate::host::{Machine, Stream};
+use crate::message::{Message, Quote, Shown};
 use crate::terminal::Terminal;
 use crate::value::{RecordType, Value};
 
@@ -169,7 +170,7 @@ macro_rules! result_type {
 pub use crate::op::contract::ERROR_TYPE;
 
 /// Makes a value of the type `Error`.
-pub fn error_value(code: Code, message: &str) -> Value {
+pub fn error_value(code: Code, message: &Shown) -> Value {
     Value::record(
         &ERROR_TYPE,
         vec![
@@ -197,7 +198,7 @@ pub struct Outcome {
     /// Problems that do not change the result, such as a directory that
     /// was not flushed after a write. The run reports each one as a
     /// warning with the position of the step.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Message>,
 }
 
 impl Outcome {
@@ -252,10 +253,18 @@ impl Args {
         }
     }
 
-    /// Marks the argument at `index` as a value that is not public: `parts`
-    /// of it, or the whole value if there are none.
-    pub fn hide(&mut self, index: usize, parts: Vec<Part>) {
-        self.hidden[index] = Some(parts);
+    /// Binds `value` to the argument `arg` of an invocation, with its level.
+    pub fn bind(&mut self, arg: &Arg, value: Value) {
+        self.values[arg.index] = value;
+        self.hidden[arg.index] = (!arg.expr.level.is_public()).then(|| arg.parts.clone());
+    }
+
+    /// Takes the argument at `from` of `args`, with its level, as the
+    /// argument at `index`: for an operation that is performed as another
+    /// one.
+    pub fn take(&mut self, index: usize, args: &Args, from: usize) {
+        self.values[index] = args.values[from].clone();
+        self.hidden[index] = args.hidden[from].clone();
     }
 
     /// Whether the value of the argument at `index` is public. A
@@ -278,12 +287,45 @@ impl Args {
         }
     }
 
+    /// The level of the arguments together: public if each of them is.
+    pub(crate) fn level(&self) -> Level {
+        if self.hidden.iter().all(Option::is_none) {
+            Level::Public
+        } else {
+            Level::Sensitive
+        }
+    }
+
+    /// The element `item` of the list in the argument at `index`, for a
+    /// message. A list that was written in place is judged element by
+    /// element, and every other one as a whole (secrets.md, section 7).
+    pub fn quote_item(&self, index: usize, item: usize) -> Quote {
+        let public = match &self.hidden[index] {
+            None => true,
+            Some(parts) => !parts.is_empty() && !parts.contains(&Part::Index(item)),
+        };
+        let text = self.values[index].as_list().and_then(|l| l.get(item));
+        Quote::new(text.and_then(Value::as_str).unwrap_or_default(), public)
+    }
+
+    /// The name `key` of the map in the argument at `index`, for a message.
+    /// The names of a map that was written in place are public (secrets.md,
+    /// section 4), and those of every other map have the level of the map.
+    pub fn quote_name(&self, index: usize, key: &str) -> Quote {
+        let public = match &self.hidden[index] {
+            None => true,
+            Some(parts) => !parts.is_empty(),
+        };
+        Quote::new(format_args!("{key:?}"), public)
+    }
+
     /// The argument at `index`.
     pub fn get(&self, index: usize) -> &Value {
         &self.values[index]
     }
 
-    /// Sets the argument at `index`.
+    /// Sets the argument at `index` to a value that no scenario gives, and
+    /// leaves its level.
     pub fn set(&mut self, index: usize, value: Value) {
         self.values[index] = value;
     }
@@ -300,7 +342,18 @@ pub struct ArgError {
     /// The index of the argument in the order of the contract.
     pub index: usize,
     /// A text for people.
-    pub message: String,
+    pub message: Message,
+}
+
+impl ArgError {
+    /// The error of the argument at `index`. A message that is a `String`
+    /// is redacted if the invocation gives a value that is not public.
+    pub fn new(index: usize, message: impl Into<Message>) -> ArgError {
+        ArgError {
+            index,
+            message: message.into(),
+        }
+    }
 }
 
 /// What an operation gets from the engine for one try.

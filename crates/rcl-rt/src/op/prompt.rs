@@ -11,7 +11,9 @@
 use crate::diag::Code;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, Progress};
+use crate::message::Quote;
 use crate::op::contract::{self, prompt, prompt_secret};
+use crate::say;
 use crate::terminal::Dialog;
 use crate::value::Value;
 
@@ -72,7 +74,10 @@ impl Operation for Prompt {
                 Failure::new(
                     Code::NO_TERMINAL,
                     Progress::NotStarted,
-                    format!("the program has no terminal to ask: {text}"),
+                    say!(
+                        "the program has no terminal to ask: {}",
+                        Quote::new(text, args.public(prompt::TEXT))
+                    ),
                 ),
                 Some(false),
             ),
