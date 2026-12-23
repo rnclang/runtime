@@ -597,6 +597,8 @@ fn validate_gets_the_new_file_as_its_last_argument() {
 #[derive(Default)]
 struct Recorder {
     fail: Option<(Step, i32)>,
+    /// Whether the copy for `backup` cannot get its owner and its group.
+    copy_without_owner: bool,
     selinux: bool,
     label: Option<Vec<u8>>,
     label_fails: bool,
@@ -613,6 +615,7 @@ impl Recorder {
 
 impl System for Recorder {
     fn before(&self, step: Step, path: &Path) -> io::Result<()> {
+        let copying = self.log().iter().any(|line| line == "Backup");
         self.log.lock().unwrap().push(format!("{step:?}"));
         if let Ok(m) = fs::symlink_metadata(path) {
             self.seen
@@ -622,6 +625,9 @@ impl System for Recorder {
         }
         match self.fail {
             Some((at, errno)) if at == step => Err(io::Error::from_raw_os_error(errno)),
+            _ if copying && self.copy_without_owner && step == Step::Owner => {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }
             _ => Ok(()),
         }
     }
@@ -1191,6 +1197,93 @@ fn backup_copies_the_old_content_only_when_it_changes() {
         assert!(!failure.changed, "{name}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "v4", "{name}");
         assert_eq!(s.leftovers(), Vec::<String>::new(), "{name}");
+    }
+}
+
+/// The old content is as private in the copy as it was in the file, also
+/// where a copy with another group and a wider mode is there already.
+#[test]
+fn backup_gives_the_copy_the_group_and_the_mode_of_the_old_file() {
+    let s = Scratch::new("backup-group");
+    let (own, other) = two_groups();
+    let set = |path: &str, group: u32, mode: u32| {
+        std::os::unix::fs::chown(path, None, Some(group)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (name, there, refused, want) in [
+        ("a new copy", false, false, 0o640),
+        ("over a copy", true, false, 0o640),
+        ("a new copy without the group", false, true, 0o600),
+        ("over a copy, without the group", true, true, 0o600),
+    ] {
+        let file = s.put("app.conf", "password", 0o600);
+        set(&file, other, 0o2640);
+        let copy = s.path("app.conf.bak");
+        let _ = fs::remove_file(&copy);
+        if there {
+            s.put("app.conf.bak", "older", 0o600);
+            set(&copy, own, 0o666);
+        }
+        let recorder = Recorder {
+            copy_without_owner: refused,
+            ..Recorder::default()
+        };
+        let request = WriteRequest {
+            backup: Some(copy.clone()),
+            ..content(&file, "new")
+        };
+        assert!(write_on(&Traced(&recorder), &request).unwrap().changed);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "password", "{name}");
+        assert_eq!(mode(&copy), want, "{name}");
+        if !refused {
+            assert_eq!(fs::metadata(&copy).unwrap().gid(), other, "{name}");
+        }
+        // The file itself keeps what it had.
+        let now = fs::metadata(&file).unwrap();
+        assert_eq!((now.gid(), now.mode() & 0o7777), (other, 0o2640), "{name}");
+
+        let seen = recorder.seen.lock().unwrap().clone();
+        let start = seen
+            .iter()
+            .position(|(step, ..)| *step == Step::Backup)
+            .unwrap();
+        for (step, bits, gid) in &seen[start + 1..] {
+            if matches!(step, Step::Content | Step::Owner | Step::Mode) {
+                assert_eq!(*bits, 0o600, "{name}: {step:?}");
+            }
+            if *step == Step::Mode && !refused {
+                assert_eq!(*gid, other, "{name}: the group comes before the mode");
+            }
+        }
+    }
+}
+
+/// A user can give every file of their own the bit set-user-ID. The copy
+/// that a session as root makes of it must not run as root.
+#[test]
+fn backup_of_a_program_of_another_user_stays_with_that_user() {
+    if !root() {
+        eprintln!("skipped: only root can make a file of another user");
+        return;
+    }
+    let s = Scratch::new("backup-program");
+    let copy = s.path("tool.bak");
+    for name in ["a new copy", "over a copy that belongs to root"] {
+        let file = s.put("tool", "a program of the user", 0o755);
+        std::os::unix::fs::chown(&file, Some(1000), Some(1000)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o6755)).unwrap();
+        let request = WriteRequest {
+            backup: Some(copy.clone()),
+            ..content(&file, "new")
+        };
+        assert!(write(&request).unwrap().changed, "{name}");
+        let made = fs::metadata(&copy).unwrap();
+        assert_eq!(
+            (made.uid(), made.gid(), made.mode() & 0o7777),
+            (1000, 1000, 0o755),
+            "{name}"
+        );
+        std::os::unix::fs::chown(&copy, Some(0), Some(0)).unwrap();
     }
 }
 
