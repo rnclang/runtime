@@ -21,7 +21,10 @@ use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{
     Binding, Operation, Sensitive, Sequence, SessionAddr, SessionKind, SessionRow, Settings, Step,
 };
-use rcl_rt::engine::{ELEMENT_SLOT, Env, Expr, Invocation, Policy, Program, RunInfo, RunResult};
+use rcl_rt::engine::{
+    ELEMENT_SLOT, Env, Expr, Invocation, Level, Policy, Program, RunInfo, RunResult,
+};
+use rcl_rt::event::json::Json as JsonSink;
 use rcl_rt::event::{Event, RunStatus, Sink};
 use rcl_rt::host::{Machine, Progress};
 use rcl_rt::op::{
@@ -646,6 +649,114 @@ fn network_operations_are_calls_with_their_own_names() {
             "{name}"
         );
         assert_eq!(t.unused, 0, "{name}");
+    }
+}
+
+/// A dry run of `random.string` with `path` is one call with `dryRun:
+/// true` (conformance/run/secrets.yaml, "a dry run of random.string reads a
+/// file that exists" and "a dry run of random.string writes no file that
+/// does not exist"). The kept value reaches the process and no event.
+#[test]
+fn a_dry_run_of_random_string_is_one_call() {
+    // 1 random.string 32 as password, path: "/etc/app/db.password"
+    // 2 exec ["app-check"], readOnly: true,
+    //        env: {DB_PASSWORD: password.output}
+    // output password.changed
+    let password = |depth: usize, name: &'static str| {
+        move |f: &rcl_rt::engine::Frame<'_>| {
+            let record = f.get(depth, 0).as_record().expect("the result");
+            record.field(name).cloned().expect("the field")
+        }
+    };
+    let program_of = |check: bool| {
+        let mut steps = vec![
+            Invocation::new(&RANDOM_STRING, at(1))
+                .arg("length", lit(at(1), Value::int(32)))
+                .unwrap()
+                .arg("path", lit(at(1), Value::str("/etc/app/db.password")))
+                .unwrap()
+                .sensitive(vec!["output".into()])
+                .slot(0),
+        ];
+        if check {
+            let env = Expr::new(at(2), move |_, f| {
+                let entry = (Value::str("DB_PASSWORD"), password(1, "output")(f));
+                Ok(Value::map(vec![entry]).expect("one key"))
+            })
+            .level(Level::Sensitive);
+            steps.push(
+                exec(2, &["app-check"])
+                    .arg("readOnly", lit(at(2), Value::TRUE))
+                    .unwrap()
+                    .arg("env", env)
+                    .unwrap(),
+            );
+        }
+        program(seq(1, steps).output(Expr::new(at(3), move |_, f| Ok(password(0, "changed")(f)))))
+    };
+    let args = r#"{"length":32,"path":"/etc/app/db.password","dryRun":true}"#;
+    let kept = r#"{"cmd":["app-check"],"env":{"$map":{"DB_PASSWORD":"kept-value"}}}"#;
+    let rows = [
+        (
+            true,
+            vec![
+                entry(
+                    "random.string",
+                    args,
+                    r#"{"result":{"output":"kept-value","changed":false}}"#,
+                ),
+                entry(
+                    "exec",
+                    kept,
+                    r#"{"result":{"exitCode":0,"stdout":"","stderr":""}}"#,
+                ),
+            ],
+            Value::FALSE,
+        ),
+        (
+            false,
+            vec![entry(
+                "random.string",
+                args,
+                r#"{"result":{"changed":true}}"#,
+            )],
+            Value::TRUE,
+        ),
+    ];
+    for (exists, script, output) in rows {
+        let calls = script.len();
+        let (world, harness) = start(Case {
+            world: script,
+            ..Case::default()
+        });
+        let mut events = Vec::new();
+        let result = run_with(
+            &program_of(exists),
+            &world,
+            &DryRun,
+            &rcl_rt::session::Direct::default(),
+            &mut JsonSink::new(&mut events).verbose(true),
+        );
+        drop(world);
+        let t = harness.join().unwrap();
+        assert_eq!(t.error, None);
+        assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+        assert_eq!(result.output, Some(output), "exists: {exists}");
+        assert_eq!(t.requests.len(), calls, "{:?}", t.requests);
+        assert_eq!(t.requests[0], call("random.string", args));
+        assert_eq!(t.unused, 0);
+        let events = String::from_utf8(events).unwrap();
+        assert!(!events.contains("kept-value"), "{events}");
+        let finished = events
+            .lines()
+            .find(|l| l.contains(r#""event":"finished""#))
+            .expect("the end of random.string");
+        assert_eq!(
+            finished.contains(r#""state":"planned""#),
+            !exists,
+            "{finished}"
+        );
+        assert!(!finished.contains(r#""diff""#), "{finished}");
     }
 }
 

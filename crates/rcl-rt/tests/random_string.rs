@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rcl_rt::clock::{ManualClock, Timestamp};
-use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{Env, Expr, Invocation, Program, RunInfo, Scenario, Sequence, Settings, Step};
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::Machine;
@@ -78,6 +78,10 @@ struct Ran {
 /// Runs `random.string` with `args` as the one step of a scenario. Each
 /// argument has the line of its index plus 2, and the operation line 1.
 fn run(machine: &dyn Machine, args: &[(&str, Value)]) -> Ran {
+    run_in(&Run, machine, args)
+}
+
+fn run_in(mode: &dyn Mode, machine: &dyn Machine, args: &[(&str, Value)]) -> Ran {
     let mut inv = Invocation::new(&RANDOM_STRING, Pos(0));
     for (i, (name, value)) in args.iter().enumerate() {
         let value = value.clone();
@@ -100,7 +104,7 @@ fn run(machine: &dyn Machine, args: &[(&str, Value)]) -> Ran {
         &mut Env {
             clock: &clock,
             sink: &mut sink,
-            mode: &Run,
+            mode,
             target: machine,
             provider: &rcl_rt::session::Direct::default(),
             settings: Settings::default(),
@@ -272,6 +276,34 @@ fn two_runs_give_the_same_value() {
         fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(run(&*machine, &args).summary, KEPT, "{name}");
         assert_eq!(mode_of(&other), 0o644, "{name}");
+    }
+}
+
+/// A dry run reads a file that exists, and writes none where nothing is:
+/// the output is then unknown.
+#[test]
+fn a_dry_run_writes_no_file() {
+    for (name, machine) in machines() {
+        let dir = Scratch::new(&format!("dry-{name}"));
+        let args = [
+            ("length", Value::int(32)),
+            ("path", Value::str(&dir.path("db.password"))),
+        ];
+        let ran = run_in(&DryRun, &*machine, &args);
+        assert_eq!(ran.error, None, "{name}");
+        assert_eq!(ran.summary, CHANGED, "{name}");
+        assert_eq!(
+            notation::write(&ran.output),
+            r#"{"$unknown":true}"#,
+            "{name}"
+        );
+        assert_eq!(dir.names(), Vec::<String>::new(), "{name}");
+
+        fs::write(dir.path("db.password"), "kept\n").unwrap();
+        let ran = run_in(&DryRun, &*machine, &args);
+        assert_eq!(ran.error, None, "{name}");
+        assert_eq!(ran.summary, KEPT, "{name}");
+        assert_eq!(ran.output.as_str(), Some("kept"), "{name}");
     }
 }
 
