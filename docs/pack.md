@@ -236,5 +236,12 @@ expects the status 2 from both entries.
 The workflow `Packs` builds and tests the four packs on Linux runners for
 Linux and on macOS runners for macOS, and writes the size of every file into
 the summary of the run. It also runs the test of the variant `test` for each
-target, without an archive. For a tag `v*`, it attaches the four archives
-of the normal packs and `SHA256SUMS` to the release of the tag.
+target, without an archive. Then it writes `SHA256SUMS` of the four archives
+of the normal packs.
+
+A tag `v*` creates the release of the tag with these five files. Every other
+run, such as that of a pull request or a manual start, does the same work and
+publishes nothing. `toolchain.lock` of rnclang/runcil names the archives by
+their digests, so a published release is never changed: the workflow fails if
+the tag has a release. If a run for a tag fails before that, start its failed
+jobs again. A mistake in a published pack needs a new tag.

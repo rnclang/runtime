@@ -1,10 +1,14 @@
 name: Packs
 
+# Builds the packs of the four targets and tests them. A tag v* attaches them
+# to its release. Every other run does the same work and publishes nothing,
+# so each pull request rehearses it.
 on:
   push:
     branches: [master]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,7 +40,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the pinned toolchain
         run: rustup toolchain install
@@ -58,8 +62,10 @@ jobs:
             echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
           fi
 
+      # What a tag publishes is built without a cache of another run.
       - name: Cache
-        uses: Swatinem/rust-cache@v2
+        if: github.ref_type != 'tag'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -84,40 +90,65 @@ jobs:
         run: cargo xtask abi-test --target ${{ matrix.target }} --variant test
 
       - name: Upload the archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pack-${{ matrix.target }}
           path: target/packs/pack-*.tar.zst
           if-no-files-found: error
 
-  release:
-    name: Attach the packs to the release
-    if: startsWith(github.ref, 'refs/tags/v')
+  digests:
+    name: Digests of the packs
     needs: pack
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write
     steps:
       - name: Download the archives
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pack-*
           path: packs
           merge-multiple: true
 
+      # The names are those that runcil looks for, one for each target.
       - name: Write the file of digests
         working-directory: packs
-        run: sha256sum pack-*.tar.zst | tee SHA256SUMS
+        run: |
+          sha256sum pack-{darwin,linux}-{amd64,arm64}.tar.zst | tee SHA256SUMS
+          test "$(find . -type f -name '*.tar.zst' | wc -l)" -eq 4
+          { echo '```text'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create the release or add to it
+      - name: Upload the file of digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests
+          path: packs/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Attach the packs to the release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: digests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the archives and the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: packs
+          merge-multiple: true
+
+      # toolchain.lock of runcil names these archives by their digests, so a
+      # release is never changed: the command fails if the tag has one. It
+      # uploads every file before the release becomes visible.
+      - name: Create the release
+        working-directory: packs
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        working-directory: packs
         run: |
-          if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Packs of the runtime for $TAG."
-          fi
-          gh release upload "$TAG" --clobber pack-*.tar.zst SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          gh release create "$TAG" --verify-tag --title "$TAG" \
+            --notes "Packs of the runtime for $TAG." pack-*.tar.zst SHA256SUMS
