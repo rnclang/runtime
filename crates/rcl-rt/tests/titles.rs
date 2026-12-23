@@ -65,6 +65,7 @@ fn program(log: &Log, guard: bool, title: Option<&str>, attempts: i64, delay: i6
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }

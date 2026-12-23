@@ -42,6 +42,7 @@ use std::time::Duration;
 
 use crate::clock::{Clock, SystemClock, Timestamp};
 use crate::engine::mode::{DryRun, Mode, Run};
+use crate::engine::tags::{self, TagOptions};
 use crate::engine::{self, Env, Program, RunInfo, Settings};
 use crate::event::json::Json;
 use crate::event::record::{Recorded, Sources, Start};
@@ -76,7 +77,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 17] = [
+pub const TOOL_OPTIONS: [&str; 20] = [
     "help",
     "version",
     "args-file",
@@ -94,6 +95,9 @@ pub const TOOL_OPTIONS: [&str; 17] = [
     "forks",
     "max-failures",
     "run-handlers",
+    "tags",
+    "skip-tags",
+    "list-tags",
 ];
 
 /// A row of the table of parameters.
@@ -328,6 +332,8 @@ pub struct Options {
     pub secrets: Vec<FromOption>,
     /// `--inventory` and `--limit`: the selected hosts.
     pub hosts: Option<Selection>,
+    /// `--tags` and `--skip-tags`: the selected steps.
+    pub tags: TagOptions,
 }
 
 /// A source that an option names for the secret with this index.
@@ -353,6 +359,8 @@ pub enum Bound {
     Help,
     /// The program name and runtime version.
     Version,
+    /// The tags of the program.
+    Tags,
 }
 
 /// Whether a value of the type can be written on the command line.
@@ -443,6 +451,23 @@ fn value_of(inline: Option<String>, args: &[String], next: &mut usize) -> Option
     })
 }
 
+/// Adds the tags of a list with commas to those that an option gave before.
+/// Gives whether the text is such a list: a tag is a symbol of the language
+/// (language.md, section 40.1).
+fn add_tags(tags: &mut Vec<String>, list: &str) -> bool {
+    list.split(',').all(|tag| {
+        let symbol = tag.split('-').all(|part| {
+            !part.starts_with(|c: char| c.is_ascii_digit())
+                && !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+        if symbol && let Err(at) = tags.binary_search_by(|t| t.as_str().cmp(tag)) {
+            tags.insert(at, tag.to_owned());
+        }
+        symbol
+    })
+}
+
 /// Binds the arguments of the command line to the parameters.
 ///
 /// `read` reads the files of `--args-file` and `--inventory`. Every error is
@@ -471,6 +496,7 @@ fn bind_over(
     let mut events_given = false;
     let mut history: Option<String> = None;
     let mut no_history = false;
+    let mut list_tags = false;
     let inventory = params.iter().position(|p| inventory::binds(&p.ty));
     let over = over_hosts(params);
     let mut hosts: Option<String> = None;
@@ -535,8 +561,14 @@ fn bind_over(
                     }
                     no_history = true;
                 }
+                "list-tags" if inline.is_none() => {
+                    if list_tags {
+                        errors.push(ArgError::new("the option --list-tags is given twice"));
+                    }
+                    list_tags = true;
+                }
                 "help" | "version" | "verbose" | "run-handlers" | "dry-run" | "exit-code"
-                | "no-history" => {
+                | "no-history" | "list-tags" => {
                     errors.push(ArgError::new(format!("the option --{name} takes no value")))
                 }
                 "history" => {
@@ -586,6 +618,21 @@ fn bind_over(
                     }
                     events_given = true;
                 }
+                "tags" | "skip-tags" => {
+                    let tags = match name {
+                        "tags" => &mut options.tags.tags,
+                        _ => &mut options.tags.skip_tags,
+                    };
+                    match value_of(inline, &args, &mut i) {
+                        Some(list) if add_tags(tags, &list) => {}
+                        Some(list) => errors.push(ArgError::new(format!(
+                            "the option --{name} takes tags with commas between them, not {list:?}"
+                        ))),
+                        None => {
+                            errors.push(ArgError::new(format!("the option --{name} needs a value")))
+                        }
+                    }
+                }
                 "secret-env" | "secret-file" | "secret-fd" => {
                     let value = value_of(inline, &args, &mut i);
                     secret_option(params, name, value.as_deref(), &mut options, &mut errors);
@@ -627,6 +674,13 @@ fn bind_over(
         g.values.push(value);
     }
 
+    // The tags are those of the program, so no argument is bound.
+    if list_tags {
+        return match errors.is_empty() {
+            true => Ok(Bound::Tags),
+            false => Err(errors),
+        };
+    }
     if history.is_some() && no_history {
         errors.push(ArgError::new(
             "the options --history and --no-history exclude each other",
@@ -922,11 +976,13 @@ fn read_input(input: Input<'_>) -> std::io::Result<String> {
     }
 }
 
-/// Binds arguments or prints help, the version or errors. Gives the arguments
-/// and the options for a run, or the exit status if nothing runs.
+/// Binds arguments or prints help, the version, the tags `tags` of the
+/// program or errors. Gives the arguments and the options for a run, or the
+/// exit status if nothing runs.
 pub fn arguments(
     program: &str,
     params: &[Parameter],
+    tags: &[String],
     argv: &[OsString],
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
@@ -934,17 +990,19 @@ pub fn arguments(
     settle(
         program,
         params,
+        tags,
         bind(params, argv, &read_input),
         stdout,
         stderr,
     )
 }
 
-/// Prints what a command line gave instead of a run: help, the version or
-/// errors.
+/// Prints what a command line gave instead of a run: help, the version, the
+/// tags or errors.
 fn settle(
     program: &str,
     params: &[Parameter],
+    tags: &[String],
     bound: Result<Bound, Vec<ArgError>>,
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
@@ -961,6 +1019,12 @@ fn settle(
         }
         Ok(Bound::Help) => {
             let _ = stdout.write_all(help(program, params).as_bytes());
+            Err(exit::SUCCESS)
+        }
+        Ok(Bound::Tags) => {
+            for tag in tags {
+                let _ = writeln!(stdout, "{tag}");
+            }
             Err(exit::SUCCESS)
         }
         Err(errors) => {
@@ -1133,10 +1197,18 @@ fn run_on(
 ) -> i32 {
     let shown = over_hosts(params).and_then(|over| over.shown(params));
     let shown = shown.as_deref().unwrap_or(params);
-    let bound_to = arguments(program_name, shown, argv, stdout, stderr);
+    let names = tag_names(program);
+    let bound_to = arguments(program_name, shown, names, argv, stdout, stderr);
     let (args, options) = match bound_to {
         Ok(bound) => bound,
         Err(status) => return status,
+    };
+    let selected = match tags::select(program, &options.tags, options.run_handlers) {
+        Ok(selected) => selected,
+        Err(e) => {
+            let _ = writeln!(stderr, "{program_name}: {e}");
+            return exit::USAGE;
+        }
     };
     let args = match with_secrets(params, shown, args, &options, outside) {
         Ok(args) => args,
@@ -1158,7 +1230,13 @@ fn run_on(
         style,
         written: Written::Json,
     };
-    run_bound(clock, program, params, args, options, history, output)
+    let programs = (program, selected.as_ref());
+    run_bound(clock, programs, params, args, options, history, output)
+}
+
+/// The names of the tags of a program.
+fn tag_names(program: &Program) -> &[String] {
+    tags::program_tags(program).map_or(&[], |t| &t.names)
 }
 
 /// The arguments of the entry scenario from the values `args` of the
@@ -1205,11 +1283,12 @@ struct Output<'a> {
 }
 
 /// Runs the entry scenario with bound arguments, reports it on standard
-/// error, and writes its output. `history` is what the record of the run
-/// needs, if the run can have one. Gives the exit status.
+/// error, and writes its output. `selected` takes the place of `program` in
+/// a run with a selection. `history` is what the record of the run needs, if
+/// the run can have one. Gives the exit status.
 fn run_bound(
     clock: &dyn Clock,
-    program: &Program,
+    (program, selected): (&Program, Option<&tags::Selected>),
     params: &[Parameter],
     args: Vec<Option<Value>>,
     options: Options,
@@ -1242,14 +1321,17 @@ fn run_bound(
             &mut text
         }
         Events::Json => {
-            stream = Json::new(stderr).verbose(options.verbose);
+            stream = Json::new(stderr)
+                .verbose(options.verbose)
+                .tags(options.tags.clone());
             &mut stream
         }
     };
     // A dry run of a tool reports on standard output what a run would do
     // (tool.md, section "Dry run"). A program of cases writes the output of
     // the scenario there, for the case to compare.
-    let mut report = (options.dry_run && written == Written::Json).then(Report::new);
+    let mut report =
+        (options.dry_run && written == Written::Json).then(|| Report::new(&options.tags));
     let mut both;
     if let Some(report) = &mut report {
         both = Both(sink, report);
@@ -1264,12 +1346,18 @@ fn run_bound(
             run: &run,
             sources: history.sources,
             args: &given,
+            tags: &options.tags,
             user: &history.surroundings.user_name(),
             machine: &history::machine_name(),
         };
         recorded = Recorded::start(sink, &dir, days, &start);
         sink = &mut recorded;
     }
+    let time = run.started;
+    if let Some(message) = selected.and_then(|s| s.warning.as_ref()) {
+        sink.event(&Event::Warning { time, message });
+    }
+    let program = selected.map_or(program, |s| &s.program);
     let settings = Settings {
         run_handlers: options.run_handlers,
         ..Settings::default()

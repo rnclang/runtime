@@ -32,11 +32,11 @@ use std::io::{Read, Write};
 use super::history::{Choice, History, Surroundings};
 use super::{
     ArgError, Bound, Input, Output, Parameter, Written, bind, bind_over, exit, over_hosts,
-    read_input, run_bound, scrub_environment, secrets, settle, signals, with_inventory,
+    read_input, run_bound, scrub_environment, secrets, settle, signals, tag_names, with_inventory,
     with_secrets,
 };
 use crate::clock::{Clock, SystemClock};
-use crate::engine::Program;
+use crate::engine::{Program, tags};
 use crate::event::record::Sources;
 use crate::event::text::Style;
 use crate::host::Machine;
@@ -336,7 +336,7 @@ fn run_on(
         file => read_input(file),
     };
     if let Ok(bound @ (Bound::Help | Bound::Version)) = bind(&[], argv, &read) {
-        let printed = settle(program_name, &[], Ok(bound), out.stdout, out.stderr);
+        let printed = settle(program_name, &[], &[], Ok(bound), out.stdout, out.stderr);
         return printed.err().unwrap_or(exit::SUCCESS);
     }
     let usage = |stderr: &mut (dyn Write + Send), errors: &[ArgError]| {
@@ -370,10 +370,15 @@ fn run_on(
         Err(errors) => return usage(out.stderr, &errors),
     };
     let run = bind_over(shown, given, argv, &read);
-    let run = settle(program_name, shown, run, out.stdout, out.stderr);
+    let names = tag_names(&program);
+    let run = settle(program_name, shown, names, run, out.stdout, out.stderr);
     let (args, options) = match run {
         Ok(bound) => bound,
         Err(status) => return status,
+    };
+    let selected = match tags::select(&program, &options.tags, options.run_handlers) {
+        Ok(selected) => selected,
+        Err(e) => return usage(out.stderr, &[ArgError::new(e)]),
     };
     let args = match with_secrets(&params, shown, args, &options, outside) {
         Ok(args) => args,
@@ -385,5 +390,6 @@ fn run_on(
         surroundings,
         sources: &sources,
     });
-    run_bound(clock, &program, &params, args, options, history, out)
+    let programs = (&program, selected.as_ref());
+    run_bound(clock, programs, &params, args, options, history, out)
 }

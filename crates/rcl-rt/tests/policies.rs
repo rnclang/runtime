@@ -182,6 +182,7 @@ fn program(cmd: &str, args: Vec<(&str, Value)>, policies: Vec<(Policy, Expr)>) -
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }
@@ -743,6 +744,7 @@ fn sleep_has_a_deadline_only_from_its_step() {
                     handlers: Vec::new(),
                     output: None,
                     sessions: Vec::new(),
+                    sel: None,
                 },
             },
         };
@@ -863,6 +865,7 @@ fn an_unknown_try_may_have_changed_the_machine() {
                     handlers: Vec::new(),
                     output: None,
                     sessions: Vec::new(),
+                    sel: None,
                 },
             },
         };

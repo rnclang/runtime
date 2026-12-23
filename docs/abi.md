@@ -399,6 +399,16 @@ a session, or null. That setting is no argument of the step of the kind
 | `rcl_session_sudo` | `core/sudo` | `via`, `user`, `password`, `connectTimeout` | `via` | Runs every command of the session below as `user` through `sudo`, and tests the elevation once when it opens. Without `via` it works through the target. The machine is `user@<machine below>`. |
 | `rcl_session_ssh` | `ssh/ssh` | `host`, `port`, `user`, `os`, `identity`, `passphrase`, `password`, `agent`, `verify`, `knownHosts`, `hostKey`, `via`, `connectTimeout`, `keepAlive` | `via` | Connects to `host` over SSH, through the `ssh` session of `via` if it is given, checks the key of the machine, logs in with the key, the agent or the password, and reads the name of the kernel. The machine is `host`. |
 
+## Symbol of the selection
+
+`rcl_selection` is the code that loads the tables of the selection and makes
+the program of a run with `--tags` or `--skip-tags` (section `rcl_sel`).
+`rcl_program` of a program with tags holds its address in the field
+`selection`. Generated code never reads the symbol, and a program without
+tags does not name it, so it holds none of this code. Such a program
+still takes the options: a tag is an error of the command line, and
+`--list-tags` prints nothing. `abi.ll` declares the symbol.
+
 ## Results without an operation
 
 A group, a `match` step, a module invocation and a repeated step have a
@@ -469,7 +479,8 @@ twice, a group without `steps`, an invocation with both or neither of `op`
 and `module`, `concurrency` or `maxFailures` on an invocation without
 `each`, a `notify` that names no handler of a sequence around the step, two
 handlers with one table. It refuses the tables of sessions that the section
-`rcl_session` lists.
+`rcl_session` lists, and the tables of the selection that the section
+`rcl_sel` lists.
 
 ### `rcl_position`
 
@@ -710,6 +721,16 @@ The entry scenario stays in the program table. The loader reads it like an
 | 13 | `entry_len` | yes | The path length in bytes |
 | 14 | `sources` | yes | The files that the program was built from, `rcl_source` rows in the order of their paths |
 | 15 | `source_count` | yes | Their number |
+| 16 | `sel` | yes | The data of the selection for the steps of the entry scenario |
+| 17 | `tags` | yes | The `rcl_tag` rows of the program |
+| 18 | `tag_count` | yes | Their number; 0 for a program without tags |
+| 19 | `select` | yes | The `rcl_module` where the selection starts, in the wrapper of a run over an inventory; null for the program itself. It has no effect without `tags` |
+| 20 | `selection` | yes | The symbol `rcl_selection` for a program with `tags`, null for any other |
+
+The generator writes `sel`, `tags` and `selection`, and `sel` of an
+`rcl_seq`, only for a program with a tag. The steps of a wrapper outside of
+`select` run with every selection, and the program names the tags of its
+module.
 
 `entry` and `sources` are the field `program` of the record of a run
 (tool.md, section "The record of a run"), which says which files belong to
@@ -746,6 +767,7 @@ each module. A module invoked in ten places is one table.
 | 6 | `output_level` | yes | The level of the output |
 | 7 | `sessions` | yes | The `rcl_session` rows of the sequence |
 | 8 | `session_count` | yes | Their number |
+| 9 | `sel` | yes | The data of the selection for the steps of the sequence |
 
 ### `rcl_session`
 
@@ -841,6 +863,75 @@ null when its count is zero. It has no scenario table or argument binding.
 | 1 | `name` | | Test name as UTF-8 |
 | 2 | `name_len` | | Test name length in bytes |
 | 3 | `check` | | Expression function that returns the comparison |
+
+### `rcl_tag`
+
+Name a tag of a program with a UTF-8 constant.
+
+The table of the program holds every symbol of the directives `@tags` and
+`@unit.tags` once, in ascending order of the bytes, `always` and `never`
+too. Another table names a tag by its index in it.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `name` | | The name |
+| 1 | `name_len` | | The name length in bytes |
+
+### `rcl_sel`
+
+Hold the tags and the reads of one sequence, for `--tags` and `--skip-tags`.
+
+A program with a tag has this table for every sequence, also for a hook and
+a handler, because their reads count for the step that they follow. Before
+the run the runtime marks the steps that the options leave out and makes a
+copy of the sequences without them; a run without a selection has no copy
+(design/runtime.md, section 13.25).
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `steps` | yes | One `rcl_sel_step` for each row of the steps of the sequence, in their order. Null only for a sequence without steps |
+| 1 | `unit_tags` | yes | The indexes of the tags of `@unit.tags` of the file. Only the sequence of a scenario has them |
+| 2 | `unit_tag_count` | yes | Their number |
+| 3 | `output_reads` | yes | The `rcl_read` rows of the output of the sequence |
+| 4 | `output_read_count` | yes | Their number |
+
+The loader refuses this table in a program without tags, `steps` missing for
+a sequence with steps, `unit_tags` outside of the sequence of a scenario, an
+index that is not less than `tag_count`, tags on a row of the kind `value`
+or `session`, tags of a program that are not in ascending order, `tags`
+without `selection` or `selection` without `tags`, a `select` that no step
+invokes, and a read that names no row of a sequence around its
+place, a row without a slot, or a row of its own sequence that is not before
+it.
+
+### `rcl_sel_step`
+
+Give the tags of a step and the names that its functions read.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `tags` | yes | The indexes of the tags of `@tags` before the step |
+| 1 | `tag_count` | yes | Their number |
+| 2 | `reads` | yes | The `rcl_read` rows of the functions of this row: arguments, `when`, `each` and the other keys, the settings of a session, the expression of a `value` |
+| 3 | `read_count` | yes | Their number |
+| 4 | `read_only` | yes | 1 if the argument `readOnly` of an operation that a dry run handles by its arguments (`planning: conditional`) is the constant `true`. This version of the runtime does not load it |
+
+The reads of a hook, of the steps in a group or a case, and of a notified
+handler stand in their own tables.
+
+### `rcl_read`
+
+Name a step or a value that a function reads.
+
+A name counts once for each row that reads it, with the first place. The
+name of a parameter, of an item of `each` or of the own result (`result`)
+is not a read.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `step` | | The `rcl_step` that binds the name: a step with a name after `as`, or an entry of `values`, in a sequence around the place |
+| 1 | `pos` | | The position index of the name in the expression |
+| 2 | `output` | yes | 1 if a read of the row needs the output of the result: `output`, `items`, `iterations`, a result field of an operation, or the result as a whole. 0 for one that reads only `status`, `outcome`, `succeeded`, `failed`, `skipped`, `changed`, `attempts`, `duration` or `error`, and for a row of `values` |
 
 ### `rcl_field`
 
@@ -1007,7 +1098,7 @@ linked as runcil links a program, with `--strip-all` for ELF and `-S -x`
 for Mach-O (design/runtime.md, section 10). The task runs that program only
 with `--help`, which loads its tables. If the machine can run the programs,
 it runs the program of `net.ll` against a server that it starts on
-127.0.0.1, and each program of `abi.ll` with eight command lines, compares
+127.0.0.1, and each program of `abi.ll` with a list of command lines, compares
 the exit status and
 the output, and checks that the two modes print the same. Without
 `--target` the target is the one of the machine (musl on Linux). CI runs it

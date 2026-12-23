@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::cli::{Origin, Parameter};
+use crate::engine::tags::{self, ProgramTags, Read, Sel, SelStep};
 use crate::engine::{
     self, Binding, Body, Cx, Expr, Frame, Invocation, Level, Match, Module, Notify, Part, Policy,
     Program, Scenario, Sequence, SessionAddr, SessionKind, SessionRow, Step, Stop,
@@ -392,6 +393,18 @@ crate::table! {
         optional sources: *const RclSource,
         /// The number of files.
         optional source_count: usize,
+        /// The data of the selection for the steps of the entry scenario.
+        optional sel: *const RclSel,
+        /// The tags of the program, each once, in ascending order of the
+        /// bytes of their names.
+        optional tags: *const RclTag,
+        /// The number of tags.
+        optional tag_count: usize,
+        /// The module where the selection starts, for the wrapper of a run
+        /// over an inventory. Null: the selection starts at the program.
+        optional select: *const RclModule,
+        /// The symbol `rcl_selection`, for a program with tags.
+        optional selection: *const Selection,
     }
 }
 
@@ -429,6 +442,69 @@ crate::table! {
         optional sessions: *const RclSession,
         /// The number of sessions.
         optional session_count: usize,
+        /// The data of the selection for the steps of the sequence.
+        optional sel: *const RclSel,
+    }
+}
+
+crate::table! {
+    /// A tag of a program (design/runtime.md, section 13.25).
+    pub struct RclTag as rcl_tag {
+        /// The bytes of the name.
+        pub name: *const u8,
+        /// The length of the name.
+        pub name_len: usize,
+    }
+}
+
+crate::table! {
+    /// The data of the selection of one sequence: the tags of its steps and
+    /// what they read.
+    pub struct RclSel as rcl_sel {
+        /// One row for each step of the sequence, in their order.
+        optional steps: *const RclSelStep,
+        /// The symbols of `@unit.tags` of the file, as indexes into the
+        /// tags of the program. Only the sequence of a scenario has them.
+        optional unit_tags: *const usize,
+        /// The number of these symbols.
+        optional unit_tag_count: usize,
+        /// What the output of the sequence reads.
+        optional output_reads: *const RclRead,
+        /// The number of these reads.
+        optional output_read_count: usize,
+    }
+}
+
+crate::table! {
+    /// The tags of a step and what its functions read.
+    pub struct RclSelStep as rcl_sel_step {
+        /// The symbols of `@tags` before the step, as indexes into the tags
+        /// of the program.
+        optional tags: *const usize,
+        /// The number of these symbols.
+        optional tag_count: usize,
+        /// The names of steps and of `values` that the functions of the row
+        /// read, each once.
+        optional reads: *const RclRead,
+        /// The number of these reads.
+        optional read_count: usize,
+        /// 1 if the argument `readOnly` of the invocation is the constant
+        /// `true`. The loader does not read it: only the modes that add
+        /// steps to a selection need it.
+        optional read_only: usize,
+    }
+}
+
+crate::table! {
+    /// A name that the functions of a row read.
+    pub struct RclRead as rcl_read {
+        /// The row of `steps` that binds the name: a step with a name after
+        /// `as`, or an entry of `values`, of a sequence around the place.
+        pub step: *const RclStep,
+        /// The index of the position of the name in the expression.
+        pub pos: usize,
+        /// 1 if the expression reads the output of the result.
+        optional output: usize,
     }
 }
 
@@ -594,8 +670,9 @@ pub(super) unsafe fn positions(rows: &[RclPosition]) -> Vec<Position> {
 /// does not have or that stands twice, a group without `steps`, an
 /// invocation with both or neither of an operation and a module, a
 /// `notify` that names no handler of a sequence around the step, two
-/// handlers with one table (design/runtime.md, section 13.2), or a table of
-/// sessions that section 13.15 refuses.
+/// handlers with one table (design/runtime.md, section 13.2), a table of
+/// sessions that section 13.15 refuses, or a table of the selection that
+/// section 13.25 refuses.
 ///
 /// # Safety
 ///
@@ -621,8 +698,12 @@ pub unsafe fn load_with_machine(
     unsafe {
         let positions = positions(items(table.positions, table.position_count));
         let rows = items(table.params, table.param_count);
-        let mut loader = Loader::default();
-        let seq = loader.parts(
+        let mut loader = Loader {
+            tags: table.tag_count,
+            selection: table.selection.as_ref(),
+            ..Loader::default()
+        };
+        let mut seq = loader.parts(
             Parts {
                 slots: table.slots,
                 steps: items(table.steps, table.step_count),
@@ -630,10 +711,19 @@ pub unsafe fn load_with_machine(
                 output: table.output,
                 output_level: 0,
                 sessions: items(table.sessions, table.session_count),
+                sel: table.sel,
             },
             Role::Program,
             &mut Vec::new(),
         );
+        assert!(
+            (table.tag_count > 0) == loader.selection.is_some(),
+            "a program with tags, and no other, names the code of the selection"
+        );
+        if let Some(selection) = loader.selection {
+            let program = Some((selection.program)(&loader, table));
+            seq.sel.get_or_insert_default().program = program;
+        }
         let program = Program {
             positions,
             scenario: Scenario {
@@ -771,12 +861,17 @@ struct Loader {
     modules: HashMap<usize, Arc<Module>>,
     /// The tables of the handlers that were seen.
     handlers: HashSet<usize>,
+    /// The number of tags of the program.
+    tags: usize,
+    /// The code of the selection, for a program with tags.
+    selection: Option<&'static Selection>,
     /// The machine of the program, from the first operation that names it.
     machine: Option<&'static dyn Machine>,
 }
 
-/// A sequence around a step: its handlers and its sessions.
+/// A sequence around a step: its steps, its handlers and its sessions.
 struct Outer {
+    steps: &'static [RclStep],
     handlers: &'static [RclHandler],
     sessions: &'static [RclSession],
 }
@@ -793,6 +888,7 @@ struct Parts {
     output: Option<Thunk>,
     output_level: usize,
     sessions: &'static [RclSession],
+    sel: *const RclSel,
 }
 
 /// What a sequence is to its owner: which kinds of session rows its table
@@ -831,6 +927,7 @@ impl Loader {
     /// The parts are valid, as [`load`] requires.
     unsafe fn parts(&mut self, parts: Parts, role: Role, around: &mut Around) -> Sequence {
         around.push(Outer {
+            steps: parts.steps,
             handlers: parts.handlers,
             sessions: parts.sessions,
         });
@@ -886,6 +983,13 @@ impl Loader {
         seq.output = parts
             .output
             .map(|f| wrap(0, f).level(level(parts.output_level)));
+        if !parts.sel.is_null() {
+            let selection = self
+                .selection
+                .expect("a program without tags has no selection");
+            // SAFETY: by the contract of the function.
+            seq.sel = Some(unsafe { (selection.sequence)(self, &*parts.sel, role, around) });
+        }
         around.pop();
         seq
     }
@@ -911,6 +1015,7 @@ impl Loader {
                     output: t.output,
                     output_level: t.output_level,
                     sessions: items(t.sessions, t.session_count),
+                    sel: t.sel,
                 },
                 role,
                 around,
@@ -918,6 +1023,87 @@ impl Loader {
         };
         self.seqs.insert(ptr as usize, Arc::clone(&seq));
         seq
+    }
+
+    /// The tags of the program, and the module where their selection starts.
+    ///
+    /// # Safety
+    ///
+    /// The table is valid, as [`load`] requires.
+    unsafe fn program_tags(&self, table: &RclProgram) -> ProgramTags {
+        // SAFETY: by the contract of the function.
+        let names: Vec<String> = unsafe { items(table.tags, table.tag_count) }
+            .iter()
+            .map(|t| {
+                // SAFETY: by the contract of the function.
+                let name = unsafe { text(t.name, t.name_len) };
+                name.expect("a tag has a name").to_owned()
+            })
+            .collect();
+        assert!(
+            names.windows(2).all(|pair| pair[0] < pair[1]),
+            "the tags of a program are in ascending order"
+        );
+        let start = (!table.select.is_null()).then(|| {
+            let module = self.modules.get(&(table.select as usize));
+            Arc::clone(module.expect("select names a module that a step invokes"))
+        });
+        ProgramTags {
+            names,
+            start,
+            pass: tags::pass,
+        }
+    }
+
+    /// The data of the selection of the innermost sequence of `around`.
+    ///
+    /// # Safety
+    ///
+    /// The table is valid, as [`load`] requires.
+    unsafe fn sel(&self, sel: &RclSel, role: Role, around: &Around) -> Sel {
+        assert!(
+            sel.unit_tag_count == 0 || matches!(role, Role::Program | Role::Module),
+            "only the sequence of a scenario has the tags of a file"
+        );
+        let steps = around.last().map_or(&[][..], |outer| outer.steps);
+        assert!(
+            steps.is_empty() || !sel.steps.is_null(),
+            "the selection of a sequence has a row for each step"
+        );
+        let tags = |rows: &[usize]| {
+            assert!(
+                rows.iter().all(|&tag| tag < self.tags),
+                "a step has a tag outside the tags of the program"
+            );
+            rows.to_vec()
+        };
+        let reads = |rows: &[RclRead], before: usize| {
+            rows.iter().map(|r| read(around, r, before)).collect()
+        };
+        // SAFETY: by the contract of the function, for every read below.
+        unsafe {
+            Sel {
+                steps: items(sel.steps, steps.len())
+                    .iter()
+                    .zip(steps)
+                    .enumerate()
+                    .map(|(index, (row, step))| {
+                        assert!(
+                            row.tag_count == 0 || !matches!(step.kind, KIND_VALUE | KIND_SESSION),
+                            "a row of the kind {} has no tags",
+                            step.kind
+                        );
+                        SelStep {
+                            tags: tags(items(row.tags, row.tag_count)),
+                            reads: reads(items(row.reads, row.read_count), index),
+                        }
+                    })
+                    .collect(),
+                unit_tags: tags(items(sel.unit_tags, sel.unit_tag_count)),
+                output_reads: reads(items(sel.output_reads, sel.output_read_count), steps.len()),
+                program: None,
+            }
+        }
     }
 
     /// The module at `ptr`, loaded once. A module does not see the
@@ -1234,6 +1420,33 @@ fn resolve(around: &Around, seq: *const RclSeq) -> Notify {
     panic!("a notify names no handler of a sequence around the step")
 }
 
+/// The row that a read names, among the steps of the sequences around the
+/// place, from the innermost outward. In the innermost one the row is before
+/// the row `before`.
+fn read(around: &Around, r: &RclRead, before: usize) -> Read {
+    for (outward, outer) in around.iter().rev().enumerate() {
+        let Some(index) = outer.steps.iter().position(|s| std::ptr::eq(s, r.step)) else {
+            continue;
+        };
+        let step = &outer.steps[index];
+        assert!(
+            step.kind == KIND_VALUE || (step.kind != KIND_SESSION && step.slot > 0),
+            "a read names a row that binds no name"
+        );
+        assert!(
+            outward > 0 || index < before,
+            "a read names a row after its own"
+        );
+        return Read {
+            outward,
+            index,
+            pos: pos_of(r.pos),
+            output: r.output != 0,
+        };
+    }
+    panic!("a read names no row of a sequence around it")
+}
+
 /// The address of the session row at `row`, among the tables of the
 /// sequences around a step, from the innermost outward. A null row is the
 /// target.
@@ -1348,8 +1561,24 @@ unsafe fn binding(s: &RclStep, row: &SessionRow) -> Step {
     })
 }
 
+/// The symbol `rcl_selection`: the code that a program needs only for its
+/// tags. The loader and the command line reach it through the table of the
+/// program.
+pub struct Selection {
+    /// Loads the tags of the program.
+    program: unsafe fn(&Loader, &RclProgram) -> ProgramTags,
+    /// Loads the tags and the reads of a sequence.
+    sequence: unsafe fn(&Loader, &RclSel, Role, &Around) -> Sel,
+}
+
+/// The value of the symbol.
+pub(super) const SELECTION: Selection = Selection {
+    program: Loader::program_tags,
+    sequence: Loader::sel,
+};
+
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 20] = [
+pub const TABLES: [Table; 24] = [
     RclPosition::TABLE,
     RclArg::TABLE,
     RclPart::TABLE,
@@ -1363,6 +1592,10 @@ pub const TABLES: [Table; 20] = [
     RclHandler::TABLE,
     RclModule::TABLE,
     RclTest::TABLE,
+    RclTag::TABLE,
+    RclSel::TABLE,
+    RclSelStep::TABLE,
+    RclRead::TABLE,
     StrRef::TABLE,
     RecordType::TABLE,
     RclType::TABLE,
@@ -1439,6 +1672,26 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclTest::TABLE.name,
             RclTest::WORDS,
             RclTest::fields_not_words(),
+        ),
+        (
+            RclTag::TABLE.name,
+            RclTag::WORDS,
+            RclTag::fields_not_words(),
+        ),
+        (
+            RclSel::TABLE.name,
+            RclSel::WORDS,
+            RclSel::fields_not_words(),
+        ),
+        (
+            RclSelStep::TABLE.name,
+            RclSelStep::WORDS,
+            RclSelStep::fields_not_words(),
+        ),
+        (
+            RclRead::TABLE.name,
+            RclRead::WORDS,
+            RclRead::fields_not_words(),
         ),
         (
             StrRef::TABLE.name,

@@ -1,6 +1,7 @@
 //! The report of a dry run for a person (dry-run.md, section 9.3).
 //!
-//! It holds, in the order of the events:
+//! The first line names the tags of `--tags` and `--skip-tags`, if the run
+//! has them. Then it holds, in the order of the events:
 //!
 //! - each step in the state planned or unknown: its state, its position,
 //!   its operation, its machine, its title and its `changed`;
@@ -23,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 use super::{DryEnd, Event, Sink, StepInfo, StepState, unified};
 use crate::engine::Diff;
+use crate::engine::tags::TagOptions;
 use crate::value::{Kind, Value, notation};
 
 /// The size in bytes above which a content has no unified diff: 1 MiB.
@@ -37,9 +39,19 @@ pub struct Report {
 }
 
 impl Report {
-    /// An empty report.
-    pub fn new() -> Report {
-        Report::default()
+    /// The report of a dry run with the selection `tags`, before its steps.
+    pub fn new(tags: &TagOptions) -> Report {
+        let mut report = Report::default();
+        let given = [("--tags", &tags.tags), ("--skip-tags", &tags.skip_tags)];
+        let given: Vec<String> = given
+            .iter()
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(option, names)| format!("{option}={}", names.join(",")))
+            .collect();
+        if !given.is_empty() {
+            let _ = writeln!(report.text, "Selection: {}", given.join(" "));
+        }
+        report
     }
 
     /// The text of the report, with its last line.

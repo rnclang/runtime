@@ -108,6 +108,7 @@ fn bound(argv: &[&str]) -> String {
             .join(" "),
         Ok(Bound::Help) => "help".into(),
         Ok(Bound::Version) => "version".into(),
+        Ok(Bound::Tags) => "tags".into(),
         Err(errors) => errors
             .iter()
             .map(|e| format!("error: {e}"))
@@ -585,8 +586,12 @@ Options:
   --exit-code         With --dry-run: end with 4 if work is left
   -h, --help          Print this help
   --history <path>    Write the record of the run into this directory
+  --list-tags         Print the tags of the scenario and run nothing
   --no-history        Write no record of the run
   --run-handlers      Make every handler of the run count as notified
+  --skip-tags <list>  Leave out the steps with one of these tags
+  --tags <list>       Perform only the steps with one of these tags, separated by
+                      commas, and the steps with the tag always
   --verbose           Show the output of processes
   --version           Print the program name and runtime version
 ";
@@ -622,6 +627,7 @@ fn program() -> Program {
                     }
                 })),
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }
@@ -636,7 +642,7 @@ fn version_needs_no_parameters_or_argument_file() {
         let argv = argv.iter().map(OsString::from).collect::<Vec<_>>();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let result = cli::arguments("deploy", &params(), &argv, &mut stdout, &mut stderr);
+        let result = cli::arguments("deploy", &params(), &[], &argv, &mut stdout, &mut stderr);
         assert_eq!(result, Err(exit::SUCCESS));
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
@@ -811,5 +817,86 @@ fn the_stream_takes_the_place_of_the_progress() {
         );
         let output = lines.iter().any(|l| l.contains(r#""event":"output""#));
         assert_eq!(output, argv.iter().any(|a| a == "--verbose"), "{argv:?}");
+    }
+}
+
+/// `--tags` and `--skip-tags` take lists with commas, each tag counts once,
+/// and the lists of one option are joined. Neither binds a parameter.
+#[test]
+fn the_options_of_tags() {
+    let list = |option: &str, value: &str| {
+        format!("the option --{option} takes tags with commas between them, not {value:?}")
+    };
+    type Want = Result<(&'static str, &'static str), String>;
+    let rows: &[(&[&str], Want)] = &[
+        (&["r"], Ok(("", ""))),
+        (&["r", "--tags=patch"], Ok(("patch", ""))),
+        (&["--tags", "patch", "r"], Ok(("patch", ""))),
+        (
+            &["r", "--tags=b,Z,a", "--tags=_x,a", "--skip-tags=c-d,c_2"],
+            Ok(("Z _x a b", "c-d c_2")),
+        ),
+        (&["r", "--tags="], Err(list("tags", ""))),
+        (&["r", "--tags=a,"], Err(list("tags", "a,"))),
+        (&["r", "--tags=,a"], Err(list("tags", ",a"))),
+        (&["r", "--skip-tags=a,,b"], Err(list("skip-tags", "a,,b"))),
+        (&["r", "--tags=a, b"], Err(list("tags", "a, b"))),
+        (&["r", "--tags=2fa"], Err(list("tags", "2fa"))),
+        (&["r", "--tags=a-2"], Err(list("tags", "a-2"))),
+        (&["r", "--tags=-a"], Err(list("tags", "-a"))),
+        (&["r", "--tags=caf\u{e9}"], Err(list("tags", "caf\u{e9}"))),
+        (
+            &["r", "--tags"],
+            Err("the option --tags needs a value".to_owned()),
+        ),
+    ];
+    for (argv, want) in rows {
+        let got = run(argv).map(|bound| match bound {
+            Bound::Run(_, options) => options.tags,
+            other => panic!("{argv:?}: {other:?}"),
+        });
+        match (got, want) {
+            (Ok(got), Ok((tags, skip_tags))) => {
+                assert_eq!(got.tags.join(" "), *tags, "{argv:?}");
+                assert_eq!(got.skip_tags.join(" "), *skip_tags, "{argv:?}");
+            }
+            (Err(errors), Err(want)) => {
+                let errors: Vec<_> = errors.iter().map(ToString::to_string).collect();
+                assert_eq!(errors, [want.as_str()], "{argv:?}");
+            }
+            (got, want) => panic!("{argv:?}: {got:?}, not {want:?}"),
+        }
+    }
+}
+
+/// `--list-tags` binds no argument, so it needs no required parameter and
+/// reads no file.
+#[test]
+fn list_tags_binds_no_argument() {
+    let rows: &[(&[&str], &str)] = &[
+        (&["--list-tags"], "tags"),
+        (&["--list-tags", "--args-file=missing.yaml"], "tags"),
+        (&["--list-tags", "--tags=patch"], "tags"),
+        (&["--list-tags", "--help"], "help"),
+        (&["--version", "--list-tags"], "version"),
+        (
+            &["--list-tags=true"],
+            "error: the option --list-tags takes no value",
+        ),
+        (
+            &["r", "--list-tags", "--list-tags"],
+            "error: the option --list-tags is given twice",
+        ),
+    ];
+    for (argv, want) in rows {
+        assert!(bound(argv).starts_with(want), "{argv:?}: {}", bound(argv));
+    }
+    let tags = ["always", "patch"].map(str::to_owned);
+    let argv = [OsString::from("--list-tags")];
+    for (tags, want) in [(&tags[..], "always\npatch\n"), (&[], "")] {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let result = cli::arguments("deploy", &params(), tags, &argv, &mut stdout, &mut stderr);
+        assert_eq!(result, Err(exit::SUCCESS));
+        assert_eq!((&*stdout, &*stderr), (want.as_bytes(), &b""[..]));
     }
 }

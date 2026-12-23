@@ -300,6 +300,7 @@ fn run(inv: Invocation, machine: &dyn Machine) -> Ran {
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     };

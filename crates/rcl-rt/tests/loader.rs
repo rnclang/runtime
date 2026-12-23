@@ -8,13 +8,14 @@ use std::ptr::null;
 use std::sync::Arc;
 
 use rcl_rt::abi::tables::{
-    self, KIND_GROUP, KIND_INVOCATION, KIND_SESSION, PROPERTIES, RclArg, RclHandler, RclModule,
-    RclPosition, RclProgram, RclProp, RclSeq, RclSession, RclSource, RclStep, SESSION_MANAGED,
-    SESSION_REQUIRED, SESSION_UNDECLARED, Thunk,
+    self, KIND_GROUP, KIND_INVOCATION, KIND_SESSION, KIND_VALUE, PROPERTIES, RclArg, RclHandler,
+    RclModule, RclPosition, RclProgram, RclProp, RclRead, RclSel, RclSelStep, RclSeq, RclSession,
+    RclSource, RclStep, RclTag, SESSION_MANAGED, SESSION_REQUIRED, SESSION_UNDECLARED, Thunk,
 };
 use rcl_rt::abi::*;
 use rcl_rt::clock::{ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::tags::{self, Read};
 use rcl_rt::engine::{
     Body, Cx, ELEMENT_SLOT, Env, Frame, Program, SessionAddr, SessionKind, Settings, Step, run,
 };
@@ -178,6 +179,7 @@ fn sequence(steps: Vec<RclStep>, handlers: Vec<RclHandler>) -> *const RclSeq {
         output_level: 0,
         sessions: null(),
         session_count: 0,
+        sel: null(),
     }))
 }
 
@@ -220,6 +222,11 @@ fn program(steps: Vec<RclStep>, handlers: Vec<RclHandler>) -> &'static RclProgra
         entry_len: 0,
         sources: null(),
         source_count: 0,
+        sel: null(),
+        tags: null(),
+        tag_count: 0,
+        select: null(),
+        selection: null(),
     }))
 }
 
@@ -606,6 +613,7 @@ fn sequence_with(steps: Vec<RclStep>, sessions: &'static [RclSession]) -> *const
         output_level: 0,
         sessions: sessions.as_ptr(),
         session_count: sessions.len(),
+        sel: null(),
     }))
 }
 
@@ -1079,4 +1087,288 @@ fn the_sources_of_a_program_are_its_files_with_their_digests() {
         assert_eq!(tables::sources(without), Sources::default());
         assert_eq!(tables::sources(with), want);
     }
+}
+
+/// The tables of a selection before they are linked: a program with a
+/// `values` binding, a session, an `exec` that has a name, another `exec`
+/// and an invocation of a module.
+struct Tagged {
+    steps: &'static [RclStep],
+    tags: Vec<&'static str>,
+    rows: Vec<RclSelStep>,
+    unit_tags: Vec<usize>,
+    output_reads: Vec<RclRead>,
+    select: *const RclModule,
+    selection: *const tables::Selection,
+}
+
+/// What `@tags` before a step names, and what the step reads.
+fn selected(tags: Vec<usize>, reads: Vec<RclRead>) -> RclSelStep {
+    let (tags, reads) = (leak(tags), leak(reads));
+    RclSelStep {
+        tags: tags.as_ptr(),
+        tag_count: tags.len(),
+        reads: reads.as_ptr(),
+        read_count: reads.len(),
+        read_only: 0,
+    }
+}
+
+/// A read of `step` at line 7.
+fn reads(step: *const RclStep) -> RclRead {
+    RclRead {
+        step,
+        pos: 6,
+        output: 0,
+    }
+}
+
+/// The table of the selection of a sequence.
+fn selection(rows: Vec<RclSelStep>, unit_tags: Vec<usize>, output: Vec<RclRead>) -> *const RclSel {
+    let (rows, unit_tags, output) = (leak(rows), leak(unit_tags), leak(output));
+    Box::leak(Box::new(RclSel {
+        steps: if rows.is_empty() {
+            null()
+        } else {
+            rows.as_ptr()
+        },
+        unit_tags: unit_tags.as_ptr(),
+        unit_tag_count: unit_tags.len(),
+        output_reads: output.as_ptr(),
+        output_read_count: output.len(),
+    }))
+}
+
+/// The sequence with a table of its selection.
+fn with_selection(seq: *const RclSeq, sel: *const RclSel) -> *const RclSeq {
+    // SAFETY: the sequence is leaked and nothing changes it.
+    let seq = unsafe { &*seq };
+    Box::leak(Box::new(RclSeq { sel, ..*seq }))
+}
+
+/// The program after `change`, whose last step invokes `lib`.
+fn tagged(lib: &'static RclModule, change: &dyn Fn(&mut Tagged)) -> &'static RclProgram {
+    let named = RclStep {
+        slot: 1,
+        ..exec(cmd_inner, 3, vec![])
+    };
+    let value = RclStep {
+        kind: KIND_VALUE,
+        op: null(),
+        slot: 2,
+        args: null(),
+        arg_count: 0,
+        expr: Some(two),
+        ..exec(cmd_inner, 1, vec![])
+    };
+    let steps = vec![
+        value,
+        binding(0, 2, &["user"]),
+        named,
+        exec(cmd_after, 4, vec![]),
+        invoke(lib, 5, vec![]),
+    ];
+    let root = session(SESSION_MANAGED, "root", &raw const rcl_session_sudo);
+    let table = program_with(steps, rows(vec![root], &[]));
+    // SAFETY: `program` leaked the steps.
+    let steps = unsafe { std::slice::from_raw_parts(table.steps, table.step_count) };
+    let mut t = Tagged {
+        steps,
+        tags: vec!["config", "never", "patch"],
+        rows: steps.iter().map(|_| selected(vec![], vec![])).collect(),
+        unit_tags: vec![],
+        output_reads: vec![],
+        select: null(),
+        selection: &raw const rcl_selection,
+    };
+    change(&mut t);
+    let tags = leak(
+        t.tags
+            .iter()
+            .map(|name| RclTag {
+                name: name.as_ptr(),
+                name_len: name.len(),
+            })
+            .collect(),
+    );
+    Box::leak(Box::new(RclProgram {
+        slots: 2,
+        sel: selection(t.rows, t.unit_tags, t.output_reads),
+        tags: tags.as_ptr(),
+        tag_count: tags.len(),
+        select: t.select,
+        selection: t.selection,
+        ..*table
+    }))
+}
+
+/// The module of [`tagged`], with one step in a group.
+fn library(group_sel: *const RclSel, sel: *const RclSel) -> &'static RclModule {
+    let body = sequence(vec![exec(cmd_inner, 9, vec![])], vec![]);
+    let body = with_selection(body, group_sel);
+    let steps = sequence(vec![group(8, vec![names("steps", body)])], vec![]);
+    module_of(with_selection(steps, sel), 0, 0)
+}
+
+/// Every table of the selection reaches the engine: the indexes of the
+/// tags, and each read as a number of sequences outward and an index.
+#[test]
+fn the_loader_resolves_the_tables_of_the_selection() {
+    let lib = library(
+        null(),
+        selection(vec![selected(vec![2], vec![])], vec![0], vec![]),
+    );
+    let program = load(tagged(lib, &|t| {
+        let steps = t.steps;
+        t.rows[2] = selected(vec![0, 2], vec![]);
+        t.rows[3] = selected(
+            vec![1],
+            vec![
+                reads(&steps[0]),
+                RclRead {
+                    output: 1,
+                    ..reads(&steps[2])
+                },
+            ],
+        );
+        t.unit_tags = vec![2];
+        t.output_reads = vec![reads(&steps[0])];
+        t.select = lib;
+    }));
+    let seq = &program.scenario.seq;
+    let sel = seq.sel.as_ref().unwrap();
+    let tags: Vec<&[usize]> = sel.steps.iter().map(|s| &s.tags[..]).collect();
+    assert_eq!(tags, [&[][..], &[], &[0, 2], &[1], &[]]);
+    let read = |index, output| Read {
+        outward: 0,
+        index,
+        pos: rcl_rt::Pos(6),
+        output,
+    };
+    assert_eq!(sel.steps[3].reads, [read(0, false), read(2, true)]);
+    assert_eq!(
+        (&sel.unit_tags[..], &sel.output_reads[..]),
+        (&[2][..], &[read(0, false)][..])
+    );
+    let tags = tags::program_tags(&program).unwrap();
+    assert_eq!(tags.names, ["config", "never", "patch"]);
+    let Step::Invoke(inv) = &seq.steps[4] else {
+        panic!("an invocation");
+    };
+    let Body::Module(module) = &inv.body else {
+        panic!("a module");
+    };
+    assert!(Arc::ptr_eq(module, tags.start.as_ref().unwrap()));
+    let sel = module.seq.sel.as_ref().unwrap();
+    assert_eq!(
+        (&sel.steps[0].tags[..], &sel.unit_tags[..]),
+        (&[2][..], &[0][..])
+    );
+    // A program without the tables has none of this.
+    let program = load(program_with(vec![], &[]));
+    assert!(program.scenario.seq.sel.is_none());
+    assert!(tags::program_tags(&program).is_none());
+}
+
+/// The loader refuses the tables of a selection that the generator does not
+/// write (docs/abi.md, section `rcl_sel`).
+#[test]
+fn the_loader_refuses_an_invalid_table_of_the_selection() {
+    let plain = || library(null(), null());
+    let elsewhere = || &raw const leak(vec![exec(cmd_inner, 1, vec![])])[0];
+    type Change = fn(&mut Tagged);
+    let changes: [(&str, bool, Change); 16] = [
+        ("the tables as they are", false, |_| ()),
+        ("a read of a step before", false, |t| {
+            t.rows[3] = selected(vec![], vec![reads(&t.steps[2])]);
+        }),
+        ("no rows for the steps", true, |t| t.rows.clear()),
+        ("a tag outside the tags", true, |t| {
+            t.rows[0] = selected(vec![3], vec![]);
+        }),
+        ("a tag of the file outside the tags", true, |t| {
+            t.unit_tags = vec![3];
+        }),
+        ("tags that are not in order", true, |t| {
+            t.tags = vec!["never", "config", "patch"];
+        }),
+        ("a tag twice", true, |t| {
+            t.tags = vec!["config", "never", "never"];
+        }),
+        ("a selection without tags", true, |t| t.tags.clear()),
+        ("tags without the symbol", true, |t| t.selection = null()),
+        ("tags on a value", true, |t| {
+            t.rows[0] = selected(vec![0], vec![]);
+        }),
+        ("tags on a session", true, |t| {
+            t.rows[1] = selected(vec![0], vec![]);
+        }),
+        ("a read of its own row", true, |t| {
+            t.rows[2] = selected(vec![], vec![reads(&t.steps[2])]);
+        }),
+        ("a read of a row after it", true, |t| {
+            t.rows[0] = selected(vec![], vec![reads(&t.steps[2])]);
+        }),
+        ("a read of a session", true, |t| {
+            t.output_reads = vec![reads(&t.steps[1])];
+        }),
+        ("a read of a step without a name", true, |t| {
+            t.output_reads = vec![reads(&t.steps[3])];
+        }),
+        ("a module that no step invokes", true, |t| {
+            t.select = module_of(sequence(vec![], vec![]), 0, 0);
+        }),
+    ];
+    for (name, want, change) in changes {
+        assert_eq!(refused(tagged(plain(), &change)), want, "{name}");
+    }
+    let row = |tags, reads| vec![selected(tags, reads)];
+    let libraries = [
+        (
+            "tags of the file on a group",
+            library(selection(row(vec![], vec![]), vec![0], vec![]), null()),
+        ),
+        (
+            "a read of a step that no sequence around it has",
+            library(
+                selection(row(vec![], vec![reads(elsewhere())]), vec![], vec![]),
+                null(),
+            ),
+        ),
+    ];
+    for (name, lib) in libraries {
+        assert!(refused(tagged(lib, &|_| ())), "{name}");
+    }
+    // The wrapper of an inventory names the entry scenario also when that
+    // has no tags.
+    let lib = module_of(sequence(vec![], vec![]), 0, 0);
+    let table = program(vec![invoke(lib, 1, vec![])], vec![]);
+    let select = &raw const *lib;
+    assert!(!refused(Box::leak(Box::new(RclProgram {
+        select,
+        ..*table
+    }))));
+    // A module sees no step of its caller: the read is what is refused.
+    let tags = tagged(plain(), &|_| ());
+    let calls = |with_read: bool| {
+        let named = RclStep {
+            slot: 1,
+            ..exec(cmd_inner, 1, vec![])
+        };
+        let steps = Box::leak(Box::new([named, exec(cmd_after, 2, vec![])]));
+        let read = with_read.then(|| reads(&steps[0]));
+        let caller = selection(row(vec![], read.into_iter().collect()), vec![], vec![]);
+        steps[1] = invoke(library(caller, null()), 2, vec![]);
+        Box::leak(Box::new(RclProgram {
+            slots: 1,
+            steps: steps.as_ptr(),
+            step_count: steps.len(),
+            tags: tags.tags,
+            tag_count: tags.tag_count,
+            selection: tags.selection,
+            ..*program(vec![], vec![])
+        }))
+    };
+    assert!(!refused(calls(false)));
+    assert!(refused(calls(true)));
 }

@@ -51,8 +51,8 @@ pub use operator::{
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use selection::rcl_match;
 pub use tables::{
-    RclArg, RclHandler, RclModule, RclParam, RclPosition, RclProgram, RclProp, RclSeq, RclSource,
-    RclStep, RclTest, Thunk,
+    RclArg, RclHandler, RclModule, RclParam, RclPosition, RclProgram, RclProp, RclRead, RclSel,
+    RclSelStep, RclSeq, RclSource, RclStep, RclTag, RclTest, Thunk,
 };
 pub use types::{RclMember, RclType, TYPE_KINDS};
 
@@ -203,6 +203,13 @@ pub static rcl_session_sudo: SessionRef = &crate::session::sudo::SUDO;
 #[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_session_ssh: SessionRef = &crate::session::ssh::SSH;
+
+/// The code that selects the steps of a run by their tags. Only the table of
+/// a program with tags holds the address of this symbol, so no other program
+/// holds the code (design/runtime.md, section 13.25).
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_selection: tables::Selection = tables::SELECTION;
 
 /// The symbols of the session types with their facts, for `abi.json` of a
 /// pack.

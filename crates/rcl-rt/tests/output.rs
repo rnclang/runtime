@@ -118,6 +118,7 @@ fn exec_program(title: Option<&'static str>) -> Program {
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }

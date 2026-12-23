@@ -99,6 +99,7 @@ fn exec(cmd: Value, more: Vec<(&str, Value)>, guard: Option<bool>) -> Program {
                 handlers: Vec::new(),
                 output: Some(Expr::new(Pos(0), |_, f| Ok(f.get(0, 0).clone()))),
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     }
@@ -380,6 +381,7 @@ fn stdout_has_one_index_with_and_without_an_output() {
                     ]))
                 })),
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     };
@@ -430,6 +432,7 @@ fn an_output_that_is_its_own_result() {
                     Ok(ops::field(f.get(0, 0), OUTPUT))
                 })),
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     };
@@ -660,6 +663,7 @@ fn message_reports_its_text() {
                 handlers: Vec::new(),
                 output: None,
                 sessions: Vec::new(),
+                sel: None,
             },
         },
     };

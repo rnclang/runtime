@@ -102,6 +102,7 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
             "                      groups, separated by commas; !name leaves a name out\n",
         );
     }
+    out.push_str("  --list-tags         Print the tags of the scenario and run nothing\n");
     if limits {
         out.push_str("  --max-failures <n>  After how many failed hosts no new host starts\n");
     }
@@ -118,6 +119,11 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         out.push_str("  --secret-file <name>=<path>\n");
         out.push_str("                      Read the secret from a file\n");
     }
+    out.push_str("  --skip-tags <list>  Leave out the steps with one of these tags\n");
+    out.push_str(
+        "  --tags <list>       Perform only the steps with one of these tags, separated by\n",
+    );
+    out.push_str("                      commas, and the steps with the tag always\n");
     out.push_str("  --verbose           Show the output of processes\n");
     out.push_str("  --version           Print the program name and runtime version\n");
     out

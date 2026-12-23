@@ -685,12 +685,14 @@ impl Module {
     }
 
     /// Fails unless the data symbols of the bitcode are the symbols of the
-    /// operations and the session types that `abi.json` lists.
+    /// operations and the session types that `abi.json` lists, and the one of
+    /// the selection.
     fn check_operations(&self) -> Result<()> {
         let mut want: Vec<&str> = rcl_rt::abi::operations()
             .iter()
             .map(|(symbol, _)| *symbol)
             .chain(rcl_rt::abi::sessions().iter().map(|(symbol, _)| *symbol))
+            .chain([SELECTION])
             .collect();
         want.sort_unstable();
         let got: Vec<&str> = self.data.iter().map(|d| d.name.as_str()).collect();
@@ -722,7 +724,7 @@ impl Module {
     /// The text of `abi.ll`.
     fn declarations(&self, abi: u32) -> String {
         let mut text = format!(
-            "; The functions, the operations and the session types of the runtime,\n; interface {abi}. Written by `cargo xtask pack` from rt.bc.\n"
+            "; The functions and the data symbols of the runtime, interface {abi}. Written by `cargo xtask pack` from rt.bc.\n"
         );
         for f in &self.functions {
             text += &format!(
@@ -809,10 +811,14 @@ fn function(line: &str) -> Result<Option<Function>> {
     }))
 }
 
-/// The data symbol of a line `@rcl_op_... = ... constant <type> ...` or
-/// `@rcl_session_... = ...` of IR text, if the line defines one.
+/// The symbol of the pass that selects steps by their tags.
+const SELECTION: &str = "rcl_selection";
+
+/// The data symbol of a line `@rcl_op_... = ... constant <type> ...`,
+/// `@rcl_session_... = ...` or `@rcl_selection = ...` of IR text, if the
+/// line defines one.
 fn data_symbol(line: &str) -> Result<Option<Data>> {
-    let Some((prefix, rest)) = ["rcl_op_", "rcl_session_"].iter().find_map(|p| {
+    let Some((prefix, rest)) = ["rcl_op_", "rcl_session_", SELECTION].iter().find_map(|p| {
         line.strip_prefix('@')
             .and_then(|l| l.strip_prefix(p))
             .map(|rest| (*p, rest))

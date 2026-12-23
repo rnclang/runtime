@@ -33,7 +33,7 @@ because a pack records the pinned commit of the specification.
 | `libcompiler_builtins.a` | Yes | Yes | Native code of the Rust release, which Rust keeps out of link-time optimization |
 | `crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libunwind.a` | Yes | | musl 1.2.5 and the unwinder, from `self-contained` of the Rust release |
 | `libSystem.tbd` | | Yes | A stub of the system library in the TBD format, version 4 |
-| `abi.ll` | Yes | Yes | A declaration of every function and every operation symbol of the runtime, for the start of a generated module |
+| `abi.ll` | Yes | Yes | A declaration of every function and every data symbol of the runtime, for the start of a generated module |
 | `abi.json` | Yes | Yes | The interface as data, see below |
 | `pack.json` | Yes | Yes | See below |
 | `licenses/` | Yes | Yes | See below |
@@ -41,8 +41,9 @@ because a pack records the pinned commit of the specification.
 The functions of `abi.ll` and `abi.json` are read from `rt.bc`: every
 defined function with external linkage whose name starts with `rcl_`. A
 parameter or a result of a type that docs/abi.md does not allow fails the
-build. The operation symbols `rcl_op_…` are declared with the type that they
-have in `rt.bc`, such as `<{ ptr, ptr }>`.
+build. The data symbols are those of the operations, `rcl_op_…`, of the
+session types, `rcl_session_…`, and `rcl_selection`. They are declared with
+the type that they have in `rt.bc`, such as `<{ ptr, ptr }>`.
 
 `abi.json` has these keys (design/architecture.md, section 5.6):
 
@@ -56,8 +57,9 @@ have in `rt.bc`, such as `<{ ptr, ptr }>`.
 | `param_origins` | The numbers of the places by name that give a parameter its value, for [`rcl_param`](abi.md#rcl_param) |
 | `operations` | `[{"symbol", "name", "args", "result"}]`: the name as a plan has it, such as `core/exec`, the argument names, and the fields of the result in their order, from the constant `OpInfo` of each operation. Every result of an operation has this one layout: the common fields, then `output`, then the result fields of the contract |
 
-The task fails if the operation symbols of `rt.bc` differ from the list of
-`rcl_rt::abi::operations()`.
+The task fails if the data symbols of `rt.bc` differ from the lists of
+`rcl_rt::abi::operations()` and `rcl_rt::abi::sessions()` with
+`rcl_selection`.
 
 `libSystem.tbd` lists the symbols that a link of the whole runtime imports,
 plus `dyld_stub_binder`, which a program needs and a library does not. The
