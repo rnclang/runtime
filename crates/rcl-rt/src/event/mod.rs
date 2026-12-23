@@ -215,9 +215,17 @@ pub struct RunError {
     pub frames: Vec<Position>,
     /// For a failure inside an operation that is a module: where it
     /// happened in the module (language.md, section 13.16). `at` is then the
-    /// invocation. The message stays as its author wrote it, and the events
-    /// have no field for this position, so only the text for people has it.
+    /// invocation. The message stays as its author wrote it, and a scenario
+    /// does not see this position. The steps around the operation fail with
+    /// the same error, so a sink reports the position only for the operation
+    /// ([`inside`]) and for the run.
     pub inside: Option<Position>,
+}
+
+/// The place inside the operation `step` where it failed with `error`, if
+/// the operation is a module (events.md, section 3).
+fn inside<'e>(step: &StepInfo<'_>, error: Option<&'e RunError>) -> Option<&'e Position> {
+    error.filter(|_| step.composed)?.inside.as_ref()
 }
 
 impl fmt::Display for RunError {

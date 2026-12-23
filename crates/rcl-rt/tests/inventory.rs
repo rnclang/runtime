@@ -17,14 +17,14 @@ use rcl_rt::func::{json, yaml};
 use rcl_rt::host::scripted::Scripted;
 use rcl_rt::value::{Field, RecordType, Type, Value, notation};
 
-/// The type `Inventory` as the generator describes it.
-fn inventory() -> Type {
+/// The type `Host` as the generator describes it.
+fn host() -> Type {
     let field = |ty: &str, optional: bool, default: Option<Value>| Field {
         optional,
         default,
         ..Type::parse(ty).unwrap().into()
     };
-    let host = Type::Record(
+    Type::Record(
         RecordType::leak(
             "core/Host",
             &["name", "address", "port", "user", "groups", "vars"],
@@ -32,15 +32,23 @@ fn inventory() -> Type {
         vec![
             field("string", false, None),
             field("string", true, None),
-            field("int", false, Some(Value::int(22))),
+            Field {
+                minimum: Some(1),
+                maximum: Some(65535),
+                ..field("int", false, Some(Value::int(22)))
+            },
             field("string", true, None),
             field("list[string]", false, Some(Value::list(Vec::new()))),
             field("map[any]", false, Some(Value::map(Vec::new()).unwrap())),
         ],
-    );
+    )
+}
+
+/// The type `Inventory`.
+fn inventory() -> Type {
     Type::Record(
         RecordType::leak("core/Inventory", &["hosts"]),
-        vec![Type::List(Box::new(host)).into()],
+        vec![Type::List(Box::new(host())).into()],
     )
 }
 
@@ -59,13 +67,18 @@ fn params() -> Vec<Parameter> {
 /// content `text`. Gives the inventory in the notation of data files, or
 /// the errors.
 fn bound(argv: &[&str], text: &str) -> Result<String, String> {
+    first(&params(), argv, text)
+}
+
+/// The same for the first of `params`.
+fn first(params: &[Parameter], argv: &[&str], text: &str) -> Result<String, String> {
     let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
     let read = |input: Input<'_>| match input {
         Input::File("missing.yaml") => Err(io::Error::from(io::ErrorKind::NotFound)),
         _ => Ok(text.to_owned()),
     };
-    match bind(&params(), &argv, &read) {
-        Ok(Bound::Run(values, _)) => Ok(notation::write(values[0].as_ref().expect("the hosts"))),
+    match bind(params, &argv, &read) {
+        Ok(Bound::Run(values, _)) => Ok(notation::write(values[0].as_ref().expect("a value"))),
         Ok(other) => panic!("expected a run, got {other:?}"),
         Err(errors) => Err(errors
             .iter()
@@ -111,11 +124,12 @@ fn the_conformance_cases() {
         let case = case.as_map().unwrap();
         let text = |key: &str| case.get(key).and_then(Value::as_str);
         let name = text("name").unwrap();
-        assert_eq!(
-            text("source"),
-            Some("param inventory: Inventory\n"),
-            "{name}"
-        );
+        // The parameter, its type, and the file that gives its value.
+        let (param, ty, file) = match text("source").unwrap() {
+            "param inventory: Inventory\n" => ("inventory", inventory(), "inventory"),
+            "param host: Host\n" => ("host", host(), "argsFile"),
+            source => panic!("{name}: {source}"),
+        };
         let argv: Vec<&str> = case
             .get("argv")
             .unwrap()
@@ -124,13 +138,14 @@ fn the_conformance_cases() {
             .iter()
             .map(|a| a.as_str().unwrap())
             .collect();
-        let file = case.get("inventory").and_then(Value::as_map);
+        let file = case.get(file).and_then(Value::as_map);
         let file = file.and_then(|f| f.get("text")?.as_str()).unwrap_or("");
-        let got = bound(&argv, file);
+        let params = with_inventory(vec![Parameter::new(param, ty.clone())]);
+        let got = first(&params, &argv, file);
         match case.get("args") {
             Some(args) => {
-                let want = args.as_map().unwrap().get("inventory").unwrap();
-                let got = notation::read(&got.unwrap(), &inventory()).unwrap();
+                let want = args.as_map().unwrap().get(param).unwrap();
+                let got = notation::read(&got.unwrap(), &ty).unwrap();
                 let got = json::decode(&json::encode(&got), &Type::Any).unwrap();
                 assert_eq!(got, unmarked(want), "{name}");
             }

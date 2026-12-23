@@ -106,6 +106,60 @@ fn recorded(dir: &Path, days: u64, events: &dyn Fn(&mut dyn Sink)) -> String {
     String::from_utf8(json.into_inner()).unwrap()
 }
 
+/// The line of an operation that is a module has the place inside it where it
+/// failed. The line of the group around it does not repeat it.
+#[test]
+fn a_failure_inside_an_operation_has_its_place() {
+    let at = Position::new("site.rcl", 3, 1);
+    let error = RunError {
+        code: Code(5101),
+        message: "exit code 1".into(),
+        at: Some(at.clone()),
+        frames: Vec::new(),
+        inside: Some(Position::new("std/prelude/file-line.rcl", 24, 1)),
+    };
+    let value = Value::record(
+        &ERROR,
+        vec![Value::str("RCL5101"), Value::str("exit code 1")],
+    );
+    let result = Value::record(&RESULT, vec![Value::str("failed"), Value::NULL, value]);
+    let time = moment("2026-12-22T10:02:41Z");
+    let dir = Dir::new("inside");
+    recorded(&dir.0, 90, &|sink| {
+        for (composed, operation) in [(true, "file.line"), (false, "group")] {
+            sink.event(&Event::Finished {
+                time,
+                step: StepInfo {
+                    composed,
+                    ..StepInfo::new(&at, operation, 0)
+                },
+                attempt: 1,
+                result: &result,
+                error: Some(&error),
+                dry: DryEnd::default(),
+            });
+        }
+        sink.event(&Event::End {
+            time,
+            status: RunStatus::Failed,
+            duration: 0,
+            error: Some(&error),
+        });
+    });
+    let record = fs::read_to_string(dir.0.join(FILE)).unwrap();
+    let errors: Vec<&str> = record
+        .lines()
+        .skip(1)
+        .map(|l| &l[l.find(r#""error":"#).unwrap()..])
+        .collect();
+    let want = [
+        r#""error":{"code":"RCL5101","message":"exit code 1","inside":"std/prelude/file-line.rcl:24:1"}}"#,
+        r#""error":{"code":"RCL5101","message":"exit code 1"}}"#,
+        r#""error":{"code":"RCL5101","message":"exit code 1","at":"site.rcl:3:1","inside":"std/prelude/file-line.rcl:24:1"},"steps":{"ok":0,"changed":0,"failed":2,"skipped":0}}"#,
+    ];
+    assert_eq!(errors, want);
+}
+
 fn end(sink: &mut dyn Sink) {
     sink.event(&Event::End {
         time: moment("2026-12-22T09:14:05.912390Z"),

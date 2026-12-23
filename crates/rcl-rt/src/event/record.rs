@@ -14,8 +14,8 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use super::json::{Object, error, step, time};
-use super::{Event, RunStatus, Sink, StepInfo};
+use super::json::{Object, error, host, step, time};
+use super::{Event, RunError, RunStatus, Sink, StepInfo, inside};
 use crate::clock::Timestamp;
 use crate::engine::RunInfo;
 use crate::engine::tags::TagOptions;
@@ -273,7 +273,13 @@ impl<'a> Recorded<'a> {
     }
 
     /// The line of a step that ended, if it has one.
-    fn finished(&mut self, t: Timestamp, s: &StepInfo<'_>, result: &Value) -> Option<String> {
+    fn finished(
+        &mut self,
+        t: Timestamp,
+        s: &StepInfo<'_>,
+        result: &Value,
+        cause: Option<&RunError>,
+    ) -> Option<String> {
         let null = Value::NULL;
         let field = |name| result.as_record().and_then(|r| r.field(name));
         let status = field("status").and_then(Value::as_str);
@@ -302,6 +308,9 @@ impl<'a> Recorded<'a> {
                 let value = e.field(name).unwrap_or(&null);
                 notation::write_to(error.key(name), value);
             }
+            if let Some(inside) = inside(s, cause) {
+                error.str("inside", &inside.to_string());
+            }
             o.raw("error", &error.end());
         }
         Some(o.end())
@@ -321,18 +330,16 @@ impl<'a> Recorded<'a> {
                 let mut o = Object::new();
                 o.str("record", "host");
                 o.str("time", &time(*t));
-                o.str("name", name);
-                o.str("outcome", outcome.as_str());
-                if let Some(e) = error {
-                    let mut code = Object::new();
-                    code.str("code", &e.code.to_string());
-                    o.raw("error", &code.end());
-                }
+                host(&mut o, name, *outcome, *error);
                 Some((*t, o.end()))
             }
             Event::Finished {
-                time, step, result, ..
-            } => Some((*time, self.finished(*time, step, result)?)),
+                time,
+                step,
+                result,
+                error,
+                ..
+            } => Some((*time, self.finished(*time, step, result, *error)?)),
             Event::Handler {
                 time: t,
                 at,

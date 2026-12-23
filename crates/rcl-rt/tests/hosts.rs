@@ -327,6 +327,43 @@ Run again on the rest: --limit=c,d,e,f
     assert_eq!(list(&stderr), want, "{stderr}");
 }
 
+/// Every selected host has one event with its outcome (events.md, section
+/// 8). The hosts that did not start come before the end of the run.
+#[test]
+fn every_selected_host_has_an_event() {
+    let file = format!(
+        "hosts:
+  a: {{vars: {{{OK}, run: change}}}}
+  b: {{vars: {{{OK}}}}}
+  c: {{vars: {{{OK}, run: fail}}}}
+  d: {{vars: {{{OK}, check: 5301}}}}
+  e: {{vars: {{{OK}}}}}
+"
+    );
+    let argv = ["--events=json", "--max-failures=2", "--forks=1"];
+    let (status, _, stderr) = run(&file, &argv);
+    assert_eq!(status, exit::FAILED);
+    // The last lines: the host that did not start, and the end of the run.
+    let last: Vec<&str> = stderr.lines().rev().take(2).collect();
+    assert!(last[0].contains(r#""event":"end""#), "{stderr}");
+    assert!(last[1].contains(r#""name":"e""#), "{stderr}");
+    let hosts = stderr.lines().filter_map(|l| {
+        let (head, fields) = l.split_once(r#","name":"#)?;
+        // The common fields, and no position.
+        let head = head.strip_prefix(r#"{"version":1,"event":"host","time":"#)?;
+        assert!(!head.contains(','), "{l}");
+        Some(fields)
+    });
+    let want = [
+        r#""d","outcome":"notReached","error":{"code":"RCL5301"}}"#,
+        r#""a","outcome":"changed"}"#,
+        r#""b","outcome":"unchanged"}"#,
+        r#""c","outcome":"failed","error":{"code":"RCL5101"}}"#,
+        r#""e","outcome":"notStarted"}"#,
+    ];
+    assert_eq!(hosts.collect::<Vec<_>>(), want, "{stderr}");
+}
+
 #[test]
 fn no_host_changes_when_as_many_fail_the_check_as_the_limit_allows() {
     let file = format!(

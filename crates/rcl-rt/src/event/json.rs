@@ -12,11 +12,11 @@
 
 use std::io::{self, Write};
 
-use super::{DryEnd, Event, Position, RunError, Sink, StepInfo};
+use super::{DryEnd, Event, Outcome, Position, RunError, Sink, StepInfo, inside};
 use crate::clock::Timestamp;
 use crate::engine::Diff;
 use crate::engine::tags::TagOptions;
-use crate::value::{format_datetime, format_duration, json, notation};
+use crate::value::{Kind, Value, format_datetime, format_duration, json, notation};
 
 /// The version of the format of the stream.
 pub const VERSION: u32 = 1;
@@ -65,10 +65,7 @@ impl<W: Write + Send> Json<W> {
 impl<W: Write + Send> Sink for Json<W> {
     fn event(&mut self, event: &Event<'_>) {
         // The stream has no event for these (events.md, section 2).
-        if matches!(
-            event,
-            Event::Host { .. } | Event::Hosts { .. } | Event::Detail { .. }
-        ) {
+        if matches!(event, Event::Hosts { .. } | Event::Detail { .. }) {
             return;
         }
         let mut text = line(event, &self.tags);
@@ -194,6 +191,39 @@ pub(super) fn step(o: &mut Object, step: &StepInfo<'_>, attempt: u32) {
     }
 }
 
+/// The result of a step. `error` of an operation that is a module also has
+/// the place inside it, which belongs to the event and not to the result
+/// (events.md, section 3).
+fn result(out: &mut String, step: &StepInfo<'_>, result: &Value, error: Option<&RunError>) {
+    let (Some(inside), Some(record)) = (inside(step, error), result.as_record()) else {
+        return notation::write_to(out, result);
+    };
+    let mut o = Object::new();
+    for (name, value) in record.present() {
+        let out = o.key(name);
+        notation::write_to(out, value);
+        if name == "error" && value.kind() == Kind::Record {
+            out.pop();
+            out.push_str(",\"inside\":");
+            json::write_str(out, &inside.to_string());
+            out.push('}');
+        }
+    }
+    out.push_str(&o.end());
+}
+
+/// The fields of the outcome of a host (events.md, section 8), as in the
+/// line of the record.
+pub(super) fn host(o: &mut Object, name: &str, outcome: Outcome, error: Option<&RunError>) {
+    o.str("name", name);
+    o.str("outcome", outcome.as_str());
+    if let Some(e) = error {
+        let mut code = Object::new();
+        code.str("code", &e.code.to_string());
+        o.raw("error", &code.end());
+    }
+}
+
 /// The field `diff` of a dry run, or an element of `diffs` with its `path`.
 /// `None` for content that is not text, which has no diff (operations.md,
 /// section 4.5).
@@ -232,13 +262,16 @@ fn dry_end(o: &mut Object, dry: &DryEnd<'_>) {
 }
 
 /// The field `failure` of a dry run and the start of the error of a run:
-/// `code`, `message` and `at`.
+/// `code`, `message`, `at` and `inside`.
 fn failed(e: &RunError) -> Object {
     let mut o = Object::new();
     o.str("code", &e.code.to_string());
     o.str("message", &e.message);
     if let Some(at) = &e.at {
         o.str("at", &at.to_string());
+    }
+    if let Some(inside) = &e.inside {
+        o.str("inside", &inside.to_string());
     }
     o
 }
@@ -308,12 +341,12 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
             time,
             step: s,
             attempt,
-            result,
+            result: value,
             dry,
-            ..
+            error,
         } => {
             let mut o = of_step("finished", *time, s, *attempt);
-            notation::write_to(o.key("result"), result);
+            result(o.key("result"), s, value, *error);
             dry_end(&mut o, dry);
             o.end()
         }
@@ -357,7 +390,17 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
             o.str("machine", machine);
             o.end()
         }
-        Event::Host { .. } | Event::Hosts { .. } | Event::Detail { .. } => String::new(),
+        Event::Host {
+            time,
+            name,
+            outcome,
+            error,
+        } => {
+            let mut o = head("host", *time, None);
+            host(&mut o, name, *outcome, *error);
+            o.end()
+        }
+        Event::Hosts { .. } | Event::Detail { .. } => String::new(),
         Event::Warning { time, message } | Event::Unwritten { time, message } => {
             let mut o = head("warning", *time, None);
             o.str("message", message);
