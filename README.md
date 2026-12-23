@@ -43,6 +43,11 @@ The first `=` separates the key and value. Repeating a key is an error.
 Options replace the entire value from `--args-file`. Use the file for
 nested collections, records, bytes and `any`.
 
+A parameter of the type `Inventory` takes its hosts from `--inventory`, a
+file in YAML or JSON, or `-` for YAML on standard input. `--limit` selects
+hosts by the names of hosts and groups, as in `--limit web,!web03`. The
+specification has the rules (`spec/inventory.md`).
+
 ## Regenerate the contract
 
 ```sh
@@ -60,7 +65,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-129 functions, 25 operation symbols, 3 session type symbols and 20 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+130 functions, 25 operation symbols, 3 session type symbols and 20 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -68,6 +73,7 @@ contract against each target's `abi.json`.
 |---|---|
 | `void rcl_abi_1()` | Require ABI version 1 at link time. |
 | `i32 rcl_run(i32 argc, ptr argv, ptr program)` | Bind arguments and run the entry scenario. Write progress to stderr and JSON output to stdout. Return 0 for success, 1 for failure or 2 for invalid arguments. |
+| `i32 rcl_run_inventory(i32 argc, ptr argv, ptr program)` | As `rcl_run`, for an entry scenario with a parameter of the type `Inventory`: `--inventory` and `--limit` give it the hosts of a file. Only a program that calls this function holds the reader of the file. |
 | `i32 rcl_run_case(i32 argc, ptr argv, ptr programs, i64 count)` | Read the case number and typed arguments from stdin and run that program of the `count` programs. Write progress to stderr and the output in the typed notation to stdout. Return 0 for success, 1 for failure or 2 for an invalid request, case or argument. |
 | `i32 rcl_run_tests(ptr positions, i64 position_count, ptr tests, i64 test_count)` | Run every compiled check in a fresh context and frame. Report failed tests and evaluation errors on stderr. Return 0 if all pass or the table is empty, 1 otherwise. |
 

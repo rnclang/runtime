@@ -5,11 +5,12 @@
 //! its default as the source writes it, and its documentation comment. The
 //! primary parameter is marked as the positional argument. The secrets
 //! are listed with their types and documentation comments, without a
-//! value and without a length (secrets.md, section 7).
+//! value and without a length (secrets.md, section 7). A parameter of the
+//! type `Inventory` stands under `--inventory`, which binds it.
 
 use std::fmt::Write;
 
-use super::{Parameter, base, element, on_command_line};
+use super::{Parameter, base, element, inventory, on_command_line};
 use crate::value::Type;
 
 /// The help text of a program with the parameters `params`.
@@ -33,7 +34,17 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     if !params.is_empty() {
         out.push_str("\nParameters:\n");
     }
+    let hosts = params.iter().any(|p| inventory::binds(&p.ty));
     for p in params {
+        if inventory::binds(&p.ty) {
+            let note = match &p.default {
+                None => "required".to_owned(),
+                Some(d) => format!("default: {d}"),
+            };
+            let _ = writeln!(out, "  --inventory <path>  ({note})");
+            describe(&mut out, p);
+            continue;
+        }
         let value = if matches!(base(&p.ty), Type::Bool) {
             String::new()
         } else {
@@ -58,11 +69,7 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
             }
         }
         let _ = writeln!(out, "  ({})", notes.join(", "));
-        if let Some(doc) = &p.doc {
-            for line in doc.lines() {
-                let _ = writeln!(out, "      {line}");
-            }
-        }
+        describe(&mut out, p);
     }
 
     if !secrets.is_empty() {
@@ -70,11 +77,7 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     }
     for p in &secrets {
         let _ = writeln!(out, "  {} <{}>", p.name, p.display_type);
-        if let Some(doc) = &p.doc {
-            for line in doc.lines() {
-                let _ = writeln!(out, "      {line}");
-            }
-        }
+        describe(&mut out, p);
     }
 
     out.push_str("\nOptions:\n");
@@ -84,6 +87,14 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     out.push_str("  --exit-code         With --dry-run: end with 4 if work is left\n");
     out.push_str("  -h, --help          Print this help\n");
     out.push_str("  --history <path>    Write the record of the run into this directory\n");
+    if hosts {
+        out.push_str(
+            "  --limit <list>      Select hosts of the inventory by the names of hosts and\n",
+        );
+        out.push_str(
+            "                      groups, separated by commas; !name leaves a name out\n",
+        );
+    }
     out.push_str("  --no-history        Write no record of the run\n");
     out.push_str("  --run-handlers      Make every handler of the run count as notified\n");
     if !secrets.is_empty() {
@@ -97,4 +108,11 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     out.push_str("  --verbose           Show the output of processes\n");
     out.push_str("  --version           Print the program name and runtime version\n");
     out
+}
+
+/// The documentation comment of a parameter, under its line.
+fn describe(out: &mut String, p: &Parameter) {
+    for line in p.doc.iter().flat_map(|doc| doc.lines()) {
+        let _ = writeln!(out, "      {line}");
+    }
 }

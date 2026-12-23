@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 
-use rcl_rt::cli::{self, ArgError, Bound, Events, Parameter, bind, exit, option_name};
+use rcl_rt::cli::{self, ArgError, Bound, Events, Input, Parameter, bind, exit, option_name};
 use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::text::Style;
@@ -83,7 +83,10 @@ fn files() -> HashMap<&'static str, &'static str> {
 
 fn run(argv: &[&str]) -> Result<Bound, Vec<ArgError>> {
     let files = files();
-    let read = move |path: &str| {
+    let read = move |input: Input<'_>| {
+        let Input::File(path) = input else {
+            panic!("no option reads standard input");
+        };
         files
             .get(path)
             .map(|s| (*s).to_owned())
@@ -237,9 +240,9 @@ fn errors_of_options() {
             r#"error: unexpected argument "s": release takes one value"#,
         ),
         (
-            "a tool option that is not there yet",
-            &["r", "--limit"],
-            "error: the option --limit is not supported yet",
+            "the hosts of a scenario without an inventory",
+            &["r", "--inventory=hosts.yaml", "--limit=web", "--forks=2"],
+            "error: unknown option --inventory\nerror: unknown option --limit\nerror: unknown option --forks",
         ),
         (
             "--history without a value",
@@ -410,7 +413,7 @@ fn a_list_as_the_primary_parameter() {
         ..param("hosts", "list[string]", None)
     }];
     let argv: Vec<OsString> = ["a", "--", "-b", "c"].iter().map(OsString::from).collect();
-    let read = |_: &str| -> std::io::Result<String> { unreachable!() };
+    let read = |_: Input<'_>| -> std::io::Result<String> { unreachable!() };
     let Ok(Bound::Run(values, _)) = bind(&params, &argv, &read) else {
         panic!("not bound");
     };
@@ -424,7 +427,7 @@ fn a_list_as_the_primary_parameter() {
 fn a_scenario_without_a_primary_parameter() {
     let params = vec![param("keep", "int", Some("5"))];
     let argv = vec![OsString::from("x")];
-    let read = |_: &str| -> std::io::Result<String> { unreachable!() };
+    let read = |_: Input<'_>| -> std::io::Result<String> { unreachable!() };
     let errors = bind(&params, &argv, &read).unwrap_err();
     assert_eq!(
         errors[0].message,

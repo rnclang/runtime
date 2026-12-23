@@ -55,9 +55,16 @@ impl std::error::Error for JsonError {}
 
 /// Reads a JSON document.
 pub fn parse(text: &str) -> Result<Json, JsonError> {
+    Ok(parse_placed(text)?.0)
+}
+
+/// [`parse`] with the offset in bytes of every value and of every key of an
+/// object, in the order of the document: of a value, then of what is in it.
+pub fn parse_placed(text: &str) -> Result<(Json, Vec<usize>), JsonError> {
     let mut reader = Reader {
         text: text.as_bytes(),
         at: 0,
+        places: Vec::new(),
     };
     reader.space();
     let doc = reader.value(0)?;
@@ -65,12 +72,13 @@ pub fn parse(text: &str) -> Result<Json, JsonError> {
     if reader.at != reader.text.len() {
         return Err(reader.error("text after the document"));
     }
-    Ok(doc)
+    Ok((doc, reader.places))
 }
 
 struct Reader<'a> {
     text: &'a [u8],
     at: usize,
+    places: Vec<usize>,
 }
 
 impl Reader<'_> {
@@ -102,6 +110,7 @@ impl Reader<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, JsonError> {
+        self.places.push(self.at);
         match self.peek() {
             None => Err(self.error("the document ends where a value is expected")),
             Some(b'n') => self.literal("null", Json::Null),
@@ -158,6 +167,7 @@ impl Reader<'_> {
                 return Err(self.error("expected a key in an object"));
             }
             let key_at = self.at;
+            self.places.push(key_at);
             let key = self.string()?;
             if !keys.insert(key.clone()) {
                 return Err(JsonError {

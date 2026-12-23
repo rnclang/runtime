@@ -84,6 +84,94 @@ impl From<Json> for Node {
     }
 }
 
+/// A place in the text of a document.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    /// The line, from 1.
+    pub line: u32,
+    /// The column in code points, from 1.
+    pub column: u32,
+}
+
+impl Place {
+    /// The start of the text.
+    pub const START: Place = Place { line: 1, column: 1 };
+}
+
+/// A document with the place of every value and of every key of an object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    /// The document.
+    pub(super) node: Node,
+    /// The places in the order of the document: of a node, then of what is
+    /// in it, a key before its value.
+    pub(super) places: Vec<Place>,
+}
+
+impl Placed {
+    /// The outermost node.
+    pub fn root(&self) -> Located<'_> {
+        Located {
+            node: &self.node,
+            places: &self.places,
+        }
+    }
+}
+
+/// A node of a [`Placed`] document.
+#[derive(Clone, Copy, Debug)]
+pub struct Located<'a> {
+    /// The node.
+    pub node: &'a Node,
+    /// The places from that of the node on.
+    places: &'a [Place],
+}
+
+impl<'a> Located<'a> {
+    /// The place where the node starts.
+    pub fn place(self) -> Place {
+        self.places[0]
+    }
+
+    /// The elements of an array. Empty for another node.
+    pub fn items(self) -> impl Iterator<Item = Located<'a>> {
+        let items = match self.node {
+            Node::Array(items) => items.as_slice(),
+            _ => &[],
+        };
+        let mut rest = &self.places[1..];
+        items.iter().map(move |node| {
+            let places = rest;
+            rest = &rest[places_of(node)..];
+            Located { node, places }
+        })
+    }
+
+    /// The members of an object: the key, its place, and the value. Empty
+    /// for another node.
+    pub fn members(self) -> impl Iterator<Item = (&'a str, Place, Located<'a>)> {
+        let members = match self.node {
+            Node::Object(members) => members.as_slice(),
+            _ => &[],
+        };
+        let mut rest = &self.places[1..];
+        members.iter().map(move |(key, node)| {
+            let (at, places) = (rest[0], &rest[1..]);
+            rest = &places[places_of(node)..];
+            (key.as_str(), at, Located { node, places })
+        })
+    }
+}
+
+/// The number of places of a node: its own, and those of what is in it.
+fn places_of(node: &Node) -> usize {
+    match node {
+        Node::Array(items) => items.iter().fold(1, |n, item| n + places_of(item)),
+        Node::Object(members) => members.iter().fold(1, |n, (_, v)| n + 1 + places_of(v)),
+        _ => 1,
+    }
+}
+
 /// An error of reading or converting a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError {
@@ -92,6 +180,8 @@ pub struct DecodeError {
     /// The place of the value as a JSON Pointer, or the place in the text
     /// for an error of the syntax.
     pub at: String,
+    /// The place in the text, for an error of the syntax.
+    pub place: Option<Place>,
     /// A text for people.
     pub message: String,
 }
@@ -102,7 +192,17 @@ impl DecodeError {
         DecodeError {
             code,
             at: at.into(),
+            place: None,
             message: message.into(),
+        }
+    }
+
+    /// An error of the syntax at `place`.
+    pub fn placed(code: Code, place: Place, message: impl Into<String>) -> DecodeError {
+        let at = format!("line {}, column {}", place.line, place.column);
+        DecodeError {
+            place: Some(place),
+            ..DecodeError::new(code, at, message)
         }
     }
 }

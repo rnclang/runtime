@@ -16,12 +16,14 @@
 //!
 //! The option of a parameter is its name in lower case with hyphens
 //! ([`option_name`]). The primary parameter can also be the positional
-//! argument. All errors of the arguments are reported together, and nothing
-//! runs.
+//! argument. A parameter of the type `Inventory` has no option of its own:
+//! `--inventory` and `--limit` bind it. All errors of the arguments are
+//! reported together, and nothing runs.
 
 pub mod case;
 mod help;
 pub mod history;
+mod inventory;
 pub mod secrets;
 mod signals;
 
@@ -70,7 +72,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 15] = [
+pub const TOOL_OPTIONS: [&str; 17] = [
     "help",
     "version",
     "args-file",
@@ -85,11 +87,13 @@ pub const TOOL_OPTIONS: [&str; 15] = [
     "verbose",
     "inventory",
     "limit",
+    "forks",
+    "max-failures",
     "run-handlers",
 ];
 
 /// A row of the table of parameters.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Parameter {
     /// The name, as it is declared.
     pub name: String,
@@ -110,6 +114,34 @@ pub struct Parameter {
     /// has no option and no default; the program gets its value from the
     /// sources of secrets.md, section 8.
     pub secret: bool,
+    /// Where the value comes from.
+    pub origin: Origin,
+}
+
+/// Where the value of a parameter of an entry scenario comes from.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Origin {
+    /// The command line and the argument file; for a secret, its sources.
+    #[default]
+    Option,
+    /// The file that `--inventory` names, through its reader. A program
+    /// has the reader only if its scenario needs it.
+    Inventory(ReadHosts),
+}
+
+/// The value of a parameter of the type `Inventory`, given as its type, for
+/// the path and the text of a file and the value of `--limit`.
+pub type ReadHosts = fn(&Type, &str, &str, Option<&str>) -> Result<Value, Vec<ArgError>>;
+
+/// Gives a parameter of the type `Inventory` the reader of inventory files.
+/// A program that calls this function holds the reader.
+pub fn with_inventory(mut params: Vec<Parameter>) -> Vec<Parameter> {
+    for p in &mut params {
+        if inventory::binds(&p.ty) {
+            p.origin = Origin::Inventory(inventory::read);
+        }
+    }
+    params
 }
 
 impl Parameter {
@@ -125,6 +157,7 @@ impl Parameter {
             doc: None,
             primary: false,
             secret: false,
+            origin: Origin::Option,
         }
     }
 
@@ -302,14 +335,43 @@ struct Given {
     positional: bool,
 }
 
+/// A text that the options name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input<'a> {
+    /// The file at this path.
+    File(&'a str),
+    /// Standard input: `--inventory -`.
+    Stdin,
+}
+
+/// The value of an option: after `=`, or the next argument.
+fn value_of(inline: Option<String>, args: &[String], next: &mut usize) -> Option<String> {
+    inline.or_else(|| {
+        let value = args.get(*next).cloned();
+        *next += usize::from(value.is_some());
+        value
+    })
+}
+
 /// Binds the arguments of the command line to the parameters.
 ///
-/// `read` reads the file of `--args-file`. Every error is collected; with an
-/// error, nothing runs.
+/// `read` reads the files of `--args-file` and `--inventory`. Every error is
+/// collected; with an error, nothing runs.
 pub fn bind(
     params: &[Parameter],
     argv: &[OsString],
-    read: &dyn Fn(&str) -> std::io::Result<String>,
+    read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
+) -> Result<Bound, Vec<ArgError>> {
+    bind_over(params, vec![None; params.len()], argv, read)
+}
+
+/// [`bind`] for parameters that have the values `values` already. The
+/// command line wins over them.
+fn bind_over(
+    params: &[Parameter],
+    mut values: Vec<Option<Value>>,
+    argv: &[OsString],
+    read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
 ) -> Result<Bound, Vec<ArgError>> {
     let mut errors = Vec::new();
     let mut given: Vec<Given> = params.iter().map(|_| Given::default()).collect();
@@ -319,6 +381,9 @@ pub fn bind(
     let mut events_given = false;
     let mut history: Option<String> = None;
     let mut no_history = false;
+    let inventory = params.iter().position(|p| inventory::binds(&p.ty));
+    let mut hosts: Option<String> = None;
+    let mut limit: Option<String> = None;
     let primary = params.iter().position(|p| p.primary);
 
     let args: Vec<String> = argv
@@ -360,7 +425,9 @@ pub fn bind(
             Some((n, v)) => (n, Some(v.to_owned())),
             None => (body, None),
         };
-        let param = params.iter().position(|p| p.option == name);
+        let param = params
+            .iter()
+            .position(|p| p.option == name && !inventory::binds(&p.ty));
         let Some(index) = param else {
             match name {
                 "help" if inline.is_none() => return Ok(Bound::Help),
@@ -380,14 +447,7 @@ pub fn bind(
                     errors.push(ArgError::new(format!("the option --{name} takes no value")))
                 }
                 "history" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None if i < args.len() => {
-                            i += 1;
-                            Some(args[i - 1].clone())
-                        }
-                        None => None,
-                    };
+                    let value = value_of(inline, &args, &mut i);
                     match value.filter(|v| !v.is_empty()) {
                         None => errors.push(ArgError::new("the option --history needs a path")),
                         Some(_) if history.is_some() => {
@@ -396,15 +456,24 @@ pub fn bind(
                         Some(path) => history = Some(path),
                     }
                 }
-                "events" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None if i < args.len() => {
-                            i += 1;
-                            Some(args[i - 1].clone())
-                        }
-                        None => None,
+                "inventory" | "limit" if inventory.is_some() => {
+                    let place = match name {
+                        "inventory" => &mut hosts,
+                        _ => &mut limit,
                     };
+                    match value_of(inline, &args, &mut i) {
+                        None => {
+                            errors.push(ArgError::new(format!("the option --{name} needs a value")))
+                        }
+                        Some(_) if place.is_some() => {
+                            errors
+                                .push(ArgError::new(format!("the option --{name} is given twice")));
+                        }
+                        Some(value) => *place = Some(value),
+                    }
+                }
+                "events" => {
+                    let value = value_of(inline, &args, &mut i);
                     match value.as_deref() {
                         _ if events_given => {
                             errors.push(ArgError::new("the option --events is given twice"));
@@ -419,25 +488,11 @@ pub fn bind(
                     events_given = true;
                 }
                 "secret-env" | "secret-file" | "secret-fd" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None if i < args.len() => {
-                            i += 1;
-                            Some(args[i - 1].clone())
-                        }
-                        None => None,
-                    };
+                    let value = value_of(inline, &args, &mut i);
                     secret_option(params, name, value.as_deref(), &mut options, &mut errors);
                 }
                 "args-file" => {
-                    let value = match inline {
-                        Some(v) => Some(v),
-                        None if i < args.len() => {
-                            i += 1;
-                            Some(args[i - 1].clone())
-                        }
-                        None => None,
-                    };
+                    let value = value_of(inline, &args, &mut i);
                     match value {
                         None => errors.push(ArgError::new("the option --args-file needs a path")),
                         Some(_) if args_file.is_some() => {
@@ -446,9 +501,6 @@ pub fn bind(
                         Some(path) => args_file = Some(path),
                     }
                 }
-                _ if TOOL_OPTIONS.contains(&name) => errors.push(ArgError::new(format!(
-                    "the option --{name} is not supported yet"
-                ))),
                 _ => errors.push(ArgError::new(format!("unknown option --{name}"))),
             }
             continue;
@@ -518,7 +570,14 @@ pub fn bind(
         }
     }
 
-    let mut values: Vec<Option<Value>> = vec![None; params.len()];
+    if let (Some(index), Some(path)) = (inventory, &hosts) {
+        match read_inventory(&params[index], path, limit.as_deref(), read) {
+            Ok(value) => values[index] = Some(value),
+            Err(e) => errors.extend(e),
+        }
+    } else if limit.is_some() {
+        errors.push(ArgError::new("the option --limit needs --inventory"));
+    }
     if let Some(path) = &args_file {
         match read_args_file(params, path, read) {
             Ok(file) => {
@@ -539,6 +598,13 @@ pub fn bind(
         } else {
             format!("--{}", p.option)
         };
+        if inventory == Some(index) {
+            errors.push(ArgError::new(format!(
+                "{how}: --inventory gives the parameter {} its hosts",
+                p.name
+            )));
+            continue;
+        }
         if !on_command_line(&p.ty) {
             errors.push(ArgError::new(format!(
                 "{how}: a value of the type {} is given through the argument file",
@@ -577,9 +643,12 @@ pub fn bind(
 
     // A parameter that the command line gave, with an error or not, is not
     // reported again as missing.
-    for ((p, v), g) in params.iter().zip(&values).zip(&given) {
-        if v.is_none() && p.required() && !g.by_option && !g.positional {
-            let how = if p.primary {
+    for (index, ((p, v), g)) in params.iter().zip(&values).zip(&given).enumerate() {
+        let hosts_given = inventory == Some(index) && hosts.is_some();
+        if v.is_none() && p.required() && !g.by_option && !g.positional && !hosts_given {
+            let how = if inventory == Some(index) {
+                "--inventory".to_owned()
+            } else if p.primary {
                 format!("--{} or the positional argument", p.option)
             } else {
                 format!("--{}", p.option)
@@ -596,6 +665,32 @@ pub fn bind(
     } else {
         Err(errors)
     }
+}
+
+/// Reads the file of `--inventory` and gives the hosts that `limit`
+/// selects.
+fn read_inventory(
+    param: &Parameter,
+    path: &str,
+    limit: Option<&str>,
+    read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
+) -> Result<Value, Vec<ArgError>> {
+    let Origin::Inventory(hosts) = param.origin else {
+        return Err(vec![ArgError::new(
+            "the option --inventory is not supported: the program was built without the \
+             reader of inventory files",
+        )]);
+    };
+    let input = match path {
+        "-" => Input::Stdin,
+        path => Input::File(path),
+    };
+    let text = read(input).map_err(|e| {
+        vec![ArgError::new(format!(
+            "the inventory {path} cannot be read: {e}"
+        ))]
+    })?;
+    hosts(&param.ty, path, &text, limit)
 }
 
 /// Takes `--secret-env`, `--secret-file` or `--secret-fd` with its value
@@ -636,7 +731,7 @@ fn secret_option(
 fn read_args_file(
     params: &[Parameter],
     path: &str,
-    read: &dyn Fn(&str) -> std::io::Result<String>,
+    read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
 ) -> Result<Vec<(usize, Value)>, Vec<ArgError>> {
     let fail = |e: DecodeError| {
         vec![ArgError::new(format!(
@@ -644,7 +739,7 @@ fn read_args_file(
             e.code
         ))]
     };
-    let text = read(path).map_err(|e| {
+    let text = read(Input::File(path)).map_err(|e| {
         vec![ArgError::new(format!(
             "the argument file {path} cannot be read: {e}"
         ))]
@@ -686,6 +781,13 @@ fn read_args_file(
             )));
             continue;
         }
+        if inventory::binds(&params[index].ty) {
+            errors.push(ArgError::new(format!(
+                "the argument file {path}: {at}: --inventory gives the parameter {key} \
+                 its hosts, and an argument file never does"
+            )));
+            continue;
+        }
         match to_value(&node, &params[index].ty, &at) {
             Ok(v) => out.push((index, v)),
             Err(e) => errors.push(ArgError::new(format!(
@@ -701,6 +803,14 @@ fn read_args_file(
     }
 }
 
+/// Reads a file or standard input.
+fn read_input(input: Input<'_>) -> std::io::Result<String> {
+    match input {
+        Input::File(path) => std::fs::read_to_string(path),
+        Input::Stdin => std::io::read_to_string(std::io::stdin().lock()),
+    }
+}
+
 /// Binds arguments or prints help, the version or errors. Gives the arguments
 /// and the options for a run, or the exit status if nothing runs.
 pub fn arguments(
@@ -710,8 +820,25 @@ pub fn arguments(
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
 ) -> Result<(Vec<Option<Value>>, Options), i32> {
-    let read = |path: &str| std::fs::read_to_string(path);
-    match bind(params, argv, &read) {
+    settle(
+        program,
+        params,
+        bind(params, argv, &read_input),
+        stdout,
+        stderr,
+    )
+}
+
+/// Prints what a command line gave instead of a run: help, the version or
+/// errors.
+fn settle(
+    program: &str,
+    params: &[Parameter],
+    bound: Result<Bound, Vec<ArgError>>,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> Result<(Vec<Option<Value>>, Options), i32> {
+    match bound {
         Ok(Bound::Run(values, options)) => Ok((values, options)),
         Ok(Bound::Version) => {
             let _ = writeln!(
