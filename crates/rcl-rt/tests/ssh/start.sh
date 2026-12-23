@@ -64,3 +64,6 @@ esac
 started=true
 echo "RCL_TEST_SSH_PORT=$port"
 echo "RCL_TEST_SSH_KEYS=$keys"
+# The address by which the servers reach the host of Docker.
+gateway=$($docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$prefix")
+echo "RCL_TEST_SSH_GATEWAY=$gateway"

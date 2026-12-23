@@ -40,7 +40,8 @@ use rcl_rt::host::posix::{Posix, Transport};
 use rcl_rt::host::ssh::{Connection, Driver, Settings, Verify, known};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{
-    ExecRequest, ExecResult, Exit, Failure, Machine, Progress, Removal, Source, WriteRequest,
+    ExecRequest, ExecResult, Exit, Failure, Machine, Network, Progress, Removal, Route, Source,
+    WriteRequest,
 };
 use rcl_rt::op::EXEC;
 use rcl_rt::op::contract::{session_ssh, session_sudo};
@@ -1218,6 +1219,184 @@ fn real_an_unread_channel_with_much_input_does_not_hold_up_the_connection() {
         start.elapsed()
     );
     drop(unread);
+}
+
+/// Reads until the end, or until nothing comes for a moment. Gives the text
+/// and whether the connection ended.
+fn read_some(connection: &mut dyn rcl_rt::host::Connection) -> (String, bool) {
+    let mut got = Vec::new();
+    let mut buf = [0; 64];
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        let start = Instant::now();
+        match connection.read(&mut buf) {
+            Ok(0) => return (String::from_utf8_lossy(&got).into_owned(), true),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+                assert!(start.elapsed() < Duration::from_secs(1));
+                if !got.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    (String::from_utf8_lossy(&got).into_owned(), false)
+}
+
+/// Connections from the machine: to the ssh server on the machine itself, to
+/// a port that refuses, and to a name that does not resolve.
+#[test]
+fn real_connections_from_the_machine_of_a_session() {
+    let server = server_or_skip!();
+    let dir = Dir::new("connect");
+    let connection = open(&server.settings(server.port, &dir.join("known_hosts"))).unwrap();
+    let sudo = Sudo::new(
+        Arc::new(connection.clone()),
+        "root",
+        Some(server.password.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let limit = Duration::from_secs(20);
+    for machine in [machine(&connection), Posix::new("sudo", Arc::new(sudo))] {
+        let clock = SystemClock::new();
+        let watch = Watch {
+            clock: &clock,
+            deadline: None,
+        };
+        // An operation asks the machine for its network.
+        let Ok(Route::Session(machine)) = machine.network() else {
+            panic!("the machine has no network of its own");
+        };
+        let mut stream = machine.connect("localhost", 22, limit, &watch).unwrap();
+        // The server waits for the client now, so the read has to wait too.
+        let (banner, ended) = read_some(&mut *stream);
+        assert!(banner.starts_with("SSH-2.0-OpenSSH"), "{banner}");
+        assert!(!ended);
+        // It answers a line that is not of the protocol, and hangs up.
+        stream.write_all(b"not ssh\r\n").unwrap();
+        stream.flush().unwrap();
+        assert!(read_some(&mut *stream).1 || read_some(&mut *stream).1);
+
+        for (host, port) in [("localhost", 1), ("no-such-name.invalid", 22)] {
+            let failure = machine.connect(host, port, limit, &watch).err().unwrap();
+            assert_eq!(
+                (failure.code, failure.progress),
+                (Code::SERVER_UNREACHABLE, Progress::NotStarted),
+                "{failure}"
+            );
+            assert!(!failure.message.contains(host), "{failure}");
+        }
+
+        clock.canceler().request();
+        let failure = machine
+            .connect("localhost", 22, limit, &watch)
+            .err()
+            .unwrap();
+        assert_eq!(
+            (failure.code, failure.progress),
+            (Code::CANCELED, Progress::NotStarted)
+        );
+    }
+}
+
+/// The request reaches the machine after its time is over. The machine
+/// connects all the same, and the connection then ends at once.
+#[test]
+fn real_a_connection_that_comes_too_late_is_closed() {
+    let server = server_or_skip!();
+    let gateway = std::env::var("RCL_TEST_SSH_GATEWAY").unwrap();
+    let dir = Dir::new("late");
+    let forward = Forward::start(&server);
+    let connection = open(&server.settings(forward.port, &dir.join("known_hosts"))).unwrap();
+    let machine = machine(&connection);
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: None,
+    };
+    forward.freeze();
+    let failure = machine
+        .connect(&gateway, port, Duration::from_millis(200), &watch)
+        .err()
+        .unwrap();
+    assert_eq!(failure.code, Code::SERVER_UNREACHABLE, "{failure}");
+    forward.thaw();
+
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut accepted = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) => assert!(Instant::now() < until, "no connection came: {e}"),
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    accepted.set_nonblocking(false).unwrap();
+    accepted
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    assert_eq!(accepted.read(&mut [0; 8]).unwrap(), 0);
+}
+
+/// The port 23 of the target has `AllowTcpForwarding no`.
+#[test]
+fn real_a_machine_that_forbids_forwarded_connections() {
+    let server = server_or_skip!();
+    let dir = Dir::new("forbids");
+    let known = dir.join("known_hosts");
+    let driver = Driver::new();
+    let jump = open_with(&driver, &server.settings(server.port, &known), None).unwrap();
+    let mut settings = server.settings(23, &known);
+    settings.host = "target".to_owned();
+    let machine = machine(&open_with(&driver, &settings, Some(&jump)).unwrap());
+    assert_eq!(output(&machine, &["echo", "ok"]), "ok\n");
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: None,
+    };
+    let failure = machine
+        .connect("localhost", 22, Duration::from_secs(20), &watch)
+        .err()
+        .unwrap();
+    assert_eq!(
+        (failure.code, failure.progress),
+        (Code::FORWARDING_REFUSED, Progress::NotStarted),
+        "{failure}"
+    );
+}
+
+/// The certificate store of the machine belongs to root alone, and its ssh
+/// server sets a proxy, which `sudo` takes away.
+#[test]
+fn real_the_network_settings_of_a_user_and_of_root() {
+    let server = server_or_skip!();
+    let dir = Dir::new("network");
+    let connection = open(&server.settings(server.port, &dir.join("known_hosts"))).unwrap();
+    let user = machine(&connection);
+    let sudo = Sudo::new(
+        Arc::new(connection.clone()),
+        "root",
+        Some(server.password.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let root = Posix::new("sudo", Arc::new(sudo));
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: None,
+    };
+    let proxy = ("https_proxy".to_owned(), "http://proxy.test:1".to_owned());
+    let got = user.settings(&watch).unwrap();
+    assert_eq!((got.variables, got.store), (vec![proxy], Vec::new()));
+    let got = root.settings(&watch).unwrap();
+    assert_eq!(got.variables, []);
+    assert_eq!(got.store, b"the certificates of the test\n");
 }
 
 #[test]

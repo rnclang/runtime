@@ -678,7 +678,7 @@ impl Network for Local {
         connect::connect(host, port, limit, watch)
     }
 
-    fn settings(&self) -> Result<NetSettings, Failure> {
+    fn settings(&self, _: &Watch<'_>) -> Result<NetSettings, Failure> {
         Ok(connect::settings(&|name| std::env::var_os(name)))
     }
 }

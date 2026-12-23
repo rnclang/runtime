@@ -393,7 +393,9 @@ pub enum Removal {
 /// A read or a write that cannot go on fails with
 /// [`WouldBlock`](std::io::ErrorKind::WouldBlock) after a few milliseconds,
 /// so that its caller can look at the deadline and at the cancellation of
-/// the run and call again. A read of 0 bytes is the end of the connection.
+/// the run and call again. A write is called again with the same bytes: a
+/// part of them can be on its way. A read of 0 bytes is the end of the
+/// connection.
 /// To drop the connection closes it.
 pub trait Connection: Read + Write + Send {}
 
@@ -448,8 +450,10 @@ pub trait Network: Send + Sync {
 
     /// Says which proxy the environment of the machine names and which
     /// certificates it trusts. A session type that has to ask its machine
-    /// asks once for each session.
-    fn settings(&self) -> Result<NetSettings, Failure>;
+    /// asks once for each session. A failure has the progress `NotStarted`.
+    /// When the deadline of `watch` passes or the run is canceled, the call
+    /// ends with [`Watch::stop`] as its code.
+    fn settings(&self, watch: &Watch<'_>) -> Result<NetSettings, Failure>;
 }
 
 /// What a machine says about its network (network.md, sections 3.1 and

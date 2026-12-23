@@ -22,6 +22,7 @@ use std::future::{Future, poll_fn};
 use std::io::Read;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,7 +32,8 @@ use russh::{ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf, S
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use super::{Background, Connection};
+use super::{Background, Connection, stream};
+use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::posix::{Channel, Event, Input, POLL, Stop, Transport, not_started};
 use crate::host::{Exit, Failure, Progress, Stream};
@@ -94,13 +96,18 @@ fn signal(name: &Sig, kernel: &str) -> i32 {
     }
 }
 
-fn lost(machine: &str, why: &str) -> Failure {
+pub(super) fn lost(machine: &str, why: &str) -> Failure {
     Failure::new(
         Code::CONNECTION_LOST,
         Progress::NotStarted,
         format!("the connection to the machine {machine} is lost: {why}"),
     )
 }
+
+/// How long the task of a request for a channel waits for the answer after
+/// the time of the request is over. It keeps the connection open meanwhile.
+/// Linux gives up a connection that nobody answers after about two minutes.
+const LATE: Duration = Duration::from_secs(150);
 
 /// Waits for `work`, and asks `stop` every [`POLL`]: its code ends the wait.
 fn wait<T>(
@@ -122,21 +129,42 @@ fn wait<T>(
 
 impl Connection {
     /// Opens a channel within `limit`, or `None` if the machine does not
-    /// answer by then. The request is a task of its own: if `stop` ends the
-    /// wait, the task closes the channel that the machine opens later, which
-    /// would otherwise count among the open channels of the connection.
-    fn open_channel(
+    /// answer by then: for a command, or for a connection from the machine
+    /// to the host and the port of `to`. The request is a task of its own:
+    /// if the time is over or `stop` ends the wait, the task closes the
+    /// channel that the machine opens later, which would otherwise count
+    /// among the open channels of the connection.
+    pub(super) fn open_channel(
         &self,
+        to: Option<(String, u16)>,
         limit: Duration,
         stop: &Stop<'_>,
     ) -> Result<Option<Result<russh::Channel<Msg>, russh::Error>>, Failure> {
         let runtime = &self.open.background.handle;
-        let (to, mut opened) = oneshot::channel();
+        let (sender, mut opened) = oneshot::channel();
         let open = Arc::clone(&self.open);
         runtime.spawn(async move {
-            let request = open.handle().channel_open_session();
-            let answer = tokio::time::timeout(limit, request).await.ok();
-            if let Err(Some(Ok(channel))) = to.send(answer) {
+            let mut request = pin!(async {
+                match to {
+                    None => open.handle().channel_open_session().await,
+                    Some((host, port)) => {
+                        open.handle()
+                            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+                            .await
+                    }
+                }
+            });
+            let answer = tokio::time::timeout(limit, request.as_mut()).await.ok();
+            let late = answer.is_none();
+            let unused = match sender.send(answer) {
+                Err(Some(answer)) => answer.ok(),
+                _ if late => match tokio::time::timeout(LATE, request).await {
+                    Ok(answer) => answer.ok(),
+                    Err(_) => None,
+                },
+                _ => None,
+            };
+            if let Some(channel) = unused {
                 let _ = channel.close().await;
             }
         });
@@ -169,7 +197,7 @@ impl Transport for Connection {
         let mut pause = FIRST_PAUSE;
         let channel = loop {
             let left = until.saturating_duration_since(Instant::now());
-            match self.open_channel(left, stop)? {
+            match self.open_channel(None, left, stop)? {
                 Some(Ok(channel)) => break channel,
                 // A server that has too many channels open refuses one
                 // more: OpenSSH says "connect failed" for a session over
@@ -254,17 +282,14 @@ impl Transport for Connection {
             });
             return Err(failure);
         }
-        let room = Arc::new(Semaphore::new(HELD_MAX));
-        let (sender, held) = mpsc::unbounded_channel();
-        runtime.spawn(drain(read, sender, Arc::clone(&room)));
+        let held = Held::new(&open.background, read);
         let (stop, stopped) = tokio::sync::watch::channel(());
         let writer = write.make_writer();
         let feeder = Arc::clone(&open.background);
         thread::spawn(move || feed(&feeder.handle, writer, input, stopped));
         Ok(Box::new(SshChannel {
             background: Arc::clone(&open.background),
-            held: Some(held),
-            room,
+            held,
             write: Some(write),
             early,
             exit: None,
@@ -272,6 +297,16 @@ impl Transport for Connection {
             stop: Some(stop),
             kernel: open.kernel.clone(),
         }))
+    }
+
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        limit: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Box<dyn crate::host::Connection>, Failure> {
+        stream::connect(self, host, port, limit, watch)
     }
 }
 
@@ -287,11 +322,12 @@ fn size(msg: &ChannelMsg) -> u32 {
 
 /// Moves the messages of a channel into its queue as the connection gives
 /// them. When the reader is gone, `room` is closed, and the task drops what
-/// comes until the channel ends.
+/// comes until the channel ends. Sets `closed` at the end.
 async fn drain(
     mut read: ChannelReadHalf,
     held: mpsc::UnboundedSender<ChannelMsg>,
     room: Arc<Semaphore>,
+    closed: Arc<AtomicBool>,
 ) {
     while let Some(msg) = read.wait().await {
         let n = size(&msg);
@@ -301,9 +337,76 @@ async fn drain(
                 Err(_) => continue,
             }
         }
+        let last = matches!(msg, ChannelMsg::Close);
         if held.send(msg).is_err() {
             room.close();
         }
+        if last {
+            closed.store(true, Ordering::Release);
+        }
+    }
+    closed.store(true, Ordering::Release);
+}
+
+/// The queue of a channel, which its task fills.
+pub(super) struct Held {
+    /// The thread of the connections, kept running while the channel is
+    /// used, also after the last clone of the connection is gone.
+    background: Arc<Background>,
+    /// The messages that the task took from the connection.
+    messages: Option<mpsc::UnboundedReceiver<ChannelMsg>>,
+    /// The output that the queue may still take.
+    room: Arc<Semaphore>,
+    /// Whether the machine closed the channel.
+    closed: Arc<AtomicBool>,
+}
+
+impl Held {
+    pub(super) fn new(background: &Arc<Background>, read: ChannelReadHalf) -> Held {
+        let room = Arc::new(Semaphore::new(HELD_MAX));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (sender, messages) = mpsc::unbounded_channel();
+        let task = drain(read, sender, Arc::clone(&room), Arc::clone(&closed));
+        background.handle.spawn(task);
+        Held {
+            background: Arc::clone(background),
+            messages: Some(messages),
+            room,
+            closed,
+        }
+    }
+
+    /// The next message, `None` when the channel has ended, or nothing when
+    /// `until` passes first.
+    pub(super) fn take(&mut self, until: Option<Instant>) -> Option<Option<ChannelMsg>> {
+        let messages = self.messages.as_mut()?;
+        let runtime = &self.background.handle;
+        let msg = match until {
+            None => runtime.block_on(messages.recv()),
+            Some(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                runtime
+                    .block_on(async { tokio::time::timeout(left, messages.recv()).await })
+                    .ok()?
+            }
+        };
+        if let Some(msg) = &msg {
+            self.room.add_permits(size(msg) as usize);
+        }
+        Some(msg)
+    }
+
+    /// Whether the machine closed the channel or the connection ended. The
+    /// queue can still hold what came before. A write has to ask this: it
+    /// waits for new window, and none comes after the end.
+    pub(super) fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Takes no more output. The task drops what the machine still sends.
+    pub(super) fn close(&mut self) {
+        self.room.close();
+        self.messages = None;
     }
 }
 
@@ -350,10 +453,7 @@ struct SshChannel {
     /// The thread of the connections, kept running while the channel is
     /// used, also after the last clone of the connection is gone.
     background: Arc<Background>,
-    /// The messages that the task of the channel took from the connection.
-    held: Option<mpsc::UnboundedReceiver<ChannelMsg>>,
-    /// The output that the queue may still take.
-    room: Arc<Semaphore>,
+    held: Held,
     write: Option<ChannelWriteHalf<Msg>>,
     /// Messages that came with the answer to the request.
     early: VecDeque<ChannelMsg>,
@@ -373,7 +473,7 @@ impl SshChannel {
     fn end(&mut self, closed: bool) -> Event {
         self.done = true;
         self.stop = None;
-        self.room.close();
+        self.held.close();
         match self.exit {
             Some(exit) => Event::Exit(exit),
             None if closed => {
@@ -381,28 +481,6 @@ impl SshChannel {
             }
             None => Event::Lost("the connection ended".to_owned()),
         }
-    }
-}
-
-impl SshChannel {
-    /// The next message from the queue of the channel, `None` when the
-    /// channel has ended, or nothing when `until` passes first.
-    fn take(&mut self, until: Option<Instant>) -> Option<Option<ChannelMsg>> {
-        let held = self.held.as_mut()?;
-        let runtime = &self.background.handle;
-        let msg = match until {
-            None => runtime.block_on(held.recv()),
-            Some(until) => {
-                let left = until.saturating_duration_since(Instant::now());
-                runtime
-                    .block_on(async { tokio::time::timeout(left, held.recv()).await })
-                    .ok()?
-            }
-        };
-        if let Some(msg) = &msg {
-            self.room.add_permits(size(msg) as usize);
-        }
-        Some(msg)
     }
 }
 
@@ -415,7 +493,7 @@ impl Channel for SshChannel {
             }
             let msg = match self.early.pop_front() {
                 Some(msg) => Some(msg),
-                None => self.take(until)?,
+                None => self.held.take(until)?,
             };
             match msg {
                 Some(ChannelMsg::Data { data }) => {
@@ -442,7 +520,7 @@ impl Channel for SshChannel {
         // its task drops what the machine sends.
         self.done = true;
         self.stop = None;
-        self.room.close();
+        self.held.close();
     }
 }
 
@@ -452,8 +530,7 @@ impl Drop for SshChannel {
             return;
         }
         self.stop = None;
-        self.room.close();
-        self.held = None;
+        self.held.close();
         if let Some(write) = self.write.take() {
             self.background.handle.spawn(async move {
                 let _ = write.signal(Sig::KILL).await;

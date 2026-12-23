@@ -35,7 +35,7 @@ mod call;
 mod stream;
 
 use std::io::{Cursor, Read};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub(super) use call::not_started;
@@ -44,8 +44,9 @@ use stream::Received;
 
 use super::feed::Feed;
 use super::{
-    CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo,
-    FileKind, Machine, Progress, Removal, Source, Stream, WriteRequest, Written,
+    CERTIFICATE_STORES, Connection, CreateRequest, Created, DirectoryRequest, ExecRequest,
+    ExecResult, Exit, Failure, FileInfo, FileKind, Machine, NetSettings, Network, PROXY_VARIABLES,
+    Progress, Removal, Route, STORE_MAX, Source, Stream, WriteRequest, Written, unsupported,
 };
 use crate::clock::Watch;
 use crate::diag::Code;
@@ -74,7 +75,7 @@ pub const BOOTSTRAP: &str = concat!(
 pub const COMMAND: [&str; 5] = ["sh", "-c", "eval \"$1\"", "rcl", BOOTSTRAP];
 
 /// The scripts, by name, for tests that read them.
-pub const SCRIPTS: [(&str, &str); 18] = [
+pub const SCRIPTS: [(&str, &str); 19] = [
     ("prelude.sh", PRELUDE),
     ("stat.sh", STAT),
     ("list.sh", LIST),
@@ -93,6 +94,7 @@ pub const SCRIPTS: [(&str, &str); 18] = [
     ("kernel.sh", KERNEL),
     ("bootid.sh", BOOT_ID),
     ("reboot.sh", REBOOT),
+    ("net.sh", NET),
 ];
 
 const PRELUDE: &str = include_str!("prelude.sh");
@@ -113,6 +115,7 @@ const KILL: &str = include_str!("kill.sh");
 const KERNEL: &str = include_str!("kernel.sh");
 const BOOT_ID: &str = include_str!("bootid.sh");
 const REBOOT: &str = include_str!("reboot.sh");
+const NET: &str = include_str!("net.sh");
 
 /// The input of a command: the transport copies it to the standard input
 /// and then closes that.
@@ -168,6 +171,18 @@ pub trait Transport: Send + Sync {
         stop: &Stop<'_>,
     ) -> Result<Box<dyn Channel>, Failure>;
 
+    /// Opens a TCP connection from the machine, as [`Network::connect`]
+    /// describes it.
+    fn connect(
+        &self,
+        _host: &str,
+        _port: u16,
+        _limit: Duration,
+        _watch: &Watch<'_>,
+    ) -> Result<Box<dyn Connection>, Failure> {
+        Err(unsupported("behind this transport", "network operations"))
+    }
+
     /// The failure of a command whose shell never reported that it started:
     /// how it ended, and what it wrote to its standard error.
     fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {
@@ -197,6 +212,16 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
         (**self).start(command, input, stop)
     }
 
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        limit: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Box<dyn Connection>, Failure> {
+        (**self).connect(host, port, limit, watch)
+    }
+
     fn refused(&self, exit: Option<Exit>, said: &str) -> Failure {
         (**self).refused(exit, said)
     }
@@ -207,6 +232,8 @@ pub struct Posix {
     name: String,
     transport: Arc<dyn Transport>,
     kernel: Option<String>,
+    /// What the machine said about its network.
+    network: Mutex<Option<NetSettings>>,
 }
 
 impl Posix {
@@ -216,6 +243,7 @@ impl Posix {
             name: name.to_owned(),
             transport,
             kernel: None,
+            network: Mutex::new(None),
         }
     }
 
@@ -348,9 +376,52 @@ impl Posix {
             &|| None,
         )?;
         let (size, reader) = call
-            .reader(Arc::clone(&self.transport), polled)
+            .reader(Arc::clone(&self.transport), polled, None)
             .map_err(|f| about(f, path))?;
+        let size = text(&size).trim_end().parse().ok();
         Ok((size.ok_or_else(|| unreadable(path))?, reader))
+    }
+
+    /// Asks the machine for its network settings with the script `net.sh`.
+    fn ask(&self, watch: &Watch<'_>) -> Result<NetSettings, Failure> {
+        let mut script = Script::new();
+        script.var("rcl_names", &PROXY_VARIABLES.join(" "));
+        script.var("rcl_stores", &CERTIFICATE_STORES.join(" "));
+        let call = Call::start(
+            &*self.transport,
+            &script.finish(NET),
+            empty(),
+            Kind::Content,
+            &|| watch.stop(),
+        )?;
+        let (head, content) = call.reader(Arc::clone(&self.transport), true, Some(watch))?;
+        let variables = head
+            .split(|b| *b == b'\n')
+            .filter_map(|line| {
+                let (name, value) = std::str::from_utf8(line).ok()?.split_once('=')?;
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .collect();
+        let mut store = Vec::new();
+        let mut content = content.take(STORE_MAX);
+        let mut piece = vec![0; 1 << 16];
+        loop {
+            if let Some(code) = watch.stop() {
+                return Err(not_started(code));
+            }
+            match content.read(&mut piece) {
+                Ok(0) => break,
+                Ok(n) => store.extend_from_slice(&piece[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => match Failure::from_io(e) {
+                    Ok(failure) if failure.code == Code::CONNECTION_LOST => return Err(failure),
+                    // A store that cannot be read to its end gives what was
+                    // read, as on the machine of the program.
+                    _ => break,
+                },
+            }
+        }
+        Ok(NetSettings { variables, store })
     }
 
     /// Describes `path` as the script `stat.sh` gives it.
@@ -369,9 +440,40 @@ impl Posix {
     }
 }
 
+impl Network for Posix {
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        limit: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Box<dyn Connection>, Failure> {
+        self.transport.connect(host, port, limit, watch)
+    }
+
+    /// The lock is not held during the question, so that each step ends at
+    /// its own deadline. Two steps that need the settings first at the same
+    /// time both ask.
+    fn settings(&self, watch: &Watch<'_>) -> Result<NetSettings, Failure> {
+        let known = || self.network.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(settings) = known().clone() {
+            return Ok(settings);
+        }
+        let settings = self.ask(watch).map_err(|failure| Failure {
+            progress: Progress::NotStarted,
+            ..failure
+        })?;
+        Ok(known().get_or_insert(settings).clone())
+    }
+}
+
 impl Machine for Posix {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn network(&self) -> Result<Route<'_>, Failure> {
+        Ok(Route::Session(self))
     }
 
     fn kernel(&self) -> Option<&str> {

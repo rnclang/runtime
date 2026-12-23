@@ -93,7 +93,9 @@ twenty whole lines to `known_hosts`, a command whose output nobody reads
 while another runs on the same connection, the same for a command that takes
 64 MiB of input before its output, a copy of 64 MiB into a program
 that reads nothing for some seconds (over one connection, behind one jump
-host, and two in opposite directions), `posix` and `sudo` over ssh, a
+host, and two in opposite directions), TCP connections from the machine and
+its network settings, for a user and through `sudo`, a server with
+`AllowTcpForwarding no`, `posix` and `sudo` over ssh, a
 program with sessions of `ssh` and `sudo`, and a session with
 `os: "darwin"` to the Linux machine of the server, which fails with
 `RCL5307` before any process runs there.
@@ -119,6 +121,12 @@ RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/start.sh /tmp/rcl-ssh
 RCL_TEST_SSH_PORT=<port it printed> RCL_TEST_SSH_KEYS=/tmp/rcl-ssh-keys \
   RCL_TEST_SSH_PASSWORD=$password cargo test -p rcl-rt --test ssh --test stream_memory
 ```
+
+`start.sh` also prints `RCL_TEST_SSH_GATEWAY`, the address by which the
+servers reach the host of Docker. With it, `--test net --test net_ops` runs
+the network operations through ssh: the servers of these tests stay on the
+machine of the tests, and the first ssh server connects to them. That works
+only if Docker runs on the same machine, as in CI.
 
 `keys.sh` writes throwaway keys; the servers take only their public parts.
 `start.sh` publishes the port of the first server on 127.0.0.1 of the host

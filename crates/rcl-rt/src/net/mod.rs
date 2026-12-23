@@ -95,10 +95,11 @@ impl<'a> Client<'a> {
                 ));
             }
         };
+        let settings = network.settings(&watch)?;
         Ok(Client {
             network,
             watch,
-            settings: network.settings()?,
+            settings,
             ca,
             limit,
             public,

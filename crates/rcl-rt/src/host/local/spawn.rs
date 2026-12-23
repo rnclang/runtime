@@ -15,10 +15,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use super::{Report, read_pieces, write_input};
+use super::{Report, connect, read_pieces, write_input};
+use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::posix::{Channel, Event, Input, Stop, Transport};
-use crate::host::{Exit, Failure, Progress, Stream};
+use crate::host::{Connection, Exit, Failure, Progress, Stream};
 
 /// How many pieces of its outputs a process can be ahead of the reader.
 const ROOM: usize = 16;
@@ -123,6 +124,16 @@ impl Transport for Spawn {
             exit: None,
             done: false,
         }))
+    }
+
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        limit: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Box<dyn Connection>, Failure> {
+        connect::connect(host, port, limit, watch)
     }
 }
 

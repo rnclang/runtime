@@ -2,7 +2,9 @@
 # The command of a container of Debian 12 for crates/rcl-rt/tests/ssh.rs: an
 # OpenSSH server for the user rcl, who logs in with the keys in /keys or the
 # password in RCL_TEST_SSH_PASSWORD, and may use sudo with that password. The
-# server has two host keys, of the types ssh-ed25519 and ssh-rsa.
+# server has two host keys, of the types ssh-ed25519 and ssh-rsa. On the port
+# 23 it forbids forwarded connections. It sets a proxy for every command, and
+# only root can read the certificate store.
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -24,7 +26,15 @@ KbdInteractiveAuthentication no
 HostKey /etc/ssh/ssh_host_ed25519_key
 HostKey /etc/ssh/ssh_host_rsa_key
 MaxStartups 100:30:200
+SetEnv https_proxy=http://proxy.test:1
+Port 22
+Port 23
+Match LocalPort 23
+    AllowTcpForwarding no
 EOF
+mkdir -p /etc/ssl/certs
+echo 'the certificates of the test' >/etc/ssl/certs/ca-certificates.crt
+chmod 600 /etc/ssl/certs/ca-certificates.crt
 mkdir -p /run/sshd
 echo "rcl: sshd starts"
 exec /usr/sbin/sshd -D -e
