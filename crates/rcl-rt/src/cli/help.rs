@@ -109,7 +109,10 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     out.push_str("  --run-handlers      Make every handler of the run count as notified\n");
     if !secrets.is_empty() {
         out.push_str("  --secret-env <name>=<variable>\n");
-        out.push_str("                      Take the secret from an environment variable\n");
+        out.push_str(
+            "                      Take the secret from an environment variable, which the\n",
+        );
+        out.push_str("                      processes of the program do not get\n");
         out.push_str("  --secret-fd <name>=<n>\n");
         out.push_str("                      Read the secret from the open file descriptor n\n");
         out.push_str("  --secret-file <name>=<path>\n");

@@ -70,7 +70,7 @@ impl Report {
         out.push_str(step.operation);
         match (step.key, step.index) {
             (Some(key), _) => {
-                let _ = write!(out, "[{}]", notation::write(&Value::str(key)));
+                let _ = write!(out, "[{}]", notation::write(key));
             }
             (None, Some(index)) => {
                 let _ = write!(out, "[{index}]");

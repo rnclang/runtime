@@ -143,7 +143,7 @@ pub(super) struct Shape<'p> {
     /// For an iteration: its index in the collection.
     index: Option<usize>,
     /// For an iteration of a map: its key.
-    key: Option<&'p str>,
+    key: Option<&'p Value>,
 }
 
 pub(super) fn shape(body: &Body) -> Shape<'_> {

@@ -71,8 +71,9 @@ pub struct StepInfo<'a> {
     pub title: Option<&'a str>,
     /// For an iteration: its place in the collection, from 0.
     pub index: Option<usize>,
-    /// For an iteration over a map: its key.
-    pub key: Option<&'a str>,
+    /// For an iteration over a map: its key as an event shows it, which is
+    /// [`Value::NOT_KEPT`] if the collection is not public.
+    pub key: Option<&'a Value>,
     /// The machine of an operation of `host`.
     pub machine: Option<&'a str>,
     /// Whether the step belongs to the wrapper of a run over an inventory

@@ -31,7 +31,7 @@ mod signals;
 pub use inventory::{Selected, Selection, Var};
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 
 use std::io::Write;
@@ -513,9 +513,11 @@ fn bind_over(
             Some((n, v)) => (n, Some(v.to_owned())),
             None => (body, None),
         };
+        // A secret has no option (secrets.md, section 8), and `p.option` of
+        // one is empty.
         let param = params
             .iter()
-            .position(|p| p.option == name && p.named() && !inventory::binds(&p.ty));
+            .position(|p| p.option == name && p.named() && !p.secret && !inventory::binds(&p.ty));
         let Some(index) = param else {
             match name {
                 "help" if inline.is_none() => return Ok(Bound::Help),
@@ -996,7 +998,7 @@ pub fn main(
             run_on(
                 world.clock(),
                 &world.terminal(),
-                &|| {},
+                &|_| {},
                 program_name,
                 program,
                 params,
@@ -1019,8 +1021,8 @@ pub fn main(
     let status = run_on(
         &clock,
         &Tty::controlling(),
-        &|| {
-            scrub_environment();
+        &|given| {
+            scrub_environment(given);
             signals::watch(clock.canceler());
         },
         program_name,
@@ -1042,15 +1044,22 @@ pub fn main(
     status
 }
 
-/// Removes the variables `RUNCIL_SECRET_…` from the environment of the
-/// program once the secrets are loaded, so that no process inherits them
-/// (operations.md, section 3.2). The program has one thread here.
-fn scrub_environment() {
+/// Removes the variables `RUNCIL_SECRET_…`, and those that `--secret-env`
+/// names in `given`, from the environment of the program once the secrets
+/// are loaded, so that no process inherits them (operations.md, section
+/// 3.2). The program has one thread here.
+fn scrub_environment(given: &[(usize, secrets::Source)]) {
+    let gave = |name: &OsStr| {
+        given
+            .iter()
+            .any(|(_, source)| matches!(source, secrets::Source::Env(var) if name == var.as_str()))
+    };
     let names: Vec<OsString> = std::env::vars_os()
         .map(|(name, _)| name)
         .filter(|name| {
             name.as_encoded_bytes()
                 .starts_with(secrets::ENV_PREFIX.as_bytes())
+                || gave(name)
         })
         .collect();
     for name in names {
@@ -1081,7 +1090,7 @@ pub fn run_with(
     let status = run_on(
         &clock,
         &Tty::controlling(),
-        &|| {},
+        &|_| {},
         program_name,
         program,
         params,
@@ -1098,14 +1107,15 @@ pub fn run_with(
     status
 }
 
-/// Binds the arguments, obtains the secrets, calls `bound`, and runs.
-/// `main` removes the variables of secrets from its environment and starts
-/// the signal thread in `bound`: the program still has one thread there.
+/// Binds the arguments, obtains the secrets, calls `bound` with the sources
+/// that the options name, and runs. `main` removes the variables of secrets
+/// from its environment and starts the signal thread in `bound`: the program
+/// still has one thread there.
 #[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock, the terminal, the provider of sessions and `bound`.
 fn run_on(
     clock: &dyn Clock,
     terminal: &dyn Terminal,
-    bound: &dyn Fn(),
+    bound: &dyn Fn(&[(usize, secrets::Source)]),
     program_name: &str,
     program: &Program,
     params: &[Parameter],
@@ -1134,7 +1144,7 @@ fn run_on(
             return exit::USAGE;
         }
     };
-    bound();
+    bound(&options.secrets);
     let output = Output {
         program_name,
         target,

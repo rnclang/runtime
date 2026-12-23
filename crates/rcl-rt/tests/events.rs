@@ -146,10 +146,11 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         title: Some("Prepare the server"),
         ..StepInfo::new(&at, "group", 0)
     };
+    let key = Value::str("web");
     let iteration = StepInfo {
         title: Some("Install"),
         index: Some(1),
-        key: Some("web"),
+        key: Some(&key),
         machine: Some("local"),
         ..StepInfo::new(&inner, "exec", 1)
     };

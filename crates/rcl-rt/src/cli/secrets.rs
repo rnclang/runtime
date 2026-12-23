@@ -25,7 +25,8 @@ use crate::secure::{self, Wiped};
 use crate::value::{Type, Value};
 
 /// The prefix of the environment variables that give secrets. A process of
-/// the scenario does not get them (operations.md, section 3.2).
+/// the scenario does not get them, and neither does it get a variable that
+/// `--secret-env` names (operations.md, section 3.2).
 pub const ENV_PREFIX: &str = "RUNCIL_SECRET_";
 
 /// A source that an option of the command line gives a secret.
@@ -157,15 +158,14 @@ fn value(ty: &Type, kind: Kind, mut raw: Wiped) -> Result<Value, String> {
 /// sources of the options by the index of the parameter. Gives the values
 /// by that index, or all errors.
 ///
-/// Core dumps are turned off before the first source is read.
+/// Core dumps are turned off before the first source is read, also for a
+/// program without a parameter of the kind `secret`: its steps can make a
+/// secret or ask for one.
 pub fn obtain(
     params: &[Parameter],
     given: &[(usize, Source)],
     outside: &dyn Outside,
 ) -> Result<Vec<(usize, Value)>, Vec<ArgError>> {
-    if !params.iter().any(|p| p.secret) {
-        return Ok(Vec::new());
-    }
     let mut errors = Vec::new();
     if let Err(e) = secure::no_core_dumps() {
         errors.push(ArgError::new(format!(

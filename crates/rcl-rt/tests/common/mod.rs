@@ -265,7 +265,7 @@ impl Sink for Recorder {
                     time.secs,
                     step.operation,
                     step.at,
-                    place(step.index, step.key),
+                    place(step.index, step.key.and_then(Value::as_str)),
                     args.join(" ")
                 )
             }
@@ -283,7 +283,7 @@ impl Sink for Recorder {
                     time.secs,
                     step.operation,
                     step.at,
-                    place(step.index, step.key),
+                    place(step.index, step.key.and_then(Value::as_str)),
                 )
             }
             _ => return,

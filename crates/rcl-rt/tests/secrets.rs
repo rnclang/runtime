@@ -303,6 +303,44 @@ fn a_message_names_only_a_public_value() {
     }
 }
 
+/// The key of an iteration has the level of the collection, and the index
+/// tells the iterations apart (events.md, section 3).
+#[test]
+fn the_key_of_an_iteration_over_a_secret_map_is_redacted() {
+    for (level, key) in [
+        (Level::Public, format!("{SECRET:?}")),
+        (Level::Sensitive, r#"{"$redacted":true}"#.to_owned()),
+    ] {
+        let each = Expr::new(Pos(1), |_, frame| {
+            Value::map(vec![(frame.get(1, 0).clone(), Value::str("x"))])
+                .map_err(|_| unreachable!("one key"))
+        })
+        .level(level);
+        let step = Step::Invoke(
+            Invocation::new(&EXEC, Pos(0))
+                .arg("cmd", constant(2, Value::list(vec![Value::str("true")])))
+                .unwrap()
+                .sensitive(vec!["stdout".into(), "stderr".into(), "text".into()])
+                .each(each),
+        );
+        let (events, error) = events(&program(vec![step]), &Recorder::default());
+        assert_eq!(error, None, "{events}");
+        for event in ["started", "finished"] {
+            let line = events
+                .lines()
+                .find(|l| {
+                    l.contains(&format!(r#""event":"{event}""#)) && l.contains(r#""index":0"#)
+                })
+                .unwrap_or_else(|| panic!("no {event}: {events}"));
+            assert!(
+                line.contains(&format!(r#""index":0,"key":{key}"#)),
+                "{line}"
+            );
+        }
+        assert_eq!(events.contains(SECRET), level.is_public(), "{events}");
+    }
+}
+
 #[test]
 fn a_secret_of_a_module_is_redacted_in_its_invocation() {
     let inner = Step::Invoke(
@@ -553,6 +591,12 @@ fn the_first_source_that_applies_gives_the_value() {
             &["--token=x"],
             Fake::default(),
             Err(vec!["unknown option --token".to_owned()]),
+        ),
+        (
+            "an option without a name",
+            &["--=x"],
+            Fake::default(),
+            Err(vec!["unknown option --".to_owned()]),
         ),
     ];
     for (name, words, fake, want) in rows {

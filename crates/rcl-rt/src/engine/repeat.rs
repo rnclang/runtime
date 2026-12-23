@@ -45,15 +45,15 @@ impl Limits {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Place<'a> {
     pub index: Option<usize>,
-    pub key: Option<&'a str>,
+    pub key: Option<&'a Value>,
 }
 
 /// An element of a collection: the values of the two names of `each`, and
-/// the key of a map for the events.
+/// the key of a map as the events show it.
 struct Element {
     first: Value,
     value: Value,
-    key: Option<String>,
+    key: Option<Value>,
 }
 
 /// What one execution gave: its result, its end, and what it did for the
@@ -151,7 +151,13 @@ impl Engine<'_, '_> {
                 .map(|(k, v)| Element {
                     first: k.clone(),
                     value: v.clone(),
-                    key: k.as_str().map(str::to_owned),
+                    // The names of `each` have the level of the collection
+                    // (secrets.md, section 2).
+                    key: Some(if each.level.is_public() {
+                        k.clone()
+                    } else {
+                        Value::NOT_KEPT
+                    }),
                 })
                 .collect(),
             kind => panic!("the collection of each is a list or a map, not {kind:?}"),
@@ -201,7 +207,7 @@ impl Engine<'_, '_> {
                 step.set(ELEMENT_SLOT, e.value.clone());
                 let place = Place {
                     index: Some(i),
-                    key: e.key.as_deref(),
+                    key: e.key.as_ref(),
                 };
                 let mut tally = Tally::new();
                 let (result, end) = engine.once(inv, step, place, scope, control, &mut tally);
