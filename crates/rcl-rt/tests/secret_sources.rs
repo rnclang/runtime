@@ -1,7 +1,7 @@
-//! A built program gets a secret through `--secret-fd`, removes the
-//! variables `RUNCIL_SECRET_…` from the environment of its processes, and
-//! turns off core dumps (secrets.md, section 8; design/runtime.md, section
-//! 8).
+//! A built program gets a secret through `--secret-fd` or `--secret-env`,
+//! removes the variables that give secrets from the environment of its
+//! processes, and turns off its core dumps (secrets.md, section 8;
+//! design/runtime.md, section 8).
 //!
 //! The test runs itself as the program: with the argument `--program`,
 //! this binary runs a scenario through `rcl_rt::cli::main` whose step
@@ -12,7 +12,7 @@
 use std::ffi::OsString;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rcl_rt::Pos;
@@ -27,6 +27,9 @@ use rcl_rt::value::{Type, Value};
 const SCRIPT: &str =
     "printf %s \"$TOKEN\" > \"$1/token\"; env > \"$1/env\"; ulimit -c > \"$1/core\"";
 
+/// The argument that makes the program one without a secret parameter.
+const WITHOUT: &str = "--without-secret";
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == "--program") {
@@ -34,10 +37,63 @@ fn main() {
     }
     a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does();
     println!("test a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does ... ok");
+    a_variable_that_gave_a_secret_reaches_no_process();
+    println!("test a_variable_that_gave_a_secret_reaches_no_process ... ok");
+    every_program_turns_off_its_core_dumps();
+    println!("test every_program_turns_off_its_core_dumps ... ok");
 }
 
-/// `exec ["sh", "-c", SCRIPT, "sh", dir]` with the secret `token` in `env`.
+/// Whether the system writes no core dump of this process.
+fn has_no_core_dumps() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: prctl(2) with PR_GET_DUMPABLE takes no argument.
+        (unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }) == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        core_limit().rlim_cur == 0
+    }
+}
+
+fn core_limit() -> libc::rlimit {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit(2) writes the structure, which lives for the call.
+    let status = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) };
+    assert_eq!(status, 0);
+    limit
+}
+
+/// A directory for what the process of the program writes.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rcl-secret-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+/// This binary as the program that writes into `dir`.
+fn command(dir: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .env("RUNCIL_HISTORY", "off")
+        .arg("--program")
+        .arg(dir);
+    command
+}
+
+/// `exec ["sh", "-c", SCRIPT, "sh", dir]` with the secret `token` in `env`,
+/// or without a secret after [`WITHOUT`]. Then it writes whether it has core
+/// dumps itself.
 fn program(dir: &OsString, argv: &[OsString]) -> i32 {
+    let (secret, argv) = match argv.split_first() {
+        Some((first, rest)) if first == WITHOUT => (false, rest),
+        _ => (true, argv),
+    };
+    let dumps = Path::new(dir).join("dumps");
     let dir = dir.to_str().unwrap().to_owned();
     let cmd = Value::list(
         ["sh", "-c", SCRIPT, "sh", &dir]
@@ -49,35 +105,40 @@ fn program(dir: &OsString, argv: &[OsString]) -> i32 {
         Ok(Value::map(vec![(Value::str("TOKEN"), frame.get(1, 0).clone())]).unwrap())
     })
     .level(Level::Sensitive);
-    let exec = Invocation::new(&EXEC, Pos(0))
+    let mut exec = Invocation::new(&EXEC, Pos(0))
         .arg("cmd", Expr::new(Pos(1), move |_, _| Ok(cmd.clone())))
-        .unwrap()
-        .arg("env", env)
-        .unwrap()
-        .parts(vec![Part::Key("TOKEN".to_owned())]);
+        .unwrap();
+    let mut scenario_params = vec![];
+    let mut params = vec![];
+    if secret {
+        exec = exec
+            .arg("env", env)
+            .unwrap()
+            .parts(vec![Part::Key("TOKEN".to_owned())]);
+        scenario_params.push(Param::secret("token", 0));
+        params.push(Parameter::secret("token", Type::String));
+    }
     let program = Program {
         positions: (1..=3).map(|l| Position::new("main.rcl", l, 1)).collect(),
         scenario: Scenario {
-            params: vec![Param::secret("token", 0)],
+            params: scenario_params,
             seq: Sequence::new(1, vec![Step::Invoke(exec)]),
         },
     };
-    let params = [Parameter::secret("token", Type::String)];
-    rcl_rt::cli::main(
+    let status = rcl_rt::cli::main(
         "secrets",
         &program,
         &Sources::default(),
         &params,
         argv,
         &Local,
-    )
+    );
+    std::fs::write(dumps, if has_no_core_dumps() { "off" } else { "on" }).unwrap();
+    status
 }
 
 fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
-    let dir = std::env::temp_dir().join(format!("rcl-secret-fd-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).unwrap();
-
+    let dir = scratch("fd");
     let mut fds = [0; 2];
     // SAFETY: pipe(2) fills the array of two descriptors.
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -86,11 +147,8 @@ fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
     std::fs::File::from(write).write_all_and_close(b"from-the-descriptor\n");
 
     let read_fd = std::os::fd::AsRawFd::as_raw_fd(&read);
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = command(&dir);
     command
-        .env("RUNCIL_HISTORY", "off")
-        .arg("--program")
-        .arg(&dir)
         .args(["--secret-fd", "token=3"])
         .env("RUNCIL_SECRET_token", "the-variable-loses")
         .env("RUNCIL_SECRET_other", "never-passed-on");
@@ -110,13 +168,73 @@ fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
     assert!(output.status.success(), "{stderr}");
     assert!(!stderr.contains("from-the-descriptor"), "{stderr}");
 
-    let read = |name: &str| std::fs::read_to_string(Path::new(&dir).join(name)).unwrap();
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
     assert_eq!(read("token"), "from-the-descriptor");
     let env = read("env");
     assert!(env.contains("TOKEN=from-the-descriptor"), "{env}");
     assert!(!env.contains("RUNCIL_SECRET_"), "{env}");
-    assert_eq!(read("core").trim(), "0");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The variable that `--secret-env` names is not passed on. A process gets
+/// the value where the scenario writes it into `env`.
+fn a_variable_that_gave_a_secret_reaches_no_process() {
+    let dir = scratch("env");
+    let output = command(&dir)
+        .args(["--secret-env", "token=RCL_TEST_TOKEN"])
+        .env("RCL_TEST_TOKEN", "from-the-variable")
+        .env("RCL_TEST_OTHER", "passed-on")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    assert_eq!(read("token"), "from-the-variable");
+    let env = read("env");
+    assert!(!env.contains("RCL_TEST_TOKEN"), "{env}");
+    assert!(env.contains("RCL_TEST_OTHER=passed-on"), "{env}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A program without a secret parameter can hold a secret too, such as the
+/// output of `random.string`.
+fn every_program_turns_off_its_core_dumps() {
+    for with_secret in [true, false] {
+        let dir = scratch("core");
+        let mut command = command(&dir);
+        if with_secret {
+            command
+                .args(["--secret-env", "token=RCL_TEST_TOKEN"])
+                .env("RCL_TEST_TOKEN", "x");
+        } else {
+            command.arg(WITHOUT);
+        }
+        let hard = core_limit().rlim_max;
+        // SAFETY: setrlimit(2) is async-signal-safe and reads a structure
+        // of the closure.
+        unsafe {
+            command.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: hard,
+                    rlim_max: hard,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("dumps"), "off", "with a secret: {with_secret}");
+        // The processes of the scenario keep their core dumps on Linux.
+        if cfg!(target_os = "linux") && hard == libc::RLIM_INFINITY {
+            assert_eq!(read("core").trim(), "unlimited");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 trait WriteAll {

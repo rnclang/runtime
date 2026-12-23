@@ -866,7 +866,9 @@ fn an_operation_that_is_a_module_is_one_step() {
     assert_eq!(error.code, Code::UNACCEPTED_EXIT_CODE);
     assert_eq!(error.at, Some(Position::new("main.rcl", 3, 1)));
     assert!(error.frames.is_empty());
-    assert_eq!(&*error.message, "exit code 3 (at lib.rcl:5:1)");
+    // The message stays as the operation inside wrote it.
+    assert_eq!(&*error.message, "exit code 3");
+    assert_eq!(error.inside, Some(Position::new("lib.rcl", 5, 1)));
     assert_eq!(
         events,
         [
@@ -938,28 +940,51 @@ fn hooks_after_a_deadline_run_until_the_cleanup_ends() {
     assert_eq!(error.at, Some(Position::new("main.rcl", 5, 1)));
 }
 
+/// An error inside a module names its invocations. An error inside an
+/// operation that is a module is at the invocation, and the place inside is
+/// a line of its own, both in the block of the step and at the end of the
+/// run.
 #[test]
-fn the_text_sink_names_the_module_invocations_of_an_error() {
-    let p = program(vec![], seq(0, vec![invoke(module(1, false), at(3))]));
-    let target = Scripted::new("web", vec![]);
-    let clock = ManualClock::new(Timestamp::default());
-    let mut sink = Text::new(Vec::new(), Style::default());
-    let mut env = Env {
-        clock: &clock,
-        sink: &mut sink,
-        mode: &Run,
-        target: &target,
-        provider: &rcl_rt::session::Direct::default(),
-        settings: Settings::default(),
-        terminal: &rcl_rt::terminal::NoTerminal,
-        run: rcl_rt::engine::RunInfo::default(),
+fn the_text_sink_names_the_places_of_an_error() {
+    let failing = |allow| {
+        let step = invoke(module(1, true), at(3));
+        match allow {
+            true => step.policy(Policy::AllowFail, lit(at(4), Value::TRUE)),
+            false => step,
+        }
     };
-    run(&p, &mut env, vec![]);
-    let text = String::from_utf8(sink.into_inner()).unwrap();
-    assert!(
-        text.contains("  in the module invoked at main.rcl:3:1\n"),
-        "{text}"
-    );
+    for (step, want) in [
+        (
+            invoke(module(1, false), at(3)),
+            "  in the module invoked at main.rcl:3:1\n",
+        ),
+        (
+            failing(false),
+            "RCL5101 UnacceptedExitCode at main.rcl:3:1\n  exit code 3\n  inside the operation at lib.rcl:5:1\n",
+        ),
+        (
+            failing(true),
+            "  exit code 3\n  inside the operation at lib.rcl:5:1\n",
+        ),
+    ] {
+        let p = program(vec![], seq(0, vec![step]));
+        let target = Scripted::new("web", vec![]);
+        let clock = ManualClock::new(Timestamp::default());
+        let mut sink = Text::new(Vec::new(), Style::default());
+        let mut env = Env {
+            clock: &clock,
+            sink: &mut sink,
+            mode: &Run,
+            target: &target,
+            provider: &rcl_rt::session::Direct::default(),
+            settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: rcl_rt::engine::RunInfo::default(),
+        };
+        run(&p, &mut env, vec![]);
+        let text = String::from_utf8(sink.into_inner()).unwrap();
+        assert_eq!(text.matches(want).count(), 1, "{want}: {text}");
+    }
 }
 
 /// A handler of a group runs at the end of the group, and a handler reads

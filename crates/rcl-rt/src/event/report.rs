@@ -70,7 +70,7 @@ impl Report {
         out.push_str(step.operation);
         match (step.key, step.index) {
             (Some(key), _) => {
-                let _ = write!(out, "[{}]", notation::write(&Value::str(key)));
+                let _ = write!(out, "[{}]", notation::write(key));
             }
             (None, Some(index)) => {
                 let _ = write!(out, "[{index}]");
@@ -96,6 +96,9 @@ impl Report {
             );
             for line in failure.message.lines() {
                 let _ = writeln!(out, "    {line}");
+            }
+            if let Some(inside) = &failure.inside {
+                let _ = writeln!(out, "    inside the operation at {inside}");
             }
         }
     }

@@ -71,8 +71,9 @@ pub struct StepInfo<'a> {
     pub title: Option<&'a str>,
     /// For an iteration: its place in the collection, from 0.
     pub index: Option<usize>,
-    /// For an iteration over a map: its key.
-    pub key: Option<&'a str>,
+    /// For an iteration over a map: its key as an event shows it, which is
+    /// [`Value::NOT_KEPT`] if the collection is not public.
+    pub key: Option<&'a Value>,
     /// The machine of an operation of `host`.
     pub machine: Option<&'a str>,
     /// Whether the step belongs to the wrapper of a run over an inventory
@@ -208,6 +209,11 @@ pub struct RunError {
     /// it, from the innermost to the one in the entry file (events.md,
     /// section 6).
     pub frames: Vec<Position>,
+    /// For a failure inside an operation that is a module: where it
+    /// happened in the module (language.md, section 13.16). `at` is then the
+    /// invocation. The message stays as its author wrote it, and the events
+    /// have no field for this position, so only the text for people has it.
+    pub inside: Option<Position>,
 }
 
 impl fmt::Display for RunError {

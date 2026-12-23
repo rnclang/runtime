@@ -237,7 +237,8 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
     let status = run_on(
         &clock,
         &|| {
-            scrub_environment();
+            // Only a variable RUNCIL_SECRET_name gives a secret here.
+            scrub_environment(&[]);
             signals::watch(clock.canceler());
         },
         program_name,

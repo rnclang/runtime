@@ -77,13 +77,43 @@ unsafe impl GlobalAlloc for Wiping {
 }
 
 /// Turns off core dumps of the program, so that its memory does not reach
-/// a file when it crashes. A program calls it when it loads its first
-/// secret.
+/// a file when it crashes. Every program calls it before its first step: a
+/// prompt, a generated password or the output of a process can be a secret
+/// too, not only a parameter.
+///
+/// The kernel does not write a dump of a process that is not dumpable, also
+/// if `core_pattern` names a program, which `RLIMIT_CORE` does not cover.
+/// The processes of the scenario keep their core dumps, because execve(2)
+/// makes a process dumpable again.
+#[cfg(target_os = "linux")]
 pub fn no_core_dumps() -> std::io::Result<()> {
-    let limit = libc::rlimit {
+    let no: libc::c_ulong = 0;
+    // SAFETY: prctl(2) with PR_SET_DUMPABLE takes numbers alone.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, no, no, no, no) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Turns off core dumps of the program, so that its memory does not reach
+/// a file when it crashes. Every program calls it before its first step: a
+/// prompt, a generated password or the output of a process can be a secret
+/// too, not only a parameter.
+///
+/// The processes of the scenario inherit the limit 0. The hard limit stays,
+/// so that one that wants core dumps can turn them on.
+#[cfg(not(target_os = "linux"))]
+pub fn no_core_dumps() -> std::io::Result<()> {
+    let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: getrlimit(2) writes the structure, which lives for the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &raw mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    limit.rlim_cur = 0;
     // SAFETY: setrlimit(2) reads the structure, which lives for the call.
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) } == 0 {
         Ok(())

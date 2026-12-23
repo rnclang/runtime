@@ -140,16 +140,18 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         message: "make ended with the exit code 2".into(),
         at: Some(inner.clone()),
         frames: Vec::new(),
+        inside: None,
     };
     let group = StepInfo {
         group: true,
         title: Some("Prepare the server"),
         ..StepInfo::new(&at, "group", 0)
     };
+    let key = Value::str("web");
     let iteration = StepInfo {
         title: Some("Install"),
         index: Some(1),
-        key: Some("web"),
+        key: Some(&key),
         machine: Some("local"),
         ..StepInfo::new(&inner, "exec", 1)
     };
@@ -246,6 +248,7 @@ fn only_the_end_of_a_run_has_the_frames_of_a_failure() {
         message: "stop".into(),
         at: Some(at.clone()),
         frames: frames.to_vec(),
+        inside: None,
     };
     let end = |error: &RunError| {
         line(&Event::End {

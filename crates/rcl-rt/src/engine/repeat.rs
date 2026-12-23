@@ -45,15 +45,15 @@ impl Limits {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Place<'a> {
     pub index: Option<usize>,
-    pub key: Option<&'a str>,
+    pub key: Option<&'a Value>,
 }
 
 /// An element of a collection: the values of the two names of `each`, and
-/// the key of a map for the events.
+/// the key of a map as the events show it.
 struct Element {
     first: Value,
     value: Value,
-    key: Option<String>,
+    key: Option<Value>,
 }
 
 /// What one execution gave: its result, its end, and what it did for the
@@ -114,7 +114,7 @@ impl Engine<'_, '_> {
                     code: Code::INVALID_ARGUMENT,
                     pos: expr.pos,
                     message: say!("{} must be at least 1, not {}", public(name), n)
-                        .shown(expr.level),
+                        .shown(self.level(expr.level)),
                 },
                 Progress::NotStarted,
             )
@@ -151,7 +151,13 @@ impl Engine<'_, '_> {
                 .map(|(k, v)| Element {
                     first: k.clone(),
                     value: v.clone(),
-                    key: k.as_str().map(str::to_owned),
+                    // The names of `each` have the level of the collection
+                    // (secrets.md, section 2).
+                    key: Some(if each.level.is_public() {
+                        k.clone()
+                    } else {
+                        Value::NOT_KEPT
+                    }),
                 })
                 .collect(),
             kind => panic!("the collection of each is a list or a map, not {kind:?}"),
@@ -201,7 +207,7 @@ impl Engine<'_, '_> {
                 step.set(ELEMENT_SLOT, e.value.clone());
                 let place = Place {
                     index: Some(i),
-                    key: e.key.as_deref(),
+                    key: e.key.as_ref(),
                 };
                 let mut tally = Tally::new();
                 let (result, end) = engine.once(inv, step, place, scope, control, &mut tally);
@@ -266,7 +272,7 @@ impl Engine<'_, '_> {
             stop: None,
         });
         let slots: Vec<Mutex<Option<Done>>> = (0..count).map(|_| Mutex::new(None)).collect();
-        let env = self.env;
+        let (env, around) = (self.env, self.around);
         let workers = limits.concurrency.min(count);
         // The thread waits for its workers until the scope has joined them,
         // also when one of them panicked.
@@ -279,7 +285,7 @@ impl Engine<'_, '_> {
                     // The clock learns that the worker ended also when it
                     // unwinds, so a sleeping sibling can go on.
                     let _worker = worker;
-                    let mut engine = Engine::new(env);
+                    let mut engine = Engine::worker(env, around);
                     loop {
                         let i = {
                             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);

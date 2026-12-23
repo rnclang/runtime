@@ -16,7 +16,7 @@ use crate::engine::{
 };
 use crate::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo, StepState};
 use crate::host::Machine;
-use crate::message::{Message, Quote, Shown};
+use crate::message::{Message, Shown};
 use crate::ops;
 use crate::say;
 use crate::session::{Provider, SessionType, Settings as Bound};
@@ -261,6 +261,10 @@ impl Sink for Locked<'_, '_> {
 pub(super) struct Engine<'s, 'r> {
     pub(super) env: &'s Shared<'r>,
     pub(super) cx: Cx,
+    /// The level that the steps inside an operation that is a module get
+    /// from the property `sensitive` of the operation, such as `file.line`
+    /// (secrets.md, section 7). No message inside quotes anything then.
+    pub(super) around: Level,
 }
 
 impl<'s, 'r> Engine<'s, 'r> {
@@ -269,7 +273,21 @@ impl<'s, 'r> Engine<'s, 'r> {
         Engine {
             env,
             cx: Cx::new(env.mode.dry_run()).with_run(env.run.clone()),
+            around: Level::Public,
         }
+    }
+
+    /// The same engine for another thread, inside the same operations.
+    pub fn worker(env: &'s Shared<'r>, around: Level) -> Engine<'s, 'r> {
+        Engine {
+            around,
+            ..Engine::new(env)
+        }
+    }
+
+    /// The level of what a message can quote of a value of the level `own`.
+    pub(super) fn level(&self, own: Level) -> Level {
+        own.max(self.around)
     }
 }
 
@@ -284,6 +302,9 @@ pub(super) struct Fault {
     /// The module invocations that the failure left, from the innermost
     /// outward.
     pub frames: Vec<Position>,
+    /// Where the failure happened inside an operation that is a module,
+    /// after it left the operation.
+    pub inside: Option<Position>,
     /// The outcome of the step that failed.
     pub progress: Progress,
     /// The end of the cleanup that ran on the way, if hooks ran under one.
@@ -312,6 +333,7 @@ impl Fault {
             message: self.message,
             at: self.at,
             frames: self.frames,
+            inside: self.inside,
         }
     }
 }
@@ -588,6 +610,7 @@ impl Engine<'_, '_> {
             at: self.env.program.position(e.pos).cloned(),
             message: e.message,
             frames: Vec::new(),
+            inside: None,
             progress,
             cleanup: None,
             binding: false,
@@ -607,6 +630,7 @@ impl Engine<'_, '_> {
             message: message.into(),
             at: Some(self.position(pos).clone()),
             frames: Vec::new(),
+            inside: None,
             progress,
             cleanup: None,
             binding: false,
@@ -617,7 +641,7 @@ impl Engine<'_, '_> {
     /// that is not public quotes nothing (secrets.md, section 7). Its code
     /// and position stay.
     fn refused(&self, mut e: EvalError, level: Level) -> Refused {
-        if !level.is_public() {
+        if !self.level(level).is_public() {
             e.message = "the evaluation of a value that is not public failed".to_owned();
         }
         let (code, pos) = (e.code, e.pos);
@@ -983,7 +1007,7 @@ impl Engine<'_, '_> {
                 return Err(Refused {
                     code: Code::INVALID_ARGUMENT,
                     pos: expr.pos,
-                    message: message.shown(expr.level),
+                    message: message.shown(self.level(expr.level)),
                 });
             }
             settings.set(*index, value, expr.level);
@@ -1095,11 +1119,8 @@ impl Engine<'_, '_> {
             None => Err(self.fault_at(
                 Code::NO_MATCHING_CASE,
                 m.subject.pos,
-                say!(
-                    "no case fits the subject {}",
-                    Quote::new(notation::write(&subject), m.subject.level.is_public())
-                )
-                .shown(m.subject.level),
+                say!("no case fits the subject {}", notation::write(&subject))
+                    .shown(self.level(m.subject.level)),
                 Progress::NotStarted,
             )),
         }

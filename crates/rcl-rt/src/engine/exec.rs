@@ -143,7 +143,7 @@ pub(super) struct Shape<'p> {
     /// For an iteration: its index in the collection.
     index: Option<usize>,
     /// For an iteration of a map: its key.
-    key: Option<&'p str>,
+    key: Option<&'p Value>,
 }
 
 pub(super) fn shape(body: &Body) -> Shape<'_> {
@@ -709,7 +709,10 @@ impl Engine<'_, '_> {
                     let (Body::Op(op), Bind::Op { args, action, .. }) = (&inv.body, &bind) else {
                         unreachable!("only an operation opens its session")
                     };
-                    let end = TryEnd::failed(failure.judged(quotable(inv, args)), Change::False);
+                    let end = TryEnd::failed(
+                        failure.judged(self.level(quotable(inv, args))),
+                        Change::False,
+                    );
                     self.let_pass(op.info(), *action, end, control)
                 }
                 opened => {
@@ -763,7 +766,7 @@ impl Engine<'_, '_> {
                                 // the check itself got.
                                 let failure = failure.before_start();
                                 let end = TryEnd::failed(
-                                    failure.judged(quotable(inv, args)),
+                                    failure.judged(self.level(quotable(inv, args))),
                                     Change::False,
                                 );
                                 last = Some(self.let_pass(op.info(), *action, end, control));
@@ -1231,13 +1234,13 @@ impl Engine<'_, '_> {
                 message: f.message,
                 at: Some(here.clone()),
                 frames: Vec::new(),
+                inside: None,
             },
             None => inside?,
         };
-        if matches!(&inv.body, Body::Module(m) if m.operation)
-            && let Some(at) = error.at.replace(here.clone())
-        {
-            error.message = with_place(error.message, &at);
+        if matches!(&inv.body, Body::Module(m) if m.operation) {
+            let at = error.at.replace(here.clone());
+            error.inside = error.inside.or(at);
         }
         Some(error)
     }
@@ -1304,7 +1307,7 @@ impl Engine<'_, '_> {
                     return Err(self.fault_at(
                         Code::INVALID_ARGUMENT,
                         pos,
-                        bad.message.shown(args.level()),
+                        bad.message.shown(self.level(args.level())),
                         Progress::NotStarted,
                     ));
                 }
@@ -1605,7 +1608,7 @@ impl Engine<'_, '_> {
                     dry_run: self.env.mode.dry_run(),
                     terminal: self.env.terminal,
                     streams: &streams,
-                    sensitive: !inv.sensitive.is_empty(),
+                    sensitive: !inv.sensitive.is_empty() || !self.around.is_public(),
                     session: session.as_ref().map(|s| s as &dyn SystemSession),
                 };
                 let (mut outcome, diff) = match action {
@@ -1617,7 +1620,7 @@ impl Engine<'_, '_> {
                 }
                 // A warning belongs to no step, so a quiet control reports
                 // it too. Its text names the step (events.md, section 7).
-                let level = quotable(inv, args);
+                let level = self.level(quotable(inv, args));
                 for warning in std::mem::take(&mut outcome.warnings) {
                     let message = say!("{}: {}", public(&at), warning).shown(level);
                     sink.event(&Event::Warning {
@@ -1707,6 +1710,10 @@ impl Engine<'_, '_> {
                 for (row, bound) in settings {
                     sessions[*row].bind(bound.clone());
                 }
+                let around = self.around;
+                if m.operation && !inv.sensitive.is_empty() {
+                    self.around = Level::Sensitive;
+                }
                 let end = self.sequence_from(
                     &m.seq,
                     *from,
@@ -1717,6 +1724,7 @@ impl Engine<'_, '_> {
                     sessions,
                     Which::All,
                 );
+                self.around = around;
                 // A run that left work out in a dry run keeps nothing.
                 if m.once
                     && !end.tally.left_out
@@ -1826,15 +1834,15 @@ impl Engine<'_, '_> {
     /// A failure that leaves the sequence of a module or of a group. An
     /// invocation of a module adds its position to the frames of the
     /// failure. An operation that is a module reports it at the invocation,
-    /// and the position inside the module becomes a detail of the message.
+    /// and keeps the innermost position inside the module as a detail of the
+    /// error. The message does not change: a scenario can read it
+    /// (language.md, section 13.16).
     fn leave(&self, inv: &Invocation, mut fault: Fault) -> Fault {
         let here = self.position(inv.pos).clone();
         match &inv.body {
             Body::Module(m) if m.operation => {
-                if let Some(at) = fault.at.take() {
-                    fault.message = with_place(fault.message, &at);
-                }
-                fault.at = Some(here);
+                let at = fault.at.replace(here);
+                fault.inside = fault.inside.or(at);
                 fault.frames.clear();
             }
             Body::Module(_) => fault.frames.push(here),
@@ -1936,12 +1944,6 @@ impl Engine<'_, '_> {
             dry,
         });
     }
-}
-
-/// The message of a failure inside an operation that is a module, with the
-/// position `at` inside the module as a detail.
-fn with_place(message: Shown, at: &Position) -> Shown {
-    say!("{} (at {})", message, public(at)).shown(Level::Public)
 }
 
 /// The result as the event `finished` shows it: each sensitive field that

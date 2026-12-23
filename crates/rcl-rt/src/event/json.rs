@@ -154,7 +154,7 @@ pub(super) fn step(o: &mut Object, step: &StepInfo<'_>, attempt: u32) {
         o.raw("index", &index.to_string());
     }
     if let Some(key) = step.key {
-        o.str("key", key);
+        notation::write_to(o.key("key"), key);
     }
     // A step that was skipped, or that failed before its operation
     // started, made no try.
