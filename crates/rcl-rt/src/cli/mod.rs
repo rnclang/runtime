@@ -43,7 +43,7 @@ use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
 use crate::host::local::Local;
-use crate::terminal::Tty;
+use crate::terminal::{Terminal, Tty};
 use crate::value::{Type, Value, notation};
 
 pub use help::help;
@@ -690,12 +690,36 @@ pub fn arguments(
 /// "Cancellation"), and the program exits when every process that it
 /// ended is gone.
 pub fn main(program_name: &str, program: &Program, params: &[Parameter], argv: &[OsString]) -> i32 {
+    // A program of the test variant of a pack that a conformance harness
+    // starts works on no real machine (conformance/README.md, "Built
+    // programs").
+    #[cfg(feature = "world")]
+    if let Some(value) = std::env::var_os(crate::world::ENV) {
+        return crate::world::with(program_name, &value, |world| {
+            let local = world.machine("local");
+            run_on(
+                world.clock(),
+                &world.terminal(),
+                &|| {},
+                program_name,
+                program,
+                params,
+                argv,
+                &local,
+                &world.secrets(),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+                Style::for_stderr(),
+            )
+        });
+    }
     let clock = SystemClock::new();
     let mut stderr = std::io::stderr();
     // The signals keep their default action while the arguments are read,
     // so a signal still ends a program that waits for a file of arguments.
     let status = run_on(
         &clock,
+        &Tty::controlling(),
         &|| {
             scrub_environment();
             signals::watch(clock.canceler());
@@ -751,6 +775,7 @@ pub fn run_with(
     let clock = SystemClock::new();
     let status = run_on(
         &clock,
+        &Tty::controlling(),
         &|| {},
         program_name,
         program,
@@ -769,9 +794,10 @@ pub fn run_with(
 /// Binds the arguments, obtains the secrets, calls `bound`, and runs.
 /// `main` removes the variables of secrets from its environment and starts
 /// the signal thread in `bound`: the program still has one thread there.
-#[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock and `bound`.
+#[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock, the terminal and `bound`.
 fn run_on(
-    clock: &SystemClock,
+    clock: &dyn Clock,
+    terminal: &dyn Terminal,
     bound: &dyn Fn(),
     program_name: &str,
     program: &Program,
@@ -804,6 +830,7 @@ fn run_on(
     let output = Output {
         program_name,
         target,
+        terminal,
         stdout,
         stderr,
         style,
@@ -823,11 +850,12 @@ enum Written {
 }
 
 /// Where a run goes after its arguments are bound: the name of the
-/// program for messages, the machine, the outputs, the style of the
-/// progress and the form of the output.
+/// program for messages, the machine, the terminal, the outputs, the style
+/// of the progress and the form of the output.
 struct Output<'a> {
     program_name: &'a str,
     target: &'a dyn Machine,
+    terminal: &'a dyn Terminal,
     stdout: &'a mut dyn Write,
     stderr: &'a mut (dyn Write + Send),
     style: Style,
@@ -837,7 +865,7 @@ struct Output<'a> {
 /// Runs the entry scenario with bound arguments, reports it on standard
 /// error, and writes its output. Gives the exit status.
 fn run_bound(
-    clock: &SystemClock,
+    clock: &dyn Clock,
     program: &Program,
     args: Vec<Option<Value>>,
     options: Options,
@@ -846,6 +874,7 @@ fn run_bound(
     let Output {
         program_name,
         target,
+        terminal,
         stdout,
         stderr,
         style,
@@ -876,7 +905,9 @@ fn run_bound(
         ..Settings::default()
     };
     let mode: &dyn Mode = if options.dry_run { &DryRun } else { &Run };
-    let result = run_beating(program, args, clock, sink, mode, target, settings, run);
+    let result = run_beating(
+        program, args, clock, terminal, sink, mode, target, settings, run,
+    );
     match result.status {
         RunStatus::Success => {
             // A dry run of a tool writes no output as a run does (tool.md,
@@ -928,7 +959,8 @@ fn lock<'a, 's>(sink: &'a Mutex<&'s mut dyn Sink>) -> std::sync::MutexGuard<'a, 
 fn run_beating(
     program: &Program,
     args: Vec<Option<Value>>,
-    clock: &SystemClock,
+    clock: &dyn Clock,
+    terminal: &dyn Terminal,
     sink: &mut dyn Sink,
     mode: &dyn Mode,
     target: &dyn Machine,
@@ -936,7 +968,6 @@ fn run_beating(
     run: RunInfo,
 ) -> engine::RunResult {
     let shared = Mutex::new(sink);
-    let terminal = Tty::controlling();
     std::thread::scope(|scope| {
         let (stop, stopped) = mpsc::channel::<()>();
         let shared = &shared;
@@ -952,7 +983,7 @@ fn run_beating(
             mode,
             target,
             settings,
-            terminal: &terminal,
+            terminal,
             run,
         };
         let result = engine::run(program, &mut env, args);

@@ -985,7 +985,10 @@ pub(super) fn create(sys: &dyn System, request: &CreateRequest) -> Result<Create
             path.display()
         ));
     }
-    Ok(Created::New(warnings))
+    Ok(Created::New {
+        content: request.content.clone(),
+        warnings,
+    })
 }
 
 /// The content of the regular file at `path`, through a symbolic link, or

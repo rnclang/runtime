@@ -138,6 +138,37 @@ license files of every crate that the runtime links
 (`crates/<name>-<version>/`). A crate without a license file fails the
 build.
 
+## The variant `test`
+
+```text
+cargo xtask pack --target <triple> --variant test
+```
+
+builds the pack of the conformance harness, `target/packs/<os>-<arch>-test/`
+and `target/packs/pack-<os>-<arch>-test.tar.zst`. Its runtime is built with
+the cargo feature `world` of `rcl-rt-pack`, which turns on the feature of
+the same name of `rcl-rt`: the scripted host of conformance/README.md,
+section "Built programs".
+
+A program of this pack that starts with the variable `RUNCIL_WORLD=fd:R,W`
+works on no real machine. Both entries, `rcl_run` and `rcl_run_case`, read
+the variable. Every call of a machine, every time that passes, every
+secret and every line of a prompt is then a request to the harness. No
+signal cancels the run, because the harness cancels it on the clock of the
+case. A value that does not name two open file descriptors ends the program
+with the status 2. Without the variable, the program runs as one of a
+normal pack.
+
+The interface is the same: the variant exports no other function, and its
+`abi.ll` and `abi.json` are those of the normal pack. `pack.json` has the key
+`variant` with the value `test`; a normal pack has no such key. The build
+of the variant has its own directory, `target/packs/build/<triple>-test/`.
+
+The task checks that the runtime of a normal pack holds no code of the
+module `world`: neither the text of `rt.bc` nor the symbols of `rt.a` name
+`rcl_rt::world`. For a test pack it checks that they do, so that the check
+can see such code.
+
 ## Tests and releases
 
 `cargo xtask abi-test --target <triple>` builds the pack, links modules
@@ -145,7 +176,18 @@ written in IR against it in both link modes, checks that a program holds no
 symbol of an operation that it does not use, and runs the programs where
 the machine can (docs/abi.md, section Tests).
 
+`cargo xtask abi-test --target <triple> --variant test` does the same with
+the test pack, and runs every program again, without `RUNCIL_WORLD`. It also
+links `crates/rcl-rt-pack/tests/world.ll`, the example of
+conformance/README.md as a program of one case, and runs it in five run
+cases: the task stands for the harness on two pipes, answers the requests
+of the program, and compares the exit status, the standard output, every
+request, and the event `end`. Then it starts that program and the sample
+program with a value of `RUNCIL_WORLD` that names one descriptor, and
+expects the status 2 from both entries.
+
 The workflow `Packs` builds and tests the four packs on Linux runners for
 Linux and on macOS runners for macOS, and writes the size of every file into
-the summary of the run. For a tag `v*`, it attaches the four archives and
-`SHA256SUMS` to the release of the tag.
+the summary of the run. It also runs the test of the variant `test` for each
+target, without an archive. For a tag `v*`, it attaches the four archives
+of the normal packs and `SHA256SUMS` to the release of the tag.

@@ -14,6 +14,9 @@ workspace = true
 # Keep C entry points alive for a pack. A Rust consumer only needs the
 # code it calls, and might never use the CLI or its YAML argument reader.
 pack-exports = []
+# The scripted host of the conformance protocol (the module `world`). Only
+# the test variant of a pack has it: `cargo xtask pack --variant test`.
+world = []
 
 [dependencies]
 libc = { version = "0.2.191", default-features = false }

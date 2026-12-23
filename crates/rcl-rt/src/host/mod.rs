@@ -37,6 +37,7 @@ use std::io::Read;
 
 use crate::clock::Watch;
 use crate::diag::Code;
+use crate::value::Value;
 
 /// How far an operation got: the field `outcome` of its result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -288,9 +289,15 @@ pub struct CreateRequest {
 /// What `create` found.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Created {
-    /// Nothing had the path, and the call made the file. The warnings are
-    /// those of `write` after its point of success.
-    New(Vec<String>),
+    /// Nothing had the path, and the call made the file.
+    New {
+        /// The content that the file holds now. A machine that wrote the
+        /// content of the request gives it back; the scripted host gives
+        /// the value that the harness reports.
+        content: Vec<u8>,
+        /// The warnings of `write` after its point of success.
+        warnings: Vec<String>,
+    },
     /// A regular file has the path, maybe through a symbolic link, or
     /// another run made it first. This is its content. The call changed
     /// nothing.
@@ -314,10 +321,38 @@ fn unsupported(machine: &str, call: &str) -> Failure {
     )
 }
 
+/// The operation that makes the calls of a machine during one try: its
+/// name as events give it, and its bound arguments by the names of its
+/// contract. A Missing value is an argument that the invocation does not
+/// give.
+#[derive(Clone, Copy, Debug)]
+pub struct OpScope<'a> {
+    /// The name of the operation in events, such as `fs.read`; `exec` for
+    /// a `probe`.
+    pub name: &'a str,
+    /// The names of the arguments, in the order of the contract.
+    pub names: &'a [&'static str],
+    /// The values of the arguments, in the same order.
+    pub values: &'a [Value],
+    /// What the try watches: its clock and its deadline. A call that has
+    /// no watch of its own, such as `stat`, uses it when it takes time.
+    pub watch: Watch<'a>,
+}
+
 /// A machine: something that runs processes and holds files.
 pub trait Machine: Send + Sync {
     /// The name of the machine, for events.
     fn name(&self) -> &str;
+
+    /// The machine for the calls of one try of the operation `op`, or
+    /// `None` if this machine works the same for every operation. The
+    /// scripted host of the conformance protocol answers per operation,
+    /// so it needs the name and the arguments; every other machine keeps
+    /// the default.
+    fn scoped<'a>(&'a self, op: OpScope<'a>) -> Option<Box<dyn Machine + 'a>> {
+        let _ = op;
+        None
+    }
 
     /// Starts a program and waits for it, or ends it when the deadline of
     /// `watch` passes (operations.md, section 3.5). Each piece of an output

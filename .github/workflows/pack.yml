@@ -69,6 +69,9 @@ jobs:
       - name: Check the ABI contract in the README and run the linked modules
         run: cargo xtask abi-test --target ${{ matrix.target }}
 
+      - name: Run the scripted host of the test pack
+        run: cargo xtask abi-test --target ${{ matrix.target }} --variant test
+
       - name: Upload the archive
         uses: actions/upload-artifact@v7
         with:
