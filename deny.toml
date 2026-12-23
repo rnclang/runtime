@@ -16,6 +16,9 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.93
+# The certificates of the public authorities, which the https client carries,
+# have a license for data. The exception is for that crate alone.
+exceptions = [{ allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" }]
 # The list is a policy for future crates, so an entry that no crate uses yet
 # is fine.
 unused-allowed-license = "allow"

@@ -14,6 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::diag::Code;
+
 /// A moment on the wall clock: seconds and nanoseconds since 1970 in UTC.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub struct Timestamp {
@@ -424,6 +426,19 @@ impl Watch<'_> {
     /// Whether the deadline has passed.
     pub fn passed(&self) -> bool {
         self.remaining() == Some(0)
+    }
+
+    /// Why a call that blocks must end now: `RCL5004` when the run was
+    /// canceled, `RCL5003` when the deadline has passed. A cancellation at
+    /// the moment of the deadline wins, as for [`Watch::wait`].
+    pub fn stop(&self) -> Option<Code> {
+        if self.clock.canceled() {
+            Some(Code::CANCELED)
+        } else if self.passed() {
+            Some(Code::TIMEOUT)
+        } else {
+            None
+        }
     }
 
     /// Waits for `nanos` nanoseconds, or until the deadline or the

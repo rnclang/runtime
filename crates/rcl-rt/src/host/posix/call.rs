@@ -295,7 +295,7 @@ impl Call {
         watch: Option<&Watch<'_>>,
     ) -> Result<Done, Failure> {
         while self.end.is_none() {
-            if let Some(code) = watch.and_then(stopped) {
+            if let Some(code) = watch.and_then(Watch::stop) {
                 let alone = self.kill(transport);
                 let mut message = format!("the call was ended: {}", why(code));
                 if alone {
@@ -337,7 +337,7 @@ impl Call {
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
         while self.end.is_none() {
-            if let Some(code) = stopped(watch) {
+            if let Some(code) = watch.stop() {
                 let started = self.out.go || self.err.go;
                 let alone = self.kill(transport) && started;
                 return Ok(ExecResult {
@@ -450,18 +450,6 @@ fn lost(message: &str) -> Failure {
         Progress::Unknown,
         format!("the connection to the machine was lost: {message}"),
     )
-}
-
-/// The code of a call that must end now: the run was canceled, or the
-/// deadline passed. A cancellation at the moment of the deadline wins.
-fn stopped(watch: &Watch<'_>) -> Option<Code> {
-    if watch.clock.canceled() {
-        Some(Code::CANCELED)
-    } else if watch.passed() {
-        Some(Code::TIMEOUT)
-    } else {
-        None
-    }
 }
 
 fn why(code: Code) -> &'static str {

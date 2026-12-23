@@ -85,9 +85,19 @@ impl Code {
     pub const CONNECTION_LOST: Code = Code(5304);
     /// `RCL5305`: `sudo` refused to run the operation as the other user.
     pub const ELEVATION_FAILED: Code = Code(5305);
+    /// `RCL5306`: the machine does not allow a connection through its
+    /// session.
+    pub const FORWARDING_REFUSED: Code = Code(5306);
     /// `RCL5307`: the system of the machine is not that of the profile of
     /// the session, or the machine does not name its system.
     pub const SYSTEM_MISMATCH: Code = Code(5307);
+    /// `RCL5501`: the server of a network operation, or the proxy in front
+    /// of it, was not reached.
+    pub const SERVER_UNREACHABLE: Code = Code(5501);
+    /// `RCL5502`: the certificate of the server is not trusted.
+    pub const SERVER_NOT_TRUSTED: Code = Code(5502);
+    /// `RCL5505`: the connection ended before the answer was complete.
+    pub const TRANSFER_INTERRUPTED: Code = Code(5505);
     /// `RCL6101`: a document is not valid JSON or YAML.
     pub const MALFORMED_DOCUMENT: Code = Code(6101);
     /// `RCL6102`: a mapping in a document has the same key twice.

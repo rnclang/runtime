@@ -14,6 +14,7 @@
 //! | `directory` | Makes a directory exist with an owner, group and mode |
 //! | `remove`, `link` | Remove a path; make a symbolic link |
 //! | `create` | Creates a file that nothing had the path of, through a new file and a hard link, or gives the content of the file that has the path |
+//! | `network` | Says where the machine opens its connections. The calls `connect` and `settings` are in [`Network`] |
 //! | `name` | The name of the machine for events |
 //!
 //! `local` implements the calls against the operating system. `posix`
@@ -34,7 +35,8 @@ pub mod ssh;
 pub mod sudo;
 
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::time::Duration;
 
 use crate::clock::Watch;
 use crate::diag::Code;
@@ -107,6 +109,14 @@ impl Failure {
     }
 }
 
+impl Failure {
+    /// The failure inside an error that was made from one, or the error
+    /// itself.
+    pub fn from_io(error: std::io::Error) -> Result<Failure, std::io::Error> {
+        error.downcast::<Failure>()
+    }
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
@@ -114,6 +124,15 @@ impl fmt::Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+/// A reader that gives the content of a request or of a file can fail with
+/// a [`Failure`] of its own. It travels through [`std::io`] inside the
+/// error, and [`Failure::from_io`] takes it out.
+impl From<Failure> for std::io::Error {
+    fn from(failure: Failure) -> std::io::Error {
+        std::io::Error::other(failure)
+    }
+}
 
 /// A program to start.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -314,6 +333,90 @@ pub enum Removal {
     Directory,
 }
 
+/// A TCP connection that a machine opened (design/runtime.md, section 6).
+///
+/// A read or a write that cannot go on fails with
+/// [`WouldBlock`](std::io::ErrorKind::WouldBlock) after a few milliseconds,
+/// so that its caller can look at the deadline and at the cancellation of
+/// the run and call again. A read of 0 bytes is the end of the connection.
+/// To drop the connection closes it.
+pub trait Connection: Read + Write + Send {}
+
+impl<T: Read + Write + Send> Connection for T {}
+
+/// Where a machine opens its connections.
+#[derive(Clone, Copy)]
+pub enum Route<'a> {
+    /// The machine is the one of the program: the client opens them with
+    /// [`local::Local`].
+    Program,
+    /// Through the session of the machine.
+    Session(&'a dyn Network),
+}
+
+/// The network of a machine (design/runtime.md, sections 4.1 and 6).
+pub trait Network: Send + Sync {
+    /// Opens a TCP connection from the machine to `host`, a name or an
+    /// address, within `limit`. The name is resolved on the machine.
+    ///
+    /// A connection that the machine cannot make is `RCL5501`, one that it
+    /// does not allow is `RCL5306`, and both have the progress
+    /// `NotStarted`. The message says why and names neither the host nor
+    /// the port: only the caller knows whether they are public. When the
+    /// deadline of `watch` passes or the run is canceled, the call ends
+    /// with [`Watch::stop`] as its code.
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        limit: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Box<dyn Connection>, Failure>;
+
+    /// Says which proxy the environment of the machine names and which
+    /// certificates it trusts. A session type that has to ask its machine
+    /// asks once for each session.
+    fn settings(&self) -> Result<NetSettings, Failure>;
+}
+
+/// What a machine says about its network (network.md, sections 3.1 and
+/// 3.2).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct NetSettings {
+    /// The variables of [`PROXY_VARIABLES`] that are set and not empty in
+    /// the environment of the machine, with their values.
+    pub variables: Vec<(String, String)>,
+    /// The content of the certificate store of the machine, as PEM text:
+    /// the file that `SSL_CERT_FILE` names there, or the first of
+    /// [`CERTIFICATE_STORES`], whichever exists first, up to [`STORE_MAX`]
+    /// bytes. Empty if the machine has none.
+    pub store: Vec<u8>,
+}
+
+/// The variables of a machine that name its proxies.
+pub const PROXY_VARIABLES: [&str; 7] = [
+    "https_proxy",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
+
+/// The files that can hold the certificate store of a machine, after the
+/// one that `SSL_CERT_FILE` names.
+pub const CERTIFICATE_STORES: [&str; 5] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// The most bytes of a certificate store that are read: 4 MiB.
+pub const STORE_MAX: u64 = 4 * 1024 * 1024;
+
 fn unsupported(machine: &str, call: &str) -> Failure {
     Failure::new(
         Code::OPERATION_FAILED,
@@ -434,5 +537,14 @@ pub trait Machine: Send + Sync {
     fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
         let _ = request;
         Err(unsupported(self.name(), "create"))
+    }
+
+    /// Says where the machine opens its connections.
+    ///
+    /// `connect` and `settings` are not calls of this trait, because every
+    /// program holds the calls of its machines, and a program without a
+    /// network operation must not grow by a client that it never uses.
+    fn network(&self) -> Result<Route<'_>, Failure> {
+        Err(unsupported(self.name(), "network operations"))
     }
 }

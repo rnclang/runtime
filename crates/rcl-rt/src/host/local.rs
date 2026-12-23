@@ -13,8 +13,8 @@
 //! that the clock keeps sends `SIGKILL` to the group if it is still there
 //! five seconds later (design/runtime.md, section 5).
 //!
-//! The calls on files are in the module `files`, and the lookup of owners
-//! and groups by name in `ids`.
+//! The calls on files are in the module `files`, the lookup of owners and
+//! groups by name in `ids`, and the connections in `connect`.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
@@ -27,10 +27,12 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, FileInfo,
-    Machine, Progress, Removal, Stream, WriteRequest, Written,
+    Connection, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure,
+    FileInfo, Machine, NetSettings, Network, Progress, Removal, Route, Stream, WriteRequest,
+    Written,
 };
 
+mod connect;
 mod files;
 mod ids;
 pub mod spawn;
@@ -103,6 +105,10 @@ impl Machine for Traced<'_> {
 
     fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
         files::create(self.0, request)
+    }
+
+    fn network(&self) -> Result<Route<'_>, Failure> {
+        Ok(Route::Program)
     }
 }
 
@@ -314,19 +320,12 @@ fn collect(
         // a cancellation wins over a deadline at the same moment. The stop
         // is checked before every receive: a process that writes without a
         // pause keeps the channel full.
-        if killed.is_none() {
-            let stop = if watch.clock.canceled() {
-                Some(Code::CANCELED)
-            } else if watch.passed() {
-                Some(Code::TIMEOUT)
-            } else {
-                None
-            };
-            if let Some(stop) = stop {
-                end_group(group, watch.clock);
-                got.stopped = Some(stop);
-                killed = Some(std::time::Instant::now());
-            }
+        if killed.is_none()
+            && let Some(stop) = watch.stop()
+        {
+            end_group(group, watch.clock);
+            got.stopped = Some(stop);
+            killed = Some(std::time::Instant::now());
         }
         let report = match (killed, watch.remaining()) {
             (Some(at), _) => {
@@ -399,6 +398,10 @@ impl Machine for Local {
 
     fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
         files::create(&Os, request)
+    }
+
+    fn network(&self) -> Result<Route<'_>, Failure> {
+        Ok(Route::Program)
     }
 
     fn exec(
@@ -514,6 +517,22 @@ impl Machine for Local {
             stopped,
             alone: false,
         })
+    }
+}
+
+impl Network for Local {
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        limit: Duration,
+        watch: &Watch<'_>,
+    ) -> Result<Box<dyn Connection>, Failure> {
+        connect::connect(host, port, limit, watch)
+    }
+
+    fn settings(&self) -> Result<NetSettings, Failure> {
+        Ok(connect::settings(&|name| std::env::var_os(name)))
     }
 }
 
