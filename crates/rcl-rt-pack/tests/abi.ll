@@ -408,6 +408,7 @@ entry:
 }
 
 ; [shown.text, shown.exitCode, count + 1, true, run.id != "", args]
+; `true` says that the unknown value of a dry run is not null.
 define internal i32 @output(ptr %ctx, ptr %frame, ptr %out) {
 entry:
   %items = alloca [6 x %v]
@@ -446,7 +447,9 @@ known:
   br i1 %failed, label %exit, label %rest
 
 rest:
-  call void @rcl_v_bool(i32 1, ptr %i3)
+  call void @rcl_v_unknown(ptr %none)
+  call void @rcl_is_null(ptr %none, ptr %one)
+  call void @rcl_not(ptr %one, ptr %i3)
   call void @rcl_run_record(ptr %ctx, ptr %run)
   call void @rcl_rec_get(ptr %run, i64 1, ptr %id)
   call void @rcl_v_str(ptr @s.file, i64 0, ptr %none)

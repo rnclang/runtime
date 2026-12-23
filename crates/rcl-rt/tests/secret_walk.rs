@@ -32,7 +32,7 @@ use rcl_rt::event::json::Json;
 use rcl_rt::event::record::{Recorded, Sources, Start};
 use rcl_rt::event::text::Style;
 use rcl_rt::event::{Both, Position};
-use rcl_rt::func::document::Node;
+use rcl_rt::func::document::{Node, Text};
 use rcl_rt::func::yaml;
 use rcl_rt::host::local::{Local, spawn::Spawn};
 use rcl_rt::host::posix::Posix;
@@ -202,10 +202,10 @@ fn get<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
     let Node::Object(members) = node else {
         return None;
     };
-    members.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    members.iter().find(|(k, _)| **k == key).map(|(_, v)| v)
 }
 
-fn members<'a>(node: &'a Node, path: &[&str]) -> &'a [(String, Node)] {
+fn members<'a>(node: &'a Node, path: &[&str]) -> &'a [(Text, Node)] {
     let found = path.iter().try_fold(node, |node, key| get(node, key));
     match found {
         Some(Node::Object(members)) => members,
@@ -225,19 +225,19 @@ fn contracts(kind: &[&[&str]]) -> Vec<Contract> {
                 .filter(|(_, arg)| {
                     matches!(
                         get(arg, "sensitive"),
-                        Some(Node::Plain(mark)) if mark == "accept" || mark == "expose"
+                        Some(Node::Plain(mark)) if matches!(mark.as_str(), "accept" | "expose")
                     )
                 })
                 .map(|(name, arg)| match get(arg, "type") {
-                    Some(Node::Plain(ty) | Node::Str(ty)) => (name.clone(), ty.clone()),
+                    Some(Node::Plain(ty) | Node::Str(ty)) => (name.to_string(), ty.to_string()),
                     ty => panic!("{name} has the type {ty:?}"),
                 })
                 .collect();
             let output = members(facts, &["result", "output"]);
             found.push(Contract {
-                name: name.clone(),
+                name: name.to_string(),
                 secrets,
-                output: output.iter().any(|(key, _)| key == "sensitive"),
+                output: output.iter().any(|(key, _)| **key == "sensitive"),
             });
         }
     }

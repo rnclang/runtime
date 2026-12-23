@@ -170,7 +170,7 @@ pub fn build(target: &Target, variant: Variant) -> Result<PathBuf> {
     let lock = rcl_spec::Lock::read(&root).map_err(|e| e.to_string())?;
     let bin = llvm_bin()?;
     let remaps = remaps(&root)?;
-    let rt = compile(target, variant, &remaps)?;
+    let rt = compile(&bin, target, variant, &remaps)?;
 
     let dir = root.join("target/packs").join(name(target, variant));
     if dir.exists() {
@@ -367,7 +367,12 @@ struct Runtime {
 /// the target directory of cargo changes between Rust releases. The flags
 /// of `remaps` apply to every crate of the build, so that no path of the
 /// build machine reaches the code.
-fn compile(target: &Target, variant: Variant, remaps: &[(PathBuf, String)]) -> Result<Runtime> {
+fn compile(
+    bin: &Path,
+    target: &Target,
+    variant: Variant,
+    remaps: &[(PathBuf, String)],
+) -> Result<Runtime> {
     let root = root();
     // Cargo runs rustc in the root of the workspace. The paths of `--emit`
     // are relative to it, because cargo puts a hash of the arguments into
@@ -406,6 +411,13 @@ fn compile(target: &Target, variant: Variant, remaps: &[(PathBuf, String)]) -> R
         .env("CARGO_ENCODED_RUSTFLAGS", remap_flags(remaps)?)
         .env_remove("RUSTFLAGS")
         .env(c_flags_name(target), c_flags(remaps)?);
+    let ar = bin.join("llvm-ar");
+    let names = ar_names(target);
+    if names.iter().all(|name| std::env::var_os(name).is_none()) {
+        // The `ar` of Apple leaves the ELF objects of a Linux target out of
+        // the archive and ends with 0.
+        cargo.env(&names[0], &ar);
+    }
     if target.darwin() && std::env::var_os("MACOSX_DEPLOYMENT_TARGET").is_none() {
         // rustc takes its own default, and the C compiler that `cc` runs
         // takes the version of the SDK: the objects of C would ask for a
@@ -430,7 +442,7 @@ fn compile(target: &Target, variant: Variant, remaps: &[(PathBuf, String)]) -> R
     Ok(Runtime {
         bitcode,
         objects,
-        native: native_libraries(&messages)?,
+        native: native_libraries(&messages, &ar)?,
     })
 }
 
@@ -453,15 +465,9 @@ fn native(bin: &Path, target: &Target, libs: &[PathBuf], dir: &Path) -> Result<(
         .arg("qcL")
         .arg(&archive)
         .args(libs))?;
-    let members = |path: &Path| -> Result<Vec<String>> {
-        Ok(run(Command::new(&ar).arg("t").arg(path))?
-            .lines()
-            .map(str::to_owned)
-            .collect())
-    };
     let objects = dir.join("rt.a");
-    let held: BTreeSet<String> = members(&objects)?.into_iter().collect();
-    let native: BTreeSet<String> = members(&archive)?.into_iter().collect();
+    let held: BTreeSet<String> = members(&ar, &objects)?.into_iter().collect();
+    let native: BTreeSet<String> = members(&ar, &archive)?.into_iter().collect();
     let twice: Vec<&String> = native.intersection(&held).collect();
     if !twice.is_empty() {
         run(Command::new(&ar)
@@ -470,7 +476,7 @@ fn native(bin: &Path, target: &Target, libs: &[PathBuf], dir: &Path) -> Result<(
             .arg(&objects)
             .args(&twice))?;
     }
-    let left: Vec<String> = members(&objects)?
+    let left: Vec<String> = members(&ar, &objects)?
         .into_iter()
         .filter(|m| native.contains(m))
         .collect();
@@ -478,6 +484,21 @@ fn native(bin: &Path, target: &Target, libs: &[PathBuf], dir: &Path) -> Result<(
         return Err(format!("rt.a still holds objects of rt-native.a: {left:?}"));
     }
     Ok(())
+}
+
+/// The names of the members of an archive, read with the program `ar`.
+fn members(ar: &Path, archive: &Path) -> Result<Vec<String>> {
+    Ok(run(Command::new(ar).arg("t").arg(archive))?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The two variables in which `cc` looks for the archiver of `target` only,
+/// such as `AR_x86_64_unknown_linux_musl`.
+fn ar_names(target: &Target) -> [String; 2] {
+    let triple = target.triple;
+    [triple.replace('-', "_"), triple.to_owned()].map(|name| format!("AR_{name}"))
 }
 
 /// The variable of `cc` with the flags of the C compiler for `target`
@@ -526,8 +547,9 @@ fn deployment_target(target: &Target) -> Result<String> {
 /// cargo: for `cargo:rustc-link-lib=static=NAME`, the file `libNAME.a` in
 /// one of the directories that the script names. `rt.a` holds their
 /// objects, `rt.bc` refers to them. A library of another kind cannot go
-/// into a pack and fails the build.
-fn native_libraries(messages: &str) -> Result<Vec<PathBuf>> {
+/// into a pack and fails the build, and so does one without objects, which
+/// `ar` finds: a program that needs its functions could not be linked.
+fn native_libraries(messages: &str, ar: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for line in messages.lines().filter(|l| l.starts_with('{')) {
         let message: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
@@ -561,6 +583,15 @@ fn native_libraries(messages: &str) -> Result<Vec<PathBuf>> {
                 .map(|d| d.join(&file))
                 .find(|p| p.is_file())
                 .ok_or_else(|| format!("{package} links {file}, which none of {dirs:?} holds"))?;
+            if members(ar, &path)?.is_empty() {
+                return Err(format!(
+                    "{package} links the static library {name}, and {} holds no object: the \
+                     archiver of the build script left out the objects of this target. Cargo \
+                     keeps the archive, so clean the package before you try another archiver: \
+                     cargo clean --profile pack --target <target> --package {package}",
+                    path.display()
+                ));
+            }
             out.push(path);
         }
     }
@@ -1300,8 +1331,9 @@ fn tar_header(data: &mut Vec<u8>, name: &str, mode: u32, size: usize, kind: u8) 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::process::Command;
 
-    use super::{check_tag, contains, scan_prefixes, tar_header};
+    use super::{check_tag, contains, llvm_bin, native_libraries, run, scan_prefixes, tar_header};
 
     #[test]
     fn a_release_has_the_tag_of_its_version() {
@@ -1347,6 +1379,42 @@ mod tests {
         for (data, needle, want) in rows {
             assert_eq!(contains(data, needle), want, "{needle:?} in {data:?}");
         }
+    }
+
+    /// The `ar` of Apple makes an archive without the objects of Linux and
+    /// ends with 0. A pack with it links no program that needs them.
+    #[test]
+    fn a_static_library_without_objects_is_refused() {
+        let ar = llvm_bin().unwrap().join("llvm-ar");
+        let dir = std::env::temp_dir().join(format!("xtask-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let object = dir.join("part.o");
+        std::fs::write(&object, "an object").unwrap();
+        let archive = |name: &str| dir.join(format!("lib{name}.a"));
+        run(Command::new(&ar).arg("qc").arg(archive("empty"))).unwrap();
+        run(Command::new(&ar)
+            .arg("qc")
+            .arg(archive("full"))
+            .arg(&object))
+        .unwrap();
+        let messages = |lib: &str| {
+            serde_json::json!({
+                "reason": "build-script-executed",
+                "package_id": "crypto@1.0.0",
+                "linked_libs": [format!("static={lib}")],
+                "linked_paths": [format!("native={}", dir.display())],
+            })
+            .to_string()
+        };
+        let full = native_libraries(&messages("full"), &ar);
+        let empty = native_libraries(&messages("empty"), &ar);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(full, Ok(vec![archive("full")]));
+        let error = empty.expect_err("an empty archive");
+        assert!(
+            error.contains("crypto@1.0.0 links the static library empty"),
+            "{error}"
+        );
     }
 
     /// A header has the fields of ustar at their places, with the time, the

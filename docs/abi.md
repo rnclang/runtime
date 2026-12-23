@@ -24,7 +24,9 @@ runtime. It belongs to this implementation; design/architecture.md, section
 - In a dry run, a function of the module ends with the status 2 at the first
   read of an unknown value (dry-run.md, section 3.2). `rcl_v_known` finds
   it. The other functions expect known values, except the selections of a
-  part, which can give an unknown one.
+  part, which can give an unknown one. An entry of `outputs` has a function
+  of its own: if it returns 2, the module writes `rcl_v_unknown` in its
+  place and goes on (dry-run.md, section 3.3).
 - Strings are UTF-8 with a length. Binary values can contain arbitrary
   bytes. A constant passed to `rcl_v_str` or `rcl_v_bytes` must stay
   immutable for the whole program. Both lengths count octets and fit in
@@ -126,6 +128,7 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 | Function | Meaning |
 |---|---|
 | `void rcl_v_null(ptr out)` | Write null. |
+| `void rcl_v_unknown(ptr out)` | Write the unknown value of a dry run. A module writes it for an entry of `outputs` whose function returned 2, so that the other entries keep their values. |
 | `void rcl_v_bool(i32 b, ptr out)` | Write `false` for zero and `true` for every other value. |
 | `void rcl_v_int(i64 n, ptr out)` | Write a signed integer. |
 | `void rcl_v_duration(i64 nanos, ptr out)` | Write a signed interval in nanoseconds. |

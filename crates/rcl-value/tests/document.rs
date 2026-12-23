@@ -138,7 +138,7 @@ fn the_merge_key_is_an_ordinary_key() {
     let rcl_value::func::document::Node::Object(other) = &members[1].1 else {
         panic!("not an object");
     };
-    assert_eq!(other[0].0, "<<");
+    assert_eq!(*other[0].0, "<<");
 }
 
 #[test]
