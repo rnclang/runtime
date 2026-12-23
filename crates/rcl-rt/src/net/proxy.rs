@@ -9,6 +9,10 @@ use crate::host::NetSettings;
 /// server that is reached without one. The error says why the proxy cannot
 /// be used, and never quotes its address, which can hold a password.
 pub(super) fn choose(settings: &NetSettings, url: &Url) -> Result<Option<Url>, String> {
+    // A proxy would reach its own machine, not the one of the session.
+    if url.is_loopback() {
+        return Ok(None);
+    }
     let get = |names: &[&'static str]| {
         names.iter().find_map(|name| {
             let (_, value) = settings.variables.iter().find(|(n, _)| n == name)?;
@@ -190,6 +194,19 @@ mod tests {
     }
 
     #[test]
+    fn the_machine_itself_is_reached_without_a_proxy() {
+        for host in ["localhost", "127.0.0.1", "127.1.2.3", "[::1]"] {
+            for scheme in ["http", "https"] {
+                for address in ["http://p", "socks5://p"] {
+                    let url = Url::parse(&format!("{scheme}://{host}:8080/")).unwrap();
+                    let proxy = choose(&settings(&[("all_proxy", address)]), &url);
+                    assert_eq!(proxy, Ok(None), "{scheme} {host} {address}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn no_proxy_lists_what_goes_direct() {
         for (entry, url, direct) in [
             ("*", "http://h/", true),
@@ -216,9 +233,9 @@ mod tests {
             ("0.0.0.0/0", "http://name/", false),
             ("10.1.2.3/32", "http://10.1.2.3/", true),
             ("10.0.0.0/33", "http://10.0.0.0/", false),
-            ("::1", "http://[::1]/", true),
-            ("[::1]:81", "http://[::1]:81/", true),
-            ("[::1]:81", "http://[::1]/", false),
+            ("::2", "http://[::2]/", true),
+            ("[::2]:81", "http://[::2]:81/", true),
+            ("[::2]:81", "http://[::2]/", false),
             ("2001:db8::/32", "http://[2001:db8:1::1]/", true),
             ("[2001:db8::/32]:81", "http://[2001:db8:1::1]:81/", true),
             ("2001:db8::/32", "http://[2001:db9::1]/", false),

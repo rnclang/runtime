@@ -5,6 +5,7 @@
 //! secret.
 
 use std::fmt::Write as _;
+use std::net::IpAddr;
 
 /// A URL of a server or of a proxy.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -77,16 +78,25 @@ impl Url {
     }
 
     /// The URL that `reference`, the header `Location` of an answer to this
-    /// URL, names (RFC 3986, section 5). The login of this URL does not go
-    /// over to it. An error says why the reference cannot be followed.
+    /// URL, names (RFC 3986, section 5). It has no login: that of this URL
+    /// does not go over to it, and a reference with one is an error
+    /// (network.md, section 4.3). An error says why the reference cannot be
+    /// followed.
     pub fn join(&self, reference: &str) -> Result<Url, &'static str> {
         let reference = reference.split('#').next().unwrap_or_default();
         let scheme = if self.secure { "https" } else { "http" };
-        if has_scheme(reference) {
-            return Url::parse(reference);
-        }
-        if reference.starts_with("//") {
-            return Url::parse(&format!("{scheme}:{reference}"));
+        let absolute = if has_scheme(reference) {
+            Some(Url::parse(reference)?)
+        } else if reference.starts_with("//") {
+            Some(Url::parse(&format!("{scheme}:{reference}"))?)
+        } else {
+            None
+        };
+        if let Some(url) = absolute {
+            return match url.login {
+                None => Ok(url),
+                Some(_) => Err("it has a user name or a password"),
+            };
         }
         if reference.chars().any(char::is_control) {
             return Err("it has a control character");
@@ -112,6 +122,15 @@ impl Url {
             target,
             ..self.clone()
         })
+    }
+
+    /// Whether the host is `localhost` or a loopback address: the machine
+    /// that opens the connection.
+    pub fn is_loopback(&self) -> bool {
+        match self.host.parse::<IpAddr>() {
+            Ok(address) => address.is_loopback(),
+            Err(_) => self.host.trim_end_matches('.') == "localhost",
+        }
     }
 
     /// Whether both URLs have the scheme, the host and the port of each
@@ -366,8 +385,41 @@ mod tests {
             assert_eq!(url.target, target, "{reference}");
             assert_eq!(url.login, None, "{reference}");
         }
-        for reference in ["ftp://h/", "mailto:a@b", "http:/x", "/a\r\nb", "//:x/"] {
+        for reference in [
+            "ftp://h/",
+            "mailto:a@b",
+            "http:/x",
+            "/a\r\nb",
+            "//:x/",
+            // A login, also at the same place and an empty one.
+            "https://me:pass@h:81/",
+            "http://me@other/",
+            "//me@other/",
+            "//:pass@other/",
+            "//@other/",
+        ] {
             assert!(base.join(reference).is_err(), "{reference:?}");
+        }
+    }
+
+    #[test]
+    fn localhost_and_the_loopback_addresses_are_the_machine_itself() {
+        for (host, loopback) in [
+            ("localhost", true),
+            ("LocalHost.", true),
+            ("127.0.0.1", true),
+            ("127.255.0.9", true),
+            ("[::1]", true),
+            ("[0:0:0:0:0:0:0:1]", true),
+            ("128.0.0.1", false),
+            ("0.0.0.0", false),
+            ("[::2]", false),
+            ("localhost.example.com", false),
+            ("my-localhost", false),
+            ("127.0.0.1.example.com", false),
+        ] {
+            let url = Url::parse(&format!("http://{host}:81/")).unwrap();
+            assert_eq!(url.is_loopback(), loopback, "{host}");
         }
     }
 

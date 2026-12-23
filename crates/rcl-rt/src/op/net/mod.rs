@@ -64,6 +64,15 @@ fn check(info: &OpInfo, args: &Args, url: &str) -> Result<(), ArgError> {
         })
     };
     match arg(info, args, url).as_str().map(Url::parse) {
+        Some(Ok(Url {
+            login: Some((user, _)),
+            ..
+        })) if user.contains(':') => {
+            return bad(
+                url,
+                "has a colon in its user name, which ends there in a request",
+            );
+        }
         Some(Ok(_)) => {}
         Some(Err(why)) => return bad(url, &format!("is not a usable URL: {why}")),
         None => return bad(url, "is required"),
@@ -157,13 +166,18 @@ impl<'a> Requests<'a> {
                 format!("{url} of {} is not a usable URL: {why}", info.name),
             )
         })?;
+        // `user` replaces the login of the URL, and `password` alone only
+        // its password (network.md, section 4.2).
         let in_url = first.login.take();
         let login = match (text("user"), text("password")) {
             (None, None) => in_url,
-            (user, password) => Some((
-                user.unwrap_or_default().to_owned(),
-                password.unwrap_or_default().to_owned(),
-            )),
+            (None, Some(password)) => {
+                let (user, _) = in_url.unwrap_or_default();
+                Some((user, password.to_owned()))
+            }
+            (Some(user), password) => {
+                Some((user.to_owned(), password.unwrap_or_default().to_owned()))
+            }
         };
         let index = info.arg_index("headers");
         let headers = arg(info, args, "headers")
@@ -213,8 +227,7 @@ impl<'a> Requests<'a> {
             .filter(|header| home || !header.own)
             .map(|header| (header.name.clone(), header.value.clone()))
             .collect();
-        let login = url.login.as_ref().or(self.login.as_ref().filter(|_| home));
-        if let Some((user, password)) = login
+        if let Some((user, password)) = self.login.as_ref().filter(|_| home)
             && !headers
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
@@ -231,7 +244,7 @@ impl<'a> Requests<'a> {
 
     /// Sends a `GET` to the first URL and follows up to `most`
     /// redirections. A redirection that is not followed, because there were
-    /// too many or because it names no URL of a server, is the answer.
+    /// too many or because it names no URL that can be used, is the answer.
     fn get(&mut self, most: i64) -> Result<Answer<'a>, Failure> {
         let mut url = self.first.clone();
         let mut left = most;

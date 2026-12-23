@@ -14,7 +14,7 @@ use rcl_rt::clock::{Clock, ManualClock, SystemClock, Timestamp, Watch};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::{Failure, Machine, Network, Progress};
 use rcl_rt::net::{Client, Content, Request, Url};
-use servers::{Authority, Proxy, Server, TestMachine, answer, closed_port, listen};
+use servers::{Authority, NAMED, Proxy, Server, TestMachine, answer, closed_port, listen};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -423,7 +423,7 @@ fn a_request_goes_through_the_proxy_of_the_machine() {
     // "me:pa:ss" in base64.
     const LOGIN: &str = "Basic bWU6cGE6c3M=";
     let authority = Authority::new();
-    let secure = Server::new(Some(authority.server("localhost", 2099)), |_| {
+    let secure = Server::new(Some(authority.server(NAMED, 2099)), |_| {
         answer(200, &[], b"by the server")
     });
     let plain = Server::new(None, |_| answer(200, &[], b"by the server"));
@@ -441,13 +441,10 @@ fn a_request_goes_through_the_proxy_of_the_machine() {
         let machine = TestMachine::with(&[("all_proxy", &address)]).trusting(&authority.pem);
         for (url, want) in [
             (
-                format!("https://localhost:{}/s", secure.port),
+                format!("https://{NAMED}:{}/s", secure.port),
                 "by the server",
             ),
-            (
-                format!("http://localhost:{}/p?q", plain.port),
-                "by the proxy",
-            ),
+            (format!("http://{NAMED}:{}/p?q", plain.port), "by the proxy"),
         ] {
             let result = Try::get(&machine, url).send(Content::None);
             if taken {
@@ -467,11 +464,11 @@ fn a_request_goes_through_the_proxy_of_the_machine() {
         let got = proxy.got();
         assert_eq!(
             got[0].line,
-            format!("CONNECT localhost:{} HTTP/1.1", secure.port)
+            format!("CONNECT {NAMED}:{} HTTP/1.1", secure.port)
         );
         assert_eq!(
             got[1].line,
-            format!("GET http://localhost:{}/p?q HTTP/1.1", plain.port)
+            format!("GET http://{NAMED}:{}/p?q HTTP/1.1", plain.port)
         );
         for request in &got {
             assert_eq!(
@@ -490,14 +487,14 @@ fn a_request_goes_through_the_proxy_of_the_machine() {
 #[test]
 fn a_proxy_that_cannot_be_used_is_not_passed_over() {
     let server = Server::new(None, |_| answer(200, &[], b"direct"));
-    let url = format!("http://localhost:{}/", server.port);
+    let url = format!("http://{NAMED}:{}/", server.port);
     let closed = format!("http://127.0.0.1:{}", closed_port());
     let tunnel = Server::new(None, |_| answer(403, &[], b""));
     let refusing = format!("http://127.0.0.1:{}", tunnel.port);
     for (proxy, url, why) in [
         ("socks5://me:secret@127.0.0.1:1", url.as_str(), "scheme"),
         (&closed, &url, "was not reached"),
-        (&refusing, "https://localhost:1/", "status 403"),
+        (&refusing, &format!("https://{NAMED}:1/"), "status 403"),
     ] {
         let machine = TestMachine::with(&[("all_proxy", proxy)]);
         let (code, progress, message) =
@@ -513,8 +510,37 @@ fn a_proxy_that_cannot_be_used_is_not_passed_over() {
     }
     assert_eq!(server.got(), []);
     // no_proxy names the server.
-    let machine = TestMachine::with(&[("all_proxy", &closed), ("no_proxy", "localhost")]);
+    let machine = TestMachine::with(&[("all_proxy", &closed), ("no_proxy", NAMED)]);
     assert_eq!(body(Try::get(&machine, url).send(Content::None)), "direct");
+}
+
+#[test]
+fn the_machine_itself_is_reached_without_a_proxy() {
+    let authority = Authority::new();
+    let plain = Server::new(None, |_| answer(200, &[], b"direct"));
+    let secure = Server::new(Some(authority.server("localhost", 2099)), |_| {
+        answer(200, &[], b"direct")
+    });
+    let proxy = Proxy::new(None);
+    let working = format!("http://127.0.0.1:{}", proxy.port);
+    // A proxy that cannot be used does not matter either.
+    for address in [working.as_str(), "socks5://127.0.0.1:1"] {
+        let machine = TestMachine::with(&[
+            ("http_proxy", address),
+            ("https_proxy", address),
+            ("all_proxy", address),
+        ])
+        .trusting(&authority.pem);
+        for url in [
+            format!("http://localhost:{}/", plain.port),
+            format!("http://127.0.0.1:{}/", plain.port),
+            format!("https://localhost:{}/", secure.port),
+        ] {
+            let result = Try::get(&machine, url.clone()).send(Content::None);
+            assert_eq!(body(result), "direct", "{url} {address}");
+        }
+    }
+    assert_eq!(proxy.got(), []);
 }
 
 #[test]
@@ -606,11 +632,23 @@ fn a_message_names_a_server_only_if_its_url_is_public() {
     let direct = TestMachine::default().trusting(&authority.pem);
     let through = TestMachine::with(&[("https_proxy", &proxy)]);
     let closed = closed_port();
-    for (machine, url) in [
-        (&direct, format!("https://localhost:{}/token", server.port)),
-        (&direct, format!("https://localhost:{closed}/token")),
-        (&direct, "http://localhost.invalid/token".to_owned()),
-        (&through, "https://localhost:1/token".to_owned()),
+    for (machine, url, host) in [
+        (
+            &direct,
+            format!("https://localhost:{}/token", server.port),
+            "localhost",
+        ),
+        (
+            &direct,
+            format!("https://localhost:{closed}/token"),
+            "localhost",
+        ),
+        (
+            &direct,
+            "http://localhost.invalid/token".to_owned(),
+            "localhost.invalid",
+        ),
+        (&through, format!("https://{NAMED}:1/token"), NAMED),
     ] {
         for public in [true, false] {
             let (_, _, message) = failed(
@@ -620,7 +658,7 @@ fn a_message_names_a_server_only_if_its_url_is_public() {
                 }
                 .send(Content::None),
             );
-            assert_eq!(message.contains("localhost"), public, "{message}");
+            assert_eq!(message.contains(host), public, "{message}");
             assert!(!message.contains("token"), "{message}");
         }
     }

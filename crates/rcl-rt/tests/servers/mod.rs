@@ -21,6 +21,16 @@ use rcl_rt::host::{
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
+/// A name that the machine and the proxy of the test find on 127.0.0.1. A
+/// proxy is never used for `localhost` and the loopback addresses
+/// (network.md, section 3.2), so a test of a proxy needs another name.
+pub const NAMED: &str = "server.test";
+
+/// The host to connect to for `host`.
+fn found(host: &str) -> &str {
+    if host == NAMED { "127.0.0.1" } else { host }
+}
+
 /// The machine of the test with settings of its own.
 #[derive(Default)]
 pub struct TestMachine {
@@ -100,7 +110,7 @@ impl Network for TestMachine {
         limit: Duration,
         watch: &Watch<'_>,
     ) -> Result<Box<dyn Connection>, Failure> {
-        Local.connect(host, port, limit, watch)
+        Local.connect(found(host), port, limit, watch)
     }
 
     fn settings(&self) -> Result<NetSettings, Failure> {
@@ -312,7 +322,8 @@ impl Proxy {
                     b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
                 );
             } else if method == "CONNECT" {
-                let server = TcpStream::connect(target).unwrap();
+                let (host, port) = target.rsplit_once(':').unwrap();
+                let server = TcpStream::connect(format!("{}:{port}", found(host))).unwrap();
                 client
                     .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     .unwrap();
