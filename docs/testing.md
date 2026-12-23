@@ -74,8 +74,8 @@ path, without a warning.
 through a transport that starts local processes, with each of `dash`,
 `bash` and the shell of BusyBox (design/runtime.md, section 4.3). It covers
 what the matrix cannot ask of every machine: a transport that breaks or
-waits, and a machine without `cmp`, `setsid` or a process group. A shell that
-the host lacks is skipped. CI on Linux installs BusyBox and sets
+waits, a tool of the machine that hangs, and a machine without `cmp`,
+`setsid` or a process group. A shell that the host lacks is skipped. CI on Linux installs BusyBox and sets
 `RCL_TEST_SHELLS=all`, which turns a missing shell into a failure.
 
 On macOS, run the tests in a Linux container to cover BusyBox and

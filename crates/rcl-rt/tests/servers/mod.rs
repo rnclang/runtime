@@ -79,16 +79,12 @@ impl Machine for TestMachine {
         panic!("a network operation started the process {:?}", request.cmd);
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
-        Local.stat(path)
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        Local.stat(path, watch)
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
-        Local.read(path)
-    }
-
-    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
-        Local.open(path)
+    fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        Local.open(path, watch)
     }
 
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {

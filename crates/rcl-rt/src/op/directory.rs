@@ -56,14 +56,15 @@ impl Operation for Directory {
             {
                 return invalid("directory with state \"absent\" takes no owner, group or mode");
             }
-            cx.machine.remove(path, Removal::Directory)
+            cx.machine.remove(path, Removal::Directory, &cx.watch())
         } else {
-            cx.machine.directory(&DirectoryRequest {
+            let request = DirectoryRequest {
                 path: path.to_owned(),
                 owner: text(directory::OWNER),
                 group: text(directory::GROUP),
                 mode: mode.as_int().and_then(|m| u32::try_from(m).ok()),
-            })
+            };
+            cx.machine.directory(&request, &cx.watch())
         };
         match done {
             Ok(changed) => Outcome::success(Some(changed), Vec::new()),
@@ -86,7 +87,7 @@ impl Operation for Directory {
                 None,
             );
         }
-        let found = match cx.machine.stat(path) {
+        let found = match cx.machine.stat(path, &cx.watch()) {
             Ok(found) => found,
             Err(f) => return (failed(f), None),
         };

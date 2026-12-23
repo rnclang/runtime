@@ -451,7 +451,7 @@ impl Machine for Paths {
         "paths"
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+    fn stat(&self, path: &str, _: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
         self.0.lock().unwrap().push(path.to_owned());
         match path {
             "missing" => Ok(None),

@@ -37,7 +37,6 @@
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 
-use super::Clock;
 use super::channel::{self, Channel, Request};
 use crate::clock::{Waited, Watch};
 use crate::diag::Code;
@@ -56,7 +55,6 @@ use crate::value::{self, Type, Value, notation};
 #[derive(Debug)]
 pub struct Machine {
     channel: Arc<Channel>,
-    clock: Arc<Clock>,
     name: String,
     pub(super) kernel: Option<String>,
 }
@@ -75,10 +73,9 @@ fn protocol(message: impl Into<Message>) -> Failure {
 }
 
 impl Machine {
-    pub(super) fn new(channel: &Arc<Channel>, clock: &Arc<Clock>, name: &str) -> Machine {
+    pub(super) fn new(channel: &Arc<Channel>, name: &str) -> Machine {
         Machine {
             channel: Arc::clone(channel),
-            clock: Arc::clone(clock),
             name: name.to_owned(),
             kernel: None,
         }
@@ -171,14 +168,6 @@ impl Machine {
             message
         };
         Failure::new(code, super::progress(code), message)
-    }
-
-    /// A watch without a deadline, for a call outside a try.
-    fn unscoped(&self) -> Watch<'_> {
-        Watch {
-            clock: &*self.clock,
-            deadline: None,
-        }
     }
 
     fn stat_in(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
@@ -411,12 +400,16 @@ impl host::Machine for Machine {
         ))
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
-        self.stat_in(path, &self.unscoped())
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        self.stat_in(path, watch)
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
-        self.read_file(path, &self.unscoped())
+    fn read<'w>(
+        &self,
+        path: &str,
+        watch: &Watch<'w>,
+    ) -> Result<Box<dyn Read + Send + 'w>, Failure> {
+        self.read_file(path, watch)
     }
 
     fn boot_id(&self, watch: &Watch<'_>) -> Result<String, Failure> {
@@ -499,9 +492,9 @@ impl Scoped<'_> {
     }
 
     /// The call of the operation of the scope, under `name`.
-    fn fields(&self, name: &str) -> Result<Fields, Failure> {
+    fn fields(&self, name: &str, watch: &Watch<'_>) -> Result<Fields, Failure> {
         let reply = self.machine.call(name, self.args())?;
-        self.machine.finish(name, reply, &self.op.watch)
+        self.machine.finish(name, reply, watch)
     }
 }
 
@@ -519,11 +512,12 @@ impl host::Answers for Scoped<'_> {
         &self,
         args: &[(&str, Value)],
         wanted: &[(&str, Type)],
+        watch: &Watch<'_>,
     ) -> Result<Vec<Value>, Failure> {
         let name = self.op.name;
         let args = args.iter().map(|(name, value)| (*name, value));
         let reply = self.machine.call(name, args)?;
-        let fields = self.machine.finish(name, reply, &self.op.watch)?;
+        let fields = self.machine.finish(name, reply, watch)?;
         wanted
             .iter()
             .map(|(name, ty)| fields.value(name, ty))
@@ -561,8 +555,8 @@ impl host::Machine for Scoped<'_> {
         self.machine.process(reply, watch, output)
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
-        self.machine.stat_in(path, &self.op.watch)
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        self.machine.stat_in(path, watch)
     }
 
     fn boot_id(&self, watch: &Watch<'_>) -> Result<String, Failure> {
@@ -573,8 +567,8 @@ impl host::Machine for Scoped<'_> {
         self.machine.reboot(watch)
     }
 
-    fn list(&self, _: &str) -> Result<Vec<FileInfo>, Failure> {
-        let fields = self.fields("fs.list")?;
+    fn list(&self, _: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
+        let fields = self.fields("fs.list", watch)?;
         let ty = Type::List(Box::new(file_info_type()));
         let output = fields.value("output", &ty)?;
         output
@@ -587,25 +581,29 @@ impl host::Machine for Scoped<'_> {
             .collect()
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+    fn read<'w>(
+        &self,
+        path: &str,
+        watch: &Watch<'w>,
+    ) -> Result<Box<dyn Read + Send + 'w>, Failure> {
         if self.op.name != "fs.bytes" {
-            return self.machine.read_file(path, &self.op.watch);
+            return self.machine.read_file(path, watch);
         }
-        let fields = self.fields("fs.bytes")?;
+        let fields = self.fields("fs.bytes", watch)?;
         let bytes = fields.value("output", &Type::Bytes)?;
         Ok(Box::new(Cursor::new(
             bytes.as_bytes().unwrap_or_default().to_vec(),
         )))
     }
 
-    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+    fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
         let mut reply = self
             .machine
             .call("fs.open", [("path", &Value::str(path))])?;
         let begun = reply.result.is_some();
         // A read that failed after it began gives what arrived first.
         let failure = reply.failure.take_if(|_| begun);
-        let fields = self.machine.finish("fs.open", reply, &self.op.watch)?;
+        let fields = self.machine.finish("fs.open", reply, watch)?;
         let bytes = fields.output("content")?;
         let size = bytes.len() as u64;
         let failure = failure.map(|(code, message)| self.machine.failure("fs.open", code, message));
@@ -626,20 +624,20 @@ impl host::Machine for Scoped<'_> {
         self.written(reply, watch)
     }
 
-    fn directory(&self, _: &DirectoryRequest) -> Result<bool, Failure> {
-        self.fields(self.op.name)?.changed()
+    fn directory(&self, _: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
+        self.fields(self.op.name, watch)?.changed()
     }
 
-    fn remove(&self, _: &str, _: Removal) -> Result<bool, Failure> {
-        self.fields(self.op.name)?.changed()
+    fn remove(&self, _: &str, _: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
+        self.fields(self.op.name, watch)?.changed()
     }
 
-    fn link(&self, _: &str, _: &str) -> Result<bool, Failure> {
-        self.fields(self.op.name)?.changed()
+    fn link(&self, _: &str, _: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
+        self.fields(self.op.name, watch)?.changed()
     }
 
-    fn create(&self, _: &CreateRequest) -> Result<Created, Failure> {
-        let fields = self.fields("random.string")?;
+    fn create(&self, _: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {
+        let fields = self.fields("random.string", watch)?;
         let output = fields.value("output", &Type::String)?;
         let Some(value) = output.as_str() else {
             return Err(protocol("the result of random.string has no output"));
@@ -655,13 +653,11 @@ impl host::Machine for Scoped<'_> {
         }
     }
 
-    fn existing(&self, _: &str) -> Result<Option<Vec<u8>>, Failure> {
+    fn existing(&self, _: &str, watch: &Watch<'_>) -> Result<Option<Vec<u8>>, Failure> {
         let yes = Value::TRUE;
         let args = self.args().chain([("dryRun", &yes)]);
         let reply = self.machine.call("random.string", args)?;
-        let fields = self
-            .machine
-            .finish("random.string", reply, &self.op.watch)?;
+        let fields = self.machine.finish("random.string", reply, watch)?;
         // A path where nothing is has only `changed: true`.
         if fields.changed()? {
             return Ok(None);

@@ -115,7 +115,7 @@ impl Machine for Disk {
         )
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+    fn stat(&self, path: &str, _: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
         match self.answer(format!("stat {path}")) {
             Answer::Stat(found) => Ok(found),
             Answer::Fail(code) => Err(failure(code)),
@@ -124,7 +124,7 @@ impl Machine for Disk {
         }
     }
 
-    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
+    fn list(&self, path: &str, _: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
         match self.answer(format!("list {path}")) {
             Answer::List(entries) => Ok(entries),
             Answer::Fail(code) => Err(failure(code)),
@@ -133,7 +133,7 @@ impl Machine for Disk {
         }
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+    fn read<'w>(&self, path: &str, _: &Watch<'w>) -> Result<Box<dyn Read + Send + 'w>, Failure> {
         match self.answer(format!("read {path}")) {
             Answer::Read(bytes) => Ok(Box::new(bytes)),
             Answer::Fail(code) => Err(failure(code)),
@@ -177,7 +177,7 @@ impl Machine for Disk {
         }
     }
 
-    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
+    fn directory(&self, request: &DirectoryRequest, _: &Watch<'_>) -> Result<bool, Failure> {
         let mut call = format!("directory {}", request.path);
         for (name, value) in [("owner", &request.owner), ("group", &request.group)] {
             if let Some(v) = value {
@@ -195,7 +195,7 @@ impl Machine for Disk {
         }
     }
 
-    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+    fn remove(&self, path: &str, removal: Removal, _: &Watch<'_>) -> Result<bool, Failure> {
         let kind = match removal {
             Removal::File => "file",
             Removal::Directory => "directory",
@@ -208,7 +208,7 @@ impl Machine for Disk {
         }
     }
 
-    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
+    fn link(&self, path: &str, target: &str, _: &Watch<'_>) -> Result<bool, Failure> {
         match self.answer(format!("link {path} -> {target}")) {
             Answer::Changed(changed) => Ok(changed),
             Answer::Fail(code) => Err(failure(code)),

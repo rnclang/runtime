@@ -120,24 +120,29 @@ impl Drop for Temporary {
     }
 }
 
+fn endless(clock: &SystemClock) -> Watch<'_> {
+    Watch {
+        clock,
+        deadline: None,
+    }
+}
+
 fn write(machine: &dyn Machine, path: &str, content: Source<'_>) {
     let clock = SystemClock::new();
     let request = WriteRequest {
         path: path.to_owned(),
         ..WriteRequest::default()
     };
-    let watch = Watch {
-        clock: &clock,
-        deadline: None,
-    };
-    let written = machine.write_from(&request, content, &watch).unwrap();
+    let written = machine
+        .write_from(&request, content, &endless(&clock))
+        .unwrap();
     assert!(written.changed);
 }
 
 /// The content of the file at `path` on `from`, as a source for another
 /// machine.
 fn opened(from: &dyn Machine, path: &str) -> Source<'static> {
-    let (size, reader) = from.open(path).unwrap();
+    let (size, reader) = from.open(path, &endless(&SystemClock::new())).unwrap();
     assert_eq!(size, SIZE);
     Source::Reader(reader)
 }
@@ -201,10 +206,7 @@ fn real_a_gibibyte_through_ssh_and_back() {
     settings.identity = Some(Zeroizing::new(fs::read(keys.join("id_ed25519")).unwrap()));
     settings.verify = Verify::New;
     let clock = SystemClock::new();
-    let watch = Watch {
-        clock: &clock,
-        deadline: None,
-    };
+    let watch = endless(&clock);
     let connection = Driver::new().open_once(&settings, None, &watch).unwrap();
     let ssh = Posix::new("ssh", Arc::new(connection));
     let (from, to) = (Temporary::new("ssh-from"), Temporary::new("ssh-to"));
@@ -212,6 +214,6 @@ fn real_a_gibibyte_through_ssh_and_back() {
     let there = format!("/tmp/rcl-memory-{}", std::process::id());
     within_the_limit(|| write(&ssh, &there, opened(&Local, from.path())));
     within_the_limit(|| write(&Local, to.path(), opened(&ssh, &there)));
-    ssh.remove(&there, Removal::File).unwrap();
+    ssh.remove(&there, Removal::File, &watch).unwrap();
     assert_eq!(fs::metadata(&to.0).unwrap().len(), SIZE);
 }

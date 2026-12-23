@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
 
-use super::call::{Call, Kind};
+use super::call::{Call, GONE, Grace, Kind};
 use super::{Posix, Script, about, empty, no_nul, operand, text, unreadable};
 use crate::clock::Watch;
 use crate::diag::Code;
@@ -91,7 +91,7 @@ impl Posix {
                 no_nul(&path)?;
                 script.var("rcl_from", &operand(&path));
                 let done = self
-                    .run(RECEIVE, script, empty(), Some(watch))
+                    .run(RECEIVE, script, empty(), watch)
                     .map_err(|f| about(f, target))?;
                 return Received::parse(&done.stdout).ok_or_else(|| unreadable(target));
             }
@@ -106,7 +106,7 @@ impl Posix {
                 pos: 0,
             }),
             Kind::Plain,
-            &|| watch.stop(),
+            watch,
         )?;
         let sent = match self.send(&mut call, &mut *reader, to, watch) {
             Ok(sent) => sent,
@@ -120,7 +120,7 @@ impl Posix {
             }
         };
         let done = call
-            .finish(&*self.transport, Some(watch))
+            .finish(&*self.transport, watch)
             .map_err(|f| about(f, target))?;
         let new = Received::parse(&done.stdout).ok_or_else(|| unreadable(target))?;
         if new.size != sent {
@@ -214,30 +214,31 @@ impl Posix {
         script.var("rcl_new", &new.path);
         script.var("rcl_p", target);
         let done = self
-            .run(SAME, script, empty(), Some(watch))
+            .run(SAME, script, empty(), watch)
             .map_err(|f| about(f, target))?;
         match text(&done.stdout).as_str() {
             "same\n" => Ok(true),
             "differ\n" => Ok(false),
-            "unknown\n" => equal(self.read(&new.path)?, self.read(target)?, watch),
+            "unknown\n" => {
+                let (new, old) = (self.read(&new.path, watch)?, self.read(target, watch)?);
+                equal(new, old, watch)
+            }
             _ => Err(unreadable(target)),
         }
     }
 
-    /// Removes a new file that did not take the place of its target. If
-    /// that fails, for example because the connection is lost, the file
+    /// Removes a new file that did not take the place of its target. The
+    /// limits of the call can have passed, so this has [`GONE`] of its own.
+    /// If it fails, for example because the connection is lost, the file
     /// stays: the failure that led here is the one to report.
     pub(super) fn discard(&self, new: &Received) {
-        let _ = self.remove(&new.path, Removal::File);
+        let grace = Grace::new(GONE);
+        let _ = self.remove(&new.path, Removal::File, &grace.watch());
     }
 }
 
 /// Whether two readers give the same bytes.
-fn equal(
-    a: Box<dyn Read + Send>,
-    b: Box<dyn Read + Send>,
-    watch: &Watch<'_>,
-) -> Result<bool, Failure> {
+fn equal(a: impl Read, b: impl Read, watch: &Watch<'_>) -> Result<bool, Failure> {
     use std::io::BufRead;
     let mut a = io::BufReader::with_capacity(PIECE, a);
     let mut b = io::BufReader::with_capacity(PIECE, b);

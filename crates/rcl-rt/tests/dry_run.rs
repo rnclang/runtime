@@ -81,7 +81,7 @@ impl Machine for World {
         self.exec.exec(request, watch, output)
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+    fn stat(&self, path: &str, _: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
         match self.find("stat", path) {
             None => Ok(None),
             Some(file) => {
@@ -98,7 +98,7 @@ impl Machine for World {
         }
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+    fn read<'w>(&self, path: &str, _: &Watch<'w>) -> Result<Box<dyn Read + Send + 'w>, Failure> {
         match self.find("read", path) {
             None => Err(Failure::new(
                 Code::FILE_NOT_FOUND,

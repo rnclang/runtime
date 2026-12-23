@@ -32,7 +32,7 @@ impl Operation for Link {
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
         let path = args.get(link::PATH).as_str().unwrap_or_default();
         let to = args.get(link::TO).as_str().unwrap_or_default();
-        match cx.machine.link(path, to) {
+        match cx.machine.link(path, to, &cx.watch()) {
             Ok(changed) => Outcome::success(Some(changed), Vec::new()),
             Err(f) => failed(f),
         }
@@ -42,7 +42,7 @@ impl Operation for Link {
     /// points, so a link that is there gives an unknown change.
     fn compare(&self, cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
         let path = args.get(link::PATH).as_str().unwrap_or_default();
-        match cx.machine.stat(path) {
+        match cx.machine.stat(path, &cx.watch()) {
             Ok(None) => changed(Some(true)),
             Ok(Some(found)) if found.kind == FileKind::Link => changed(None),
             Ok(Some(_)) => (wrong_kind(path, "a symbolic link"), None),

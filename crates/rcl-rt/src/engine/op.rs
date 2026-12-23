@@ -437,8 +437,14 @@ pub trait Operation: Send + Sync {
     /// Checks the target before each try. Returning true before the first
     /// try skips the operation without publishing a start event; before a
     /// later try it ends the tries, and the failure of the last one stands.
-    /// A failure of the check starts no try and ends the execution.
-    fn should_skip(&self, _machine: &dyn Machine, _args: &Args) -> Result<bool, Failure> {
+    /// A failure of the check starts no try and ends the execution. The
+    /// calls of the check observe `watch`, the limits of the tries.
+    fn should_skip(
+        &self,
+        _machine: &dyn Machine,
+        _args: &Args,
+        _watch: &Watch<'_>,
+    ) -> Result<bool, Failure> {
         Ok(false)
     }
 

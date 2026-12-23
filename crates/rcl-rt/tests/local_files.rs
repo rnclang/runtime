@@ -3,15 +3,15 @@
 //! process. The rules of operations.md, chapter 4, are in `tests/matrix`.
 
 use std::fs;
-use std::io::{self};
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rcl_rt::Code;
-use rcl_rt::clock::{SystemClock, Watch};
+use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
 use rcl_rt::host::local::{Local, Os, Step, System, Traced};
-use rcl_rt::host::{DirectoryRequest, Failure, Machine, WriteRequest, Written};
+use rcl_rt::host::{DirectoryRequest, Failure, Machine, Progress, WriteRequest, Written};
 
 /// A directory of its own for a test, removed at the end.
 struct Scratch(PathBuf);
@@ -105,10 +105,17 @@ fn a_new_entry_gets_its_mode_whatever_the_mask_is() {
         ("sensitive", true, None, 0o600),
         ("with a mode", false, Some(0o640), 0o640),
     ];
-    let made = Local.directory(&DirectoryRequest {
-        path: s.path("a/dir"),
-        ..DirectoryRequest::default()
-    });
+    let clock = SystemClock::new();
+    let made = Local.directory(
+        &DirectoryRequest {
+            path: s.path("a/dir"),
+            ..DirectoryRequest::default()
+        },
+        &Watch {
+            clock: &clock,
+            deadline: None,
+        },
+    );
     let mut results = Vec::new();
     for (name, sensitive, bits, _) in rows {
         let path = s.path(name);
@@ -416,6 +423,36 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
             (got, _) => panic!("{name}: {got:?}"),
         }
         assert_eq!(s.leftovers(), Vec::<String>::new(), "{name}");
+    }
+}
+
+/// A read and a list look at the limits of the call before each piece and
+/// each entry.
+#[test]
+fn a_read_and_a_list_end_at_the_limits() {
+    let s = Scratch::new("limits");
+    let file = s.put("file", "content", 0o644);
+    let dir = s.path("");
+    let clock = ManualClock::new(SystemClock::new().now()).canceling_at(2);
+    for (deadline, code) in [(Some(1), Code::TIMEOUT), (None, Code::CANCELED)] {
+        let watch = Watch {
+            clock: &clock,
+            deadline,
+        };
+        let mut content = Vec::new();
+        let mut reader = Local.read(&file, &watch).unwrap();
+        clock.advance(1);
+        let error = reader.read_to_end(&mut content).unwrap_err();
+        let read = Failure::from_io(error).unwrap();
+        let list = Local.list(&dir, &watch).unwrap_err();
+        for failure in [read, list] {
+            assert_eq!(
+                (failure.code, failure.progress),
+                (code, Progress::Unknown),
+                "{failure}"
+            );
+        }
+        assert_eq!(content, b"");
     }
 }
 

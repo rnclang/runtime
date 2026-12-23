@@ -72,9 +72,11 @@ impl Streams for TryStreams<'_, '_, '_> {
             name: "fs.open",
             names: &["path"],
             values: std::slice::from_ref(&path),
-            watch: self.need.watch,
         });
-        let opened = scoped.as_deref().unwrap_or(machine).open(stream.file());
+        let opened = scoped
+            .as_deref()
+            .unwrap_or(machine)
+            .open(stream.file(), &self.need.watch);
         drop(scoped);
         let mut reader = Reader {
             from: Box::new(io::empty()),

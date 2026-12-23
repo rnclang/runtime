@@ -10,6 +10,7 @@
 //!
 //! `sh` has no code here: the plan holds the `exec` of section 3.7.
 
+use crate::clock::Watch;
 use crate::diag::Code;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
@@ -118,14 +119,19 @@ impl Operation for Exec {
         Ok(())
     }
 
-    fn should_skip(&self, machine: &dyn Machine, args: &Args) -> Result<bool, Failure> {
+    fn should_skip(
+        &self,
+        machine: &dyn Machine,
+        args: &Args,
+        watch: &Watch<'_>,
+    ) -> Result<bool, Failure> {
         if let Some(path) = args.get(CREATES).as_str()
-            && machine.stat(path)?.is_some()
+            && machine.stat(path, watch)?.is_some()
         {
             return Ok(true);
         }
         if let Some(path) = args.get(REMOVES).as_str() {
-            return Ok(machine.stat(path)?.is_none());
+            return Ok(machine.stat(path, watch)?.is_none());
         }
         Ok(false)
     }

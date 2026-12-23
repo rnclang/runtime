@@ -112,7 +112,12 @@ fn backup<'a>(
     };
     // Both calls only read, and `write` is the first one that can change
     // something.
-    let stat = |path| cx.machine.stat(path).map_err(Failure::before_change);
+    let watch = cx.watch();
+    let stat = |path| {
+        cx.machine
+            .stat(path, &watch)
+            .map_err(Failure::before_change)
+    };
     match stat(path)? {
         Some(found) if matches!(found.kind, FileKind::File | FileKind::Link) => {}
         _ => return Ok(None),
@@ -161,7 +166,7 @@ impl Operation for File {
         }
         let path = text(args, file::PATH).unwrap_or_default();
         if absent(args, file::STATE) {
-            return match cx.machine.remove(path, Removal::File) {
+            return match cx.machine.remove(path, Removal::File, &cx.watch()) {
                 Ok(changed) => Outcome::success(Some(changed), Vec::new()),
                 Err(f) => failed(f),
             };
@@ -226,7 +231,7 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
     if args.get(file::CONTENT).kind() == Kind::Stream {
         return (changed(None), None);
     }
-    let found = match cx.machine.stat(path) {
+    let found = match cx.machine.stat(path, &cx.watch()) {
         Ok(found) => found,
         Err(f) => return (failed(f), None),
     };

@@ -28,12 +28,15 @@ pub(super) fn method(args: &Args) -> &str {
 fn upload(cx: &OpCx<'_>, args: &Args) -> Result<Got, Failure> {
     #[cfg(feature = "world")]
     if let crate::host::Route::Answered(script) = cx.machine.network()? {
-        return super::scripted::upload(script, args);
+        return super::scripted::upload(script, args, &cx.watch());
     }
     let path = args.get(net_upload::PATH).as_str().unwrap_or_default();
     // Nothing was sent yet, so a file that cannot be opened stops the
     // operation before it starts.
-    let (size, mut file) = cx.machine.open(path).map_err(Failure::before_start)?;
+    let (size, mut file) = cx
+        .machine
+        .open(path, &cx.watch())
+        .map_err(Failure::before_start)?;
     let mut requests = Requests::new(cx, &contract::NET_UPLOAD, args, "to")?;
     let mut url = requests.first.clone();
     url.complete(path.rsplit('/').next().unwrap_or_default());

@@ -5,6 +5,7 @@
 //! conformance case do (contracts/README.md, `formOf`). It is safe to
 //! repeat after an unknown outcome (execution.md, section 3.2).
 
+use crate::clock::Watch;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, Machine};
@@ -56,8 +57,13 @@ impl Operation for Probe {
         })
     }
 
-    fn should_skip(&self, machine: &dyn Machine, args: &Args) -> Result<bool, Failure> {
-        EXEC.should_skip(machine, &exec_args(args))
+    fn should_skip(
+        &self,
+        machine: &dyn Machine,
+        args: &Args,
+        watch: &Watch<'_>,
+    ) -> Result<bool, Failure> {
+        EXEC.should_skip(machine, &exec_args(args), watch)
     }
 
     fn read_only(&self, _: &Args) -> bool {

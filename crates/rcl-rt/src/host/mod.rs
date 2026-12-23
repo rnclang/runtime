@@ -28,6 +28,11 @@
 //! a call of its own because the other calls cannot create a directory
 //! with its owner and mode in the order of operations.md, section 4.7. A
 //! machine that does not have a call fails with `RCL5006`.
+//!
+//! Every call that reaches the machine takes a [`Watch`]: the deadline of
+//! its try and the cancellation of the run. It fails with [`Watch::stop`]
+//! as its code when one of them comes first (execution.md, sections 3.5
+//! and 8), so nothing waits forever for a machine.
 
 mod feed;
 pub mod local;
@@ -43,7 +48,8 @@ use std::time::Duration;
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::engine::Level;
-use crate::message::{Message, Shown};
+use crate::message::{Message, Shown, public};
+use crate::say;
 use crate::value::Value;
 
 /// How far an operation got: the field `outcome` of its result.
@@ -174,6 +180,33 @@ impl Failure {
                 format!("the content cannot be read: {e}"),
             ),
         }
+    }
+
+    /// The failure of a read of the file `path` that [`Machine::read`]
+    /// opened.
+    pub(crate) fn of_read(error: std::io::Error, path: &str) -> Failure {
+        match Failure::from_io(error) {
+            Ok(f) if f.code == Code::FILE_ERROR => Failure {
+                message: say!("{} {}", public(path), f.message),
+                ..f
+            },
+            Ok(f) => f,
+            Err(e) => Failure::new(
+                Code::FILE_ERROR,
+                Progress::Completed,
+                say!("cannot read {}: {}", public(path), e),
+            ),
+        }
+    }
+
+    /// The failure of a call that the limits of its try ended with `code`,
+    /// the code of [`Watch::stop`].
+    pub(crate) fn ended(code: Code) -> Failure {
+        Failure::new(
+            code,
+            Progress::Unknown,
+            say!("the call was ended: {}", Shown::from(why(code))),
+        )
     }
 
     /// The failure inside an error that was made from one, or the error
@@ -456,11 +489,13 @@ pub trait Answers: Send + Sync {
     /// Performs the operation of the scope with `args`, the arguments that
     /// reach a machine, and gives the result fields `fields`, each of the
     /// type that stands next to its name. A field that the script leaves
-    /// out is Missing.
+    /// out is Missing. An operation that takes time ends at the limits of
+    /// `watch`.
     fn answer(
         &self,
         args: &[(&str, Value)],
         fields: &[(&str, crate::value::Type)],
+        watch: &Watch<'_>,
     ) -> Result<Vec<Value>, Failure>;
 }
 
@@ -529,6 +564,35 @@ pub const CERTIFICATE_STORES: [&str; 5] = [
 /// The most bytes of a certificate store that are read: 4 MiB.
 pub const STORE_MAX: u64 = 4 * 1024 * 1024;
 
+/// Why the limits of a try ended a call with `code`.
+fn why(code: Code) -> &'static str {
+    if code == Code::CANCELED {
+        "the run was canceled"
+    } else {
+        "it did not end before its deadline"
+    }
+}
+
+/// The reader of a file within the limits of `watch`.
+struct Limited<'w> {
+    from: Box<dyn Read + Send>,
+    watch: Watch<'w>,
+}
+
+impl Read for Limited<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if let Some(code) = self.watch.stop() {
+                return Err(Failure::ended(code).into());
+            }
+            match self.from.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                read => return read,
+            }
+        }
+    }
+}
+
 fn unsupported(machine: &str, call: &str) -> Failure {
     Failure::new(
         Code::OPERATION_FAILED,
@@ -576,9 +640,6 @@ pub struct OpScope<'a> {
     pub names: &'a [&'static str],
     /// The values of the arguments, in the same order.
     pub values: &'a [Value],
-    /// What the try watches: its clock and its deadline. A call that has
-    /// no watch of its own, such as `stat`, uses it when it takes time.
-    pub watch: Watch<'a>,
 }
 
 /// A machine: something that runs processes and holds files.
@@ -643,30 +704,40 @@ pub trait Machine: Send + Sync {
     /// Describes a path without following a link at its end, or gives
     /// `None` if nothing is there or the path passes through something that
     /// is not a directory.
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
-        let _ = path;
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        let _ = (path, watch);
         Err(unsupported(self.name(), "stat"))
     }
 
     /// Describes the entries of a directory, which a link can name, in
     /// the order of their names. A link among them is not followed.
-    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
-        let _ = path;
+    fn list(&self, path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
+        let _ = (path, watch);
         Err(unsupported(self.name(), "list"))
     }
 
-    /// Opens a regular file for reading. A link is followed.
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
-        let _ = path;
-        Err(unsupported(self.name(), "read"))
+    /// Opens a regular file for reading. A link is followed. The limits of
+    /// `watch` hold for the reader too: a read that they end fails with the
+    /// [`Failure`] of the stop.
+    fn read<'w>(
+        &self,
+        path: &str,
+        watch: &Watch<'w>,
+    ) -> Result<Box<dyn Read + Send + 'w>, Failure> {
+        let (_, from) = self.open(path, watch)?;
+        Ok(Box::new(Limited {
+            from,
+            watch: *watch,
+        }))
     }
 
     /// Opens a regular file like `read`, and says how many bytes it has. The
-    /// file can change while it is read. A read that has to wait can fail
-    /// with [`WouldBlock`](std::io::ErrorKind::WouldBlock), as that of a
-    /// [`Source`] can.
-    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
-        let _ = path;
+    /// file can change while it is read. The reader outlives the call, so it
+    /// does not know the limits: a read that has to wait can fail with
+    /// [`WouldBlock`](std::io::ErrorKind::WouldBlock), as that of a
+    /// [`Source`] can, and its caller looks at them.
+    fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        let _ = (path, watch);
         Err(unsupported(self.name(), "open"))
     }
 
@@ -702,22 +773,22 @@ pub trait Machine: Send + Sync {
 
     /// Makes a directory exist with an owner, group and mode, creating the
     /// directories on the way. Says whether it changed anything.
-    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
-        let _ = request;
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
+        let _ = (request, watch);
         Err(unsupported(self.name(), "directory"))
     }
 
     /// Removes the entry at a path if it is of the kind that `removal`
     /// allows. Says whether something was there.
-    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
-        let _ = (path, removal);
+    fn remove(&self, path: &str, removal: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
+        let _ = (path, removal, watch);
         Err(unsupported(self.name(), "remove"))
     }
 
     /// Makes `path` a symbolic link to `target`, replacing a link that
     /// points elsewhere in one step. Says whether it changed anything.
-    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
-        let _ = (path, target);
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
+        let _ = (path, target, watch);
         Err(unsupported(self.name(), "link"))
     }
 
@@ -732,26 +803,22 @@ pub trait Machine: Send + Sync {
     /// A directory that does not exist is `RCL5201`, and an entry of
     /// another kind at the path is `RCL5203`. Every failure comes before
     /// the link and leaves no new file.
-    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
-        let _ = request;
+    fn create(&self, request: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {
+        let _ = (request, watch);
         Err(unsupported(self.name(), "create"))
     }
 
     /// Says what `create` would find at `path`, and changes nothing: the
     /// content of the file that has the path, or `None` if nothing has it. A
     /// dry run of `random.string` asks this.
-    fn existing(&self, path: &str) -> Result<Option<Vec<u8>>, Failure> {
-        if self.stat(path)?.is_none() {
+    fn existing(&self, path: &str, watch: &Watch<'_>) -> Result<Option<Vec<u8>>, Failure> {
+        if self.stat(path, watch)?.is_none() {
             return Ok(None);
         }
         let mut content = Vec::new();
-        self.read(path)?.read_to_end(&mut content).map_err(|e| {
-            Failure::new(
-                Code::FILE_ERROR,
-                Progress::Completed,
-                format!("cannot read {path}: {e}"),
-            )
-        })?;
+        self.read(path, watch)?
+            .read_to_end(&mut content)
+            .map_err(|e| Failure::of_read(e, path))?;
         Ok(Some(content))
     }
 

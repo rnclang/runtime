@@ -86,8 +86,8 @@ impl Machine for Far {
         panic!("a stream runs nothing on its own machine")
     }
 
-    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
-        let (size, file) = Local.open(path)?;
+    fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        let (size, file) = Local.open(path, watch)?;
         if self.seen.files.fetch_add(1, Ordering::SeqCst) < self.broken {
             return Ok((size, Box::new(file.take(self.cut).chain(Lost))));
         }

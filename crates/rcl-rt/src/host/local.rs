@@ -57,6 +57,10 @@ use crate::clock::{Clock, Watch};
 use crate::diag::Code;
 
 /// The machine that runs the program.
+///
+/// Its calls on files are system calls, and one that waits for a file
+/// system that stopped answering cannot be ended. Such a call can outlast
+/// its limits (rnclang/runtime#234).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Local;
 
@@ -90,20 +94,16 @@ impl Machine for Traced<'_> {
         Local.exec_from(request, input, watch, output)
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
-        Local.stat(path)
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        Local.stat(path, watch)
     }
 
-    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
-        Local.list(path)
+    fn list(&self, path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
+        Local.list(path, watch)
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
-        Local.read(path)
-    }
-
-    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
-        Local.open(path)
+    fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+        Local.open(path, watch)
     }
 
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
@@ -119,19 +119,19 @@ impl Machine for Traced<'_> {
         files::write(self.0, request, Some(&mut *reader(content)?), watch)
     }
 
-    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
-        Local.directory(request)
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
+        Local.directory(request, watch)
     }
 
-    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
-        Local.remove(path, removal)
+    fn remove(&self, path: &str, removal: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
+        Local.remove(path, removal, watch)
     }
 
-    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
-        Local.link(path, target)
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
+        Local.link(path, target, watch)
     }
 
-    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
+    fn create(&self, request: &CreateRequest, _: &Watch<'_>) -> Result<Created, Failure> {
         files::create(self.0, request)
     }
 
@@ -469,19 +469,15 @@ impl Machine for Local {
         "local"
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+    fn stat(&self, path: &str, _: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
         files::stat(path)
     }
 
-    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
-        files::list(path)
+    fn list(&self, path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
+        files::list(path, watch)
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
-        self.open(path).map(|(_, file)| file)
-    }
-
-    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+    fn open(&self, path: &str, _: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
         let (size, file) = files::open(path)?;
         Ok((size, Box::new(file)))
     }
@@ -499,19 +495,19 @@ impl Machine for Local {
         files::write(&Os, request, Some(&mut *reader(content)?), watch)
     }
 
-    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
+    fn directory(&self, request: &DirectoryRequest, _: &Watch<'_>) -> Result<bool, Failure> {
         files::directory(request)
     }
 
-    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+    fn remove(&self, path: &str, removal: Removal, _: &Watch<'_>) -> Result<bool, Failure> {
         files::remove(path, removal)
     }
 
-    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
+    fn link(&self, path: &str, target: &str, _: &Watch<'_>) -> Result<bool, Failure> {
         files::link(path, target)
     }
 
-    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
+    fn create(&self, request: &CreateRequest, _: &Watch<'_>) -> Result<Created, Failure> {
         files::create(&Os, request)
     }
 
@@ -730,8 +726,14 @@ mod tests {
 
     #[test]
     fn stat_describes_the_entry_and_preserves_the_path() {
+        let clock = crate::clock::SystemClock::new();
+        let watch = Watch {
+            clock: &clock,
+            deadline: None,
+        };
+        let stat = |path| Local.stat(path, &watch);
         let path = "./Cargo.toml";
-        let info = Local.stat(path).unwrap().unwrap();
+        let info = stat(path).unwrap().unwrap();
         let meta = std::fs::metadata(path).unwrap();
         assert_eq!(info.path, path);
         assert_eq!(info.name, "Cargo.toml");
@@ -739,13 +741,13 @@ mod tests {
         assert_eq!(info.size, meta.len());
         assert_eq!(info.mode, meta.mode() & 0o7777);
         assert_eq!(info.modified, meta.mtime());
-        assert_eq!(Local.stat("Cargo.toml/child").unwrap(), None);
-        let dir = Local.stat("src/").unwrap().unwrap();
+        assert_eq!(stat("Cargo.toml/child").unwrap(), None);
+        let dir = stat("src/").unwrap().unwrap();
         assert_eq!(dir.name, "src");
         assert_eq!(dir.path, "src/");
         assert_eq!(dir.kind, FileKind::Directory);
         assert_eq!(dir.size, 0);
-        assert_eq!(Local.stat("/").unwrap().unwrap().kind, FileKind::Directory);
+        assert_eq!(stat("/").unwrap().unwrap().kind, FileKind::Directory);
     }
 
     /// A leader that ended stays in its group until someone waits for it.

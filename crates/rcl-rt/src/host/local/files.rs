@@ -308,7 +308,9 @@ pub(super) fn stat(path: &str) -> Result<Option<FileInfo>, Failure> {
     }
 }
 
-pub(super) fn list(path: &str) -> Result<Vec<FileInfo>, Failure> {
+/// Describes the entries of a directory. The limits of `watch` end the call
+/// between two entries.
+pub(super) fn list(path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
     let dir = Path::new(path);
     let entries = fs::read_dir(dir).map_err(|e| match fs::metadata(dir) {
         Ok(metadata) if !metadata.is_dir() => wrong_kind(dir, &metadata, "a directory"),
@@ -317,6 +319,9 @@ pub(super) fn list(path: &str) -> Result<Vec<FileInfo>, Failure> {
     })?;
     let mut infos = Vec::new();
     for entry in entries {
+        if let Some(code) = watch.stop() {
+            return Err(Failure::ended(code));
+        }
         let entry = entry.map_err(|e| system(&e, "list", dir))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {

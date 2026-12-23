@@ -289,7 +289,7 @@ fn calls_run_through_sudo_with_and_without_a_password() {
         assert_eq!(fs::read(&file).unwrap(), b"content\n");
         let mut text = String::new();
         machine
-            .read(file.to_str().unwrap())
+            .read(file.to_str().unwrap(), &watch(&clock, 30 * SECOND))
             .unwrap()
             .read_to_string(&mut text)
             .unwrap();

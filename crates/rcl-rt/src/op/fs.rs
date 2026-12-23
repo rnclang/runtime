@@ -137,19 +137,10 @@ pub(crate) fn failed(failure: Failure) -> Outcome {
     Outcome::failure(failure, Some(changed))
 }
 
-/// A read that failed after the machine opened the file.
-fn read_error(path: &str, e: &std::io::Error) -> Failure {
-    Failure::new(
-        Code::FILE_ERROR,
-        Progress::Completed,
-        say!("cannot read {}: {}", public(path), e),
-    )
-}
-
 /// Reads a regular file through the machine, at most `limit` bytes and
 /// one more.
 pub(crate) fn read(cx: &OpCx<'_>, path: &str, limit: Option<u64>) -> Result<Vec<u8>, Failure> {
-    let reader = cx.machine.read(path)?;
+    let reader = cx.machine.read(path, &cx.watch())?;
     let mut content = Vec::new();
     match limit {
         Some(limit) => reader
@@ -157,7 +148,7 @@ pub(crate) fn read(cx: &OpCx<'_>, path: &str, limit: Option<u64>) -> Result<Vec<
             .read_to_end(&mut content),
         None => { reader }.read_to_end(&mut content),
     }
-    .map_err(|e| read_error(path, &e))?;
+    .map_err(|e| Failure::of_read(e, path))?;
     Ok(content)
 }
 
@@ -285,7 +276,7 @@ impl Operation for FsStat {
             .get(contract::fs_stat::PATH)
             .as_str()
             .unwrap_or_default();
-        match cx.machine.stat(path) {
+        match cx.machine.stat(path, &cx.watch()) {
             Ok(found) => Outcome::output(found.as_ref().map_or(Value::NULL, file_info)),
             Err(f) => failed(f),
         }
@@ -316,7 +307,7 @@ impl Operation for FsList {
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
         let path = args.get(fs_list::PATH).as_str().unwrap_or_default();
         let kind = args.get(fs_list::KIND).as_str();
-        match cx.machine.list(path) {
+        match cx.machine.list(path, &cx.watch()) {
             Ok(entries) => Outcome::output(Value::list(
                 entries
                     .iter()

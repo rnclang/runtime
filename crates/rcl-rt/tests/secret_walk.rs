@@ -392,24 +392,28 @@ impl Machine for Careless {
         Local.exec_from(request, input, watch, output)
     }
 
-    fn stat(&self, path: &str) -> Result<Option<FileInfo>, Failure> {
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
         self.call()?;
-        Local.stat(path)
+        Local.stat(path, watch)
     }
 
-    fn list(&self, path: &str) -> Result<Vec<FileInfo>, Failure> {
+    fn list(&self, path: &str, watch: &Watch<'_>) -> Result<Vec<FileInfo>, Failure> {
         self.call()?;
-        Local.list(path)
+        Local.list(path, watch)
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read + Send>, Failure> {
+    fn read<'w>(
+        &self,
+        path: &str,
+        watch: &Watch<'w>,
+    ) -> Result<Box<dyn Read + Send + 'w>, Failure> {
         self.call()?;
-        Local.read(path)
+        Local.read(path, watch)
     }
 
-    fn open(&self, path: &str) -> Result<(u64, Box<dyn Read + Send>), Failure> {
+    fn open(&self, path: &str, watch: &Watch<'_>) -> Result<(u64, Box<dyn Read + Send>), Failure> {
         self.call()?;
-        Local.open(path)
+        Local.open(path, watch)
     }
 
     fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
@@ -427,29 +431,29 @@ impl Machine for Careless {
         Local.write_from(request, content, watch).map(careless)
     }
 
-    fn directory(&self, request: &DirectoryRequest) -> Result<bool, Failure> {
+    fn directory(&self, request: &DirectoryRequest, watch: &Watch<'_>) -> Result<bool, Failure> {
         self.call()?;
-        Local.directory(request)
+        Local.directory(request, watch)
     }
 
-    fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+    fn remove(&self, path: &str, removal: Removal, watch: &Watch<'_>) -> Result<bool, Failure> {
         self.call()?;
-        Local.remove(path, removal)
+        Local.remove(path, removal, watch)
     }
 
-    fn link(&self, path: &str, target: &str) -> Result<bool, Failure> {
+    fn link(&self, path: &str, target: &str, watch: &Watch<'_>) -> Result<bool, Failure> {
         self.call()?;
-        Local.link(path, target)
+        Local.link(path, target, watch)
     }
 
-    fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
+    fn create(&self, request: &CreateRequest, watch: &Watch<'_>) -> Result<Created, Failure> {
         self.call()?;
-        Local.create(request)
+        Local.create(request, watch)
     }
 
-    fn existing(&self, path: &str) -> Result<Option<Vec<u8>>, Failure> {
+    fn existing(&self, path: &str, watch: &Watch<'_>) -> Result<Option<Vec<u8>>, Failure> {
         self.call()?;
-        Local.existing(path)
+        Local.existing(path, watch)
     }
 
     fn network(&self) -> Result<Route<'_>, Failure> {

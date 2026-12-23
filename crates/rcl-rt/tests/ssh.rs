@@ -932,19 +932,28 @@ fn real_a_quiet_connection_and_the_deadline_of_a_call() {
     };
     for call in 0..12 {
         let clock = SystemClock::new();
+        let canceled = call < 2;
         let watch = Watch {
             clock: &clock,
-            deadline: (call > 0).then(|| clock.elapsed() + SECOND / 10),
+            deadline: (!canceled).then(|| clock.elapsed() + SECOND / 10),
         };
-        let want = if call > 0 {
-            Code::TIMEOUT
-        } else {
+        let want = if canceled {
             clock.canceler().request();
             Code::CANCELED
+        } else {
+            Code::TIMEOUT
         };
-        let failure = posix
-            .exec(&request, &watch, &mut |_, _| {})
-            .expect_err("the call ended");
+        // A call on a file has the same limits as a process
+        // (rnclang/runtime#233).
+        let failure = if call % 2 == 0 {
+            posix
+                .exec(&request, &watch, &mut |_, _| {})
+                .expect_err("the call ended")
+        } else {
+            posix
+                .stat("/etc/passwd", &watch)
+                .expect_err("the call ended")
+        };
         assert_eq!(failure.code, want, "{failure}");
         assert_eq!(failure.progress, Progress::NotStarted, "{failure}");
     }
@@ -1515,13 +1524,22 @@ fn copy_to_a_slow_program(from: &dyn Machine, path: &str, sum: &str, to: &dyn Ma
     };
     // A full disk would make the file shorter, and the test would then show
     // nothing.
-    let (size, content) = from.open(path).unwrap();
+    let (size, content) = from.open(path, &watch).unwrap();
     assert_eq!(size, LARGE as u64);
     let result = to
         .exec_from(&request, Source::Reader(content), &watch, &mut |_, _| {})
         .unwrap();
     assert_eq!((result.stopped, result.exit), (None, Exit::Code(0)));
     assert_eq!(String::from_utf8(result.stdout).unwrap(), sum);
+}
+
+fn remove(machine: &dyn Machine, path: &str) {
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: Some(clock.elapsed() + 40 * SECOND),
+    };
+    machine.remove(path, Removal::File, &watch).unwrap();
 }
 
 /// A copy between a user and root of one machine goes through one
@@ -1543,7 +1561,7 @@ fn real_a_copy_to_a_slow_program_of_the_same_connection() {
     let (path, sum) = large_file(&user, "same");
     copy_to_a_slow_program(&user, &path, &sum, &root, 3);
     copy_to_a_slow_program(&root, &path, &sum, &user, 3);
-    user.remove(&path, Removal::File).unwrap();
+    remove(&user, &path);
 }
 
 /// Two machines behind one jump host share its connection. This copy did not
@@ -1563,7 +1581,7 @@ fn real_a_copy_to_a_slow_program_behind_the_same_jump_host() {
     let other = machine(&open_with(&driver, &settings, Some(&jump)).unwrap());
     let (path, sum) = large_file(&one, "behind");
     copy_to_a_slow_program(&one, &path, &sum, &other, 3);
-    one.remove(&path, Removal::File).unwrap();
+    remove(&one, &path);
 }
 
 /// Two copies in opposite directions at the same time: the target of each
@@ -1586,5 +1604,5 @@ fn real_two_copies_to_slow_programs_in_opposite_directions() {
             });
         }
     });
-    one.remove(&path, Removal::File).unwrap();
+    remove(&one, &path);
 }
