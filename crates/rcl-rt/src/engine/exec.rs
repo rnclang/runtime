@@ -1236,7 +1236,7 @@ impl Engine<'_, '_> {
                     named.push((info.args[arg.index], arg.shown(&value)));
                     args.set(arg.index, value);
                     if !arg.expr.level.is_public() {
-                        args.hide(arg.index);
+                        args.hide(arg.index, arg.parts.clone());
                     }
                 }
                 if let Err(bad) = check_known(*op, &args) {
@@ -1539,6 +1539,7 @@ impl Engine<'_, '_> {
                     dry_run: self.env.mode.dry_run(),
                     terminal: self.env.terminal,
                     streams: &streams,
+                    sensitive: !inv.sensitive.is_empty(),
                 };
                 let (mut outcome, diff) = match action {
                     Action::Compare => op.compare(&mut cx, args),

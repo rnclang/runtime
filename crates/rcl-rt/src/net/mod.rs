@@ -106,6 +106,11 @@ impl<'a> Client<'a> {
         })
     }
 
+    /// Says whether the messages of the next requests may name a server.
+    pub fn set_public(&mut self, public: bool) {
+        self.public = public;
+    }
+
     /// Sends a request and reads the head of its answer.
     ///
     /// Until the first byte of the request is sent, a failure has the

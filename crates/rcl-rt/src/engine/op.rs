@@ -1,6 +1,7 @@
 //! The interface of an operation, and the result record that the engine
 //! builds around what an operation does (operations.md, section 1).
 
+use super::Part;
 use super::stream::Streams;
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
@@ -232,8 +233,9 @@ impl Outcome {
 #[derive(Clone, Debug, Default)]
 pub struct Args {
     values: Vec<Value>,
-    /// The arguments whose values are not public.
-    hidden: Vec<bool>,
+    /// For an argument whose value is not public, its parts that are not:
+    /// none of them for the whole value, as in [`Arg::parts`](super::Arg).
+    hidden: Vec<Option<Vec<Part>>>,
 }
 
 impl Args {
@@ -241,20 +243,34 @@ impl Args {
     pub fn new(count: usize) -> Args {
         Args {
             values: vec![Value::MISSING; count],
-            hidden: vec![false; count],
+            hidden: vec![None; count],
         }
     }
 
-    /// Marks the argument at `index` as a value that is not public.
-    pub fn hide(&mut self, index: usize) {
-        self.hidden[index] = true;
+    /// Marks the argument at `index` as a value that is not public: `parts`
+    /// of it, or the whole value if there are none.
+    pub fn hide(&mut self, index: usize, parts: Vec<Part>) {
+        self.hidden[index] = Some(parts);
     }
 
     /// Whether the value of the argument at `index` is public. A
     /// `file` whose content is not public gets the mode `0o600`
     /// (operations.md, section 4.2).
     pub fn public(&self, index: usize) -> bool {
-        !self.hidden[index]
+        self.hidden[index].is_none()
+    }
+
+    /// Whether the value at `key` of the map in the argument at `index` is
+    /// public. A map that was written in place is judged part by part, and
+    /// every other one as a whole (secrets.md, section 7).
+    pub fn public_key(&self, index: usize, key: &str) -> bool {
+        match &self.hidden[index] {
+            None => true,
+            Some(parts) => {
+                let hides = |part: &Part| matches!(part, Part::Key(k) if k == key);
+                !parts.is_empty() && !parts.iter().any(hides)
+            }
+        }
     }
 
     /// The argument at `index`.
@@ -301,6 +317,9 @@ pub struct OpCx<'a> {
     pub terminal: &'a dyn Terminal,
     /// Makes and opens streams (network.md, section 10).
     pub streams: &'a dyn Streams,
+    /// Whether the step marks a field of its result as sensitive. A message
+    /// then quotes nothing of the result (secrets.md, section 3).
+    pub sensitive: bool,
 }
 
 impl<'a> OpCx<'a> {
