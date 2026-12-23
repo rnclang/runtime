@@ -14,6 +14,7 @@
 //! | `write`, `write_from` | `file` with the arguments of the scope |
 //! | `directory`, `link`, `remove` | The operation of the scope with its arguments: `file`, `directory` or `link` |
 //! | `create` | `random.string` with the arguments of the scope |
+//! | `existing` | `random.string` with the arguments of the scope and `dryRun: true` |
 //! | `network` | The network operation of the scope, with the arguments that reach a machine ([`Answers`](host::Answers)) |
 //!
 //! A stream among the arguments is `{$stream: {file: …}}` if its file is on
@@ -304,6 +305,14 @@ impl Fields {
     }
 }
 
+/// The content of a file of `random.string` that keeps `value`: the value
+/// and a line feed (operations.md, section 5.2).
+fn file_of(value: &str) -> Vec<u8> {
+    let mut content = value.as_bytes().to_vec();
+    content.push(b'\n');
+    content
+}
+
 /// The type `FileInfo` of the contract, for the reader of the notation.
 fn file_info_type() -> Type {
     let fields = FILE_INFO_TYPE
@@ -585,10 +594,7 @@ impl host::Machine for Scoped<'_> {
         let Some(value) = output.as_str() else {
             return Err(protocol("the result of random.string has no output"));
         };
-        // The file holds the value and a line feed (operations.md, section
-        // 5.2).
-        let mut content = value.as_bytes().to_vec();
-        content.push(b'\n');
+        let content = file_of(value);
         if fields.changed()? {
             Ok(Created::New {
                 content,
@@ -596,6 +602,24 @@ impl host::Machine for Scoped<'_> {
             })
         } else {
             Ok(Created::Exists(content))
+        }
+    }
+
+    fn existing(&self, _: &str) -> Result<Option<Vec<u8>>, Failure> {
+        let yes = Value::TRUE;
+        let args = self.args().chain([("dryRun", &yes)]);
+        let reply = self.machine.call("random.string", args)?;
+        let fields = self
+            .machine
+            .finish("random.string", reply, &self.op.watch)?;
+        // A path where nothing is has only `changed: true`.
+        if fields.changed()? {
+            return Ok(None);
+        }
+        let output = fields.value("output", &Type::String)?;
+        match output.as_str() {
+            Some(value) => Ok(Some(file_of(value))),
+            None => Err(protocol("the result of random.string has no output")),
         }
     }
 }

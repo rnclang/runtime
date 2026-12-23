@@ -14,7 +14,7 @@ use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{CreateRequest, Created, Failure, Progress};
 use crate::op::contract::{self, random_string};
 use crate::op::file::invalid;
-use crate::op::fs::{check_path, check_range, failed, read};
+use crate::op::fs::{check_path, check_range, failed};
 use crate::secure;
 use crate::value::Value;
 
@@ -110,9 +110,9 @@ impl Operation for RandomString {
         let Some(path) = args.get(random_string::PATH).as_str() else {
             return (Outcome::success(Some(false), Vec::new()), None);
         };
-        let outcome = match cx.machine.stat(path) {
+        let outcome = match cx.machine.existing(path) {
             Ok(None) => Outcome::success(Some(true), Vec::new()),
-            Ok(Some(_)) => match read(cx, path, None).and_then(|content| kept(path, content)) {
+            Ok(Some(content)) => match kept(path, content) {
                 Ok(kept) => Outcome::output(Value::string(kept)),
                 Err(f) => failed(f),
             },

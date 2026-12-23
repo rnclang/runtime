@@ -14,6 +14,7 @@
 //! | `directory` | Makes a directory exist with an owner, group and mode |
 //! | `remove`, `link` | Remove a path; make a symbolic link |
 //! | `create` | Creates a file that nothing had the path of, through a new file and a hard link, or gives the content of the file that has the path |
+//! | `existing` | What `create` would find, for a dry run |
 //! | `network` | Says where the machine opens its connections. The calls `connect` and `settings` are in [`Network`] |
 //! | `name` | The name of the machine for events |
 //!
@@ -669,6 +670,24 @@ pub trait Machine: Send + Sync {
     fn create(&self, request: &CreateRequest) -> Result<Created, Failure> {
         let _ = request;
         Err(unsupported(self.name(), "create"))
+    }
+
+    /// Says what `create` would find at `path`, and changes nothing: the
+    /// content of the file that has the path, or `None` if nothing has it. A
+    /// dry run of `random.string` asks this.
+    fn existing(&self, path: &str) -> Result<Option<Vec<u8>>, Failure> {
+        if self.stat(path)?.is_none() {
+            return Ok(None);
+        }
+        let mut content = Vec::new();
+        self.read(path)?.read_to_end(&mut content).map_err(|e| {
+            Failure::new(
+                Code::FILE_ERROR,
+                Progress::Completed,
+                format!("cannot read {path}: {e}"),
+            )
+        })?;
+        Ok(Some(content))
     }
 
     /// Says where the machine opens its connections.
