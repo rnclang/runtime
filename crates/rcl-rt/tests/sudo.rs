@@ -550,7 +550,7 @@ fn real_refusals() {
 }
 
 #[test]
-fn real_sudo_over_sudo_and_a_deadline() {
+fn real_sudo_over_sudo() {
     let Some(password) = real() else {
         eprintln!("skipped: RCL_TEST_SUDO_PASSWORD is not set");
         return;
@@ -562,36 +562,6 @@ fn real_sudo_over_sudo_and_a_deadline() {
     let machine = Posix::new("sudo", Arc::new(above));
     let out = exec(&machine, &["id", "-un"], &[], b"");
     assert_eq!(String::from_utf8_lossy(&out).trim(), "rcl-free");
-
-    let pids = format!("/tmp/rcl-sudo-pids-{}", std::process::id());
-    let script = format!("sleep 300 & echo $$ $! > {pids}; chmod 644 {pids}; wait");
-    let clock = SystemClock::new();
-    let request = ExecRequest {
-        cmd: vec!["sh".into(), "-c".into(), script],
-        ..ExecRequest::default()
-    };
-    let r = machine
-        .exec(&request, &watch(&clock, SECOND), &mut |_, _| {})
-        .unwrap();
-    assert_eq!(r.stopped, Some(Code::TIMEOUT));
-    assert!(!r.alone, "setsid gives the shell a group");
-    let ids = read_pids(Path::new(&pids));
-    let until = Instant::now() + Duration::from_secs(8);
-    // The processes belong to another user: kill(2) cannot see them, so
-    // look at /proc.
-    while ids.iter().any(|p| {
-        fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|s| {
-            !s.rsplit(')')
-                .next()
-                .unwrap_or_default()
-                .trim_start()
-                .starts_with('Z')
-        })
-    }) {
-        assert!(Instant::now() < until, "a process is left: {ids:?}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    exec(&machine, &["rm", "-f", &pids], &[], b"");
 }
 
 /// The finished steps of a run: the machine and the standard output or the

@@ -29,7 +29,9 @@
 //! starts one more `sh` through the transport, which sends `TERM` and,
 //! five seconds later, `KILL`: to the group if the shell of the call leads
 //! one, and otherwise to the process alone. The call fails as soon as that
-//! script has started.
+//! script has started. If the shell of the call has not reported its process
+//! id yet, the machine first waits for that, ten seconds at most: without the
+//! id, the process would go on.
 
 mod call;
 mod stream;
@@ -613,11 +615,8 @@ impl Machine for Posix {
             Some(entry) => Err(wrong_kind(path, entry.kind, "a directory")),
             None => {
                 let mut script = Script::new();
-                script.var("rcl_p", &operand(path));
-                script.var(
-                    "rcl_own",
-                    &owner_spec(request.owner.as_deref(), request.group.as_deref()),
-                );
+                script.var("rcl_p", &operand(entry_path(path)));
+                script.owner(request.owner.as_deref(), request.group.as_deref())?;
                 script.var(
                     "rcl_mode",
                     &format!("{:04o}", request.mode.unwrap_or(0o755)),
@@ -630,6 +629,10 @@ impl Machine for Posix {
     }
 
     fn remove(&self, path: &str, removal: Removal) -> Result<bool, Failure> {
+        let path = match removal {
+            Removal::File => path,
+            Removal::Directory => entry_path(path),
+        };
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
         script.var(
@@ -696,10 +699,7 @@ impl Posix {
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
         script.var("rcl_size", &request.content.len().to_string());
-        script.var(
-            "rcl_own",
-            &owner_spec(request.owner.as_deref(), request.group.as_deref()),
-        );
+        script.owner(request.owner.as_deref(), request.group.as_deref())?;
         script.var("rcl_mode", &format!("{:04o}", request.mode));
         let input: Input = Box::new(Cursor::new(request.content.clone()));
         let done = self
@@ -733,7 +733,7 @@ impl Posix {
     ) -> Result<(), Failure> {
         let mut script = Script::new();
         script.var("rcl_p", &operand(path));
-        script.var("rcl_own", change.owner.as_deref().unwrap_or_default());
+        script.owner(change.owner.as_deref(), change.group.as_deref())?;
         script.var("rcl_mode", change.mode.as_deref().unwrap_or_default());
         self.run(ATTRS, script, empty(), watch)
             .map_err(|f| about(f, path))?;
@@ -842,7 +842,8 @@ fn replace(
         let new = New {
             target,
             old: None,
-            owner: owner_spec(request.owner.as_deref(), request.group.as_deref()),
+            owner: request.owner.clone(),
+            group: request.group.clone(),
             mode,
         };
         return new.write(machine, content, request, None, watch);
@@ -874,12 +875,11 @@ fn replace(
     if request.compare {
         return Ok(changed);
     }
-    let owner = request.owner.clone().unwrap_or_else(|| old.uid.to_string());
-    let group = request.group.clone().unwrap_or_else(|| old.gid.to_string());
     let new = New {
         target,
         old: Some(old),
-        owner: format!("{owner}:{group}"),
+        owner: Some(request.owner.clone().unwrap_or_else(|| old.uid.to_string())),
+        group: Some(request.group.clone().unwrap_or_else(|| old.gid.to_string())),
         mode: request.mode.unwrap_or(old.mode & 0o7777),
     };
     let backup = request.backup.as_deref().map(|path| Backup {
@@ -909,8 +909,8 @@ struct Backup<'a> {
 struct New<'a> {
     target: &'a str,
     old: Option<&'a Entry>,
-    /// The argument of `chown`, or empty.
-    owner: String,
+    owner: Option<String>,
+    group: Option<String>,
     mode: u32,
 }
 
@@ -938,7 +938,7 @@ impl New<'_> {
                 empty()
             }
         };
-        script.var("rcl_own", &self.owner);
+        script.owner(self.owner.as_deref(), self.group.as_deref())?;
         script.var("rcl_mode", &format!("{:04o}", self.mode));
         if let Some(cmd) = &request.validate {
             for arg in cmd {
@@ -1129,8 +1129,9 @@ impl Entry {
 
 /// The changes that give an entry an owner, a group and a mode.
 struct Change {
-    /// The argument of `chown`, if the owner or the group differs.
+    /// The owner and the group, if they differ.
     owner: Option<String>,
+    group: Option<String>,
     /// The argument of `chmod`, if the mode differs or `chown` runs, which
     /// can clear the set-user-ID and set-group-ID bits.
     mode: Option<String>,
@@ -1152,24 +1153,16 @@ impl Change {
         let want = mode.map_or(old, |m| m & bits);
         let chown = owner.is_some() || group.is_some();
         Change {
-            owner: chown.then(|| owner_spec(owner, group)),
+            owner: owner.map(str::to_owned),
+            group: group.map(str::to_owned),
             mode: (chown || want != old)
                 .then(|| format!("{:04o}", (entry.mode & 0o7777 & !bits) | want)),
         }
     }
 
     fn is_none(&self) -> bool {
-        self.owner.is_none() && self.mode.is_none()
-    }
-}
-
-/// The argument of `chown` for an owner and a group, or empty.
-fn owner_spec(owner: Option<&str>, group: Option<&str>) -> String {
-    match (owner, group) {
-        (Some(o), Some(g)) => format!("{o}:{g}"),
-        (Some(o), None) => o.to_owned(),
-        (None, Some(g)) => format!(":{g}"),
-        (None, None) => String::new(),
+        // A new owner or group always comes with the mode.
+        self.mode.is_none()
     }
 }
 
@@ -1192,6 +1185,26 @@ impl Script {
         self.text.push('=');
         self.text.push_str(&quote(value));
         self.text.push('\n');
+    }
+
+    /// Sets the owner and the group that an entry gets. No machine has a
+    /// name that is empty or holds a colon, which `chown` would take for the
+    /// end of the owner.
+    fn owner(&mut self, owner: Option<&str>, group: Option<&str>) -> Result<(), Failure> {
+        for (what, var, name) in [("user", "rcl_user", owner), ("group", "rcl_group", group)] {
+            if name.is_some_and(|n| n.is_empty() || n.contains(':')) {
+                return Err(Failure::new(
+                    Code::FILE_ERROR,
+                    Progress::Completed,
+                    format!(
+                        "the machine does not know the {what} {:?}",
+                        name.unwrap_or("")
+                    ),
+                ));
+            }
+            self.var(var, name.unwrap_or_default());
+        }
+        Ok(())
     }
 
     /// Sets the positional parameters.

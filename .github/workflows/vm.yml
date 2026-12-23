@@ -1,0 +1,73 @@
+name: Virtual machine
+
+# The matrix and a real reboot on a virtual machine. A container shares the
+# boot id of its host, so the job ssh of CI cannot restart a system. The job
+# runs every night, by hand, and for a pull request with the label vm.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  reboot:
+    name: Reboot of a virtual machine
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'vm')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch the pinned files of the specification
+        run: cargo xtask spec
+
+      - name: Build the tests
+        run: cargo test -p rcl-rt --test matrix --test ssh --no-run
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          # Without KVM the machine runs too, but takes minutes to start.
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+
+      - name: Start the machine with throwaway keys
+        run: |
+          password=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
+          echo "::add-mask::$password"
+          echo "RCL_TEST_SSH_PASSWORD=$password" >> "$GITHUB_ENV"
+          sh crates/rcl-rt/tests/ssh/keys.sh "$RUNNER_TEMP/ssh-keys"
+          RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/vm.sh "$RUNNER_TEMP/ssh-keys" "$RUNNER_TEMP/vm" >> "$GITHUB_ENV"
+
+      - name: Test the matrix
+        env:
+          RCL_TEST_MACHINES: ssh ssh_sudo
+        run: cargo test --no-fail-fast -p rcl-rt --test matrix -- ssh --show-output
+
+      - name: Test a reboot
+        if: ${{ !cancelled() }}
+        env:
+          RCL_TEST_SSH_REBOOT: "1"
+        run: cargo test -p rcl-rt --test ssh -- real_a_reboot --show-output
+
+      - name: Show the console of the machine
+        if: failure()
+        run: tail -n 200 "$RUNNER_TEMP/vm/console.log"

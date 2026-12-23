@@ -7,7 +7,8 @@
 //! standard error starts with the mark alone. What comes before is not the
 //! call's. A script whose output is a program's, `exec` and `read`, prints
 //! the mark and `go` on both outputs when the program starts. A failure is
-//! one line on the standard error with the mark and `fail`.
+//! one line on the standard error with the mark and `fail`. After `go` it
+//! says that the program could not start.
 
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Cursor, Read};
@@ -215,12 +216,7 @@ impl Call {
             return;
         }
         if side.go {
-            if !bytes.is_empty() {
-                sink(stream, bytes);
-                if kind == Kind::Program {
-                    side.program.extend_from_slice(bytes);
-                }
-            }
+            self.program(stream, bytes, sink);
             return;
         }
         side.body.extend_from_slice(bytes);
@@ -231,19 +227,59 @@ impl Call {
         side.go = true;
         if own {
             side.body.extend_from_slice(&program);
-        } else if !program.is_empty() {
-            sink(stream, &program);
-            if kind == Kind::Program {
-                side.program = program;
-            }
+        } else {
+            self.program(stream, &program, sink);
         }
     }
 
-    /// The failure that a script reported, if it did.
+    /// Takes what came after `go`: the output of the program, or what the
+    /// shell said if it could not start the program, with its report, which
+    /// the sink does not get.
+    fn program(&mut self, stream: Stream, bytes: &[u8], sink: &mut dyn FnMut(Stream, &[u8])) {
+        let side = match stream {
+            Stream::Stdout => &mut self.out,
+            Stream::Stderr => &mut self.err,
+        };
+        if self.kind == Kind::Program {
+            side.program.extend_from_slice(bytes);
+        }
+        let end = match stream {
+            Stream::Stderr => {
+                let before = self.err.program.len().saturating_sub(bytes.len());
+                self.report_of_shell(before)
+                    .map(|at| at.saturating_sub(before))
+            }
+            Stream::Stdout => None,
+        };
+        let bytes = &bytes[..end.unwrap_or(bytes.len())];
+        if !bytes.is_empty() {
+            sink(stream, bytes);
+        }
+    }
+
+    /// Where in the output of the program the shell reports that it could not
+    /// start it. Only a report that ends after `from` counts. No program
+    /// knows the mark. A shell says little before that, so a longer output is
+    /// not searched.
+    fn report_of_shell(&self, from: usize) -> Option<usize> {
+        let said = &self.err.program;
+        if self.kind != Kind::Program || said.len() > HEAD {
+            return None;
+        }
+        let report = format!("{} fail ", self.mark).into_bytes();
+        let from = from.saturating_sub(report.len());
+        find(&said[from..], &report).map(|at| from + at)
+    }
+
+    /// The failure that a script reported, if it did. The script of `exec`
+    /// can do that after `go`, if the program did not start.
     fn record(&self) -> Option<Failure> {
         let prefix = format!("{} fail ", self.mark).into_bytes();
-        let at = find(&self.err.body, &prefix)?;
-        let line = &self.err.body[at + prefix.len()..];
+        let (said_by, at) = match self.report_of_shell(0) {
+            Some(at) => (&self.err.program, at),
+            None => (&self.err.body, find(&self.err.body, &prefix)?),
+        };
+        let line = &said_by[at + prefix.len()..];
         let line = line.split(|b| *b == b'\n').next().unwrap_or_default();
         let line = String::from_utf8_lossy(line).into_owned();
         let mut fields = line.splitn(3, ' ');
@@ -252,9 +288,10 @@ impl Call {
         let text = fields.next().unwrap_or_default();
         let progress = match self.kind {
             Kind::Program => Progress::NotStarted,
+            Kind::Plain | Kind::Content if code == Code::INVALID_ARGUMENT.0 => Progress::NotStarted,
             Kind::Plain | Kind::Content => Progress::Completed,
         };
-        let message = with_said(text.to_owned(), &said(&self.err.body[..at]));
+        let message = with_said(text.to_owned(), &said(&said_by[..at]));
         Some(Failure::new(Code(code), progress, message).after_change(changed))
     }
 
@@ -326,7 +363,7 @@ impl Call {
     ) -> Result<Done, Failure> {
         while self.end.is_none() {
             if let Some(code) = watch.and_then(Watch::stop) {
-                let alone = self.kill(transport);
+                let alone = self.kill(transport, &mut |_, _| {});
                 let mut failure = ended(code);
                 if alone {
                     failure.message.push("; what its process started can go on");
@@ -379,11 +416,11 @@ impl Call {
                 return Err(failure);
             }
             if let Some(code) = watch.stop() {
-                let started = self.out.go || self.err.go;
                 let alone = match feed {
                     Some(_) => self.end(transport, (), output),
-                    None => self.kill(transport),
-                } && started;
+                    None => self.kill(transport, output),
+                };
+                let alone = alone && (self.out.go || self.err.go);
                 return Ok(ExecResult {
                     exit: Exit::Unknown,
                     stdout: std::mem::take(&mut self.out.program),
@@ -433,7 +470,7 @@ impl Call {
         let mut first = Vec::new();
         while !self.out.go && self.end.is_none() {
             if let Some(code) = watch.and_then(Watch::stop) {
-                self.kill(&*transport);
+                self.kill(&*transport, &mut |_, _| {});
                 return Err(ended(code));
             }
             self.step(poll(watch), &mut |stream, bytes| {
@@ -458,9 +495,12 @@ impl Call {
     }
 
     /// Ends the process of the call as [`signal`](Call::signal) does, and
-    /// lets it go. Without a signal, it can only close the channel. Gives
-    /// whether the signals go to the process alone and not to a group.
-    fn kill(&mut self, transport: &dyn Transport) -> bool {
+    /// lets it go. It first waits for the report of the shell: the process
+    /// can run already when the deadline passes, and nothing names it before
+    /// that. Without a signal, it can only close the channel. Gives whether
+    /// the signals go to the process alone and not to a group.
+    fn kill(&mut self, transport: &dyn Transport, output: &mut dyn FnMut(Stream, &[u8])) -> bool {
+        self.wait_for_report(output);
         let started = self.signal(transport);
         match self.channel.take() {
             Some(channel) if started => channel.detach(),
@@ -482,6 +522,7 @@ impl Call {
         input: T,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> bool {
+        self.wait_for_report(output);
         let signaled = self.signal(transport);
         drop(input);
         if signaled {
@@ -492,6 +533,17 @@ impl Call {
         }
         self.channel = None;
         self.alone()
+    }
+
+    /// Waits until the shell of the call has reported, [`GONE`] at most:
+    /// before that, there is no process to name. A call that ends early needs
+    /// this: its process would go on, and a script would take the end of its
+    /// input for the end of the content.
+    fn wait_for_report(&mut self, output: &mut dyn FnMut(Stream, &[u8])) {
+        let until = Instant::now() + GONE;
+        while self.report.is_none() && self.end.is_none() && Instant::now() < until {
+            self.step(Some(POLL), output);
+        }
     }
 
     /// Whether the shell of the call leads no group, so that a signal

@@ -584,7 +584,11 @@ impl Local {
             .process_group(0);
         empty_signal_mask(&mut command);
         let mut child = command.spawn().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => not_found(format!("{name}: {e}")),
+            // The program is there, so what is missing is the interpreter
+            // that its first line names.
+            std::io::ErrorKind::NotFound if program.exists() => start_failed(format!(
+                "{name} cannot be started: its interpreter does not exist"
+            )),
             _ => start_failed(format!("{name} cannot be started: {e}")),
         })?;
 

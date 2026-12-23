@@ -6,16 +6,16 @@
 # write.sh puts the new file in place only then. A call that fails or is
 # ended removes the new file.
 rcl_nt=
-trap '[ -z "$rcl_nt" ] || rm -f "$rcl_nt"' EXIT
+trap rcl_drop EXIT
 trap 'exit 143' TERM HUP INT PIPE
 if [ -n "$rcl_from" ]; then
-	[ -e "$rcl_from" ] || rcl_fail 5201 "cannot get its content: $rcl_from does not exist"
+	[ -e "$rcl_from" ] || rcl_absent "$rcl_from" "cannot get its content: $rcl_from "
 	[ -f "$rcl_from" ] || rcl_fail 5203 "cannot get its content: $rcl_from is $(rcl_kind "$rcl_from"), not a regular file"
 	{ true <"$rcl_from"; } 2>/dev/null || rcl_fail 5202 "cannot get its content: $rcl_from cannot be read"
 fi
 rcl_parent "$rcl_p"
 rcl_temp "$rcl_p" "$rcl_d"
-rcl_nt=$rcl_t
+rcl_nt=$rcl_t rcl_t=
 if [ -n "$rcl_from" ]; then
 	cat "$rcl_from" >"$rcl_nt" || rcl_fail 5204 "cannot get the content of $rcl_from in a new file"
 else

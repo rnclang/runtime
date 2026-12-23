@@ -3,6 +3,44 @@
 `cargo test --workspace --all-features` runs every test that CI runs. This
 page lists the checks that need a host that CI does not have.
 
+## The rules of operations.md on every machine
+
+`crates/rcl-rt/tests/matrix` holds one test for each rule of
+`spec/operations.md` about processes and files, and one for each rule of
+`spec/network.md`, section 10.4, about their input. The machine is the
+parameter of the test, so each rule runs on nine machines
+(design/runtime.md, section 4.7):
+
+| Machine | Where it runs |
+|---|---|
+| `local` | on every host |
+| `dash`, `bash`, `busybox` | the scripts of `posix` through a local transport, if the host has the shell |
+| `sudo` | `sudo` over `local`, with `RCL_TEST_SUDO_PASSWORD` |
+| `ssh`, `ssh_sudo` | the server of `RCL_TEST_SSH_PORT`, whose `sh` is `dash`, and `sudo` over it |
+| `alpine`, `alpine_sudo` | the server of `RCL_TEST_SSH_ALPINE_PORT`, whose shell and tools are BusyBox |
+
+A test has the name `MACHINE::RULE`, and a rule starts with the number of its
+section, so a failure such as `ssh_sudo::s4_2_5_a_new_file_gets_its_group_and_mode` names
+both. To run one rule on every machine, or every rule on one machine:
+
+```sh
+cargo test -p rcl-rt --test matrix s4_2
+cargo test -p rcl-rt --test matrix ssh_sudo::
+```
+
+A test on a machine that is not there passes and says `skipped`.
+`RCL_TEST_MACHINES` lists machines that have to be there, such as
+`RCL_TEST_MACHINES="ssh ssh_sudo"`; without one of them the tests fail. CI
+sets it in each job: `Check` runs the machines of the runner, `sudo and
+sudo-rs` runs `local` and `sudo` as a user whom `sudo` makes root, and `ssh`
+runs the four machines behind a server. The sections below tell how to
+start the servers by hand.
+
+Some rules need a file that only root can make, such as a directory that the
+user may not read. Such a part runs where the test can become root: on
+`local` with `RCL_TEST_SUDO_PASSWORD`, and behind a server. A new rule goes
+into this program, and not into a test of one machine.
+
 ## The SELinux label of a write
 
 `write` of the machine `local` gives a file that replaces another the
@@ -33,20 +71,20 @@ path, without a warning.
 ## The shells of `posix`
 
 `crates/rcl-rt/tests/posix.rs` runs the scripts of the machine `posix`
-through a transport that starts local processes, once with each of `dash`,
-`bash` and the shell of BusyBox, and with and without a process group that
-the transport gives the shell (design/runtime.md, section 4.3). A shell that
-the host lacks is skipped, and so is the arrangement that needs `setsid`,
-which macOS lacks. CI on Linux installs BusyBox and sets
-`RCL_TEST_SHELLS=all`, which turns a missing shell or `setsid` into a
-failure.
+through a transport that starts local processes, with each of `dash`,
+`bash` and the shell of BusyBox (design/runtime.md, section 4.3). It covers
+what the matrix cannot ask of every machine: a transport that breaks or
+waits, and a machine without `cmp`, `setsid` or a process group. A shell that
+the host lacks is skipped. CI on Linux installs BusyBox and sets
+`RCL_TEST_SHELLS=all`, which turns a missing shell into a failure.
 
 On macOS, run the tests in a Linux container to cover BusyBox and
 `setsid`:
 
 ```sh
 apt-get install -y busybox
-RCL_TEST_SHELLS=all cargo test -p rcl-rt --test posix
+RCL_TEST_SHELLS=all RCL_TEST_MACHINES="local dash bash busybox" \
+  cargo test -p rcl-rt --test posix --test matrix
 ```
 
 In a container whose first process does not wait for orphans, the processes
@@ -61,13 +99,16 @@ with `real_` need a real `sudo`: without a password, with one, with a wrong
 one, for a user that may not be used, and for a user that may not use
 `sudo`. They run only when `RCL_TEST_SUDO_PASSWORD` is set.
 
-The job `sudo and sudo-rs` of CI runs them in containers of Ubuntu 26.04,
-once with `sudo` and once with `sudo-rs`. To run them by hand, build the
-test program, then in a container of the same release, as root:
+The job `sudo and sudo-rs` of CI runs them and the machines `local` and
+`sudo` of the matrix in containers of Ubuntu 26.04, once with `sudo` and once
+with `sudo-rs`. To run them by hand, build the test programs, then in a
+container of the same release, as root:
 
 ```sh
 sh crates/rcl-rt/tests/sudo/setup.sh "$password"
 runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD="$password" ./rcl-sudo-test
+runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD="$password" \
+  RCL_TEST_MACHINES="local sudo" ./rcl-matrix-test local:: sudo::
 ```
 
 `setup.sh` makes the users and the rules of sudoers that the tests expect.
@@ -95,7 +136,7 @@ while another runs on the same connection, the same for a command that takes
 that reads nothing for some seconds (over one connection, behind one jump
 host, and two in opposite directions), TCP connections from the machine and
 its network settings, for a user and through `sudo`, a server with
-`AllowTcpForwarding no`, `posix` and `sudo` over ssh, a
+`AllowTcpForwarding no`, twelve calls at the same time, a
 program with sessions of `ssh` and `sudo`, and a session with
 `os: "darwin"` to the Linux machine of the server, which fails with
 `RCL5307` before any process runs there.
@@ -110,16 +151,17 @@ again and again, so it is a file of its own. Its test `real_` sends the file
 to the machine of the server and back. The tests need 2 GiB of free space
 for temporary files.
 
-The job `ssh` of CI starts the servers in containers of Debian 12 and runs
-the tests on the runner. To run them by hand, with Docker and the OpenSSH
-client tools:
+The job `ssh` of CI starts these servers in containers of Debian 12, and a
+third one for the matrix in a container of Alpine, and runs the tests on the
+runner. To run them by hand, with Docker and the OpenSSH client tools:
 
 ```sh
 password=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
 sh crates/rcl-rt/tests/ssh/keys.sh /tmp/rcl-ssh-keys
 RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/start.sh /tmp/rcl-ssh-keys
-RCL_TEST_SSH_PORT=<port it printed> RCL_TEST_SSH_KEYS=/tmp/rcl-ssh-keys \
-  RCL_TEST_SSH_PASSWORD=$password cargo test -p rcl-rt --test ssh --test stream_memory
+RCL_TEST_SSH_PORT=<port it printed> RCL_TEST_SSH_ALPINE_PORT=<port it printed> \
+  RCL_TEST_SSH_KEYS=/tmp/rcl-ssh-keys RCL_TEST_SSH_PASSWORD=$password \
+  cargo test -p rcl-rt --test ssh --test stream_memory --test matrix
 ```
 
 `start.sh` also prints `RCL_TEST_SSH_GATEWAY`, the address by which the
@@ -129,18 +171,49 @@ machine of the tests, and the first ssh server connects to them. That works
 only if Docker runs on the same machine, as in CI.
 
 `keys.sh` writes throwaway keys; the servers take only their public parts.
-`start.sh` publishes the port of the first server on 127.0.0.1 of the host
-of Docker. With a remote host of Docker, forward that port first, for
-example with `ssh -N -L 2222:127.0.0.1:<port> <host>`, and set
-`RCL_TEST_SSH_PORT=2222`. `DOCKER` names the docker command, such as
+`start.sh` publishes the ports of the first and of the third server on
+127.0.0.1 of the host of Docker. With a remote host of Docker, forward them
+first, for example with `ssh -N -L 2222:127.0.0.1:<port> <host>`, and set
+`RCL_TEST_SSH_PORT=2222`. `RCL_TEST_SSH_HOST` names another address than
+127.0.0.1 for the matrix. `DOCKER` names the docker command, such as
 `docker --context <name>`, and `RCL_TEST_SSH_PREFIX` the names of the
 containers and the network (default `rcl-ssh`). If it fails, it removes
 what it created; after the tests, remove the servers yourself:
 
 ```sh
-docker rm -f rcl-ssh-jump rcl-ssh-target
+docker rm -f rcl-ssh-jump rcl-ssh-target rcl-ssh-alpine
 docker network rm rcl-ssh
 ```
+
+## A reboot of a real system
+
+A container shares the boot id of its host, so no container can show that
+`reboot` restarts a system. The workflow `Virtual machine`
+(`.github/workflows/vm.yml`) starts Debian 13 in QEMU on a runner, runs the
+machines `ssh` and `ssh_sudo` of the matrix against it, and then the test
+`real_a_reboot_starts_the_system_again`. It runs every night, by hand
+(`gh workflow run vm.yml --ref <branch>`), and for a pull request with the
+label `vm`. Give that label to a change of `reboot` or of the scripts of
+`posix`.
+
+To run it by hand on Linux, with the packages `qemu-system-x86`,
+`qemu-utils`, `cloud-image-utils`, `curl` and the OpenSSH client:
+
+```sh
+password=$(head -c 12 /dev/urandom | base64 | tr -d '/+=')
+sh crates/rcl-rt/tests/ssh/keys.sh /tmp/rcl-ssh-keys
+RCL_TEST_SSH_PASSWORD=$password sh crates/rcl-rt/tests/ssh/vm.sh /tmp/rcl-ssh-keys /tmp/rcl-vm
+export RCL_TEST_SSH_PORT=2222 RCL_TEST_SSH_KEYS=/tmp/rcl-ssh-keys RCL_TEST_SSH_PASSWORD=$password
+cargo test -p rcl-rt --test matrix ssh
+RCL_TEST_SSH_REBOOT=1 cargo test -p rcl-rt --test ssh real_a_reboot
+kill "$(cat /tmp/rcl-vm/qemu.pid)"
+```
+
+`vm.sh` loads the image of a fixed release and checks its SHA-512. A user who
+may open `/dev/kvm` gets a machine in less than a minute; without KVM it
+takes some minutes.
+`RCL_TEST_SSH_REBOOT` is the consent to restart the machine at the port, so
+set it only for a machine that is there for this test.
 
 ## The https client
 

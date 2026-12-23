@@ -8,8 +8,8 @@ rcl_n=0
 while [ -L "$rcl_p" ]; do
 	rcl_n=$((rcl_n + 1))
 	[ $rcl_n -le 40 ] || rcl_fail 5204 'passes through more than 40 symbolic links'
-	rcl_t=$(readlink "$rcl_p" && printf .) || rcl_fail 5204 'is a link that cannot be read'
-	rcl_t=${rcl_t%??}
+	rcl_t=$(readlink -n "$rcl_p" && printf .) || rcl_fail 5204 'is a link that cannot be read'
+	rcl_t=${rcl_t%?}
 	case $rcl_t in
 	/*) rcl_p=$rcl_t ;;
 	*)
@@ -21,7 +21,10 @@ done
 printf '%s\0' "$rcl_p"
 if [ ! -e "$rcl_p" ]; then
 	rcl_parent "$rcl_p"
-	if [ -d "$rcl_d" ]; then printf 'dir\n'; else printf 'nodir\n'; fi
+	if [ -d "$rcl_d" ] && rcl_enter "$rcl_d"; then printf 'dir\n'; exit 0; fi
+	rcl_gone "$rcl_p"
+	[ -z "$rcl_y" ] || rcl_absent "$rcl_p"
+	printf 'nodir\n'
 	exit 0
 fi
 rcl_l=$(rcl_stat "$rcl_p") || rcl_fail 5204 'cannot be examined'

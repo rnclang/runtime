@@ -41,10 +41,9 @@ use rcl_rt::host::ssh::{Connection, Driver, Settings, Verify, known};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{
     ExecRequest, ExecResult, Exit, Failure, Machine, Network, Progress, Removal, Route, Source,
-    WriteRequest,
 };
-use rcl_rt::op::EXEC;
 use rcl_rt::op::contract::{session_ssh, session_sudo};
+use rcl_rt::op::{EXEC, REBOOT};
 use rcl_rt::session::Direct;
 use rcl_rt::session::ssh::SSH;
 use rcl_rt::session::sudo::SUDO;
@@ -1132,6 +1131,62 @@ fn real_a_machine_of_another_system_is_found_before_any_process() {
     );
 }
 
+/// `reboot` restarts a real system: the step ends when the machine has
+/// another boot id, and the sessions go on (operations.md, section 5.3).
+/// A container has the boot id of its host, so this test needs the virtual
+/// machine of `tests/ssh/vm.sh` and runs only with `RCL_TEST_SSH_REBOOT`.
+#[test]
+fn real_a_reboot_starts_the_system_again() {
+    if std::env::var_os("RCL_TEST_SSH_REBOOT").is_none() {
+        eprintln!("skipped: RCL_TEST_SSH_REBOOT is not set");
+        return;
+    }
+    let server = server_or_skip!();
+    let dir = Dir::new("reboot");
+    let rows = vec![
+        ssh_row("target"),
+        SessionRow::new(SessionKind::Managed, "root", Some(&SUDO)).via(SessionAddr::Row {
+            outward: 0,
+            index: 0,
+        }),
+    ];
+    let known = dir.join("known_hosts");
+    let password = Value::str(&server.password);
+    // /run is empty after a start of the system.
+    let look = "cat /proc/sys/kernel/random/boot_id; ls /run/rcl-reboot 2>/dev/null || echo gone";
+    let steps = vec![
+        bind(0, 1, server.row(&server.host, server.port, &known)),
+        bind(1, 2, vec![(session_sudo::PASSWORD, password)]),
+        exec_on(1, 3, &["touch", "/run/rcl-reboot"]),
+        exec_on(0, 4, &["sh", "-c", look]),
+        Step::Invoke(
+            Invocation::new(&REBOOT, at(5))
+                .policy(Policy::Timeout, lit(at(5), Value::duration(300 * SECOND)))
+                .target(SessionAddr::Row {
+                    outward: 0,
+                    index: 1,
+                }),
+        ),
+        exec_on(0, 6, &["sh", "-c", look]),
+        exec_on(1, 7, &["id", "-un"]),
+    ];
+    let mut sink = Lines::new();
+    let start = Instant::now();
+    let result = run_program(rows, steps, &mut sink);
+    eprintln!("{:?}: {:#?}", start.elapsed(), sink.lines);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let output = |line: u32| -> Vec<String> {
+        let prefix = format!("finished main.rcl:{line}:1 ");
+        let line = sink.lines.iter().find_map(|l| l.strip_prefix(&prefix));
+        let (_, output) = line.unwrap().split_once(' ').unwrap();
+        output.lines().map(str::to_owned).collect()
+    };
+    let (before, after) = (output(4), output(6));
+    assert_ne!(before[0], after[0], "the boot id");
+    assert_eq!((&*before[1], &*after[1]), ("/run/rcl-reboot", "gone"));
+    assert_eq!(output(7), ["root"]);
+}
+
 /// Twenty programs meet twenty new machines at the same moment: each has a
 /// driver of its own and adds its line under the lock of the file.
 #[test]
@@ -1400,37 +1455,14 @@ fn real_the_network_settings_of_a_user_and_of_root() {
     assert_eq!(got.store, b"the certificates of the test\n");
 }
 
+/// More calls at the same time than OpenSSH allows channels by default.
+/// `tests/matrix` has the rules of the machines over ssh.
 #[test]
-fn real_posix_and_sudo_over_ssh() {
+fn real_twelve_calls_at_the_same_time() {
     let server = server_or_skip!();
-    let dir = Dir::new("posix");
+    let dir = Dir::new("calls");
     let connection = open(&server.settings(server.port, &dir.join("known_hosts"))).unwrap();
-    let posix = machine(&connection);
-    let clock = SystemClock::new();
-    let watch = Watch {
-        clock: &clock,
-        deadline: Some(clock.elapsed() + 30 * SECOND),
-    };
-    let path = format!("/tmp/rcl-ssh-{}", std::process::id());
-    let content = b"line one\nline two\n".to_vec();
-    let written = posix
-        .write(
-            &WriteRequest {
-                path: path.clone(),
-                content: Some(content.clone()),
-                ..WriteRequest::default()
-            },
-            &watch,
-        )
-        .unwrap();
-    assert!(written.changed);
-    let mut read = Vec::new();
-    posix.read(&path).unwrap().read_to_end(&mut read).unwrap();
-    assert_eq!(read, content);
-    assert_eq!(posix.stat(&path).unwrap().unwrap().size, 18);
-
-    // More calls at the same time than OpenSSH allows channels by default.
-    let posix = Arc::new(posix);
+    let posix = Arc::new(machine(&connection));
     let calls: Vec<_> = (0..12)
         .map(|i| {
             let posix = Arc::clone(&posix);
@@ -1440,18 +1472,6 @@ fn real_posix_and_sudo_over_ssh() {
     for (i, call) in calls.into_iter().enumerate() {
         assert_eq!(call.join().unwrap(), format!("{i}\n"));
     }
-
-    let sudo = Sudo::new(
-        Arc::new(connection.clone()),
-        "root",
-        Some(server.password.as_bytes()),
-        Duration::from_secs(10),
-    )
-    .unwrap();
-    sudo.test(&watch).unwrap();
-    let root = Posix::new("sudo", Arc::new(sudo));
-    assert_eq!(output(&root, &["id", "-u"]), "0\n");
-    assert!(posix.remove(&path, rcl_rt::host::Removal::File).unwrap());
 }
 
 // The copies to slow programs guard against a stall that russh 0.66 had

@@ -553,45 +553,6 @@ fn a_failed_path_check_has_no_try_or_start_event() {
 }
 
 #[test]
-fn local_path_checks_count_a_dangling_link_and_leave_the_workdir_alone() {
-    let link = std::env::temp_dir().join(format!("rcl-dangling-{}", std::process::id()));
-    let path = link.to_str().unwrap();
-    let skip = exec(
-        strs(&["not-a-program"]),
-        vec![("creates", Value::str(path))],
-        None,
-    );
-    let run = exec(strs(&["true"]), vec![("removes", Value::str(path))], None);
-    std::os::unix::fs::symlink(link.with_extension("missing"), &link).unwrap();
-    let info = Local.stat(path);
-    let with_slash = Local.stat(&format!("{path}/"));
-    let skipped = result_on(&skip, &Local);
-    let executed = result_on(&run, &Local);
-    std::fs::remove_file(&link).unwrap();
-    assert_eq!(info.unwrap().unwrap().kind, FileKind::Link);
-    assert_eq!(with_slash.unwrap().unwrap().kind, FileKind::Link);
-    assert_eq!(field(&skipped, "status"), Value::str("skipped"));
-    assert_eq!(field(&executed, "status"), Value::str("success"));
-    assert_eq!(
-        field(&result_on(&run, &Local), "status"),
-        Value::str("skipped")
-    );
-
-    let p = exec(
-        strs(&["not-a-program"]),
-        vec![
-            ("workdir", Value::str("/")),
-            ("creates", Value::str("Cargo.toml")),
-        ],
-        None,
-    );
-    assert_eq!(
-        field(&result_on(&p, &Local), "status"),
-        Value::str("skipped")
-    );
-}
-
-#[test]
 fn stdin_reaches_the_machine_byte_for_byte() {
     for data in [b"".as_slice(), "café".as_bytes(), &[0, 0xff, 10]] {
         let input = Value::bytes(data.to_vec());
@@ -652,65 +613,6 @@ fn closing_stdin_does_not_terminate_a_native_program() {
     // SAFETY: setting SIG_DFL again returns the disposition after exec.
     let disposition = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     assert_eq!(disposition, libc::SIG_DFL);
-}
-
-#[test]
-fn exec_on_the_local_machine() {
-    let rows: Vec<(&str, Program, &str)> = vec![
-        (
-            "exit codes",
-            exec(
-                strs(&["sh", "-c", "echo out; echo err >&2; exit 3"]),
-                vec![("okCodes", ints(&[3]))],
-                None,
-            ),
-            r#"status="success" outcome="completed" changed=null attempts=1 exitCode=3 stdout="out\n" stderr="err\n" text="out""#,
-        ),
-        (
-            "an unaccepted exit code",
-            exec(strs(&["false"]), vec![], None),
-            r#"status="failed" outcome="completed" changed=null attempts=1 exitCode=1 stdout="" stderr="" text="""#,
-        ),
-        (
-            "a signal",
-            exec(strs(&["sh", "-c", "kill -KILL $$"]), vec![], None),
-            r#"status="failed" outcome="completed" changed=null attempts=1 exitCode=null stdout="" stderr="" text="""#,
-        ),
-        (
-            "output that is not UTF-8",
-            exec(strs(&["printf", "a\\377b\\t\\n"]), vec![], None),
-            "status=\"success\" outcome=\"completed\" changed=null attempts=1 exitCode=0 stdout=\"a\u{fffd}b\\t\\n\" stderr=\"\" text=\"a\u{fffd}b\"",
-        ),
-        (
-            "a program that is not found",
-            exec(strs(&["rcl-no-such-program"]), vec![], None),
-            r#"status="failed" outcome="notStarted" changed=false attempts=1 exitCode={"$missing":true} stdout={"$missing":true} stderr={"$missing":true} text={"$missing":true}"#,
-        ),
-        (
-            "env and workdir",
-            exec(
-                strs(&["sh", "-c", "printf '%s in %s' \"$RCL_TEST_VAR\" \"$PWD\""]),
-                vec![
-                    ("env", env(&[("RCL_TEST_VAR", "a value")])),
-                    ("workdir", Value::str("/")),
-                ],
-                None,
-            ),
-            r#"status="success" outcome="completed" changed=null attempts=1 exitCode=0 stdout="a value in /" stderr="" text="a value in /""#,
-        ),
-        (
-            "a working directory that does not exist",
-            exec(
-                strs(&["true"]),
-                vec![("workdir", Value::str("/no/such/dir"))],
-                None,
-            ),
-            r#"status="failed" outcome="notStarted" changed=false attempts=1 exitCode={"$missing":true} stdout={"$missing":true} stderr={"$missing":true} text={"$missing":true}"#,
-        ),
-    ];
-    for (name, program, want) in rows {
-        assert_eq!(summary(&result_on(&program, &Local)), want, "{name}");
-    }
 }
 
 /// Runs `program` and gives the result of its last step from the event
