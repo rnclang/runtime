@@ -380,6 +380,12 @@ fn end_group(group: &Group, clock: &dyn Clock, feed: &Feed) {
         let start = std::time::Instant::now();
         while !group.gone() {
             if start.elapsed() >= GRACE {
+                // macOS gives a signal to the members of a group one after
+                // the other. A shell whose child is dead could run its next
+                // command before its own signal comes. A stopped one cannot.
+                if cfg!(target_os = "macos") {
+                    let _ = group.signal(libc::SIGSTOP);
+                }
                 let _ = group.signal(libc::SIGKILL);
                 // The group is gone when its processes have been waited
                 // for: the leader by the thread that waits for it.
