@@ -11,7 +11,7 @@
 //! - the text of `message`, as it is;
 //! - for a failed step, a block with the code, the position, the message,
 //!   the machine, and for a process the command as a list, the exit code
-//!   and the end of its standard error;
+//!   and the end of both its outputs;
 //! - for an error inside a module, the module invocations that led to it;
 //! - without a terminal, one line each minute for a step that still runs:
 //!   the step, its machine and the time so far;
@@ -46,8 +46,8 @@ use crate::clock::Timestamp;
 use crate::diag::Code;
 use crate::value::{Kind, Value, json};
 
-/// How many lines of the standard error a failure block shows.
-const STDERR_LINES: usize = 10;
+/// How many lines of each output of a process a failure block shows.
+const OUTPUT_LINES: usize = 10;
 
 /// The width of the status column.
 const STATUS_WIDTH: usize = 8;
@@ -418,9 +418,8 @@ impl<W: Write + Send> Text<W> {
                     .unwrap_or_default()
             };
             let (code, name, message) = (text("code"), text("name"), text("message"));
-            let stderr = field("stderr");
             let at = error.and_then(|e| e.at.as_ref()).unwrap_or(step.at);
-            self.block(&indent, &code, &name, Some(at), &message, None)?;
+            self.block(&indent, &code, &name, Some(at), &message)?;
             let inner = format!("{indent}  ");
             if let Some(inside) = error.and_then(|e| e.inside.as_ref()) {
                 writeln!(self.out, "{inner}inside the operation at {inside}")?;
@@ -434,7 +433,9 @@ impl<W: Write + Send> Text<W> {
             if let Some(code) = field("exitCode").as_ref().and_then(Value::as_int) {
                 writeln!(self.out, "{inner}exit code: {code}")?;
             }
-            self.stderr_tail(&inner, stderr.as_ref())?;
+            for name in ["stdout", "stderr"] {
+                self.tail(&inner, name, field(name).as_ref())?;
+            }
             self.shown = Some((code, at.clone()));
         }
         self.out.flush()
@@ -448,7 +449,6 @@ impl<W: Write + Send> Text<W> {
         name: &str,
         at: Option<&Position>,
         message: &str,
-        stderr: Option<&Value>,
     ) -> io::Result<()> {
         let inner = format!("{indent}  ");
         let code = self.paint("1;31", code);
@@ -459,16 +459,17 @@ impl<W: Write + Send> Text<W> {
         for line in message.lines() {
             writeln!(self.out, "{inner}{line}")?;
         }
-        self.stderr_tail(&inner, stderr)
+        Ok(())
     }
 
-    /// The end of the standard error of a process, in a block.
-    fn stderr_tail(&mut self, inner: &str, stderr: Option<&Value>) -> io::Result<()> {
-        let stderr = stderr.and_then(Value::as_str).unwrap_or_default();
-        let lines: Vec<&str> = stderr.lines().collect();
+    /// The end of the output `name` of a process, in a block. A sensitive
+    /// output is no text, so it is not shown.
+    fn tail(&mut self, inner: &str, name: &str, output: Option<&Value>) -> io::Result<()> {
+        let output = output.and_then(Value::as_str).unwrap_or_default();
+        let lines: Vec<&str> = output.lines().collect();
         if !lines.is_empty() {
-            writeln!(self.out, "{inner}stderr:")?;
-            let skip = lines.len().saturating_sub(STDERR_LINES);
+            writeln!(self.out, "{inner}{name}:")?;
+            let skip = lines.len().saturating_sub(OUTPUT_LINES);
             if skip > 0 {
                 writeln!(self.out, "{inner}  ... {skip} lines before")?;
             }
@@ -489,7 +490,7 @@ impl<W: Write + Send> Text<W> {
         let word = self.paint(Status::Failed.color(), label(outcome));
         writeln!(self.out, "{word} {name}")?;
         let code = e.code.to_string();
-        self.block("", &code, e.code.name(), e.at.as_ref(), &e.message, None)?;
+        self.block("", &code, e.code.name(), e.at.as_ref(), &e.message)?;
         self.out.flush()
     }
 
@@ -540,7 +541,7 @@ impl<W: Write + Send> Text<W> {
             if !same && !self.host_failed {
                 let word = self.paint(Status::Failed.color(), "error");
                 writeln!(self.out, "{word}")?;
-                self.block("", &code, e.code.name(), e.at.as_ref(), &e.message, None)?;
+                self.block("", &code, e.code.name(), e.at.as_ref(), &e.message)?;
                 if let Some(inside) = &e.inside {
                     writeln!(self.out, "  inside the operation at {inside}")?;
                 }

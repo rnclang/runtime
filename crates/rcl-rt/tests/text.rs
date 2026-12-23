@@ -115,6 +115,22 @@ fn every_status(clock: &'static ManualClock) -> Program {
     }
 }
 
+/// A process that fails, with an output that is sensitive.
+fn sensitive_output() -> Program {
+    let cmd = Value::list(vec![Value::str("migrate"), Value::str("--all")]);
+    let step = Invocation::new(&EXEC, Pos(5))
+        .arg("cmd", lit(5, cmd))
+        .unwrap()
+        .sensitive(vec!["stdout".into()]);
+    Program {
+        positions: positions(),
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(0, vec![Step::Invoke(step)]),
+        },
+    }
+}
+
 /// A run that fails outside a step, in an entry of `values`.
 fn failing_value() -> Program {
     let bad = Expr::new(Pos(6), |_, _| {
@@ -149,10 +165,11 @@ fn failing_value() -> Program {
 fn render(program: impl FnOnce(&'static ManualClock) -> Program, style: Style) -> String {
     let clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(Timestamp::default())));
     let program = program(clock);
+    let stdout = "Applying 0041_accounts\nthe table accounts is locked";
     let stderr: String = (1..=12).map(|i| format!("error line {i}\n")).collect();
     let machine = Scripted::new(
         "local",
-        vec![ExecEntry::exit(&["migrate", "--all"], 2, "", &stderr)],
+        vec![ExecEntry::exit(&["migrate", "--all"], 2, stdout, &stderr)],
     );
     let mut sink = Text::new(Vec::new(), style);
     let mut env = Env {
@@ -213,6 +230,14 @@ fn no_color_on_a_terminal() {
         got.contains("running Install the package\r\x1b[2Kchanged Install the package (2.5s)\n"),
         "{got:?}"
     );
+}
+
+#[test]
+fn a_sensitive_output_is_not_in_the_block_of_a_failure() {
+    let got = render(|_| sensitive_output(), Style::default());
+    assert!(got.contains("  stderr:\n    ... 2 lines before\n"), "{got}");
+    assert!(!got.contains("stdout"), "{got}");
+    assert!(!got.contains("accounts"), "{got}");
 }
 
 #[test]
