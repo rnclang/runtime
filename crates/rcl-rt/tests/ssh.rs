@@ -443,14 +443,8 @@ fn real_unknown_changed_revoked_and_given_keys() {
     open(&settings).unwrap();
 
     // A hashed name, as ssh-keygen -H writes it.
-    let hashed = Command::new("ssh-keygen")
-        .arg("-H")
-        .arg("-f")
-        .arg(&known)
-        .output()
-        .expect("ssh-keygen");
-    assert!(hashed.status.success(), "{hashed:?}");
-    assert!(fs::read_to_string(&known).unwrap().starts_with("|1|"));
+    let text = hashed(&dir, &fs::read_to_string(&known).unwrap());
+    fs::write(&known, text).unwrap();
     open(&settings).unwrap();
 
     // Another key for the same name.
@@ -485,6 +479,117 @@ fn real_unknown_changed_revoked_and_given_keys() {
     let failure = assert_failure(open(&settings), Code::HOST_KEY_REJECTED, "hostKey");
     assert!(failure.message.contains(&key.fingerprint()), "{failure}");
     assert!(!unused.exists());
+}
+
+/// `text`, a file of known hosts, with hashed names, as `ssh-keygen -H`
+/// writes it.
+fn hashed(dir: &Dir, text: &str) -> String {
+    let path = dir.join("to_hash");
+    fs::write(&path, text).unwrap();
+    let done = Command::new("ssh-keygen")
+        .arg("-H")
+        .arg("-f")
+        .arg(&path)
+        .output()
+        .expect("ssh-keygen");
+    assert!(done.status.success(), "{done:?}");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("|1|"), "{text}");
+    text
+}
+
+/// The servers have a key of the type `ssh-ed25519`, which a client prefers,
+/// and one of the type `ssh-rsa`. A machine that the file knows by one of
+/// them shows that key.
+#[test]
+fn real_the_types_that_the_file_has_for_a_machine() {
+    let server = server_or_skip!();
+    let dir = Dir::new("types");
+    let known = dir.join("known_hosts");
+    let driver = Driver::new();
+    let jump = open_with(
+        &driver,
+        &server.settings(server.port, &dir.join("jump")),
+        None,
+    )
+    .unwrap();
+    let direct = server.settings(server.port, &known);
+    let mut through = server.settings(22, &known);
+    through.host = "target".to_owned();
+    let public = |file: &str| {
+        known::Key::parse(&fs::read_to_string(server.keys.join(file)).unwrap()).unwrap()
+    };
+
+    for (mut settings, via) in [(direct, None), (through, Some(&jump))] {
+        let name = known::name(&settings.host, settings.port);
+        let first = open_with(&driver, &settings, via).unwrap();
+        for file in ["ssh_host_ed25519_key.pub", "ssh_host_rsa_key.pub"] {
+            let text = output(&machine(&first), &["cat", &format!("/etc/ssh/{file}")]);
+            let key = known::Key::parse(&text).unwrap();
+            let line = format!("{name} {}\n", key.text());
+            for text in [hashed(&dir, &line), line] {
+                fs::write(&known, &text).unwrap();
+                for verify in [Verify::Known, Verify::New] {
+                    settings.verify = verify;
+                    open_with(&driver, &settings, via).unwrap();
+                    assert_eq!(fs::read_to_string(&known).unwrap(), text);
+                }
+            }
+            settings.host_key = Some(key.text());
+            open_with(&driver, &settings, via).unwrap();
+            settings.host_key = None;
+
+            // Another key of this type: the machine shows its own, although
+            // it has a key of the other type too.
+            let other = public(if key.kind == "ssh-rsa" {
+                "id_rsa.pub"
+            } else {
+                "id_ed25519.pub"
+            });
+            assert_eq!(other.kind, key.kind);
+            fs::write(&known, format!("{name} {}\n", other.text())).unwrap();
+            for verify in [Verify::Known, Verify::New] {
+                settings.verify = verify;
+                let result = open_with(&driver, &settings, via);
+                let failure = assert_failure(result, Code::HOST_KEY_REJECTED, "differs");
+                for part in [other.fingerprint(), key.fingerprint()] {
+                    assert!(
+                        failure.message.contains(&part),
+                        "{failure} does not say {part}"
+                    );
+                }
+            }
+        }
+
+        // A type that the machine does not have.
+        let lost = public("id_agent.pub");
+        assert_eq!(lost.kind, "ecdsa-sha2-nistp256");
+        let text = format!("{name} {}\n", lost.text());
+        fs::write(&known, &text).unwrap();
+        let place = format!(
+            "{} has ecdsa-sha2-nistp256 for {name}, the machine offers ",
+            known.display()
+        );
+        for (verify, host_key, says) in [
+            (Verify::Known, None, place.as_str()),
+            (Verify::New, None, place.as_str()),
+            (
+                Verify::Known,
+                Some(lost.text()),
+                "hostKey is ecdsa-sha2-nistp256, the machine offers ",
+            ),
+        ] {
+            settings.verify = verify;
+            settings.host_key = host_key;
+            let result = open_with(&driver, &settings, via);
+            let failure = assert_failure(result, Code::HOST_KEY_REJECTED, says);
+            let (_, offered) = failure.message.split_once(says).unwrap();
+            let mut offered: Vec<&str> = offered.split(", ").collect();
+            offered.sort_unstable();
+            assert_eq!(offered, ["ssh-ed25519", "ssh-rsa"], "{failure}");
+            assert_eq!(fs::read_to_string(&known).unwrap(), text);
+        }
+    }
 }
 
 #[test]

@@ -234,8 +234,8 @@ pub fn check(text: &str, name: &str, key: &Key) -> Verdict {
 }
 
 /// The types of the keys that `text` holds for `name`, in the order of
-/// their first lines, without revoked keys. A client asks for these types
-/// first, so that a machine shows a key that the file can confirm.
+/// their first lines, without revoked keys. A client asks for these types,
+/// so that a machine shows a key that the file can confirm.
 pub fn kinds(text: &str, name: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for e in entries(text, name) {
