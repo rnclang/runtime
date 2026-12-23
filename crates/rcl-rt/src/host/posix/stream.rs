@@ -143,7 +143,7 @@ impl Posix {
 
     /// Copies `source` to the call until the end of either, and gives the
     /// number of bytes. A source that fails and a limit that passes end the
-    /// call.
+    /// call; the failure says whether that removed the new file.
     fn send(
         &self,
         call: &mut Call,
@@ -196,7 +196,10 @@ impl Posix {
                     }
                     Err(e) => {
                         call.end(&*self.transport, to, &mut |_, _| {});
-                        return Err(Failure::of_content(e));
+                        return Err(Failure {
+                            untouched: call.cleaned(),
+                            ..Failure::of_content(e)
+                        });
                     }
                 },
             };

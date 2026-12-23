@@ -121,6 +121,7 @@ rules! {
     sources {
         n10_4_a_file_gets_its_content_from_a_source
         n10_4_a_source_that_fails_leaves_the_target
+        n10_4_a_stop_of_a_source_says_whether_nothing_changed
         n10_4_a_comparison_writes_nothing
         n10_4_a_program_gets_its_input_from_a_source
         n10_4_a_program_never_sees_the_end_of_a_part

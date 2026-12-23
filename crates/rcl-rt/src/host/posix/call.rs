@@ -33,6 +33,10 @@ const KILLER_START: Duration = Duration::from_secs(10);
 /// slow connection.
 pub(super) const GONE: Duration = Duration::from_secs(10);
 
+/// The exit code of the script of `receive` that could not remove its new
+/// file.
+const LEFT: i32 = 144;
+
 /// The limits of work that a call still does when its own limits have
 /// passed: to end its process and to remove what it left. Nothing cancels
 /// it, and it has a deadline of its own.
@@ -373,8 +377,11 @@ impl Call {
     /// it makes the file: so a shell that `TERM` ended had made none. Nobody
     /// knows it after `KILL`, or when the end did not come.
     pub(super) fn cleaned(&self) -> bool {
-        let term = Exit::Signal(libc::SIGTERM);
-        matches!(self.end, Some(End::Exit(exit)) if exit == term || matches!(exit, Exit::Code(_)))
+        match self.end {
+            Some(End::Exit(Exit::Code(code))) => code != LEFT,
+            Some(End::Exit(Exit::Signal(signal))) => signal == libc::SIGTERM,
+            _ => false,
+        }
     }
 
     /// What a script of the kind `Plain` printed so far.

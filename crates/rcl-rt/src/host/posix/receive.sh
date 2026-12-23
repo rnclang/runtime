@@ -4,9 +4,9 @@
 # content of that file. Prints the path of the new file, a NUL and its size.
 # Nothing here changes rcl_p: the runtime knows how many bytes it sent, and
 # write.sh puts the new file in place only then. A call that fails or is
-# ended removes the new file.
+# ended removes the new file, and ends with 144 if it cannot.
 rcl_nt=
-trap rcl_drop EXIT
+trap 'rcl_drop || exit 144' EXIT
 trap 'exit 143' TERM HUP INT PIPE
 if [ -n "$rcl_from" ]; then
 	[ -e "$rcl_from" ] || rcl_absent "$rcl_from" "cannot get its content: $rcl_from "

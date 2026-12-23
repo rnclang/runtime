@@ -24,13 +24,14 @@ fn bytes(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// What a [`Slow`] does after its bytes. A reader that stalls lets the
-/// deadline of the call pass, if it has the clock.
+/// What a [`Slow`] does after its bytes.
 #[derive(Clone, Copy)]
 enum Then<'a> {
     End,
     Fail(Code, Progress),
-    Stall(Option<&'a ManualClock>),
+    Stall,
+    /// Each read calls the function and gives its error.
+    Call(&'a (dyn Fn() -> io::Error + Sync)),
 }
 
 /// A reader that gives odd pieces and has to wait between them.
@@ -52,13 +53,11 @@ impl Read for Slow<'_> {
             Then::Fail(code, progress) if n == 0 => {
                 Err(Failure::new(code, progress, "the source broke").into())
             }
-            Then::Stall(clock) if n == 0 => {
+            Then::Stall if n == 0 => {
                 std::thread::sleep(Duration::from_millis(1));
-                if let Some(clock) = clock {
-                    clock.advance(SECOND);
-                }
                 Err(io::ErrorKind::WouldBlock.into())
             }
+            Then::Call(error) if n == 0 => Err(error()),
             _ => Ok(n),
         }
     }
@@ -156,7 +155,6 @@ pub fn n10_4_a_source_that_fails_leaves_the_target(on: &On) {
     let half = bytes(100_000);
     let fails = |code, progress| Then::Fail(code, progress);
     let done = Progress::Completed;
-    let stalled = clock();
     let rows = [
         (
             "after a part",
@@ -194,19 +192,9 @@ pub fn n10_4_a_source_that_fails_leaves_the_target(on: &On) {
             Code::FILE_ERROR,
             done,
         ),
-        // The last row, because it lets the deadline pass.
-        (
-            "a deadline",
-            reader(&half, Then::Stall(Some(&stalled))),
-            Code::TIMEOUT,
-            Progress::Unknown,
-        ),
     ];
     for (row, source, code, progress) in rows {
-        let failure = write(on, "to", source, &stalled).expect_err(row);
-        // The machine says that nothing changed, though the outcome of a
-        // deadline is always unknown.
-        assert_eq!(failure.untouched, code == Code::TIMEOUT, "{row}");
+        let failure = write(on, "to", source, &clock()).expect_err(row);
         assert_eq!(
             (failure.code, failure.progress, failure.changed),
             (code, progress, false),
@@ -214,6 +202,51 @@ pub fn n10_4_a_source_that_fails_leaves_the_target(on: &On) {
         );
         assert_eq!(on.get("to"), before, "{row}");
         assert_eq!(on.names("."), ["dir", "to"], "{row}");
+    }
+}
+
+/// The outcome of a deadline is unknown, also when it passes while the
+/// content arrives. The machine says that nothing changed only if the new
+/// file next to the target is gone.
+pub fn n10_4_a_stop_of_a_source_says_whether_nothing_changed(on: &On) {
+    for reported in [false, true] {
+        for stuck in [false, true] {
+            if stuck && on.is_root() {
+                eprintln!("skipped: root can always remove the new file");
+                continue;
+            }
+            let row = format!("the source reports it: {reported}, no removal: {stuck}");
+            on.sh("rm -rf dir && mkdir dir", &[]);
+            on.put("dir/to", "old", 0o644);
+            let before = on.get("dir/to");
+            let clock = clock();
+            let stop = || {
+                // The new file is there before the stop, however slow the
+                // machine is. The call goes on while the source waits.
+                if on.names("dir").len() < 2 {
+                    return io::ErrorKind::WouldBlock.into();
+                }
+                if stuck {
+                    on.sh("chmod 500 dir", &[]);
+                }
+                if reported {
+                    return Failure::new(Code::TIMEOUT, Progress::Unknown, "it stopped").into();
+                }
+                clock.advance(SECOND);
+                io::ErrorKind::WouldBlock.into()
+            };
+            let source = reader(&bytes(100_000), Then::Call(&stop));
+            let failure = write(on, "dir/to", source, &clock).expect_err(&row);
+            assert_eq!(
+                (failure.code, failure.progress, failure.changed),
+                (Code::TIMEOUT, Progress::Unknown, false),
+                "{row}: {failure}"
+            );
+            assert_eq!(failure.untouched, !stuck, "{row}");
+            assert_eq!(on.names("dir").len(), 1 + usize::from(stuck), "{row}");
+            on.sh("chmod 700 dir", &[]);
+            assert_eq!(on.get("dir/to"), before, "{row}");
+        }
     }
 }
 
@@ -279,7 +312,7 @@ pub fn n10_4_a_program_gets_its_input_from_a_source(on: &On) {
         assert!(on.get("copy").content == content, "the input differs");
     }
     // A program that ends early does not wait for the rest.
-    let r = exec(on, "exit 3", reader(b"a", Then::Stall(None))).unwrap();
+    let r = exec(on, "exit 3", reader(b"a", Then::Stall)).unwrap();
     assert_eq!(r.exit, Exit::Code(3));
     // Without a source that can be read, no program starts.
     for (source, code) in [
@@ -307,7 +340,7 @@ pub fn n10_4_a_program_never_sees_the_end_of_a_part(on: &On) {
     assert_ne!(failure.progress, Progress::Completed, "{failure}");
 
     let script = "trap '' TERM; echo ready; cat >/dev/null; : >whole";
-    let r = exec(on, script, reader(b"half", Then::Stall(None))).unwrap();
+    let r = exec(on, script, reader(b"half", Then::Stall)).unwrap();
     assert_eq!(r.stopped, Some(Code::TIMEOUT));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(on.found("whole"), None, "a program saw an end");

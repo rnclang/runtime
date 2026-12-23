@@ -93,9 +93,9 @@ pub struct Failure<M = Message> {
     /// Whether a change was made before the failure (operations.md,
     /// chapter 4): the field `changed` of the result.
     pub changed: bool,
-    /// Whether no call that can change the machine was sent before the
-    /// failure. Then nothing changed for certain, also if the outcome is
-    /// unknown.
+    /// Whether nothing changed for certain, also if the outcome is unknown:
+    /// no call that can change the machine was sent before the failure, or
+    /// what the call made next to its target is gone.
     pub untouched: bool,
 }
 
