@@ -1,7 +1,8 @@
 # mkdir: creates the directory rcl_p and those on the way. The directory
 # itself is created so that only the user of the session can use it, then
 # gets the owner rcl_user and the group rcl_group, if any, and then the mode
-# rcl_mode.
+# rcl_mode. If another writer made something at rcl_p in the meantime, the
+# script prints "found" and rcl_c, and the runtime looks at it.
 rcl_known
 rcl_parent "$rcl_p"
 rcl_up=$rcl_d
@@ -15,14 +16,31 @@ if [ ! -d "$rcl_a" ]; then
 	[ -n "$rcl_y" ] && rcl_absent "$rcl_a" 'cannot be created: a directory on the way '
 	rcl_fail 5203 'cannot be created: something on the way is not a directory'
 fi
-if [ "$rcl_a" != "$rcl_up" ]; then
-	mkdir -p "$rcl_up" || rcl_fail "$(rcl_why "$rcl_a")" 'cannot be created: a directory on the way cannot be created'
-	rcl_c=1
-fi
-(
+# One directory after the other, from the top: a failure says whether one was
+# created, and another writer can create the same ones at the same time.
+while [ ! -d "$rcl_up" ]; do
+	rcl_a=$rcl_up
+	rcl_parent "$rcl_a"
+	while [ ! -d "$rcl_d" ]; do
+		rcl_a=$rcl_d
+		rcl_parent "$rcl_a"
+	done
+	if mkdir "$rcl_a"; then
+		rcl_c=1
+	elif [ ! -d "$rcl_a" ]; then
+		rcl_fail "$(rcl_why "$rcl_d")" 'cannot be created: a directory on the way cannot be created'
+	fi
+done
+if ! (
 	umask 077
 	mkdir "$rcl_p"
-) || rcl_fail "$(rcl_why "$rcl_up")" 'cannot be created'
+); then
+	if [ -e "$rcl_p" ] || [ -L "$rcl_p" ]; then
+		printf 'found %s\n' "$rcl_c"
+		exit 0
+	fi
+	rcl_fail "$(rcl_why "$rcl_up")" 'cannot be created'
+fi
 rcl_c=1
 if [ -n "$rcl_user$rcl_group" ]; then
 	rcl_chown "$rcl_p" || rcl_fail 5202 'cannot get the owner or the group'

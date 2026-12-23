@@ -116,6 +116,22 @@ fn every_status(clock: &'static ManualClock) -> Program {
     }
 }
 
+/// A process that fails, with an output that is sensitive.
+fn sensitive_output() -> Program {
+    let cmd = Value::list(vec![Value::str("migrate"), Value::str("--all")]);
+    let step = Invocation::new(&EXEC, Pos(5))
+        .arg("cmd", lit(5, cmd))
+        .unwrap()
+        .sensitive(vec!["stdout".into()]);
+    Program {
+        positions: positions(),
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(0, vec![Step::Invoke(step)]),
+        },
+    }
+}
+
 /// A run that fails outside a step, in an entry of `values`.
 fn failing_value() -> Program {
     let bad = Expr::new(Pos(6), |_, _| {
@@ -151,10 +167,11 @@ fn failing_value() -> Program {
 fn render(program: impl FnOnce(&'static ManualClock) -> Program, style: Style) -> String {
     let clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(Timestamp::default())));
     let program = program(clock);
+    let stdout = "Applying 0041_accounts\nthe table accounts is locked";
     let stderr: String = (1..=12).map(|i| format!("error line {i}\n")).collect();
     let machine = Scripted::new(
         "local",
-        vec![ExecEntry::exit(&["migrate", "--all"], 2, "", &stderr)],
+        vec![ExecEntry::exit(&["migrate", "--all"], 2, stdout, &stderr)],
     );
     let mut sink = Text::new(Vec::new(), style);
     let mut env = Env {
@@ -215,6 +232,14 @@ fn no_color_on_a_terminal() {
         got.contains("running Install the package\r\x1b[2Kchanged Install the package (2.5s)\n"),
         "{got:?}"
     );
+}
+
+#[test]
+fn a_sensitive_output_is_not_in_the_block_of_a_failure() {
+    let got = render(|_| sensitive_output(), Style::default());
+    assert!(got.contains("  stderr:\n    ... 2 lines before\n"), "{got}");
+    assert!(!got.contains("stdout"), "{got}");
+    assert!(!got.contains("accounts"), "{got}");
 }
 
 #[test]
@@ -317,15 +342,8 @@ fn a_skipped_step_with_a_title() {
     );
 }
 
-/// Two iterations run the same step on machines of one name, each on a
-/// thread of its own. The block of a failure has the command of that try.
-#[test]
-fn a_failure_has_the_command_of_its_own_try() {
-    let at = Position::new("deploy.rcl", 3, 5);
-    let step = StepInfo {
-        machine: Some("10.0.0.1"),
-        ..StepInfo::new(&at, "exec", 0)
-    };
+/// The result of an `exec` that failed.
+fn failed_exec() -> Value {
     let mut fields = vec![
         Value::from_static("failed"),
         Value::from_static("completed"),
@@ -338,7 +356,19 @@ fn a_failure_has_the_command_of_its_own_try() {
         Value::NULL,
     ];
     fields.extend([Value::MISSING; 5]);
-    let result = Value::record(&rcl_rt::op::contract::EXEC_RESULT, fields);
+    Value::record(&rcl_rt::op::contract::EXEC_RESULT, fields)
+}
+
+/// Two iterations run the same step on machines of one name, each on a
+/// thread of its own. The block of a failure has the command of that try.
+#[test]
+fn a_failure_has_the_command_of_its_own_try() {
+    let at = Position::new("deploy.rcl", 3, 5);
+    let step = StepInfo {
+        machine: Some("10.0.0.1"),
+        ..StepInfo::new(&at, "exec", 0)
+    };
+    let result = failed_exec();
     let sink = Mutex::new(Text::new(Vec::new(), Style::default()));
     let time = Timestamp::default();
     let started = |word: &str| {
@@ -381,4 +411,110 @@ fn a_failure_has_the_command_of_its_own_try() {
     let commands: Vec<&str> = got.lines().filter(|l| l.contains("command")).collect();
     let want = ["  command: [\"first\"]", "  command: [\"second\"]"];
     assert_eq!(commands, want, "{got}");
+}
+
+/// What the text sink is told about a step.
+#[derive(Clone, Copy)]
+enum Told {
+    Started(&'static str),
+    Waits,
+    Failed,
+}
+
+/// The block of a failure shows the command of the step that failed, and no
+/// command for a step that is no process or that had no try.
+#[test]
+fn a_failure_has_no_command_of_another_step() {
+    use Told::{Failed, Started, Waits};
+    let lines: Vec<Position> = (1..=3).map(|l| Position::new("a.rcl", l, 1)).collect();
+    let exec = StepInfo::new(&lines[0], "exec", 1);
+    let group = StepInfo {
+        group: true,
+        ..StepInfo::new(&lines[1], "group", 0)
+    };
+    let module = StepInfo {
+        module: Some("site.rcl"),
+        ..StepInfo::new(&lines[1], "site", 0)
+    };
+    let file = StepInfo::new(&lines[2], "file", 0);
+    let hook = StepInfo::new(&lines[2], "exec", 1);
+    let rows = [
+        (
+            "a step without a try after a process",
+            vec![(exec, Started("one")), (exec, Failed), (file, Failed)],
+            vec!["one"],
+        ),
+        (
+            "a group whose hook ran a process",
+            vec![
+                (group, Started("")),
+                (exec, Started("one")),
+                (exec, Failed),
+                (hook, Started("hook")),
+                (hook, Failed),
+                (group, Failed),
+            ],
+            vec!["one", "hook"],
+        ),
+        (
+            "a module with a parameter cmd",
+            vec![(module, Started("its argument")), (module, Failed)],
+            vec![],
+        ),
+        (
+            "a process that fails while it waits for its next try",
+            vec![(exec, Started("one")), (exec, Waits), (exec, Failed)],
+            vec!["one"],
+        ),
+        (
+            "a process that was tried twice",
+            vec![
+                (exec, Started("one")),
+                (exec, Waits),
+                (exec, Started("two")),
+                (exec, Failed),
+            ],
+            vec!["two"],
+        ),
+    ];
+    let result = failed_exec();
+    let time = Timestamp::default();
+    for (name, told, want) in rows {
+        let mut sink = Text::new(Vec::new(), Style::default());
+        for (step, what) in told {
+            match what {
+                Started(word) => {
+                    let cmd = [("cmd", Value::list(vec![Value::str(word)]))];
+                    sink.event(&Event::Started {
+                        time,
+                        step,
+                        attempt: 1,
+                        args: if word.is_empty() { &[] } else { &cmd },
+                    });
+                }
+                Waits => sink.event(&Event::Waiting {
+                    time,
+                    step,
+                    attempt: 1,
+                    wait: 1_000_000_000,
+                    session: None,
+                }),
+                Failed => sink.event(&Event::Finished {
+                    time,
+                    step,
+                    attempt: 1,
+                    result: &result,
+                    error: None,
+                    dry: DryEnd::default(),
+                }),
+            }
+        }
+        let got = String::from_utf8(sink.into_inner()).unwrap();
+        let commands: Vec<&str> = got
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("command: "))
+            .collect();
+        let want: Vec<String> = want.iter().map(|w| format!("[\"{w}\"]")).collect();
+        assert_eq!(commands, want, "{name}: {got}");
+    }
 }

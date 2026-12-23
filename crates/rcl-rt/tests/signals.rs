@@ -6,12 +6,13 @@
 //! start while the program has one thread: with the argument `--program`,
 //! this binary runs a scenario through `rcl_rt::cli::main` whose step runs
 //! `sleep 60` in a child, and with `--arguments` it runs it with a file of
-//! arguments that nobody writes. The file has no test harness for that
-//! reason.
+//! arguments that nobody writes. With `--pipes` it is a program whose
+//! outputs nobody reads. The file has no test harness for that reason.
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rcl_rt::Pos;
@@ -31,6 +32,11 @@ fn main() {
         let argv = [OsString::from("--args-file"), args[2].clone()];
         std::process::exit(program(Path::new("/nonexistent"), &argv));
     }
+    if args.get(1).is_some_and(|a| a == "--pipes") {
+        std::process::exit(piped(&args[2], &args[3..]));
+    }
+    a_run_goes_on_when_nobody_reads_its_outputs();
+    println!("test a_run_goes_on_when_nobody_reads_its_outputs ... ok");
     a_signal_cancels_the_run_and_ends_its_processes();
     println!("test a_signal_cancels_the_run_and_ends_its_processes ... ok");
     a_signal_ends_a_program_that_waits_for_its_arguments();
@@ -53,6 +59,64 @@ fn program(pidfile: &Path, argv: &[OsString]) -> i32 {
         },
     };
     rcl_rt::cli::main("signals", &program, &Sources::default(), &[], argv, &Local)
+}
+
+/// Runs a scenario with an output whose hook `always` writes to the file
+/// `mark` how `SIGPIPE` ended a process.
+fn piped(mark: &OsString, argv: &[OsString]) -> i32 {
+    // SAFETY: SIG_DFL is the handler of the system, and the program has one
+    // thread. The start code of Rust ignores the signal; the `main` of a
+    // built program is not one of Rust, so it has the default action.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    let exec = |line: &str| {
+        let cmd = Value::list(vec![Value::str("sh"), Value::str("-c"), Value::str(line)]);
+        let exec = Invocation::new(&EXEC, Pos(0))
+            .arg("cmd", Expr::new(Pos(0), move |_, _| Ok(cmd.clone())))
+            .unwrap();
+        Arc::new(Sequence::new(0, vec![Step::Invoke(exec)]))
+    };
+    let killed = format!("sh -c 'kill -PIPE $$'; echo $? > '{}'", mark.display());
+    let group = Invocation::group(exec("exit 0"), Pos(0)).always(exec(&killed));
+    let program = Program {
+        positions: vec![Position::new("main.rcl", 1, 1)],
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(0, vec![Step::Invoke(group)])
+                .output(Expr::new(Pos(0), |_, _| Ok(Value::str("done")))),
+        },
+    };
+    rcl_rt::cli::main("signals", &program, &Sources::default(), &[], argv, &Local)
+}
+
+/// A pipe without a reader is no signal to cancel, so the run goes on
+/// without the output, and its hooks run (execution.md, section 4). The
+/// processes of the run have the default action for `SIGPIPE`.
+fn a_run_goes_on_when_nobody_reads_its_outputs() {
+    let mark = std::env::temp_dir().join(format!("rcl-signals-pipe-{}", std::process::id()));
+    let closed = || Stdio::from(std::io::pipe().unwrap().1);
+    let rows: [(&[&str], bool); 4] = [
+        (&[], true),
+        (&["--events", "json"], true),
+        (&["--dry-run"], false),
+        (&["--help"], false),
+    ];
+    for (argv, runs) in rows {
+        let _ = std::fs::remove_file(&mark);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .env("RUNCIL_HISTORY", "off")
+            .arg("--pipes")
+            .arg(&mark)
+            .args(argv)
+            .stdout(closed())
+            .stderr(closed())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{argv:?}: {status:?}");
+        let ended = std::fs::read_to_string(&mark).ok();
+        let sigpipe = format!("{}\n", 128 + libc::SIGPIPE);
+        assert_eq!(ended, runs.then_some(sigpipe), "{argv:?}: the hook");
+    }
+    let _ = std::fs::remove_file(&mark);
 }
 
 fn alive(pid: libc::pid_t) -> bool {

@@ -94,6 +94,7 @@ rules! {
         s4_2_an_absent_file
         s4_2_validate_checks_the_new_file
         s4_2_validate_runs_a_program_of_the_machine
+        s4_2_validate_that_is_ended_leaves_the_target
         s4_2_backup_keeps_the_content_before_the_change
         s4_2_backup_is_as_private_as_the_old_file
         s4_2_backup_that_cannot_be_written
@@ -104,6 +105,8 @@ rules! {
         s4_6_fs_bytes_reads_up_to_its_limit
         s4_7_a_new_directory_and_those_on_the_way
         s4_7_a_directory_that_exists
+        s4_7_a_directory_that_another_writer_makes
+        s4_7_a_failure_after_a_directory_on_the_way
         s4_7_an_absent_directory
         s4_8_link_makes_and_replaces_a_link
         s5_2_random_string_keeps_its_value_in_a_file

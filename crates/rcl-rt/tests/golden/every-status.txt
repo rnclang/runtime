@@ -8,6 +8,9 @@ failed  Run the migrations
   machine: local
   command: ["migrate", "--all"]
   exit code: 2
+  stdout:
+    Applying 0041_accounts
+    the table accounts is locked
   stderr:
     ... 2 lines before
     error line 3

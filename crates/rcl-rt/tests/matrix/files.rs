@@ -1,15 +1,17 @@
 //! The rules of operations.md, chapter 4, about files, and those of section
 //! 5.2 about the file of `random.string`.
 
+use std::sync::Barrier;
+
 use rcl_rt::Code;
-use rcl_rt::clock::SystemClock;
+use rcl_rt::clock::{Clock, ManualClock, SystemClock};
 use rcl_rt::engine::Operation;
 use rcl_rt::host::WriteRequest;
 use rcl_rt::op::{DIRECTORY, EXEC, FILE, FS_BYTES, FS_LIST, FS_READ, FS_STAT, LINK, RANDOM_STRING};
 use rcl_rt::value::{Value, notation};
 
 use crate::machines::watch;
-use crate::on::{Args, On, n, s, strs};
+use crate::on::{Args, On, SECOND, n, s, strs};
 
 /// An operation that has to fail: its name, its arguments and its code.
 type Refusal<'a> = (&'a str, &'static dyn Operation, Vec<(&'a str, Value)>, Code);
@@ -937,6 +939,44 @@ pub fn s4_2_validate_checks_the_new_file(on: &On) {
     }
 }
 
+/// A deadline and a cancellation have the outcome unknown (chapter 7), also
+/// if the machine knows that the target did not change.
+pub fn s4_2_validate_that_is_ended_leaves_the_target(on: &On) {
+    on.put("file", "old", 0o644);
+    let before = on.get("file");
+    for (started, code) in [("one", Code::TIMEOUT), ("two", Code::CANCELED)] {
+        let script = "touch \"$0\"; sleep 20";
+        let args = [
+            ("path", on.at("file")),
+            content("new"),
+            ("validate", strs(&["sh", "-c", script, &on.path(started)])),
+        ];
+        let ran = if code == Code::TIMEOUT {
+            let clock = ManualClock::new(SystemClock::new().now());
+            let pass = || clock.advance(SECOND);
+            on.run_and_stop(started, &clock, Some(SECOND), &pass, &FILE, &args)
+        } else {
+            let clock = SystemClock::new();
+            let canceler = clock.canceler();
+            let cancel = || canceler.request();
+            on.run_and_stop(started, &clock, None, &cancel, &FILE, &args)
+        };
+        assert_eq!(
+            format!(
+                "{} {}",
+                ran.show(&["status", "outcome", "changed"]),
+                ran.code()
+            ),
+            format!("status=\"failed\" outcome=\"unknown\" changed=null {code}"),
+            "{}",
+            ran.message()
+        );
+        let canceled = ran.message().contains("the run was canceled");
+        assert_eq!(canceled, code == Code::CANCELED, "{}", ran.message());
+        assert_eq!(on.get("file"), before, "{code}");
+    }
+}
+
 /// `validate` finds its program as `exec` does, so a command that only a
 /// shell has is no program.
 pub fn s4_2_validate_runs_a_program_of_the_machine(on: &On) {
@@ -1452,6 +1492,59 @@ pub fn s4_7_a_directory_that_exists(on: &On) {
             ),
         ],
     );
+}
+
+/// Steps that run at the same time, or two runs, can make the same directory
+/// between the look of `directory` and its `mkdir`. Each one goes on with the
+/// directory that it finds then.
+pub fn s4_7_a_directory_that_another_writer_makes(on: &On) {
+    // Without a shell the time between the two is short.
+    let rounds = if on.local { 100 } else { 8 };
+    for round in 0..rounds {
+        let top = format!("top{round}");
+        let below = format!("{top}/logs");
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for name in [&top, &top, &below] {
+                let start = &start;
+                scope.spawn(move || {
+                    let args = [("path", on.at(name)), mode(0o750)];
+                    start.wait();
+                    let ran = on.run(&DIRECTORY, &args);
+                    assert_eq!(
+                        ran.show(&["status", "outcome"]),
+                        "status=\"success\" outcome=\"completed\"",
+                        "{name}: {}",
+                        ran.message()
+                    );
+                });
+            }
+        });
+        for name in [&top, &below] {
+            assert_eq!(on.get(name).mode, 0o750, "{name}");
+        }
+    }
+}
+
+/// A directory on the way that was made is a change, also if the next one
+/// fails.
+pub fn s4_7_a_failure_after_a_directory_on_the_way(on: &On) {
+    let name = "n".repeat(300);
+    let path = |start: &str| ("path", on.at(&format!("{start}{name}/last")));
+    on.sh("mkdir have", &[]);
+    for (start, changed) in [("have/", false), ("one/two/", true)] {
+        let ran = on.run(&DIRECTORY, &[path(start)]);
+        assert_eq!(
+            format!("{} {}", ran.show(&["outcome", "changed"]), ran.code()),
+            format!(
+                "outcome=\"completed\" changed={changed} {}",
+                Code::FILE_ERROR
+            ),
+            "{start}: {}",
+            ran.message()
+        );
+        assert!(on.names(start).is_empty(), "{start}");
+    }
 }
 
 pub fn s4_7_an_absent_directory(on: &On) {
