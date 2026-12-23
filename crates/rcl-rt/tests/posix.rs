@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rcl_rt::Code;
-use rcl_rt::clock::{Clock, SystemClock, Watch};
+use rcl_rt::clock::{Clock, ManualClock, SystemClock, Watch};
 use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
 use rcl_rt::host::posix::{COMMAND, Channel, Input, Posix, SCRIPTS, Stop, Transport};
@@ -530,16 +530,27 @@ fn the_signals_are_sent_through_a_transport_that_asks_for_the_stop() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// The deadline passes when the output has come, however long the machine
+/// needs for the start of the shell.
 #[test]
 fn a_deadline_before_the_process_ends_keeps_what_it_wrote() {
     each("partial", |name, machine| {
-        let clock = SystemClock::new();
+        let clock = ManualClock::new(SystemClock::new().now());
+        let watch = Watch {
+            clock: &clock,
+            deadline: Some(SECOND),
+        };
         let mut seen = Vec::new();
         let r = machine
             .exec(
                 &request(&["sh", "-c", "printf early; sleep 30"]),
-                &watch(&clock, Some(SECOND / 2)),
-                &mut |_, bytes| seen.extend_from_slice(bytes),
+                &watch,
+                &mut |_, bytes| {
+                    seen.extend_from_slice(bytes);
+                    if seen == b"early" {
+                        clock.advance(SECOND);
+                    }
+                },
             )
             .unwrap();
         assert_eq!(r.stopped, Some(Code::TIMEOUT), "{name}");
