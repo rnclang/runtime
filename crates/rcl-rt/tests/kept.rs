@@ -407,10 +407,10 @@ fn a_program_that_waits_for_the_lost_connection_goes_on() {
 }
 
 /// The `tee` of uutils loses output when it opens two pipes and the second
-/// one is too small. It gets too few descriptors for the second one.
+/// one is too small. So it gets no room for a pipe.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_copies_cannot_open_two_pipes() {
+fn the_copies_cannot_open_a_pipe() {
     for shell in shells("tee") {
         let (machine, _) = shell.machine(&[Plan::Pass, Plan::Cut("on".into())]);
         let go = shell.file("go");
@@ -421,8 +421,8 @@ fn the_copies_cannot_open_two_pipes() {
         let lost = kept(exec(&machine, &request(&script)).unwrap());
         let place = dir(&lost);
         for file in ["1", "2"] {
-            let limit = limit_of_tee(&place.join(file));
-            assert_eq!(limit.as_deref(), Some("6"), "{} {file}", shell.name);
+            let room = room_of_tee(&place.join(file));
+            assert_eq!(room, Some(1), "{} {file}", shell.name);
         }
         fs::write(&go, "").unwrap();
         let result = resume(&machine, lost).unwrap();
@@ -430,9 +430,9 @@ fn the_copies_cannot_open_two_pipes() {
     }
 }
 
-/// How many descriptors the process may have that copies to `file`.
+/// How many descriptors the process can still open that copies to `file`.
 #[cfg(target_os = "linux")]
-fn limit_of_tee(file: &Path) -> Option<String> {
+fn room_of_tee(file: &Path) -> Option<usize> {
     let file = file.to_str()?;
     let process = fs::read_dir("/proc").unwrap().flatten().find(|entry| {
         let words = fs::read(entry.path().join("cmdline")).unwrap_or_default();
@@ -442,7 +442,9 @@ fn limit_of_tee(file: &Path) -> Option<String> {
     })?;
     let limits = fs::read_to_string(process.path().join("limits")).ok()?;
     let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
-    line.split_whitespace().nth(3).map(str::to_owned)
+    let limit: usize = line.split_whitespace().nth(3)?.parse().ok()?;
+    let open = fs::read_dir(process.path().join("fd")).ok()?.count();
+    limit.checked_sub(open)
 }
 
 /// A call that never reached the machine did not start, and it does not

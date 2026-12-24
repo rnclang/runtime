@@ -67,14 +67,15 @@ rcl_leave() {
 	rm -rf "$rcl_keep"
 	exit 0
 }
-# rcl_tee FILE: tee, with only three descriptors besides its input and its
-# outputs. The tee of Ubuntu 26.04 copies through two pipes of its own, and
-# ends in the middle if the second one is smaller than the first. That happens
-# when the user has as many pipes as the system allows. Here it can open one
-# pipe only, and then it reads and writes as every other tee.
+# rcl_tee FILE: tee with room for two more descriptors: one for the file, and
+# one too few for a pipe. The tee of Ubuntu 26.04 copies through two pipes of
+# its own, and ends in the middle if the second one is smaller than the first.
+# That happens when the user has as many pipes as the system allows. Without
+# them it reads and writes as every other tee. The two that are left are above
+# 9, where a shell needs them if tee is a script.
 rcl_tee() (
-	exec 3>&- 4>&- 5>&- 6>&- 7>&-
-	ulimit -n 6
+	exec 3<&0 4<&0 5<&0 6<&0 7<&0 8<&0 9<&0
+	ulimit -n 12
 	exec tee "$1"
 )
 # rcl_copy N: copies its input to the file N and to its output. An output
