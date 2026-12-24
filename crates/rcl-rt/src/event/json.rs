@@ -12,7 +12,10 @@
 
 use std::io::{self, Write};
 
-use super::{Around, DryEnd, Event, Outcome, Position, RunError, Sink, StepInfo, inside};
+use super::{
+    Around, DryEnd, Event, FailedProcess, Outcome, Position, RunError, Sink, StepInfo, inside,
+    process,
+};
 use crate::clock::Timestamp;
 use crate::engine::Diff;
 use crate::engine::tags::TagOptions;
@@ -215,8 +218,8 @@ pub(super) fn step(o: &mut Object, step: &StepInfo<'_>, attempt: u32) {
 }
 
 /// The result of a step. `error` of an operation that is a module also has
-/// the place inside it, which belongs to the event and not to the result
-/// (events.md, section 3).
+/// the place inside it and the process that failed there, which belong to
+/// the event and not to the result (events.md, section 3).
 fn result(out: &mut String, step: &StepInfo<'_>, result: &Value, error: Option<&RunError>) {
     let (Some(inside), Some(record)) = (inside(step, error), result.as_record()) else {
         return notation::write_to(out, result);
@@ -229,10 +232,33 @@ fn result(out: &mut String, step: &StepInfo<'_>, result: &Value, error: Option<&
             out.pop();
             out.push_str(",\"inside\":");
             json::write_str(out, &inside.to_string());
+            if let Some(process) = process(step, error) {
+                out.push_str(",\"process\":");
+                out.push_str(&failed_process(process));
+            }
             out.push('}');
         }
     }
     out.push_str(&o.end());
+}
+
+/// The field `process` of the error of an operation that is a module.
+fn failed_process(process: &FailedProcess) -> String {
+    let mut o = Object::new();
+    if let Some(machine) = &process.machine {
+        o.str("machine", machine);
+    }
+    for (name, value) in [
+        ("cmd", &process.cmd),
+        ("exitCode", &process.exit_code),
+        ("stdout", &process.stdout),
+        ("stderr", &process.stderr),
+    ] {
+        if !value.is_missing() {
+            notation::write_to(o.key(name), value);
+        }
+    }
+    o.end()
 }
 
 /// The fields of the outcome of a host (events.md, section 8), as in the

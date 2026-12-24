@@ -564,6 +564,7 @@ mod tests {
             at: Some(at.clone()),
             frames: frames.iter().map(|at| (*at).clone()).collect(),
             inside: None,
+            process: None,
         };
         let passed = |index| End {
             at: &check,

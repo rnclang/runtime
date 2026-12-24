@@ -396,6 +396,7 @@ fn a_run_is_a_tree_of_spans() {
                 at: Some(exec.clone()),
                 frames: Vec::new(),
                 inside: None,
+                process: None,
             }),
         });
     });

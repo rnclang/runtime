@@ -4,11 +4,12 @@
 //! skipped with `--verbose`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use rcl_rt::clock::{Clock, ManualClock, Timestamp};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
-    Env, Expr, Invocation, Policy, Program, Scenario, Sequence, Settings, Step, run,
+    Env, Expr, Invocation, Module, Policy, Program, Scenario, Sequence, Settings, Step, run,
 };
 use rcl_rt::event::json::Json;
 use rcl_rt::event::text::{Style, Text};
@@ -129,6 +130,114 @@ fn the_stream_of_a_run() {
     }
 }
 
+/// The steps inside an operation that is a module have no events. If a
+/// process fails there, the event of the operation tells what it did, as far
+/// as its values are public (events.md, section 3; secrets.md, section 7).
+#[test]
+fn the_event_of_an_operation_has_the_process_that_failed_inside() {
+    type Change = fn(Invocation) -> Invocation;
+    let same: Change = |i| i;
+    let hidden: Change = |i| i.sensitive(vec!["stderr".into()]);
+    let private: Change = Invocation::private;
+    let json = |stderr: &str| {
+        format!(
+            r#""inside":"lib.rcl:3:1","process":{{"machine":"local","cmd":["sh","-c","set -eu\ntar -x"],"exitCode":2,"stdout":"","stderr":{stderr}}}}}"#
+        )
+    };
+    let text = "  inside the operation at lib.rcl:3:1\n  machine: local\n  command: [\"sh\", \"-c\", \"set -eu\"...]\n  exit code: 2\n";
+    let shown = r#""no such file\n""#;
+    for (inner, outer, in_json, in_text) in [
+        (
+            same,
+            same,
+            Some(json(shown)),
+            "  stderr:\n    no such file\n",
+        ),
+        (hidden, same, Some(json(r#"{"$redacted":true}"#)), "Failed:"),
+        (private, same, None, ""),
+        (same, private, None, ""),
+    ] {
+        let cmd = ["sh", "-c", "set -eu\ntar -x"];
+        let exec = inner(Invocation::new(&EXEC, Pos(2)))
+            .arg("cmd", lit(2, strs(&cmd)))
+            .unwrap();
+        let sequence = |step| Sequence {
+            slots: 0,
+            steps: vec![Step::Invoke(step)],
+            handlers: Vec::new(),
+            output: None,
+            sessions: Vec::new(),
+            sel: None,
+        };
+        let module = Module {
+            name: "archive.extract".into(),
+            file: "lib.rcl".into(),
+            params: vec![],
+            seq: Arc::new(sequence(Invocation::group(
+                Arc::new(sequence(exec)),
+                Pos(1),
+            ))),
+            operation: true,
+            timeout: None,
+            once: false,
+        };
+        let program = Program {
+            positions: vec![
+                Position::new("main.rcl", 1, 1),
+                Position::new("lib.rcl", 2, 1),
+                Position::new("lib.rcl", 3, 1),
+            ],
+            scenario: Scenario {
+                params: vec![],
+                seq: sequence(outer(Invocation::module(Arc::new(module), Pos(0)))),
+            },
+        };
+        let run_with = |sink: &mut dyn Sink| {
+            let machine = Scripted::new(
+                "local",
+                vec![ExecEntry::exit(&cmd, 2, "", "no such file\n")],
+            );
+            let result = run(
+                &program,
+                &mut Env {
+                    clock: &ManualClock::new(EPOCH),
+                    sink,
+                    mode: &Run,
+                    target: &machine,
+                    provider: &rcl_rt::session::Direct::default(),
+                    settings: Settings::default(),
+                    terminal: &rcl_rt::terminal::NoTerminal,
+                    run: rcl_rt::engine::RunInfo::default(),
+                },
+                vec![],
+            );
+            assert_eq!(result.status, RunStatus::Failed);
+        };
+        let mut sink = Json::new(Vec::new());
+        run_with(&mut sink);
+        let got = String::from_utf8(sink.into_inner()).unwrap();
+        let with: Vec<&str> = got.lines().filter(|l| l.contains("\"process\"")).collect();
+        match in_json {
+            Some(want) => {
+                assert_eq!(with.len(), 1, "{got}");
+                assert!(with[0].contains(r#""event":"finished""#), "{got}");
+                assert!(with[0].contains(&want), "{got}");
+            }
+            None => assert!(with.is_empty(), "{got}"),
+        }
+        let mut sink = Text::new(Vec::new(), Style::default());
+        run_with(&mut sink);
+        let got = String::from_utf8(sink.into_inner()).unwrap();
+        match in_text {
+            "" => assert!(
+                !got.contains("command:") && !got.contains("no such"),
+                "{got}"
+            ),
+            next => assert!(got.contains(&format!("{text}{next}")), "{got}"),
+        }
+    }
+}
+
 /// The events of a group, an iteration of a repeated step, a module
 /// invocation and a session, as the engine reports them, written by the
 /// sink. A value that is not kept is redacted.
@@ -142,6 +251,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         at: Some(inner.clone()),
         frames: Vec::new(),
         inside: None,
+        process: None,
     };
     let around = |at: &Position, index, key| Around {
         at: at.clone(),
@@ -273,6 +383,7 @@ fn only_the_end_of_a_run_has_the_frames_of_a_failure() {
         at: Some(at.clone()),
         frames: frames.to_vec(),
         inside: None,
+        process: None,
     };
     let end = |error: &RunError| {
         line(&Event::End {
