@@ -887,7 +887,7 @@ fn obtain(words: &[&str], outside: &Fake) -> Result<Vec<String>, Vec<String>> {
         Ok(_) => panic!("not a run"),
         Err(errors) => return Err(errors.into_iter().map(|e| e.message).collect()),
     };
-    secrets::obtain(&params, &options.secrets, outside)
+    secrets::obtain(&params, &options.secrets, options.more_secrets, outside)
         .map(|values| {
             values
                 .into_iter()
@@ -1005,6 +1005,64 @@ fn the_first_source_that_applies_gives_the_value() {
             Err(vec![
                 "the secret token: the value is not valid UTF-8".to_owned(),
             ]),
+        ),
+        (
+            "several secrets from one descriptor",
+            &["--secrets-fd=3"],
+            Fake {
+                fds: vec![(3, br#"{"key": {"$bytes": "AP8="}, "token": "a\nb\n"}"#)],
+                vars: vec![("RUNCIL_SECRET_token", "variable")],
+                ..Fake::default()
+            },
+            ok(&["token=a\nb\n", "key=[0, 255]"]),
+        ),
+        (
+            "an option for one secret wins over the object, the object over the variable",
+            &["--secrets-fd", "3", "--secret-env=token=MINE"],
+            Fake {
+                fds: vec![(3, br#"{"token": "object"}"#)],
+                vars: vec![("MINE", "mine"), ("RUNCIL_SECRET_key", "text")],
+                ..Fake::default()
+            },
+            ok(&["token=mine", "key=[116, 101, 120, 116]"]),
+        ),
+        (
+            "an object with a wrong name and wrong values, without the values",
+            &["--secrets-fd=3"],
+            Fake {
+                fds: vec![(3, br#"{"other": "hush", "token": 71, "key": "hush"}"#)],
+                ..Fake::default()
+            },
+            Err(vec![
+                "the option --secrets-fd: the scenario has no secret \"other\"".to_owned(),
+                "the secret token: --secrets-fd gives no string".to_owned(),
+                "the secret key: --secrets-fd gives no {\"$bytes\": \"…\"} with a text in base64"
+                    .to_owned(),
+            ]),
+        ),
+        (
+            "an object that is not complete",
+            &["--secrets-fd=3"],
+            Fake {
+                fds: vec![(3, br#"{"token": "hush", "ke"#)],
+                vars: vec![("RUNCIL_SECRET_token", "t"), ("RUNCIL_SECRET_key", "k")],
+                ..Fake::default()
+            },
+            Err(vec![
+                "the option --secrets-fd: the text is not one complete JSON object".to_owned(),
+            ]),
+        ),
+        (
+            "a descriptor for several secrets that is not open",
+            &["--secrets-fd=9"],
+            Fake {
+                vars: vec![("RUNCIL_SECRET_token", "t"), ("RUNCIL_SECRET_key", "k")],
+                ..Fake::default()
+            },
+            Err(vec![format!(
+                "the option --secrets-fd: the file descriptor 9 cannot be read: {}",
+                io::Error::from_raw_os_error(libc::EBADF)
+            )]),
         ),
         (
             "errors of the options",
@@ -1131,6 +1189,7 @@ fn help_names_the_secrets_without_values() {
         "{text}"
     );
     assert!(text.contains("--secret-fd <name>=<n>"), "{text}");
+    assert!(text.contains("--secrets-fd <n>"), "{text}");
     assert!(!text.contains("--token"), "{text}");
 }
 

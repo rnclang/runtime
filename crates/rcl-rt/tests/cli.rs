@@ -304,6 +304,31 @@ error: unexpected argument "s": release takes one value"#,
             "error: the options --history and --no-history exclude each other",
         ),
         (
+            "--progress with another word",
+            &["r", "--progress=color"],
+            "error: the option --progress takes auto, terminal or lines",
+        ),
+        (
+            "--progress twice",
+            &["r", "--progress", "lines", "--progress=lines"],
+            "error: the option --progress is given twice",
+        ),
+        (
+            "--secrets-fd with a word",
+            &["r", "--secrets-fd=keys"],
+            "error: the option --secrets-fd needs the number of a file descriptor",
+        ),
+        (
+            "--secrets-fd twice",
+            &["r", "--secrets-fd=0", "--secrets-fd=0"],
+            "error: the option --secrets-fd is given twice",
+        ),
+        (
+            "the id of a run that is no UUID",
+            &["r", "--runcil:run=../x"],
+            "error: the option --runcil:run needs a UUID in lower case",
+        ),
+        (
             "--reconnect-timeout with a number",
             &["r", "--reconnect-timeout=15"],
             "error: the option --reconnect-timeout needs a duration such as 15m",
@@ -800,6 +825,8 @@ Options:
   --history <path>    Write the record of the run into this directory
   --list-tags         Print the tags of the scenario and run nothing
   --no-history        Write no record of the run
+  --progress <form>   Report the run as for a terminal, or as lines; auto looks at
+                      standard error
   --reconnect-timeout <time>
                       How long to wait for a machine whose connection was lost,
                       such as 15m
@@ -930,6 +957,43 @@ fn exit_statuses() {
         if *status == exit::FAILED {
             assert!(err.contains("it broke"), "{err}");
         }
+    }
+}
+
+/// `--progress` takes the place of what standard error is.
+#[test]
+fn the_progress_can_be_for_a_terminal_that_is_somewhere_else() {
+    let terminal = Style::detect(true, None);
+    let rows: [(&[&str], Style, bool); 6] = [
+        (&[], Style::default(), false),
+        (&[], terminal, true),
+        (&["--progress=auto"], terminal, true),
+        (&["--progress=terminal"], Style::default(), true),
+        (&["--progress", "lines"], terminal, false),
+        (&["--progress=terminal", "--events=json"], terminal, false),
+    ];
+    for (options, style, escapes) in rows {
+        let words = [options, &["--", "deploy"]].concat();
+        let argv: Vec<OsString> = words.iter().map(OsString::from).collect();
+        let params = [Parameter {
+            primary: true,
+            ..param("cmd", "list[string]", None)
+        }];
+        let machine = Scripted::new("local", vec![ExecEntry::exit(&["deploy"], 0, "", "")]);
+        let mut err = Vec::new();
+        let status = cli::run_with(
+            "app",
+            &program(),
+            &params,
+            &argv,
+            &machine,
+            &rcl_rt::cli::secrets::System::default(),
+            &mut Vec::new(),
+            &mut err,
+            style,
+        );
+        assert_eq!(status, exit::SUCCESS, "{options:?}");
+        assert_eq!(err.contains(&0x1b), escapes, "{options:?} {style:?}");
     }
 }
 

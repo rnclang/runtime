@@ -108,10 +108,15 @@ impl RunInfo {
             }
             id.push_str(&format!("{b:02x}"));
         }
-        Ok(RunInfo {
+        Ok(RunInfo::with_id(clock, id))
+    }
+
+    /// A run that starts now on `clock`, with the id that its caller chose.
+    pub fn with_id(clock: &dyn Clock, id: String) -> RunInfo {
+        RunInfo {
             started: clock.now(),
             id,
-        })
+        }
     }
 
     /// The record `run` as a value.
