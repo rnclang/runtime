@@ -250,16 +250,19 @@ pub struct Recorded<'a> {
 }
 
 impl<'a> Recorded<'a> {
-    /// Creates the record in `dir` with its first line, and reports a
-    /// failure to `sink` as a warning.
-    pub fn start(sink: &'a mut dyn Sink, dir: &Path, days: u64, start: &Start<'_>) -> Recorded<'a> {
+    /// Creates the record in `dir` with its first line. Adds a failure to
+    /// `warnings`: the caller reports it once every sink is there.
+    pub fn start(
+        sink: &'a mut dyn Sink,
+        dir: &Path,
+        days: u64,
+        start: &Start<'_>,
+        warnings: &mut Vec<Shown>,
+    ) -> Recorded<'a> {
         let record = match Record::create(dir, start) {
             Ok(record) => Some(record),
             Err(message) => {
-                sink.event(&Event::Warning {
-                    time: start.run.started,
-                    message: &Shown::from(public(message)),
-                });
+                warnings.push(Shown::from(public(message)));
                 None
             }
         };

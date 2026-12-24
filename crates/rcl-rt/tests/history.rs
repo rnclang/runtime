@@ -10,7 +10,8 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -39,7 +40,7 @@ fn main() {
         }
         _ => {}
     }
-    let tests: [(&str, fn()); 7] = [
+    let tests: [(&str, fn()); 8] = [
         ("the_place_of_the_record", the_place_of_the_record),
         ("a_run_without_a_record", a_run_without_a_record),
         ("the_caller_can_choose_the_id", the_caller_can_choose_the_id),
@@ -50,6 +51,10 @@ fn main() {
         (
             "a_failure_to_write_keeps_the_exit_status",
             a_failure_to_write_keeps_the_exit_status,
+        ),
+        (
+            "a_collector_gets_a_warning_about_the_record",
+            a_collector_gets_a_warning_about_the_record,
         ),
         (
             "a_killed_program_leaves_the_lines_it_wrote",
@@ -398,6 +403,38 @@ fn a_failure_to_write_keeps_the_exit_status() {
             assert!(last.contains(r#""event":"end""#), "{name}: {text}");
         }
     }
+}
+
+fn a_collector_gets_a_warning_about_the_record() {
+    let dir = Dir::new("collector");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let collector = std::thread::spawn(move || {
+        let mut from = BufReader::new(listener.accept().unwrap().0);
+        let (mut size, mut line) = (0, String::new());
+        while from.read_line(&mut line).unwrap() > 2 {
+            if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse().unwrap();
+            }
+            line.clear();
+        }
+        let mut body = vec![0; size];
+        from.read_exact(&mut body).unwrap();
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        from.get_mut().write_all(answer).unwrap();
+        String::from_utf8(body).unwrap()
+    });
+    let env = [
+        ("RUNCIL_HISTORY_DAYS", "1.5"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &url),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+        ("OTEL_TRACES_EXPORTER", "none"),
+    ];
+    let out = dir.program(&env, &["--history=a", "--otlp"]).output();
+    let text = stderr(&out.unwrap());
+    assert_eq!(text.matches("RUNCIL_HISTORY_DAYS").count(), 1, "{text}");
+    let body = collector.join().unwrap();
+    assert!(body.contains("RUNCIL_HISTORY_DAYS"), "{body}");
 }
 
 fn a_killed_program_leaves_the_lines_it_wrote() {

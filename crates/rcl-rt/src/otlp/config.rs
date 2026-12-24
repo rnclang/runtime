@@ -1,11 +1,12 @@
 //! Where the export goes: the variables of the environment (otlp.md,
 //! section 1).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::net::Url;
+use crate::net::{Url, trust};
 
 /// Where the signals of a run go.
 #[derive(Clone, Debug)]
@@ -43,11 +44,20 @@ pub(super) struct Parent {
 
 /// The variables with headers, which often hold a token. The processes of
 /// the scenario do not get them (otlp.md, section 1).
-pub const PRIVATE: [&str; 3] = [
+const PRIVATE: [&str; 3] = [
     "OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
 ];
+
+/// Whether a run of this process sends to a collector. A host that embeds
+/// programs keeps its environment, so the start of a process looks here.
+static USED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the variable `name` holds headers of a run of this process.
+pub(crate) fn private(name: &OsStr) -> bool {
+    USED.load(Ordering::Relaxed) && PRIVATE.iter().any(|private| name == *private)
+}
 
 /// Reads the variables and collects what is wrong with them.
 struct Reader<'a> {
@@ -60,9 +70,11 @@ impl Config {
     /// The configuration that the environment of the program gives, or what
     /// is wrong with it, for people. No text holds the value of a header.
     pub fn of_environment() -> Result<Config, Vec<String>> {
-        Config::read(&|name| std::env::var_os(name), &|path| {
+        let config = Config::read(&|name| std::env::var_os(name), &|path| {
             std::fs::read_to_string(path)
-        })
+        })?;
+        USED.store(true, Ordering::Relaxed);
+        Ok(config)
     }
 
     /// The configuration that the variables of `var` give. `file` reads a
@@ -176,7 +188,12 @@ impl Reader<'_> {
         let ca = self
             .setting(signal, "CERTIFICATE")
             .and_then(|(name, path)| match (self.file)(&path) {
-                Ok(text) => Some(text),
+                Ok(text) if trust::usable(&text) => Some(text),
+                Ok(_) => {
+                    self.errors
+                        .push(format!("{name}: the file {path} has no usable certificate"));
+                    None
+                }
                 Err(e) => {
                     self.errors
                         .push(format!("{name}: the file {path} cannot be read: {e}"));

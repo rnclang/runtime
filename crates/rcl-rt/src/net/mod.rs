@@ -13,7 +13,7 @@
 
 mod message;
 mod proxy;
-mod trust;
+pub(crate) mod trust;
 pub mod url;
 
 use std::io::{self, Read, Write};

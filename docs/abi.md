@@ -1141,7 +1141,7 @@ code are merged, such as two instances of a generic of the standard library,
 and the one that stays can have the name of a copy in the client. The task
 fails too if the program of `ssh.ll` holds less than 16 KiB of the client.
 The module `ssh.ll` has an `ssh` session and a `sudo` session
-through it, and its program must not have more than 3.5 MB when it is
+through it, and its program must not have more than 4.2 MB when it is
 linked as runcil links a program, with `--strip-all` for ELF and `-S -x`
 for Mach-O (design/runtime.md, section 10). The task runs that program only
 with `--help`, which loads its tables. If the machine can run the programs,

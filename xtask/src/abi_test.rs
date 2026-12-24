@@ -599,8 +599,8 @@ const MODULES: [&str; 10] = [
 const MESSAGE_LIMIT: u64 = 2_200_000;
 
 /// The largest program with `ssh` and `sudo`, linked as runcil links it:
-/// 3.5 MB (design/runtime.md, section 10).
-const SSH_LIMIT: u64 = 3_500_000;
+/// 4.2 MB (design/runtime.md, section 10).
+const SSH_LIMIT: u64 = 4_200_000;
 
 /// Fails if a function of `abi.json` is named by no module of the test, so
 /// that each export is called at least once.

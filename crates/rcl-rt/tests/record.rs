@@ -89,6 +89,7 @@ fn recorded(dir: &Path, days: u64, events: &dyn Fn(&mut dyn Sink)) -> String {
     let run = info();
     let release = Value::str("2.4.1");
     let mut json = Json::new(Vec::new());
+    let mut warnings = Vec::new();
     let mut sink = Recorded::start(
         &mut json,
         dir,
@@ -101,7 +102,12 @@ fn recorded(dir: &Path, days: u64, events: &dyn Fn(&mut dyn Sink)) -> String {
             user: "deploy",
             machine: "build01",
         },
+        &mut warnings,
     );
+    for message in &warnings {
+        let time = run.started;
+        sink.event(&Event::Warning { time, message });
+    }
     events(&mut sink);
     String::from_utf8(json.into_inner()).unwrap()
 }

@@ -120,7 +120,11 @@ fn config(vars: &[(&str, &str)]) -> Result<Config, Vec<String>> {
         var.map(|(_, value)| OsString::from(value))
     };
     Config::read(&var, &|path| match path {
-        "ca.pem" => Ok("PEM".to_owned()),
+        "ca.pem" => {
+            let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]);
+            Ok(made.unwrap().cert.pem())
+        }
+        "empty.pem" => Ok("PEM".to_owned()),
         _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
     })
 }
@@ -624,6 +628,11 @@ fn a_variable_that_cannot_be_used_is_an_error() {
         ("OTEL_EXPORTER_OTLP_HEADERS", "a b=s3cret", "the entry 1"),
         ("OTEL_EXPORTER_OTLP_HEADERS", "a=s3cret%0a", "the entry 1"),
         ("OTEL_RESOURCE_ATTRIBUTES", "a=%zz", "the entry 1"),
+        (
+            "OTEL_EXPORTER_OTLP_CERTIFICATE",
+            "empty.pem",
+            "empty.pem has no usable certificate",
+        ),
     ] {
         let error = error(&[(name, value)]);
         assert!(
@@ -654,6 +663,47 @@ fn a_collector_that_is_busy_gets_the_batch_again() {
     let requests = collector.requests("/v1/traces");
     assert_eq!(requests.len(), 3);
     assert!(requests.iter().all(|r| r.body == requests[0].body));
+}
+
+/// The pauses grow also if the collector asks for none.
+#[test]
+fn a_collector_that_asks_for_no_pause_gets_few_requests() {
+    let busy = Some((503, "Retry-After: 0\r\n", ""));
+    let collector = Collector::new(vec![busy; 1000]);
+    let config = collector.config(&[
+        ("OTEL_LOGS_EXPORTER", "none"),
+        ("OTEL_EXPORTER_OTLP_TIMEOUT", "2000"),
+    ]);
+    let stream = export(config, &small);
+    assert!(stream.contains("did not get 2 spans"), "{stream}");
+    assert_eq!(collector.requests("/v1/traces").len(), 2);
+}
+
+/// A full batch is not a reason to ask again before the collector wants it.
+#[test]
+fn a_pause_that_is_longer_than_the_time_of_a_batch_holds() {
+    let busy = Some((503, "Retry-After: 60\r\n", ""));
+    let collector = Collector::new(vec![busy; 1000]);
+    let config = collector.config(&[("OTEL_LOGS_EXPORTER", "none")]);
+    let stream = export(config, &|sink| {
+        let place = Position::new("deploy/site.rcl", 1, 1);
+        for number in 0..600 {
+            let index = [Around {
+                at: place.clone(),
+                index: Some(number),
+                key: None,
+            }];
+            let step = StepInfo::new(&place, "exec", &index);
+            started(sink, 1, step, 1);
+            finished(sink, 2, step, 1, &success(true));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        // The end of the run asks once more, for the first batch.
+        assert_eq!(collector.requests("/v1/traces").len(), 1);
+        end(sink, 3);
+    });
+    assert_eq!(collector.requests("/v1/traces").len(), 2);
+    assert!(stream.contains("did not get 601 spans"), "{stream}");
 }
 
 #[test]

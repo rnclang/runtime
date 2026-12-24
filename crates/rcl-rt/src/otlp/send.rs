@@ -22,6 +22,8 @@ const KEPT: usize = 8192;
 const BATCH: usize = 512;
 /// How long an item waits for others.
 const PAUSE: Duration = Duration::from_secs(5);
+/// The longest pause between two tries, whatever the collector asks for.
+const PATIENCE: Duration = Duration::from_secs(600);
 /// The most bytes that are read of the body of an answer.
 const ANSWER_MAX: u64 = 64 * 1024;
 
@@ -139,6 +141,8 @@ impl<T: Signal> Lane<T> {
 /// Sends the items of a lane until the run has ended and nothing is left.
 fn serve<T: Signal>(shared: &Shared<T>, target: &Target, common: &Common) {
     let mut since = None;
+    // Until when a collector that is busy gets nothing, while the run goes on.
+    let mut rest: Option<Instant> = None;
     let mut state = shared.lock();
     loop {
         if state.items.is_empty() {
@@ -150,8 +154,14 @@ fn serve<T: Signal>(shared: &Shared<T>, target: &Target, common: &Common) {
             continue;
         }
         let first = *since.get_or_insert_with(Instant::now);
-        let wait = PAUSE.saturating_sub(first.elapsed());
-        if state.until.is_none() && state.items.len() < BATCH && !wait.is_zero() {
+        let resting = rest.map_or(Duration::ZERO, |rest| {
+            rest.saturating_duration_since(Instant::now())
+        });
+        let wait = match state.items.len() < BATCH {
+            true => resting.max(PAUSE.saturating_sub(first.elapsed())),
+            false => resting,
+        };
+        if state.until.is_none() && !wait.is_zero() {
             state = shared.wait(state, wait);
             continue;
         }
@@ -175,6 +185,8 @@ fn serve<T: Signal>(shared: &Shared<T>, target: &Target, common: &Common) {
             }
             Err(Refused { again, reason }) => {
                 state.reason = Some(reason);
+                rest = again.map(|wait| Instant::now() + wait);
+                let again = again.is_some();
                 if again && closing.is_none() {
                     // The batch goes with the next one, and what has no room
                     // is lost.
@@ -200,8 +212,8 @@ fn serve<T: Signal>(shared: &Shared<T>, target: &Target, common: &Common) {
 
 /// A batch that the collector did not take.
 struct Refused {
-    /// Whether the same batch can be sent again.
-    again: bool,
+    /// After which time the same batch can be sent again, if it can.
+    again: Option<Duration>,
     reason: String,
 }
 
@@ -234,7 +246,7 @@ fn send<T: Signal>(
                 let reason = format!("the collector answered with the status {status}");
                 if !matches!(status, 408 | 429 | 502 | 503 | 504) {
                     return Err(Refused {
-                        again: false,
+                        again: None,
                         reason,
                     });
                 }
@@ -247,12 +259,13 @@ fn send<T: Signal>(
             }
             Err(reason) => (reason, None),
         };
-        let wait = wait.unwrap_or(pause);
-        pause *= 2;
+        // A collector can ask for more patience, and not for less.
+        let wait = wait.unwrap_or_default().clamp(pause, PATIENCE);
+        pause = (pause * 2).min(PATIENCE);
         let left = limit.saturating_duration_since(Instant::now());
         if wait >= left || shared.clock.canceled() {
             return Err(Refused {
-                again: true,
+                again: Some(wait),
                 reason,
             });
         }

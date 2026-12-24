@@ -50,6 +50,13 @@ fn add(roots: &mut RootCertStore, pem: &[u8]) {
     roots.add_parsable_certificates(CertificateDer::pem_slice_iter(pem).flatten());
 }
 
+/// Whether a PEM text has a certificate that the client can trust.
+pub(crate) fn usable(pem: &str) -> bool {
+    let mut roots = RootCertStore::empty();
+    add(&mut roots, pem.as_bytes());
+    !roots.is_empty()
+}
+
 /// The time at which certificates are verified, from the clock of the run.
 #[derive(Debug)]
 struct Now(Timestamp);

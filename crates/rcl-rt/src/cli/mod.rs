@@ -42,7 +42,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use crate::clock::{Clock, SystemClock, Timestamp};
+use crate::clock::{Clock, SystemClock};
 use crate::engine::mode::{DryRun, Mode, Run};
 use crate::engine::tags::{self, TagOptions};
 use crate::engine::{self, Env, Program, RunInfo, Settings};
@@ -1418,8 +1418,7 @@ pub fn main(
 fn scrub_environment(options: &Options) {
     let gave =
         |name: &OsStr| {
-            let private = options.otlp && otlp::PRIVATE.iter().any(|private| name == *private);
-            private || options.secrets.iter()
+            otlp::private(name) || options.secrets.iter()
             .any(|(_, source)| matches!(source, secrets::Source::Env(var) if name == var.as_str()))
         };
     let names: Vec<OsString> = std::env::vars_os()
@@ -1671,8 +1670,9 @@ fn run_bound(
     let mut report = (options.dry_run && written == Written::Json)
         .then(|| Report::new(&options.tags).verbose(options.verbose));
     let mut recorded;
+    let mut warnings = Vec::new();
     if let Some(history) = history.filter(|_| !options.dry_run)
-        && let Some((dir, days)) = place(history.surroundings, &options.history, sink, run.started)
+        && let Some((dir, days)) = place(history.surroundings, &options.history, &mut warnings)
     {
         let given = given(params, &args);
         let start = Start {
@@ -1683,7 +1683,7 @@ fn run_bound(
             user: &history.surroundings.user_name(),
             machine: &history::machine_name(),
         };
-        recorded = Recorded::start(sink, &dir, days, &start);
+        recorded = Recorded::start(sink, &dir, days, &start, &mut warnings);
         sink = &mut recorded;
     }
     let mut exported;
@@ -1698,7 +1698,8 @@ fn run_bound(
         sink = &mut exported;
     }
     let time = run.started;
-    if let Some(message) = selected.and_then(|s| s.warning.as_ref()) {
+    let selection = selected.and_then(|s| s.warning.as_ref());
+    for message in warnings.iter().chain(selection) {
         sink.event(&Event::Warning { time, message });
     }
     let program = selected.map_or(program, |s| &s.program);
@@ -1781,20 +1782,16 @@ fn given<'a>(params: &'a [Parameter], args: &'a [Option<Value>]) -> Vec<(&'a str
 }
 
 /// The directory of the record of a run and the days that old records are
-/// kept, or `None` for a run without a record. Reports what is wrong with
-/// the environment to `sink` as warnings.
+/// kept, or `None` for a run without a record. Adds what is wrong with the
+/// environment to `warnings`.
 fn place(
     surroundings: &Surroundings,
     choice: &history::Choice,
-    sink: &mut dyn Sink,
-    time: Timestamp,
+    warnings: &mut Vec<Shown>,
 ) -> Option<(PathBuf, u64)> {
     // The message is about the environment of the program, not about a value
     // of the scenario.
-    let mut warn = |message: String| {
-        let message = &Shown::from(public(message));
-        sink.event(&Event::Warning { time, message });
-    };
+    let mut warn = |message: String| warnings.push(Shown::from(public(message)));
     let dir = match surroundings.directory(choice) {
         Ok(dir) => dir?,
         Err(message) => {
