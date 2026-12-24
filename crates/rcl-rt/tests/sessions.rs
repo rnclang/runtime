@@ -29,7 +29,7 @@ use rcl_rt::session::{
     Setting, SettingType, Settings as Bound,
 };
 use rcl_rt::value::Value;
-use rcl_rt::{Code, EvalError};
+use rcl_rt::{Code, EvalError, say};
 
 /// A type that reaches its machine by the setting `host`, as `ssh` does.
 struct Remote(&'static SessionInfo);
@@ -107,6 +107,8 @@ struct Lab {
     log: Arc<Mutex<Vec<String>>>,
     /// How often a machine was restarted: the boot id of all machines.
     boots: Arc<AtomicUsize>,
+    /// What the closing of a connection fails with.
+    closing: Option<&'static str>,
 }
 
 impl Lab {
@@ -156,10 +158,8 @@ impl Provider for Lab {
         if let Some(i) = script.iter().position(|(m, _)| *m == machine) {
             let (_, code) = script.remove(i);
             if let Some(code) = code {
-                return Opened::failed(
-                    &machine,
-                    Failure::new(code, Progress::NotStarted, "scripted"),
-                );
+                let message = say!("scripted for {}", machine);
+                return Opened::failed(&machine, Failure::new(code, Progress::NotStarted, message));
             }
         }
         drop(script);
@@ -176,6 +176,7 @@ impl Provider for Lab {
                     boots: Arc::clone(&self.boots),
                 },
                 log: Arc::clone(&self.log),
+                closing: self.closing,
             })),
         }
     }
@@ -227,6 +228,7 @@ impl Machine for System {
 struct Lane {
     machine: System,
     log: Arc<Mutex<Vec<String>>>,
+    closing: Option<&'static str>,
 }
 
 impl Connection for Lane {
@@ -239,7 +241,7 @@ impl Connection for Lane {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!("close {}", self.machine.name()));
-        Ok(())
+        self.closing.map_or(Ok(()), |why| Err(why.to_owned()))
     }
 }
 
@@ -633,6 +635,56 @@ fn a_failed_opening_is_a_try_of_the_operation() {
         let tries = lab.log().iter().filter(|l| l.starts_with("open")).count();
         assert_eq!(tries, opened, "{code:?}: {lines:#?}");
         assert_eq!(result.status == RunStatus::Success, ok, "{code:?}");
+    }
+}
+
+/// A module with `sensitive: true` gives its session a private value, which
+/// no setting declares as sensitive. Neither the failure of the opening nor
+/// that of the closing quotes it (secrets.md, section 7.1).
+#[test]
+fn the_messages_of_a_session_inside_a_private_module_quote_nothing() {
+    for (private, script) in [
+        (false, vec![("web01", Code::AUTHENTICATION_FAILED)]),
+        (true, vec![("web01", Code::AUTHENTICATION_FAILED)]),
+        (false, vec![]),
+        (true, vec![]),
+    ] {
+        let module = Module {
+            name: "deploy".to_owned(),
+            file: "deploy.rcl".to_owned(),
+            params: vec![],
+            seq: Arc::new(steps(
+                vec![remote("web")],
+                vec![bind(0, 1, "web01"), Step::Invoke(here(2).target(row(0)))],
+            )),
+            operation: false,
+            timeout: None,
+            once: false,
+        };
+        let mut step = Invocation::module(Arc::new(module), at(3));
+        if private {
+            step = step.private();
+        }
+        let lab = Lab {
+            closing: Some("web01 hung up"),
+            ..Lab::failing(&script)
+        };
+        let p = program(steps(vec![], vec![Step::Invoke(step)]));
+        let (result, lines) = go(&p, &lab, &Virtual::new());
+        let shown = match &result.error {
+            Some(error) => error.message.to_string(),
+            None => {
+                let closed = lines.iter().find(|l| l.contains(" closed "));
+                closed.expect("the closing").clone()
+            }
+        };
+        let want = match (script.is_empty(), private) {
+            (false, false) => "scripted for web01",
+            (false, true) => "scripted for <redacted>",
+            (true, false) => "0s closed web web01 web01 hung up",
+            (true, true) => "0s closed web web01 <redacted>",
+        };
+        assert_eq!(shown, want, "{lines:#?}");
     }
 }
 

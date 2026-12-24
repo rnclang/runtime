@@ -765,9 +765,10 @@ impl Engine<'_, '_> {
                     let own = failure.code == Code::HOST_UNREACHABLE && tries < TRIES;
                     // The failure of an opening has the outcome notStarted
                     // (sessions.md, section 6.1). Its message belongs to the
-                    // settings, whose level the operation does not know.
+                    // settings, whose level the operation does not know. A
+                    // private module can have given them a value too.
                     failure.progress = Progress::NotStarted;
-                    failure.message = failure.message.shown(session.level()).into();
+                    failure.message = failure.message.shown(self.level(session.level())).into();
                     return Err((failure, own));
                 }
             }
@@ -814,7 +815,7 @@ impl Engine<'_, '_> {
                 .connection
                 .close()
                 .err()
-                .map(|why| Message::from(why).shown(session.level()));
+                .map(|why| Message::from(why).shown(self.level(session.level())));
             self.env.event(&Event::Closed {
                 time: self.env.clock.now(),
                 session: &session.name,
