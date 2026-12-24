@@ -430,7 +430,8 @@ fn the_copies_cannot_open_a_pipe() {
     }
 }
 
-/// How many descriptors the process can still open that copies to `file`.
+/// How many descriptors the process can still open that copies to `file`. It
+/// can have others above its limit, from the program that started the tests.
 #[cfg(target_os = "linux")]
 fn room_of_tee(file: &Path) -> Option<usize> {
     let file = file.to_str()?;
@@ -443,8 +444,11 @@ fn room_of_tee(file: &Path) -> Option<usize> {
     let limits = fs::read_to_string(process.path().join("limits")).ok()?;
     let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
     let limit: usize = line.split_whitespace().nth(3)?.parse().ok()?;
-    let open = fs::read_dir(process.path().join("fd")).ok()?.count();
-    limit.checked_sub(open)
+    let open: Vec<usize> = fs::read_dir(process.path().join("fd"))
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    Some((0..limit).filter(|n| !open.contains(n)).count())
 }
 
 /// A call that never reached the machine did not start, and it does not
