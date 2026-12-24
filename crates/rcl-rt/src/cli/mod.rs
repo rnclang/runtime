@@ -1418,7 +1418,8 @@ pub fn main(
 fn scrub_environment(options: &Options) {
     let gave =
         |name: &OsStr| {
-            otlp::private(name) || options.secrets.iter()
+            let private = options.otlp && otlp::PRIVATE.iter().any(|private| name == *private);
+            private || options.secrets.iter()
             .any(|(_, source)| matches!(source, secrets::Source::Env(var) if name == var.as_str()))
         };
     let names: Vec<OsString> = std::env::vars_os()
@@ -1441,6 +1442,10 @@ fn scrub_environment(options: &Options) {
 /// style of the progress given, for tests and for hosts that embed a
 /// program. The sessions are those of a program: [`Direct`] opens them. It
 /// writes no record of the run.
+///
+/// It does not change the environment of the process, which belongs to the
+/// host. So a host that passes `--otlp` keeps the variables of
+/// [`otlp::PRIVATE`] from the processes of the scenario itself.
 #[allow(clippy::too_many_arguments)] // One parameter for each thing a host replaces.
 pub fn run_with(
     program_name: &str,

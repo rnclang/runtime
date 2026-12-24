@@ -882,16 +882,15 @@ impl Network for Local {
     }
 }
 
-/// Leaves the variables `RUNCIL_SECRET_…`, and those with the headers for a
-/// collector, out of the environment that a process inherits (operations.md,
-/// section 3.2). A built program removes them from its own environment as
-/// well; this keeps them from a process of a host that embeds a program.
+/// Leaves the variables `RUNCIL_SECRET_…` out of the environment that a
+/// process inherits (operations.md, section 3.2). A built program removes
+/// them from its own environment as well; this keeps them from a process
+/// of a host that embeds a program.
 pub(crate) fn without_secrets(command: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if key
             .as_encoded_bytes()
             .starts_with(crate::cli::secrets::ENV_PREFIX.as_bytes())
-            || crate::otlp::private(&key)
         {
             command.env_remove(key);
         }

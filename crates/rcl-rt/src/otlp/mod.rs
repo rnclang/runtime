@@ -14,8 +14,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-pub use config::Config;
-pub(crate) use config::private;
+pub use config::{Config, PRIVATE};
 use encode::{Attr, Attrs, Common, Moment, Record, Severity, Span};
 use send::{Lane, Lost};
 
