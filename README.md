@@ -69,7 +69,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-131 functions, 25 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+131 functions, 26 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
