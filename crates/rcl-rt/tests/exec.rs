@@ -487,6 +487,7 @@ impl Machine for Paths {
             stderr: vec![],
             stopped: None,
             alone: false,
+            fate: rcl_rt::host::Fate::Ended,
         })
     }
 }

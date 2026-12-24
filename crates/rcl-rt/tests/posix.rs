@@ -1542,7 +1542,7 @@ fn the_scripts_use_only_the_programs_of_sessions_md() {
     let builtins = [
         "[", "break", "case", "cd", "command", "continue", "esac", "eval", "exec", "exit",
         "export", "false", "fi", "for", "in", "kill", "printf", "read", "return", "set", "shift",
-        "test", "trap", "true", "umask", "unset", "wait", "done", "}", ":", "esac;", ";;",
+        "test", "trap", "true", "umask", "unset", "until", "wait", "done", "}", ":", "esac;", ";;",
     ];
     let mut scripts: Vec<(&str, &str)> = SCRIPTS.to_vec();
     scripts.push(("bootstrap", COMMAND[4]));

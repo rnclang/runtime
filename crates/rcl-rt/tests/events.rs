@@ -323,10 +323,13 @@ enum Waits {
     Try,
     /// For the machine of the session, whose event names no machine.
     Session,
+    /// The same, and then the session is open again and the try goes on: the
+    /// machine kept its process.
+    Kept,
 }
 
 /// Feeds a text sink the start of a try and the beats of a scripted clock
-/// for `seconds`, then a wait and two more minutes.
+/// for `seconds`, then a wait of two minutes, and one more minute after it.
 fn minutes(style: Style, seconds: i64, wait: Waits) -> String {
     let clock = ManualClock::new(EPOCH);
     let at = Position::new("main.rcl", 1, 1);
@@ -350,7 +353,7 @@ fn minutes(style: Style, seconds: i64, wait: Waits) -> String {
     };
     beats(&mut sink, seconds);
     if wait != Waits::No {
-        let lost = wait == Waits::Session;
+        let lost = wait != Waits::Try;
         sink.event(&Event::Waiting {
             time: clock.now(),
             step: StepInfo {
@@ -363,6 +366,16 @@ fn minutes(style: Style, seconds: i64, wait: Waits) -> String {
             remaining: lost.then_some(300 * SECOND),
         });
         beats(&mut sink, 120);
+    }
+    if wait == Waits::Kept {
+        sink.event(&Event::Opening {
+            time: clock.now(),
+            at: &at,
+            path: &[],
+            session: "web",
+            machine: "db1",
+        });
+        beats(&mut sink, 60);
     }
     String::from_utf8(sink.into_inner()).unwrap()
 }
@@ -404,6 +417,15 @@ fn a_step_that_runs_long_prints_a_line_each_minute() {
             Waits::Session,
             "running  Migrate the database on db1 (1m00s)\n\
              waiting for the machine of the session web: the connection was lost (up to 5m00s)\n",
+        ),
+        (
+            "they go on with a process that the machine kept",
+            Style::default(),
+            61,
+            Waits::Kept,
+            "running  Migrate the database on db1 (1m00s)\n\
+             waiting for the machine of the session web: the connection was lost (up to 5m00s)\n\
+             running  Migrate the database on db1 (4m00s)\n",
         ),
         (
             "on a terminal only the line of the running step is shown",

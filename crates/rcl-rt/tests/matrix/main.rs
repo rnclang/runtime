@@ -14,6 +14,7 @@
 //! | `sudo` | `sudo` over `local` to root, if `RCL_TEST_SUDO_PASSWORD` is set |
 //! | `ssh`, `ssh_sudo` | the server of `RCL_TEST_SSH_PORT`, and `sudo` to root over it |
 //! | `alpine`, `alpine_sudo` | the same for the server of `RCL_TEST_SSH_ALPINE_PORT`, whose shell and tools are BusyBox |
+//! | `kept_dash` and so on | the rules about processes once more for each machine but `local`, whose processes outlive their connection now (sessions.md, section 5.4) |
 //!
 //! docs/testing.md says how to start the servers.
 
@@ -41,7 +42,18 @@ macro_rules! rules {
             )*)*
         }
     };
-    ($($module:ident { $($rule:ident)* })*) => {
+    (processes { $($process:ident)* } $($other:tt)*) => {
+        rules!(@machines processes { $($process)* } $($other)*);
+        rules!(@on kept_dash processes { $($process)* });
+        rules!(@on kept_bash processes { $($process)* });
+        rules!(@on kept_busybox processes { $($process)* });
+        rules!(@on kept_sudo processes { $($process)* });
+        rules!(@on kept_ssh processes { $($process)* });
+        rules!(@on kept_ssh_sudo processes { $($process)* });
+        rules!(@on kept_alpine processes { $($process)* });
+        rules!(@on kept_alpine_sudo processes { $($process)* });
+    };
+    (@machines $($module:ident { $($rule:ident)* })*) => {
         rules!(@on local $($module { $($rule)* })*);
         rules!(@on dash $($module { $($rule)* })*);
         rules!(@on bash $($module { $($rule)* })*);

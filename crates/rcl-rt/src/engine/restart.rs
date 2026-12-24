@@ -1,38 +1,70 @@
-//! What the engine gives to `reboot`: the session of the try, to end it with
-//! its system and to open it again (design/runtime.md, section 13.18).
+//! What the engine gives to an operation that works on the session of its
+//! try: `reboot` ends it with its system and opens it again, and `exec`
+//! waits for the machine of a process that goes on after its connection was
+//! lost (design/runtime.md, section 13.18).
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::op::SystemSession;
 use super::run::Engine;
 use super::session::{Need, Ready, Session, TRIES, lock};
+use crate::clock::Watch;
 use crate::diag::Code;
-use crate::host::{Failure, Progress};
+use crate::host::{ExecResult, Failure, Fate, Kept, OpScope, Progress, Stream};
 use crate::message::public;
 use crate::say;
 
-/// The session of a try, as `reboot` uses it.
+/// The session of a try, as `reboot` and `exec` use it.
 pub(super) struct Target<'a, 'e, 'r> {
     engine: &'a Engine<'e, 'r>,
     session: &'a Arc<Session>,
     need: Need<'a>,
+    /// The operation of the try.
+    op: OpScope<'a>,
+    /// The connection that the calls of the try use.
+    ready: Mutex<Option<Ready>>,
     /// The sessions that worked through the connection when the restart
     /// began.
     through: Mutex<Vec<Arc<Session>>>,
+    /// If the try waited for a process that its machine kept: for how long
+    /// the machine was away, in nanoseconds.
+    waited: Cell<Option<i64>>,
 }
 
 impl<'a, 'e, 'r> Target<'a, 'e, 'r> {
-    /// The session `session` of a try with the limits `need`.
+    /// The session `session` of a try of the operation `op` with the limits
+    /// `need`. `ready` is the connection that the try opened. Another
+    /// operation can have replaced it in the session since then.
     pub fn new(
         engine: &'a Engine<'e, 'r>,
         session: &'a Arc<Session>,
         need: Need<'a>,
+        op: OpScope<'a>,
+        ready: Option<Ready>,
     ) -> Target<'a, 'e, 'r> {
         Target {
             engine,
             session,
             need,
+            op,
+            ready: Mutex::new(ready.or_else(|| session.current())),
             through: Mutex::new(Vec::new()),
+            waited: Cell::new(None),
+        }
+    }
+
+    /// If the try waited for a process that its machine kept: for how long
+    /// the machine was away, in nanoseconds.
+    pub fn waited(&self) -> Option<i64> {
+        self.waited.get()
+    }
+
+    /// Marks the connection of the calls of the try as lost.
+    fn lose(&self) {
+        if let Some(ready) = lock(&self.ready).take() {
+            self.session.lose(&ready);
         }
     }
 
@@ -52,6 +84,71 @@ impl<'a, 'e, 'r> Target<'a, 'e, 'r> {
 }
 
 impl SystemSession for Target<'_, '_, '_> {
+    fn patience(&self) -> Option<Duration> {
+        u64::try_from(self.engine.patience(self.session))
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Duration::from_nanos)
+    }
+
+    fn resume(
+        &self,
+        kept: Kept,
+        deadline: Option<i64>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        self.lose();
+        // The process goes on while its machine is away, so its own
+        // deadline does not end the wait.
+        let clock = self.need.watch.clock;
+        let need = Need {
+            watch: Watch {
+                clock,
+                deadline: None,
+            },
+            control: self.need.control,
+            step: self.need.step,
+            still: true,
+            since: Cell::new(None),
+            stood: Cell::new(0),
+        };
+        let ready = self.engine.ready(self.session, &need);
+        let before = self.waited.get().unwrap_or(0);
+        self.waited
+            .set(Some(before.saturating_add(need.stood.get())));
+        let ready = match ready {
+            Ok(ready) => ready,
+            Err(failure) => {
+                let code = match failure.code {
+                    // The machine is away: the connection is still the one
+                    // that was lost.
+                    Code::HOST_UNREACHABLE => Code::CONNECTION_LOST,
+                    code => code,
+                };
+                return Ok(ExecResult::lost(kept, code, Fate::Away(failure.message)));
+            }
+        };
+        let result = {
+            let machine = ready.machine(self.engine.env.target);
+            let scoped = machine.scoped(self.op);
+            let late = Watch {
+                clock,
+                deadline: self.need.control.limit(),
+            };
+            scoped.as_deref().unwrap_or(machine).resume(
+                kept,
+                &Watch { clock, deadline },
+                &late,
+                output,
+            )
+        };
+        *lock(&self.ready) = Some(ready);
+        if matches!(&result, Ok(result) if matches!(result.fate, Fate::Kept(_))) {
+            self.lose();
+        }
+        result
+    }
+
     fn boot_id(&self) -> Result<String, Failure> {
         let ready = self.current()?;
         let result = ready

@@ -15,11 +15,12 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::keep::{Keeping, State, Told, Word, never_started};
 use super::{COMMAND, Channel, Event, Input, KILL, POLL, Script, Transport, empty, how, with_said};
 use crate::clock::{SystemClock, Watch};
 use crate::diag::Code;
 use crate::host::feed::Feed;
-use crate::host::{ExecResult, Exit, Failure, Progress, Stream, why};
+use crate::host::{ExecResult, Exit, Failure, Fate, Kept, Progress, Stream, why};
 use crate::message::{Message, public};
 use crate::say;
 
@@ -32,6 +33,15 @@ const KILLER_START: Duration = Duration::from_secs(10);
 /// process after the signals: the five seconds of `kill.sh`, and time for a
 /// slow connection.
 pub(super) const GONE: Duration = Duration::from_secs(10);
+
+/// How long a call that picks up a process whose deadline has passed waits
+/// for the state of the process.
+const ASKED: Duration = Duration::from_secs(60);
+
+/// How long a call that picks up a process whose deadline has passed reads
+/// what the process printed before, and how long a pause in it can be.
+const LATE: Duration = Duration::from_secs(5);
+const QUIET: Duration = Duration::from_millis(300);
 
 /// The exit code of the script of `receive` that could not remove its new
 /// file.
@@ -102,6 +112,8 @@ struct Side {
 enum End {
     Exit(Exit),
     Lost(Message),
+    /// The shell said how its kept program ended.
+    Told(Told),
 }
 
 /// A call that runs.
@@ -114,6 +126,8 @@ pub(super) struct Call {
     /// The process id of the shell and whether it leads a group.
     report: Option<(u32, bool)>,
     end: Option<End>,
+    /// For a program that outlives the connection.
+    keeping: Option<Keeping>,
 }
 
 /// A mark that is new for each call.
@@ -167,7 +181,32 @@ impl Call {
             },
             report: None,
             end: None,
+            keeping: None,
         })
+    }
+
+    /// Starts `script` as [`start`](Call::start) does, for the program that
+    /// `kept` describes: the first call for it if nothing named its mark
+    /// yet, and otherwise a call that picks it up.
+    pub(super) fn start_kept(
+        transport: &dyn Transport,
+        script: &str,
+        mut kept: Kept,
+        watch: &Watch<'_>,
+    ) -> Result<Call, Box<(Failure, Kept)>> {
+        let word = Word::default();
+        let input: Input = Box::new(word.input());
+        let mut call = match Call::start(transport, script, input, Kind::Program, watch) {
+            Ok(call) => call,
+            Err(failure) => return Err(Box::new((failure, kept))),
+        };
+        if kept.mark.is_empty() {
+            kept.mark.clone_from(&call.mark);
+        }
+        call.out.program = std::mem::take(&mut kept.stdout);
+        call.err.program = std::mem::take(&mut kept.stderr);
+        call.keeping = Some(Keeping::new(kept, &call.mark, word));
+        Ok(call)
     }
 
     /// Takes the next event of the channel, waiting at most `wait`. Gives
@@ -180,6 +219,9 @@ impl Call {
             None => false,
             Some(Event::Output(stream, bytes)) => {
                 self.feed(stream, &bytes, sink);
+                if let Some(told) = self.keeping.as_ref().and_then(Keeping::told) {
+                    self.end = Some(End::Told(told));
+                }
                 true
             }
             Some(Event::Exit(exit)) => {
@@ -265,6 +307,14 @@ impl Call {
     /// shell said if it could not start the program, with its report, which
     /// the sink does not get.
     fn program(&mut self, stream: Stream, bytes: &[u8], sink: &mut dyn FnMut(Stream, &[u8])) {
+        let printed;
+        let bytes = match &mut self.keeping {
+            None => bytes,
+            Some(keeping) => {
+                printed = keeping.take(stream, bytes);
+                &printed[..]
+            }
+        };
         let side = match stream {
             Stream::Stdout => &mut self.out,
             Stream::Stderr => &mut self.err,
@@ -295,7 +345,13 @@ impl Call {
         if self.kind != Kind::Program || said.len() > HEAD {
             return None;
         }
-        let report = format!("{} fail ", self.mark).into_bytes();
+        // The shell that started the program says it, also if a later call
+        // brings its output.
+        let mark = match &self.keeping {
+            Some(keeping) => &keeping.kept.mark,
+            None => &self.mark,
+        };
+        let report = format!("{mark} fail ").into_bytes();
         let from = from.saturating_sub(report.len());
         find(&said[from..], &report).map(|at| from + at)
     }
@@ -404,7 +460,7 @@ impl Call {
     ) -> Result<Done, Failure> {
         while self.end.is_none() {
             if let Some(code) = watch.stop() {
-                let alone = self.kill(transport, &mut |_, _| {});
+                let (alone, _) = self.kill(transport, &mut |_, _| {});
                 let mut failure = Failure::ended(code);
                 if alone {
                     failure.message.push("; what its process started can go on");
@@ -459,7 +515,7 @@ impl Call {
             if let Some(code) = watch.stop() {
                 let alone = match feed {
                     Some(_) => self.end(transport, (), output),
-                    None => self.kill(transport, output),
+                    None => self.kill(transport, output).0,
                 };
                 let alone = alone && (self.out.go || self.err.go);
                 return Ok(ExecResult {
@@ -468,6 +524,7 @@ impl Call {
                     stderr: std::mem::take(&mut self.err.program),
                     stopped: Some(code),
                     alone,
+                    fate: Fate::Ended,
                 });
             }
             self.step(Some(poll(watch)), output);
@@ -480,6 +537,7 @@ impl Call {
                 stderr: std::mem::take(&mut self.err.program),
                 stopped: None,
                 alone: false,
+                fate: Fate::Ended,
             }),
             Some(End::Lost(_)) if started => Ok(ExecResult {
                 exit: Exit::Unknown,
@@ -487,14 +545,179 @@ impl Call {
                 stderr: std::mem::take(&mut self.err.program),
                 stopped: Some(Code::CONNECTION_LOST),
                 alone: false,
+                fate: Fate::Ended,
             }),
-            _ => {
-                let mut failure = self.failure(transport);
-                if self.record().is_some() {
-                    failure.message = say!("{} {}", name, failure.message);
-                }
-                Err(failure)
+            _ => Err(self.named_failure(transport, name)),
+        }
+    }
+
+    /// The [`failure`](Call::failure) of a call of the program `name`.
+    fn named_failure(&self, transport: &dyn Transport, name: &Message) -> Failure {
+        let mut failure = self.failure(transport);
+        if self.record().is_some() {
+            failure.message = say!("{} {}", name, failure.message);
+        }
+        failure
+    }
+
+    /// Runs the script of `exec` with a kept program, or the one that picks
+    /// it up, to the end of the program. `None` if the machine cannot keep
+    /// it; then nothing started.
+    ///
+    /// The deadline of `watch` ends the program. The limits of `late` hold
+    /// also while the call does not know yet whether the program has ended,
+    /// and while it reads the rest of the output of one that has.
+    pub(super) fn exec_kept(
+        mut self,
+        transport: &dyn Transport,
+        watch: &Watch<'_>,
+        late: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<Option<ExecResult>, Failure> {
+        let kept = |call: &Call| call.keeping.as_ref().map(|k| k.kept.clone());
+        let resumed = kept(&self).is_some_and(|k| k.mark != self.mark);
+        let begun = Instant::now();
+        let mut state = None;
+        while self.end.is_none() {
+            if resumed && state.is_none() {
+                state = State::parse(&self.out.body, &self.mark);
             }
+            // What ends the wait: the deadline of the program only while the
+            // program runs.
+            let limit = match &state {
+                Some(State::Runs(_)) => watch,
+                None if !resumed => watch,
+                _ => late,
+            };
+            let stop = match &state {
+                Some(State::Runs(_)) => watch.stop(),
+                Some(_) => late.stop(),
+                None if !resumed => watch.stop(),
+                None => late.stop().or_else(|| {
+                    let over = begun.elapsed() > ASKED && watch.passed();
+                    over.then_some(Code::TIMEOUT)
+                }),
+            };
+            if let Some(code) = stop {
+                if let Some(State::Runs(pid)) = state {
+                    self.report = Some((pid, true));
+                    // What the program printed meanwhile is on its way.
+                    let until = Instant::now() + LATE;
+                    while self.end.is_none()
+                        && Instant::now() < until
+                        && self.step(Some(QUIET), output)
+                    {}
+                    if self.end.is_some() {
+                        // It had ended before.
+                        break;
+                    }
+                }
+                let ended = matches!(state, Some(State::Ended));
+                let reached = (!resumed || state.is_some()) && self.kill(transport, output).1;
+                return Ok(Some(match (reached, code) {
+                    (true, _) => self.lost(code, Fate::Ended),
+                    // Nobody answers, although no one said that the
+                    // connection is gone.
+                    (false, Code::TIMEOUT) if !resumed || !ended => self.lost_connection(),
+                    (false, _) => self.lost(code, Fate::Away(why(code).into())),
+                }));
+            }
+            self.step(Some(poll(limit)), output);
+        }
+        if resumed && state.is_none() {
+            state = State::parse(&self.out.body, &self.mark);
+        }
+        if self.record().is_some() {
+            let name = kept(&self).map(|k| k.name).unwrap_or_default();
+            let failure = self.named_failure(transport, &name);
+            self.release();
+            return Err(failure);
+        }
+        match (&self.end, state) {
+            (Some(End::Told(told)), _) => {
+                let told = *told;
+                self.release();
+                let Told::Exit(exit) = told else {
+                    return Ok(Some(self.lost(Code::CONNECTION_LOST, told.fate())));
+                };
+                Ok(Some(ExecResult {
+                    exit,
+                    stdout: std::mem::take(&mut self.out.program),
+                    stderr: std::mem::take(&mut self.err.program),
+                    stopped: None,
+                    alone: false,
+                    fate: Fate::Ended,
+                }))
+            }
+            (_, Some(State::Absent(system))) => {
+                self.let_go();
+                let kept = kept(&self).unwrap_or_default();
+                if never_started(&kept, &system) {
+                    return Err(kept.not_started());
+                }
+                Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone)))
+            }
+            (Some(End::Lost(_)), _) => Ok(Some(self.lost_connection())),
+            (_, Some(State::Lost)) => {
+                self.let_go();
+                Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone)))
+            }
+            // The shell of the call itself was ended.
+            _ if self.out.go => Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone))),
+            _ if find(&self.out.body, format!("{} unkept\n", self.mark).as_bytes()).is_some() => {
+                Ok(None)
+            }
+            _ => {
+                let name = kept(&self).map(|k| k.name).unwrap_or_default();
+                Err(self.named_failure(transport, &name))
+            }
+        }
+    }
+
+    /// The result of a kept program that the engine does not see any
+    /// longer.
+    fn lost(&mut self, code: Code, fate: Fate) -> ExecResult {
+        ExecResult {
+            exit: Exit::Unknown,
+            stdout: std::mem::take(&mut self.out.program),
+            stderr: std::mem::take(&mut self.err.program),
+            stopped: Some(code),
+            alone: false,
+            fate,
+        }
+    }
+
+    /// The result of a kept program whose connection was lost: the machine
+    /// still has it.
+    fn lost_connection(&mut self) -> ExecResult {
+        let mut kept = self
+            .keeping
+            .as_ref()
+            .map(|k| k.kept.clone())
+            .unwrap_or_default();
+        kept.started |= self.out.go || self.err.go;
+        kept.stdout = std::mem::take(&mut self.out.program);
+        kept.stderr = std::mem::take(&mut self.err.program);
+        ExecResult::lost(
+            Kept::default(),
+            Code::CONNECTION_LOST,
+            Fate::Kept(Box::new(kept)),
+        )
+    }
+
+    /// Lets the shell of a kept program remove its directory, without a
+    /// wait.
+    fn release(&mut self) {
+        if let Some(keeping) = &self.keeping {
+            keeping.release();
+        }
+        self.let_go();
+    }
+
+    /// Leaves the shell of the call alone.
+    fn let_go(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            channel.detach();
         }
     }
 
@@ -538,15 +761,20 @@ impl Call {
     /// lets it go. It first waits for the report of the shell: the process
     /// can run already when the deadline passes, and nothing names it before
     /// that. Without a signal, it can only close the channel. Gives whether
-    /// the signals go to the process alone and not to a group.
-    fn kill(&mut self, transport: &dyn Transport, output: &mut dyn FnMut(Stream, &[u8])) -> bool {
+    /// the signals go to the process alone and not to a group, and whether
+    /// they were sent.
+    fn kill(
+        &mut self,
+        transport: &dyn Transport,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> (bool, bool) {
         self.wait_for_report(output);
         let started = self.signal(transport);
         match self.channel.take() {
             Some(channel) if started => channel.detach(),
             _ => {}
         }
-        self.alone()
+        (self.alone(), started)
     }
 
     /// Ends the process of the call and waits until it is gone, [`GONE`] at
@@ -606,6 +834,9 @@ impl Call {
         };
         let mut script = Script::new();
         script.var("rcl_k", &target);
+        if let Some(keeping) = &self.keeping {
+            script.var("rcl_keep", &keeping.kept.dir);
+        }
         let grace = Grace::new(KILLER_START);
         let watch = grace.watch();
         let script = script.finish(KILL);

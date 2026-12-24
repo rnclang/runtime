@@ -1,18 +1,22 @@
 //! The machines of the matrix, and how a test opens one.
 
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rcl_rt::clock::{Clock, SystemClock, Watch};
-use rcl_rt::host::Machine;
 use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
 use rcl_rt::host::posix::{Posix, Transport};
 use rcl_rt::host::ssh::{Driver, Settings, Verify};
 use rcl_rt::host::sudo::Sudo;
+use rcl_rt::host::{
+    ExecRequest, ExecResult, Failure, FileInfo, Keep, Machine, Source, Stream, WriteRequest,
+    Written,
+};
 use zeroize::Zeroizing;
 
 use crate::on::{On, SECOND};
@@ -51,13 +55,14 @@ impl Drop for Dir {
 
 /// Runs a rule on a machine, or says why this host cannot. A machine that
 /// `RCL_TEST_MACHINES` names has to be there, so that a job of CI cannot
-/// skip what it is for.
+/// skip what it is for. That holds for its kept processes too.
 pub fn check(name: &str, rule: &str, test: fn(&On)) {
     match open(name) {
         Ok(opened) => test(&On::new(opened, rule)),
         Err(why) => {
             let required = std::env::var("RCL_TEST_MACHINES").unwrap_or_default();
-            let required = required.split(' ').any(|machine| machine == name);
+            let plain = name.strip_prefix("kept_").unwrap_or(name);
+            let required = required.split(' ').any(|m| m == name || m == plain);
             assert!(!required, "RCL_TEST_MACHINES asks for {name}: {why}");
             eprintln!("skipped: {why}");
         }
@@ -65,6 +70,11 @@ pub fn check(name: &str, rule: &str, test: fn(&On)) {
 }
 
 fn open(name: &str) -> Result<Opened, String> {
+    if let Some(name) = name.strip_prefix("kept_") {
+        let mut opened = open(name)?;
+        opened.machine = Box::new(Keeping(opened.machine));
+        return Ok(opened);
+    }
     match name {
         "local" => Ok(Opened {
             machine: Box::new(Local),
@@ -82,6 +92,57 @@ fn open(name: &str) -> Result<Opened, String> {
         "alpine" => server("RCL_TEST_SSH_ALPINE_PORT", false),
         "alpine_sudo" => server("RCL_TEST_SSH_ALPINE_PORT", true),
         _ => unreachable!("{name} is not a machine of the matrix"),
+    }
+}
+
+/// A machine whose processes outlive their connection, as `exec` asks for it
+/// in a session that waits for its machine. A process with an input does
+/// not.
+struct Keeping(Box<dyn Machine>);
+
+impl Machine for Keeping {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn exec(
+        &self,
+        request: &ExecRequest,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let mut request = request.clone();
+        request.keep = request.stdin.is_empty().then_some(Keep {
+            hold: Duration::from_secs(60),
+            private: false,
+        });
+        self.0.exec(&request, watch, output)
+    }
+
+    fn exec_from(
+        &self,
+        request: &ExecRequest,
+        input: Source<'static>,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        self.0.exec_from(request, input, watch, output)
+    }
+
+    fn stat(&self, path: &str, watch: &Watch<'_>) -> Result<Option<FileInfo>, Failure> {
+        self.0.stat(path, watch)
+    }
+
+    fn read<'w>(
+        &self,
+        path: &str,
+        watch: &Watch<'w>,
+    ) -> Result<Box<dyn Read + Send + 'w>, Failure> {
+        self.0.read(path, watch)
+    }
+
+    fn write(&self, request: &WriteRequest, watch: &Watch<'_>) -> Result<Written, Failure> {
+        self.0.write(request, watch)
     }
 }
 

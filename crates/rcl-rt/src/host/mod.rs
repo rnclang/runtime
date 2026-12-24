@@ -262,6 +262,92 @@ pub struct ExecRequest {
     /// What messages call the program, if its word is not public or the
     /// caller has another name for it.
     pub name: Option<Shown>,
+    /// Whether the process outlives the connection to its machine
+    /// (sessions.md, section 5.4). A machine without a connection, and one
+    /// that cannot do it, runs the process as every other one. The process
+    /// has no input then.
+    pub keep: Option<Keep>,
+}
+
+/// How a process outlives the connection to its machine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Keep {
+    /// How long the machine keeps what nobody fetches.
+    pub hold: Duration,
+    /// Whether an output of the process is not public: it may be in the
+    /// memory of the machine only.
+    pub private: bool,
+}
+
+/// A process whose connection was lost and that goes on: what
+/// [`Machine::resume`] needs to pick it up.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Kept {
+    /// The directory of the call on its machine.
+    pub(crate) dir: String,
+    /// A word that only the call and its directory have.
+    pub(crate) token: String,
+    /// The mark of the call that started the process.
+    pub(crate) mark: String,
+    /// What the machine said about the start of its system before the call.
+    pub(crate) system: String,
+    /// Whether the machine said that the process starts.
+    pub(crate) started: bool,
+    /// How many calls have asked for the directory.
+    pub(crate) calls: u32,
+    /// How long the machine keeps the directory.
+    pub(crate) hold: Duration,
+    /// When the call was sent, on a clock that goes on while the computer
+    /// sleeps.
+    pub(crate) sent: Option<Duration>,
+    /// What messages call the program.
+    pub(crate) name: Message,
+    /// The standard output that arrived.
+    pub(crate) stdout: Vec<u8>,
+    /// The standard error that arrived.
+    pub(crate) stderr: Vec<u8>,
+}
+
+impl Kept {
+    /// The failure of a process that did not start before its connection
+    /// was lost, and that cannot start any more.
+    pub(crate) fn not_started(&self) -> Failure {
+        Failure::new(
+            Code::CONNECTION_LOST,
+            Progress::NotStarted,
+            say!(
+                "{} did not start: the connection to its machine was lost before",
+                self.name
+            ),
+        )
+    }
+}
+
+impl std::fmt::Debug for Kept {
+    /// Without the outputs, which can be secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kept")
+            .field("dir", &self.dir)
+            .field("stdout", &self.stdout.len())
+            .field("stderr", &self.stderr.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What is known about a process that a machine did not see to its end.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub enum Fate {
+    /// The machine ended it, or nobody can ask for it.
+    #[default]
+    Ended,
+    /// Its connection was lost. The machine keeps its result.
+    Kept(Box<Kept>),
+    /// Its machine did not come back, for this reason. It can go on.
+    Away(Message),
+    /// It is not on its machine any longer, and left no exit code.
+    Gone,
+    /// It ended, but its machine could not keep all of its output.
+    Short,
 }
 
 impl ExecRequest {
@@ -330,6 +416,23 @@ pub struct ExecResult {
     /// Whether the machine ended the process alone and not its process
     /// group, so that what the process started can go on.
     pub alone: bool,
+    /// What is known about a process that did not end by itself.
+    pub fate: Fate,
+}
+
+impl ExecResult {
+    /// The result of a process that `kept` describes, which stopped with
+    /// `code` for the engine, and whose fate is `fate`.
+    pub(crate) fn lost(kept: Kept, code: Code, fate: Fate) -> ExecResult {
+        ExecResult {
+            exit: Exit::Unknown,
+            stdout: kept.stdout,
+            stderr: kept.stderr,
+            stopped: Some(code),
+            alone: false,
+            fate,
+        }
+    }
 }
 
 /// A standard output of a process.
@@ -734,6 +837,29 @@ pub trait Machine: Send + Sync {
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure>;
+
+    /// Picks up a process of [`exec`](Machine::exec) whose connection was
+    /// lost, through a new connection to its machine (sessions.md, section
+    /// 5.4), and waits for it as `exec` does. `output` gets what the lost
+    /// connection did not bring, and the result holds everything.
+    ///
+    /// The process went on, so one that ended counts with its result, also
+    /// after the deadline of `watch`. Only a process that still runs then is
+    /// ended. `late` are the limits around the operation, which end the
+    /// call in any case.
+    ///
+    /// A process that never started, and cannot start any more, is
+    /// `RCL5304` with the progress `NotStarted`.
+    fn resume(
+        &self,
+        kept: Kept,
+        watch: &Watch<'_>,
+        late: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let _ = (kept, watch, late, output);
+        Err(unsupported(self.name(), "exec.resume"))
+    }
 
     /// Starts a program like `exec`, with the bytes of `input` as its
     /// standard input. The `stdin` of the request is not used.

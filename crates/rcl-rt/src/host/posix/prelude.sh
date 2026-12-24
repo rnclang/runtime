@@ -28,6 +28,26 @@ rcl_label() {
 	[ -e /sys/fs/selinux ] || return 0
 	rcl_w=$(restorecon "$1" 2>&1) || rcl_warn "$2" "$rcl_w"
 }
+# rcl_system: sets rcl_b to a text that is new at every start of the system,
+# or to nothing. The first process tells the starts of a container apart,
+# whose kernel goes on.
+rcl_system() {
+	rcl_b= rcl_i=
+	if { IFS= read -r rcl_b </proc/sys/kernel/random/boot_id; } 2>/dev/null; then
+		{ IFS= read -r rcl_i </proc/1/stat; } 2>/dev/null
+		set -f
+		set -- ${rcl_i##*\) }
+		set +f
+		if [ $# -lt 20 ]; then
+			rcl_b=
+			return
+		fi
+		shift 19
+		rcl_b=$rcl_b.$1
+	else
+		rcl_b=$(PATH=$PATH:/usr/sbin:/sbin sysctl -n kern.bootsessionuuid 2>/dev/null)
+	fi
+}
 # rcl_variant: sets rcl_v to g for the stat of GNU and BusyBox, and to b for
 # that of BSD.
 rcl_variant() {

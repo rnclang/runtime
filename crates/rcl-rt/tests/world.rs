@@ -1725,7 +1725,7 @@ fn a_loss_gives_a_step_a_further_try() {
             (false, 3),
             vec![LOST],
             lost,
-            "open call",
+            "open call open call",
         ),
     ];
     for (name, (read_only, attempts), answers, code, want) in rows {
@@ -1742,10 +1742,14 @@ fn a_loss_gives_a_step_a_further_try() {
             true => r#"{"cmd":["status"],"readOnly":true}"#,
             false => r#"{"cmd":["status"]}"#,
         };
-        let world = answers
+        let mut world: Vec<_> = answers
             .into_iter()
             .map(|a| entry("exec", args, a).on("web01"))
             .collect();
+        if !read_only {
+            // The machine kept the process, but it is gone.
+            world.push(entry("exec.resume", args, r#"{"state":"gone"}"#).on("web01"));
+        }
         let (result, _, t) = run_sessions(
             &p,
             Case {
@@ -1763,6 +1767,69 @@ fn a_loss_gives_a_step_a_further_try() {
         };
         let requests: Vec<&str> = t.requests.iter().filter_map(kind).collect();
         assert_eq!(requests.join(" "), want, "{name}");
+    }
+}
+
+/// A process that its machine keeps is picked up with `exec.resume` after a
+/// loss, as a part of the same try, and only a process that did not start
+/// gets a further one (sessions.md, section 5.4). The cases of
+/// conformance/run/kept.yaml compare the results.
+#[test]
+fn a_kept_process_is_picked_up_through_the_harness() {
+    const ABSENT: &str = r#"{"state":"absent"}"#;
+    const GONE: &str = r#"{"state":"gone"}"#;
+    const SHORT: &str = r#"{"state":"short"}"#;
+    let failed = Some(Code::CONNECTION_LOST);
+    let rows = [
+        ("it ends", vec![LOST, DONE], None, "exec resume"),
+        (
+            "more losses than the further tries of a step",
+            vec![LOST, LOST, LOST, LOST, LOST, DONE],
+            None,
+            "exec resume resume resume resume resume",
+        ),
+        (
+            "it did not start",
+            vec![LOST, ABSENT, DONE],
+            None,
+            "exec resume exec",
+        ),
+        ("it is gone", vec![LOST, GONE], failed, "exec resume"),
+        (
+            "its output is not complete",
+            vec![LOST, SHORT],
+            failed,
+            "exec resume",
+        ),
+    ];
+    for (name, answers, code, want) in rows {
+        let p = with_sessions(
+            vec![web()],
+            vec![
+                bind(0, 1, &SSH, &deploy()),
+                Step::Invoke(on(0, 2, "migrate")),
+            ],
+        );
+        let operations = want.split(' ').map(|kind| match kind {
+            "exec" => "exec",
+            _ => "exec.resume",
+        });
+        let world: Vec<Entry> = operations
+            .zip(answers)
+            .map(|(op, a)| entry(op, r#"{"cmd":["migrate"]}"#, a).on("web01"))
+            .collect();
+        let opens = world.iter().filter(|e| e.answer == LOST).count() + 1;
+        let (result, _, t) = run_sessions(
+            &p,
+            Case {
+                world,
+                opens: vec![LINUX; opens],
+                ..Case::default()
+            },
+        );
+        assert_eq!(t.error, None, "{name}");
+        assert_eq!(t.unused, 0, "{name}");
+        assert_eq!(error_code(&result), code, "{name}");
     }
 }
 
@@ -1913,7 +1980,12 @@ fn a_lost_connection_is_opened_again_through_the_harness() {
         vec![web()],
         vec![
             bind(0, 1, &SSH, &deploy()),
-            Step::Invoke(on(0, 2, "apply").policy(Policy::AllowFail, lit(at(2), Value::TRUE))),
+            Step::Invoke(
+                on(0, 2, "apply")
+                    .arg("stdin", lit(at(2), Value::str("x")))
+                    .unwrap()
+                    .policy(Policy::AllowFail, lit(at(2), Value::TRUE)),
+            ),
             Step::Invoke(on(0, 3, "check")),
         ],
     );
@@ -1923,7 +1995,7 @@ fn a_lost_connection_is_opened_again_through_the_harness() {
         Case {
             world: vec![
                 web01(
-                    r#"{"cmd":["apply"]}"#,
+                    r#"{"cmd":["apply"],"stdin":"x"}"#,
                     r#"{"failure":{"code":"RCL5304"},"result":{"stdout":"","stderr":""}}"#,
                 ),
                 web01(r#"{"cmd":["check"]}"#, DONE),
@@ -1938,7 +2010,7 @@ fn a_lost_connection_is_opened_again_through_the_harness() {
         t.requests,
         [
             OPEN_WEB.to_owned(),
-            call_on("web01", "apply"),
+            call_on("web01", "apply").replace(r#"["apply"]"#, r#"["apply"],"stdin":"x""#),
             OPEN_WEB.to_owned(),
             call_on("web01", "check"),
             r#"{"request":"close","machine":"web01"}"#.to_owned(),
