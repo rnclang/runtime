@@ -315,9 +315,19 @@ fn only_the_end_of_a_run_has_the_frames_of_a_failure() {
     );
 }
 
+/// A wait after the try of [`minutes`].
+#[derive(Clone, Copy, PartialEq)]
+enum Waits {
+    No,
+    /// Before the next try of the step.
+    Try,
+    /// For the machine of the session, whose event names no machine.
+    Session,
+}
+
 /// Feeds a text sink the start of a try and the beats of a scripted clock
-/// for `seconds`, then a wait before the next try and two more minutes.
-fn minutes(style: Style, seconds: i64, wait: bool) -> String {
+/// for `seconds`, then a wait and two more minutes.
+fn minutes(style: Style, seconds: i64, wait: Waits) -> String {
     let clock = ManualClock::new(EPOCH);
     let at = Position::new("main.rcl", 1, 1);
     let step = StepInfo {
@@ -339,14 +349,18 @@ fn minutes(style: Style, seconds: i64, wait: bool) -> String {
         }
     };
     beats(&mut sink, seconds);
-    if wait {
+    if wait != Waits::No {
+        let lost = wait == Waits::Session;
         sink.event(&Event::Waiting {
             time: clock.now(),
-            step,
+            step: StepInfo {
+                machine: step.machine.filter(|_| !lost),
+                ..step
+            },
             attempt: 1,
             wait: SECOND,
-            session: None,
-            remaining: None,
+            session: lost.then_some("web"),
+            remaining: lost.then_some(300 * SECOND),
         });
         beats(&mut sink, 120);
     }
@@ -364,7 +378,7 @@ fn a_step_that_runs_long_prints_a_line_each_minute() {
             "a step of three minutes without a terminal prints three lines",
             Style::default(),
             180,
-            false,
+            Waits::No,
             "running  Migrate the database on db1 (1m00s)\n\
              running  Migrate the database on db1 (2m00s)\n\
              running  Migrate the database on db1 (3m00s)\n",
@@ -373,21 +387,29 @@ fn a_step_that_runs_long_prints_a_line_each_minute() {
             "a step of 59 seconds prints none",
             Style::default(),
             59,
-            false,
+            Waits::No,
             "",
         ),
         (
             "a wait between two tries ends the lines of the try",
             Style::default(),
             61,
-            true,
+            Waits::Try,
             "running  Migrate the database on db1 (1m00s)\n",
+        ),
+        (
+            "a wait for the machine of the session ends them too",
+            Style::default(),
+            61,
+            Waits::Session,
+            "running  Migrate the database on db1 (1m00s)\n\
+             waiting for the machine of the session web: the connection was lost (up to 5m00s)\n",
         ),
         (
             "on a terminal only the line of the running step is shown",
             terminal,
             180,
-            false,
+            Waits::No,
             "running  Migrate the database",
         ),
     ];

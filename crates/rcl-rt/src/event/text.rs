@@ -211,11 +211,16 @@ struct Running {
 
 impl Running {
     fn is(&self, step: &StepInfo<'_>) -> bool {
+        self.is_step(step) && self.machine.as_deref() == step.machine
+    }
+
+    /// Whether this is a try of `step`, on whatever machine: a wait for a
+    /// session names no machine.
+    fn is_step(&self, step: &StepInfo<'_>) -> bool {
         self.thread == thread::current().id()
             && self.at == *step.at
             && self.index == step.index
             && self.key.as_ref() == step.key
-            && self.machine.as_deref() == step.machine
     }
 }
 
@@ -623,7 +628,8 @@ impl<W: Write + Send> Text<W> {
                 remaining,
                 ..
             } => {
-                if let Some(running) = self.running.iter_mut().find(|r| r.is(step)) {
+                let waits = |r: &&mut Running| r.is(step) || (session.is_some() && r.is_step(step));
+                if let Some(running) = self.running.iter_mut().find(waits) {
                     running.waits = true;
                 }
                 match (session, remaining) {
