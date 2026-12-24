@@ -876,8 +876,7 @@ fn a_port_that_accepts_a_connection_passes_the_check() {
 
         let ran = check(host, port).private().run(&machine);
         let (_, _, said) = ran.error.unwrap();
-        assert!(!said.contains(host), "{said}");
-        assert!(said.contains(" was not reached: "), "{said}");
+        assert!(said.starts_with("<redacted> was not reached: "), "{said}");
     }
 }
 
