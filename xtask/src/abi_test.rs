@@ -141,6 +141,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         Variant::Test => Some(assemble(&bin, &pack, &manifest, &dir, "world")?),
     };
 
+    check_layout(&bin, &pack, &manifest, &dir)?;
     if variant == Variant::Normal {
         check_message(&bin, &pack, &manifest, &lean, &dir)?;
     }
@@ -700,21 +701,71 @@ fn run_suite(mode: &str, program: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fails unless a link mode refuses the module `message` made for a pack of
+/// another layout, with an error that names the symbol of that layout.
+fn check_layout(bin: &Path, pack: &Path, manifest: &Value, dir: &Path) -> Result<()> {
+    let digest = manifest["files"]["abi.json"]
+        .as_str()
+        .ok_or("pack.json has no digest of abi.json")?;
+    let other = "0".repeat(digest.len());
+    let abi = text(&pack.join("abi.ll"))?;
+    if !abi.contains(&format!("@rcl_layout_{digest} = external")) {
+        return Err(format!(
+            "abi.ll does not refer to the symbol of its layout, rcl_layout_{digest}"
+        ));
+    }
+    let abi = abi.replace(digest, &other);
+    let module = assemble_with(bin, manifest, dir, "message", "other-layout", &abi)?;
+    for mode in MODES {
+        match link(bin, pack, manifest, mode, &module, dir) {
+            Err(e) if e.contains(&format!("rcl_layout_{other}")) => {}
+            Err(e) => {
+                return Err(format!(
+                    "{mode}: the link of a module for another layout fails for another reason: {e}"
+                ));
+            }
+            Ok(program) => {
+                return Err(format!(
+                    "{mode}: a module for another layout links into {}",
+                    program.display()
+                ));
+            }
+        }
+    }
+    println!("ok   both link modes refuse a module for a pack of another layout");
+    Ok(())
+}
+
+/// The text of a file.
+fn text(path: &Path) -> Result<String> {
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Writes the module `crates/rcl-rt-pack/tests/<name>.ll` as a generated one
 /// starts, with the triple, the data layout and `abi.ll` of the pack, and
 /// assembles it into `<name>.bc` in `dir`.
 fn assemble(bin: &Path, pack: &Path, manifest: &Value, dir: &Path, name: &str) -> Result<PathBuf> {
-    let text =
-        |path: &Path| fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    assemble_with(bin, manifest, dir, name, name, &text(&pack.join("abi.ll"))?)
+}
+
+/// [`assemble`] with the text `abi` as `abi.ll`, into `<to>.bc`.
+fn assemble_with(
+    bin: &Path,
+    manifest: &Value,
+    dir: &Path,
+    name: &str,
+    to: &str,
+    abi: &str,
+) -> Result<PathBuf> {
     let module = format!(
         "target datalayout = \"{}\"\ntarget triple = \"{}\"\n\n{}\n{}",
         manifest["datalayout"].as_str().unwrap_or_default(),
         manifest["triple"].as_str().unwrap_or_default(),
-        text(&pack.join("abi.ll"))?,
+        abi,
         text(&root().join(format!("crates/rcl-rt-pack/tests/{name}.ll")))?,
     );
-    let source = dir.join(format!("{name}.ll"));
-    let out = dir.join(format!("{name}.bc"));
+    let source = dir.join(format!("{to}.ll"));
+    let out = dir.join(format!("{to}.bc"));
     fs::write(&source, module).map_err(|e| format!("{}: {e}", source.display()))?;
     run(Command::new(bin.join("llvm-as"))
         .arg(&source)

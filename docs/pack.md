@@ -29,11 +29,11 @@ because a pack records the pinned commit of the specification.
 |---|---|---|---|
 | `rt.bc` | Yes | Yes | The bitcode of `rcl-rt-pack` as a static library, built with the profile `pack` (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`). It holds the runtime, its crates and the parts of the Rust standard library that they reach |
 | `rt.a` | Yes | Yes | The same runtime from the same compilation as a static library of native objects, for the link mode `objects`. It also holds the objects of `compiler_builtins`, but not those of `rt-native.a` |
-| `rt-native.a` | Yes | Yes | The objects that the build scripts of crates compile from C and assembly, such as the cryptography of `ring`, see below. `rt.bc` refers to them, and both link modes name the file |
+| `rt-native.a` | Yes | Yes | The objects that the build scripts of crates compile from C and assembly, such as the cryptography of `ring`, and the symbol of the layout, see below. `rt.bc` refers to them, and both link modes name the file |
 | `libcompiler_builtins.a` | Yes | Yes | Native code of the Rust release, which Rust keeps out of link-time optimization |
 | `crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libunwind.a` | Yes | | musl 1.2.5 and the unwinder, from `self-contained` of the Rust release |
 | `libSystem.tbd` | | Yes | A stub of the system library in the TBD format, version 4 |
-| `abi.ll` | Yes | Yes | A declaration of every function and every data symbol of the runtime, for the start of a generated module |
+| `abi.ll` | Yes | Yes | A declaration of every function and every data symbol of the runtime, and a reference to the symbol of the layout, for the start of a generated module |
 | `abi.json` | Yes | Yes | The interface as data, see below |
 | `pack.json` | Yes | Yes | See below |
 | `licenses/` | Yes | Yes | See below |
@@ -60,6 +60,13 @@ the type that they have in `rt.bc`, such as `<{ ptr, ptr }>`.
 The task fails if the data symbols of `rt.bc` differ from the lists of
 `rcl_rt::abi::operations()` and `rcl_rt::abi::sessions()` with
 `rcl_selection`.
+
+`rt-native.a` also defines one symbol without a use at run time,
+`rcl_layout_<digest>`, with the SHA-256 of `abi.json`, which `pack.json`
+gives under `files`. The end of `abi.ll` refers to it. A module that was made
+for a pack with other functions, tables or operations therefore does not
+link, in either mode, and the error of the linker names the symbol that is
+missing. Without it, the program would start and read wrong offsets.
 
 `libSystem.tbd` lists the symbols that a link of the whole runtime imports,
 plus `dyld_stub_binder`, which a program needs and a library does not. The
@@ -114,8 +121,8 @@ not hold them, and `rt.a` holds a copy of its objects. The task reads the
 libraries from the messages of cargo, puts their objects into `rt-native.a`
 with `llvm-ar` and takes them out of `rt.a`, so the pack holds each object
 once. A library of another kind, such as a shared one, fails the build, and
-so does a library without objects. Without such crates `rt-native.a` is an
-empty archive.
+so does a library without objects. Without such crates `rt-native.a` holds
+only the object with the symbol of the layout.
 
 `cc` puts the objects into the library with `ar`. The task sets
 `AR_<target>` to the `llvm-ar` of the Rust release, unless the variable is
