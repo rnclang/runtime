@@ -44,13 +44,19 @@ use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::thread::{self, ThreadId};
 
-use super::{Event, Outcome, Position, RunError, RunStatus, Sink, StepInfo, StepState};
+use super::{
+    Event, FailedProcess, Outcome, Position, RunError, RunStatus, Sink, StepInfo, StepState,
+    process,
+};
 use crate::clock::Timestamp;
 use crate::diag::Code;
 use crate::value::{Kind, Value, json};
 
 /// How many lines of each output of a process a failure block shows.
 const OUTPUT_LINES: usize = 10;
+
+/// The characters of a word of the command of a process inside an operation.
+const WORD: usize = 80;
 
 /// The width of the status column: the longest status, `changed?`, and a
 /// space.
@@ -235,16 +241,23 @@ fn between(a: Timestamp, b: Timestamp) -> i64 {
 }
 
 /// A command as a list of words, with `<redacted>` for a word that is not
-/// kept (secrets.md, section 7).
-fn command(cmd: &Value) -> String {
+/// kept (secrets.md, section 7). With `short`, a word that is long or has
+/// several lines ends after its start with `...`.
+fn command(cmd: &Value, short: bool) -> String {
     let words: Vec<String> = cmd
         .as_list()
         .unwrap_or_default()
         .iter()
         .map(|w| match (w.kind(), w.as_str()) {
             (Kind::String, Some(s)) => {
+                let line = s.lines().next().unwrap_or_default();
+                let end = line.char_indices().nth(WORD).map_or(line.len(), |(i, _)| i);
+                let start = &s[..if short { end } else { s.len() }];
                 let mut out = String::new();
-                json::write_str(&mut out, s);
+                json::write_str(&mut out, start);
+                if start.len() < s.len() {
+                    out.push_str("...");
+                }
                 out
             }
             _ => "<redacted>".to_owned(),
@@ -443,11 +456,14 @@ impl<W: Write + Send> Text<W> {
             if let Some(inside) = error.and_then(|e| e.inside.as_ref()) {
                 writeln!(self.out, "{inner}inside the operation at {inside}")?;
             }
+            if let Some(process) = process(step, error) {
+                self.process(&inner, process)?;
+            }
             if let Some(machine) = step.machine {
                 writeln!(self.out, "{inner}machine: {machine}")?;
             }
             if let Some(cmd) = tried.and_then(|t| t.command) {
-                writeln!(self.out, "{inner}command: {}", command(&cmd))?;
+                writeln!(self.out, "{inner}command: {}", command(&cmd, false))?;
             }
             if let Some(code) = field("exitCode").as_ref().and_then(Value::as_int) {
                 writeln!(self.out, "{inner}exit code: {code}")?;
@@ -479,6 +495,23 @@ impl<W: Write + Send> Text<W> {
             writeln!(self.out, "{inner}{line}")?;
         }
         Ok(())
+    }
+
+    /// The process that failed inside an operation, in the form of a step
+    /// that ran it. A module can have a script of many lines, so of a long
+    /// word only the start is shown.
+    fn process(&mut self, inner: &str, process: &FailedProcess) -> io::Result<()> {
+        if let Some(machine) = &process.machine {
+            writeln!(self.out, "{inner}machine: {machine}")?;
+        }
+        if process.cmd.as_list().is_some() {
+            writeln!(self.out, "{inner}command: {}", command(&process.cmd, true))?;
+        }
+        if let Some(code) = process.exit_code.as_int() {
+            writeln!(self.out, "{inner}exit code: {code}")?;
+        }
+        self.tail(inner, "stdout", Some(&process.stdout))?;
+        self.tail(inner, "stderr", Some(&process.stderr))
     }
 
     /// The end of the output `name` of a process, in a block. A sensitive

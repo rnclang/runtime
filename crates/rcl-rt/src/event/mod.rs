@@ -248,12 +248,38 @@ pub struct RunError {
     /// the same error, so a sink reports the position only for the operation
     /// and for the run.
     pub inside: Option<Position>,
+    /// For the same failure, if it is one of a process: what the process
+    /// did. The steps inside an operation have no events, so the event of
+    /// the operation tells it.
+    pub process: Option<Box<FailedProcess>>,
+}
+
+/// The process that made an operation that is a module fail (events.md,
+/// section 3). A value that is not public is redacted.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FailedProcess {
+    /// The machine that it ran on.
+    pub machine: Option<String>,
+    /// The words of the command.
+    pub cmd: Value,
+    /// The result fields `exitCode`, `stdout` and `stderr`, or Missing.
+    pub exit_code: Value,
+    /// See `exit_code`.
+    pub stdout: Value,
+    /// See `exit_code`.
+    pub stderr: Value,
 }
 
 /// The place inside the operation `step` where it failed with `error`, if
 /// the operation is a module (events.md, section 3).
 fn inside<'e>(step: &StepInfo<'_>, error: Option<&'e RunError>) -> Option<&'e Position> {
     error.filter(|_| step.composed)?.inside.as_ref()
+}
+
+/// The process that failed inside the operation `step`, under the same
+/// condition as [`inside`].
+fn process<'e>(step: &StepInfo<'_>, error: Option<&'e RunError>) -> Option<&'e FailedProcess> {
+    error.filter(|_| step.composed)?.process.as_deref()
 }
 
 impl fmt::Display for RunError {

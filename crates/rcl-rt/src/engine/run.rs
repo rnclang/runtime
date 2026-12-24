@@ -14,7 +14,9 @@ use crate::engine::{
     Binding, Cx, Expr, Frame, Handler, Invocation, Level, Match, Notify, Param, Program,
     STEP_SLOTS, Sequence, Step, Stop, sequence_result,
 };
-use crate::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo, StepState};
+use crate::event::{
+    DryEnd, Event, FailedProcess, Position, RunError, RunStatus, Sink, StepInfo, StepState,
+};
 use crate::host::Machine;
 use crate::message::{Message, Shown};
 use crate::ops;
@@ -333,7 +335,10 @@ pub(super) struct Fault {
     pub frames: Vec<Position>,
     /// Where the failure happened inside an operation that is a module,
     /// after it left the operation.
-    pub inside: Option<Position>,
+    pub inside: Option<Box<Position>>,
+    /// The process that failed, if it is one of a step inside an operation
+    /// that is a module.
+    pub process: Option<Box<FailedProcess>>,
     /// The outcome of the step that failed.
     pub progress: Progress,
     /// The end of the cleanup that ran on the way, if hooks ran under one.
@@ -362,7 +367,8 @@ impl Fault {
             message: self.message,
             at: self.at,
             frames: self.frames,
-            inside: self.inside,
+            inside: self.inside.map(|at| *at),
+            process: self.process,
         }
     }
 }
@@ -658,6 +664,7 @@ impl Engine<'_, '_> {
             message: e.message,
             frames: Vec::new(),
             inside: None,
+            process: None,
             progress,
             cleanup: None,
             binding: false,
@@ -678,6 +685,7 @@ impl Engine<'_, '_> {
             at: Some(self.position(pos).clone()),
             frames: Vec::new(),
             inside: None,
+            process: None,
             progress,
             cleanup: None,
             binding: false,

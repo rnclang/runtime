@@ -123,6 +123,7 @@ fn a_failure_inside_an_operation_has_its_place() {
         at: Some(at.clone()),
         frames: Vec::new(),
         inside: Some(Position::new("std/prelude/file-line.rcl", 24, 1)),
+        process: None,
     };
     let value = Value::record(
         &ERROR,
@@ -253,6 +254,7 @@ fn the_record_of_the_example_of_the_specification() {
                 at: Some(exec.clone()),
                 frames: Vec::new(),
                 inside: None,
+                process: None,
             }),
         });
     });
@@ -273,6 +275,7 @@ fn the_outcome_of_a_host_has_a_line() {
         at: Some(Position::new("hosts.yaml", 2, 3)),
         frames: Vec::new(),
         inside: None,
+        process: None,
     };
     let dir = Dir::new("hosts");
     recorded(&dir.0, 90, &|sink| {

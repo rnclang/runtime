@@ -31,7 +31,9 @@ use crate::engine::{
     Body, Frame, Invocation, Level, Param, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step,
     sequence_result,
 };
-use crate::event::{Around, DryEnd, Event, Position, RunError, Sink, StepInfo, StepState, Stream};
+use crate::event::{
+    Around, DryEnd, Event, FailedProcess, Position, RunError, Sink, StepInfo, StepState, Stream,
+};
 use crate::host::{Machine, OpScope};
 use crate::message::{Shown, public};
 use crate::ops;
@@ -1086,6 +1088,7 @@ impl Engine<'_, '_> {
         // binding: `allowFail` does not cover it (sessions.md, section 2.1).
         let binding = last.inner.as_ref().is_some_and(|f| f.binding);
         // The result as it will be published.
+        let own = cause.is_none() && last.inner.is_none();
         let mut fault = match (cause, &last.failure) {
             (Some(e), _) => Some(self.fault(e, Progress::Completed)),
             (None, Some(f)) => Some(match last.inner.take() {
@@ -1112,6 +1115,14 @@ impl Engine<'_, '_> {
         }
         let passed = self.passed(inv, last.passed.take(), inside.failure.take());
         let r = record(shape.ty, common, output, last.fields);
+        // A step inside an operation that is a module has no event, so the
+        // failure takes along what its process did.
+        if let Some(f) = &mut fault
+            && own
+            && control.quiet
+        {
+            f.process = self.failed_process(inv, machine.as_deref(), &named, &r);
+        }
         // The stop of the control decides whether `allowFail` covers a
         // failure: it is judged when the failure happened, before the
         // hooks.
@@ -1348,6 +1359,35 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// The process of the step `inv` with the result `r`, for the event of
+    /// the operation around it. `None` if the step runs no process, and for
+    /// one that hides its values (secrets.md, section 7).
+    fn failed_process(
+        &self,
+        inv: &Invocation,
+        machine: Option<&str>,
+        named: &[(&str, Value)],
+        r: &Value,
+    ) -> Option<Box<FailedProcess>> {
+        let record = r.as_record()?;
+        if self.hidden() || record.ty().index("exitCode").is_none() {
+            return None;
+        }
+        let field = |name| match record.field(name) {
+            Some(v) if !v.is_missing() && inv.hides(name) => Value::NOT_KEPT,
+            Some(v) => v.clone(),
+            None => Value::MISSING,
+        };
+        let cmd = named.iter().find(|(name, _)| *name == "cmd");
+        Some(Box::new(FailedProcess {
+            machine: machine.map(str::to_owned),
+            cmd: cmd.map_or(Value::MISSING, |(_, v)| v.clone()),
+            exit_code: field("exitCode"),
+            stdout: field("stdout"),
+            stderr: field("stderr"),
+        }))
+    }
+
     /// The failure that a dry run let pass, as the event of `inv` reports
     /// it: that of the operation, or the first one inside it. An operation
     /// that is a module reports it at the invocation, as it does with a
@@ -1366,6 +1406,7 @@ impl Engine<'_, '_> {
                 at: Some(here.clone()),
                 frames: Vec::new(),
                 inside: None,
+                process: None,
             },
             None => inside?,
         };
@@ -2017,7 +2058,7 @@ impl Engine<'_, '_> {
         match &inv.body {
             Body::Module(m) if m.operation => {
                 let at = fault.at.replace(here);
-                fault.inside = fault.inside.or(at);
+                fault.inside = fault.inside.or(at.map(Box::new));
                 fault.frames.clear();
             }
             Body::Module(_) => fault.frames.push(here),

@@ -406,6 +406,51 @@ fn a_program_that_waits_for_the_lost_connection_goes_on() {
     }
 }
 
+/// The `tee` of uutils loses output when it opens two pipes and the second
+/// one is too small. So it gets no room for a pipe.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_copies_cannot_open_a_pipe() {
+    for shell in shells("tee") {
+        let (machine, _) = shell.machine(&[Plan::Pass, Plan::Cut("on".into())]);
+        let go = shell.file("go");
+        let script = format!(
+            "echo on; while [ ! -e '{}' ]; do sleep 0.1; done; echo off",
+            go.display()
+        );
+        let lost = kept(exec(&machine, &request(&script)).unwrap());
+        let place = dir(&lost);
+        for file in ["1", "2"] {
+            let room = room_of_tee(&place.join(file));
+            assert_eq!(room, Some(1), "{} {file}", shell.name);
+        }
+        fs::write(&go, "").unwrap();
+        let result = resume(&machine, lost).unwrap();
+        assert_eq!(result.stdout, b"on\noff\n", "{}", shell.name);
+    }
+}
+
+/// How many descriptors the process can still open that copies to `file`. It
+/// can have others above its limit, from the program that started the tests.
+#[cfg(target_os = "linux")]
+fn room_of_tee(file: &Path) -> Option<usize> {
+    let file = file.to_str()?;
+    let process = fs::read_dir("/proc").unwrap().flatten().find(|entry| {
+        let words = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let words = String::from_utf8_lossy(&words).into_owned();
+        let words: Vec<_> = words.split_terminator('\0').collect();
+        words.contains(&"tee") && words.last() == Some(&file)
+    })?;
+    let limits = fs::read_to_string(process.path().join("limits")).ok()?;
+    let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
+    let limit: usize = line.split_whitespace().nth(3)?.parse().ok()?;
+    let open: Vec<usize> = fs::read_dir(process.path().join("fd"))
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    Some((0..limit).filter(|n| !open.contains(n)).count())
+}
+
 /// A call that never reached the machine did not start, and it does not
 /// start later either.
 #[test]
