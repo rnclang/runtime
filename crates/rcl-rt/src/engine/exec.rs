@@ -517,11 +517,30 @@ impl Engine<'_, '_> {
     pub(super) fn once(
         &mut self,
         inv: &Invocation,
+        step: Frame<'_>,
+        place: Place<'_>,
+        scope: &Scope<'_>,
+        control: &Control,
+        tally: &mut Tally,
+    ) -> (Value, Result<(), Fault>) {
+        let outside = self.around;
+        self.within(inv, |engine| {
+            engine.execution(inv, step, place, scope, control, tally, outside)
+        })
+    }
+
+    /// The execution of [`Engine::once`]. The hooks are steps of their own,
+    /// with the level `outside`.
+    #[allow(clippy::too_many_arguments)] // The place of the execution.
+    fn execution(
+        &mut self,
+        inv: &Invocation,
         mut step: Frame<'_>,
         place: Place<'_>,
         scope: &Scope<'_>,
         control: &Control,
         tally: &mut Tally,
+        outside: Level,
     ) -> (Value, Result<(), Fault>) {
         let started = self.now();
         let mut shape = shape(&inv.body);
@@ -621,6 +640,7 @@ impl Engine<'_, '_> {
                     scope,
                     &hook_control,
                     tally,
+                    outside,
                 );
                 self.close_group(inv, &places);
                 let mut fault = self.canceled_hook(hook).unwrap_or(fault);
@@ -1033,7 +1053,7 @@ impl Engine<'_, '_> {
         // (operations.md, section 4.5).
         let mut inside = std::mem::take(&mut last.inside);
         let mut diff = last.diff.take();
-        if !inv.sensitive.is_empty() {
+        if !inv.sensitive.is_empty() || self.hidden() {
             diff = None;
             inside.diffs.clear();
         }
@@ -1076,6 +1096,7 @@ impl Engine<'_, '_> {
             scope,
             &hook_control,
             tally,
+            outside,
         );
         if let Some(f) = &mut fault {
             f.cleanup = cleanup;
@@ -1345,14 +1366,19 @@ impl Engine<'_, '_> {
         let bind = match &inv.body {
             Body::Op(op) => {
                 let info = op.info();
-                let mut args = Args::new(info.args.len());
+                let mut args = Args::new(info.args.len()).private(self.hidden());
                 let mut known = policies_known;
                 for arg in &inv.args {
                     let value = self
                         .eval(&arg.expr, step)
                         .map_err(|e| not_started(self, e))?;
                     known &= value.kind() != Kind::Unknown;
-                    named.push((info.args[arg.index], arg.shown(&value)));
+                    let shown = if self.hidden() {
+                        Value::NOT_KEPT
+                    } else {
+                        arg.shown(&value)
+                    };
+                    named.push((info.args[arg.index], shown));
                     args.bind(arg, value);
                 }
                 if let Err(bad) = check_known(*op, &args) {
@@ -1404,9 +1430,10 @@ impl Engine<'_, '_> {
                 })?;
                 // A secret of the module is never shown, whatever the caller
                 // bound (secrets.md, section 6).
+                let private = self.hidden();
                 named.extend(m.params.iter().zip(levels).map(|(p, level)| {
                     let value = frame.get(0, p.slot);
-                    let hidden = p.secret || !level.is_public();
+                    let hidden = private || p.secret || !level.is_public();
                     let shown = if hidden && !value.is_missing() {
                         Value::NOT_KEPT
                     } else {
@@ -1609,12 +1636,13 @@ impl Engine<'_, '_> {
                     .then(|| Pieces::new(&mut sink, clock, info, attempt));
                 // No piece of a stream whose field is sensitive is reported
                 // (secrets.md, section 7).
+                let private = self.hidden();
                 let hidden = |stream: Stream| {
                     let field = match stream {
                         Stream::Stdout => "stdout",
                         Stream::Stderr => "stderr",
                     };
-                    inv.sensitive.iter().any(|f| f == field)
+                    private || inv.sensitive.iter().any(|f| f == field)
                 };
                 let (hide_stdout, hide_stderr) = (hidden(Stream::Stdout), hidden(Stream::Stderr));
                 let mut output = |stream: Stream, bytes: &[u8]| {
@@ -1679,7 +1707,7 @@ impl Engine<'_, '_> {
                     dry_run: self.env.mode.dry_run(),
                     terminal: self.env.terminal,
                     streams: &streams,
-                    sensitive: !inv.sensitive.is_empty() || !self.around.is_public(),
+                    sensitive: !inv.sensitive.is_empty() || self.hidden(),
                     session: session.as_ref().map(|s| s as &dyn SystemSession),
                 };
                 let (mut outcome, diff) = match action {
@@ -1960,11 +1988,13 @@ impl Engine<'_, '_> {
         scope: &Scope<'_>,
         control: &Control,
         tally: &mut Tally,
+        outside: Level,
     ) -> (Option<Fault>, Option<i64>) {
         let on_failure = inv.on_failure.as_ref().filter(|_| failed);
         if on_failure.is_none() && inv.always.is_none() {
             return (None, ran);
         }
+        let own = std::mem::replace(&mut self.around, outside);
         step.set(RESULT_SLOT, result.clone());
         let earliest = |a: Option<i64>, b: Option<i64>| match (a, b) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1999,6 +2029,7 @@ impl Engine<'_, '_> {
                 }
             }
         }
+        self.around = own;
         (first, ran)
     }
 
@@ -2022,7 +2053,10 @@ impl Engine<'_, '_> {
         }
         let time = self.env.clock.now();
         let at = self.position(inv.pos).clone();
-        let shown = redact_fields(result, |name| inv.hides(name));
+        let private = self.hidden();
+        let shown = redact_fields(result, |name| {
+            inv.hides(name) || (private && !is_common(name))
+        });
         let error = fault.map(|f| f.clone().into_run_error());
         self.env.event(&Event::Finished {
             time,
@@ -2033,6 +2067,14 @@ impl Engine<'_, '_> {
             dry,
         });
     }
+}
+
+/// Whether every result has the field `name`. Such a field is always public
+/// (secrets.md, section 3).
+fn is_common(name: &str) -> bool {
+    sequence_result()
+        .index(name)
+        .is_some_and(|i| i < op::COMMON_FIELDS)
 }
 
 /// The result as the event `finished` shows it: each field that `hidden`

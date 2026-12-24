@@ -298,6 +298,10 @@ crate::table! {
         optional sensitive: *const StrRef,
         /// The number of such fields.
         optional sensitive_count: usize,
+        /// An invocation: 1 if no event shows its arguments, the key of an
+        /// iteration and the values of the steps inside it, as `sensitive:
+        /// true` says.
+        optional private: usize,
     }
 }
 
@@ -1362,6 +1366,10 @@ impl Loader {
                 "only an invocation has sensitive fields"
             );
             inv = inv.sensitive(sensitive.iter().map(|f| f.as_str().to_owned()).collect());
+        }
+        if s.private != 0 {
+            assert!(s.kind == KIND_INVOCATION, "only an invocation is private");
+            inv = inv.private();
         }
         for p in props {
             let expr =

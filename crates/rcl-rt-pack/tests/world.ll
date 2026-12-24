@@ -22,7 +22,7 @@
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
 %prop = type { i64, i64, ptr, ptr, i64, ptr }
-%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, i64 }
 %session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
 
@@ -57,7 +57,7 @@
 ]
 
 @steps = private constant [1 x %step] [
-  %step { i64 1, ptr @rcl_op_exec, i64 0, i64 1, ptr @args.exec, i64 3, ptr @props.exec, i64 2, ptr null, ptr null, i64 0, ptr null, i64 0 }
+  %step { i64 1, ptr @rcl_op_exec, i64 0, i64 1, ptr @args.exec, i64 3, ptr @props.exec, i64 2, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 }
 ]
 
 @program = private constant %program {
@@ -82,7 +82,7 @@
 ]
 
 @steps.sudo = private constant [1 x %step] [
-  %step { i64 1, ptr @rcl_op_exec, i64 0, i64 0, ptr @args.exec, i64 3, ptr @props.sudo, i64 1, ptr null, ptr null, i64 0, ptr null, i64 0 }
+  %step { i64 1, ptr @rcl_op_exec, i64 0, i64 0, ptr @args.exec, i64 3, ptr @props.sudo, i64 1, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 }
 ]
 
 @program.sudo = private constant %program {

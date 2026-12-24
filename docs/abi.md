@@ -655,6 +655,7 @@ values does.
 | 10 | `level` | yes | The level of the expression | 0 | 0 | 0 | 0 |
 | 11 | `sensitive` | yes | null | The `rcl_field` rows of the sensitive fields of the result, or null | null | null | null |
 | 12 | `sensitive_count` | yes | 0 | Their number | 0 | 0 | 0 |
+| 13 | `private` | yes | 0 | 1 for `sensitive: true`, or 0 | 0 | 0 | 0 |
 
 The sensitive fields of an invocation are those of secrets.md, section 3:
 the fields that the contract or the property `sensitive` marks, and
@@ -666,6 +667,13 @@ public. No `output` event is reported for a sensitive `stdout` or
 fields. An operation or a module with a sensitive field reports no diff in a
 dry run, so the row of `output` is what hides the diff of a `file` with
 `sensitive: true` (operations.md, section 4.5).
+
+`private` hides what the invocation got (secrets.md, section 7.1): every
+argument in its events, the key of its iteration, also in the `path` of the
+events inside it, and the values that the message of a failure would quote. For
+the invocation of a module it holds for every step inside the module, at any
+depth. The rows of `sensitive` are still needed: they decide which fields of the
+result later steps can show.
 
 ### `rcl_param`
 

@@ -50,7 +50,7 @@
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
 %prop = type { i64, i64, ptr, ptr, i64, ptr }
-%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, i64 }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
@@ -152,10 +152,10 @@
 ]
 
 @steps = private constant [4 x %step] [
-  %step { i64 0, ptr null, i64 6, i64 2, ptr null, i64 0, ptr null, i64 0, ptr @value.greeting, ptr null, i64 0, ptr null, i64 0 },
-  %step { i64 0, ptr null, i64 8, i64 3, ptr null, i64 0, ptr null, i64 0, ptr @value.words, ptr null, i64 0, ptr null, i64 0 },
-  %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0 },
-  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 5, ptr null, ptr null, i64 0, ptr null, i64 0 }
+  %step { i64 0, ptr null, i64 6, i64 2, ptr null, i64 0, ptr null, i64 0, ptr @value.greeting, ptr null, i64 0, ptr null, i64 0, i64 0 },
+  %step { i64 0, ptr null, i64 8, i64 3, ptr null, i64 0, ptr null, i64 0, ptr @value.words, ptr null, i64 0, ptr null, i64 0, i64 0 },
+  %step { i64 1, ptr @rcl_op_message, i64 1, i64 0, ptr @args.message, i64 1, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 },
+  %step { i64 1, ptr @rcl_op_exec, i64 2, i64 5, ptr @args.exec, i64 3, ptr @props.exec, i64 5, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 }
 ]
 
 ; The tags in the order of their bytes, and one row of the selection for

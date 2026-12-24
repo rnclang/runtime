@@ -55,7 +55,7 @@ impl Operation for Fail {
             .and_then(code)
             .unwrap_or(Code::EXPLICIT_FAILURE);
         let text = args.get(TEXT).as_str().unwrap_or_default();
-        let message = say!("{}", Quote::new(text, args.public(TEXT)));
+        let message = say!("{}", Quote::new(text, args.shows(TEXT)));
         let failure = Failure::new(code, Progress::Completed, message).explicit();
         Outcome::failure(failure, Some(false))
     }

@@ -15,7 +15,7 @@
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
 %prop = type { i64, i64, ptr, ptr, i64, ptr }
-%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, i64 }
 %session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
 
@@ -65,9 +65,9 @@
 
 ; Two steps of the kind `session` (4), one for each managed row, then exec.
 @steps = private constant [3 x %step] [
-  %step { i64 4, ptr null, i64 1, i64 0, ptr @settings.web, i64 2, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0 },
-  %step { i64 4, ptr null, i64 2, i64 1, ptr null, i64 0, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0 },
-  %step { i64 1, ptr @rcl_op_exec, i64 3, i64 0, ptr @args.exec, i64 1, ptr @props.exec, i64 1, ptr null, ptr null, i64 0, ptr null, i64 0 }
+  %step { i64 4, ptr null, i64 1, i64 0, ptr @settings.web, i64 2, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 },
+  %step { i64 4, ptr null, i64 2, i64 1, ptr null, i64 0, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 },
+  %step { i64 1, ptr @rcl_op_exec, i64 3, i64 0, ptr @args.exec, i64 1, ptr @props.exec, i64 1, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 }
 ]
 
 @program = private constant %program {

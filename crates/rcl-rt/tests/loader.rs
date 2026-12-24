@@ -131,6 +131,7 @@ fn exec(thunk: Thunk, line: usize, props: Vec<RclProp>) -> RclStep {
         level: 0,
         sensitive: null(),
         sensitive_count: 0,
+        private: 0,
     }
 }
 
@@ -151,6 +152,7 @@ fn group(line: usize, props: Vec<RclProp>) -> RclStep {
         level: 0,
         sensitive: null(),
         sensitive_count: 0,
+        private: 0,
     }
 }
 
@@ -356,6 +358,7 @@ fn a_table_named_twice_is_loaded_once() {
         level: 0,
         sensitive: null(),
         sensitive_count: 0,
+        private: 0,
     };
     let table = program(
         vec![invoke(1), invoke(2), group(3, vec![names("steps", body)])],
@@ -500,6 +503,7 @@ fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
                     level: 0,
                     sensitive: null(),
                     sensitive_count: 0,
+                    private: 0,
                 };
                 program(vec![step], vec![handler("r", 8, r)])
             }),
@@ -597,6 +601,7 @@ fn binding(slot: usize, line: usize, names: &[&'static str]) -> RclStep {
         level: 0,
         sensitive: null(),
         sensitive_count: 0,
+        private: 0,
     }
 }
 
@@ -660,6 +665,7 @@ fn invoke(module: &'static RclModule, line: usize, props: Vec<RclProp>) -> RclSt
         level: 0,
         sensitive: null(),
         sensitive_count: 0,
+        private: 0,
     }
 }
 

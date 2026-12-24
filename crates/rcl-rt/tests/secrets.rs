@@ -21,7 +21,7 @@ use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
 use rcl_rt::host::posix::Posix;
 use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Machine, Stream};
-use rcl_rt::op::{EXEC, FILE, HTTP_GET};
+use rcl_rt::op::{EXEC, FAIL, FILE, HTTP_GET};
 use rcl_rt::secure::Wiped;
 use rcl_rt::value::{Type, Value};
 use rcl_rt::{Code, Pos};
@@ -627,6 +627,150 @@ fn the_key_of_an_iteration_over_a_secret_map_is_redacted() {
         }
         assert_eq!(events.contains(SECRET), level.is_public(), "{events}");
     }
+}
+
+/// The lines of `events` with the event `event`.
+fn lines<'a>(events: &'a str, event: &str) -> Vec<&'a str> {
+    let event = format!(r#""event":"{event}""#);
+    events.lines().filter(|l| l.contains(&event)).collect()
+}
+
+/// `sensitive: true` hides every argument and the key of an iteration,
+/// although their expressions are public (secrets.md, section 7.1).
+#[test]
+fn a_private_step_shows_no_argument_and_no_key() {
+    let each = Expr::new(Pos(1), |_, frame| {
+        Value::map(vec![(frame.get(1, 0).clone(), Value::str("x"))])
+            .map_err(|_| unreachable!("one key"))
+    });
+    let cmd = Expr::new(Pos(2), |_, frame| {
+        Ok(Value::list(vec![
+            Value::str("tool"),
+            frame.get(1, 0).clone(),
+        ]))
+    });
+    let step = Invocation::new(&EXEC, Pos(0))
+        .title(constant(3, Value::str("Setting the password")))
+        .arg("cmd", cmd)
+        .unwrap()
+        .sensitive(vec!["stdout".into(), "stderr".into(), "text".into()])
+        .private()
+        .each(each);
+    let machine = Recorder::default();
+    let (events, error) = events(&program(vec![Step::Invoke(step)]), &machine);
+    assert_eq!(error, None, "{events}");
+    assert_eq!(machine.requests.lock().unwrap()[0].cmd[1], SECRET);
+    assert!(!events.contains(SECRET), "{events}");
+    let started = lines(&events, "started")[0];
+    for part in [
+        r#""index":0,"key":{"$redacted":true}"#,
+        r#""args":{"cmd":{"$redacted":true}}"#,
+        r#""title":"Setting the password""#,
+    ] {
+        assert!(started.contains(part), "{part}: {started}");
+    }
+}
+
+/// The steps inside a module that is invoked with `sensitive: true` show
+/// nothing either: no argument, no key around them, no output, no field of
+/// a result and no text of a failure. A hook of the invocation does.
+#[test]
+fn a_private_module_hides_the_steps_inside_it() {
+    let read = |pos| Expr::new(Pos(pos), |_, frame| Ok(frame.get(1, 0).clone()));
+    let words = |pos| {
+        Expr::new(Pos(pos), |_, frame| {
+            Ok(Value::list(vec![
+                Value::str("tool"),
+                frame.get(1, 0).clone(),
+            ]))
+        })
+    };
+    let run = Invocation::new(&EXEC, Pos(4)).arg("cmd", words(5)).unwrap();
+    let fail = Invocation::new(&FAIL, Pos(6)).arg("text", read(7)).unwrap();
+    let module = Module {
+        name: "account".to_owned(),
+        file: "account.rcl".to_owned(),
+        params: vec![Param::new("password", 0)],
+        seq: Arc::new(Sequence::new(
+            1,
+            vec![Step::Invoke(run), Step::Invoke(fail)],
+        )),
+        operation: false,
+        timeout: None,
+        once: false,
+    };
+    let hook = Invocation::new(&EXEC, Pos(2))
+        .arg(
+            "cmd",
+            constant(3, Value::list(vec![Value::str("clean-up")])),
+        )
+        .unwrap();
+    let each = Expr::new(Pos(1), |_, frame| {
+        Value::map(vec![(frame.get(1, 0).clone(), Value::str("x"))])
+            .map_err(|_| unreachable!("one key"))
+    });
+    let step = Invocation::module(Arc::new(module), Pos(0))
+        .arg("password", read(1))
+        .unwrap()
+        .sensitive(vec!["output".into()])
+        .private()
+        .each(each)
+        .always(Arc::new(Sequence::new(0, vec![Step::Invoke(hook)])));
+    let machine = Recorder::default();
+    let (events, error) = events(&program(vec![Step::Invoke(step)]), &machine);
+    assert_eq!(error, Some(Code::EXPLICIT_FAILURE), "{events}");
+    let before = events.split("clean-up").next().unwrap();
+    assert!(!before.contains(SECRET), "{events}");
+    let started = lines(&events, "started");
+    assert_eq!(started.len(), 4, "{events}");
+    assert!(started[0].contains(r#""args":{"password":{"$redacted":true}}"#));
+    assert!(started[1].contains(r#""args":{"cmd":{"$redacted":true}}"#));
+    assert!(started[1].contains(r#""index":0,"key":{"$redacted":true}"#));
+    assert!(started[2].contains(r#""args":{"text":{"$redacted":true}}"#));
+    assert!(
+        started[3].contains(r#""cmd":["clean-up"]"#),
+        "{}",
+        started[3]
+    );
+    // Only the output of the hook is reported.
+    let output = lines(&events, "output");
+    assert_eq!(output.len(), 2, "{events}");
+    assert!(
+        output.iter().all(|l| l.contains(r#""at":"main.rcl:3:1""#)),
+        "{events}"
+    );
+    // The common fields of a result stay.
+    let ran = lines(&events, "finished")[0];
+    assert!(ran.contains(r#""status":"success""#), "{ran}");
+    assert!(ran.contains(r#""stdout":{"$redacted":true}"#), "{ran}");
+}
+
+/// The mode of a new file follows the level of its content, which the
+/// property `sensitive` does not change (secrets.md, section 7.1).
+#[test]
+fn a_private_file_gets_the_usual_mode() {
+    let dir = std::env::temp_dir().join(format!("rcl-secrets-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.conf");
+    on_both(|name, machine| {
+        for (level, mode) in [(Level::Public, 0o644), (Level::Sensitive, 0o600)] {
+            let step = Invocation::new(&FILE, Pos(0))
+                .arg("path", constant(1, Value::str(path.to_str().unwrap())))
+                .unwrap()
+                .arg("content", secret(2, 0, level))
+                .unwrap()
+                .sensitive(vec!["output".into()])
+                .private();
+            let (events, error) = events(&program(vec![Step::Invoke(step)]), machine);
+            assert_eq!(error, None, "{name}: {events}");
+            assert!(!events.contains(SECRET), "{name}: {events}");
+            assert!(!events.contains("app.conf"), "{name}: {events}");
+            let found = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(found & 0o777, mode, "{name}, {level:?}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

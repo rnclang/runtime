@@ -23,7 +23,7 @@
 %v = type { i64, i64 }
 %pos = type { ptr, i64, i64, i64 }
 %arg = type { ptr, i64, i64, ptr, i64, ptr, i64 }
-%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64 }
+%step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, i64 }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
 %program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
@@ -73,8 +73,8 @@
 ]
 
 @steps = private constant [2 x %step] [
-  %step { i64 1, ptr @rcl_op_http_get, i64 0, i64 4, ptr @args.get, i64 4, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0 },
-  %step { i64 1, ptr @rcl_op_net_download, i64 2, i64 0, ptr @args.download, i64 5, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0 }
+  %step { i64 1, ptr @rcl_op_http_get, i64 0, i64 4, ptr @args.get, i64 4, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 },
+  %step { i64 1, ptr @rcl_op_net_download, i64 2, i64 0, ptr @args.download, i64 5, ptr null, i64 0, ptr null, ptr null, i64 0, ptr null, i64 0, i64 0 }
 ]
 
 @program = private constant %program {

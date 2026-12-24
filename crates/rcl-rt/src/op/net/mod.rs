@@ -213,7 +213,7 @@ impl<'a> Requests<'a> {
         let limit = arg(info, args, "connectTimeout")
             .as_duration()
             .unwrap_or(CONNECT_TIMEOUT);
-        let public = info.arg_index(url).is_some_and(|i| args.public(i));
+        let public = info.arg_index(url).is_some_and(|i| args.shows(i));
         Ok(Requests {
             client: Client::new(
                 cx.machine,
