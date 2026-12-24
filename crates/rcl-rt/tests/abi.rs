@@ -895,7 +895,7 @@ fn the_tables_name_their_fields() {
 /// `output`.
 #[test]
 fn the_operations_name_their_arguments_and_results() {
-    let want: [(&str, &str, &[&str], &[&str]); 25] = [
+    let want: [(&str, &str, &[&str], &[&str]); 26] = [
         ("rcl_op_message", "core/message", &["text"], &[]),
         (
             "rcl_op_exec",
@@ -1048,6 +1048,12 @@ fn the_operations_name_their_arguments_and_results() {
                 "connectTimeout",
             ],
             &["statusCode"],
+        ),
+        (
+            "rcl_op_net_check",
+            "net/net.check",
+            &["host", "port", "connectTimeout"],
+            &[],
         ),
         (
             "rcl_op_net_download",

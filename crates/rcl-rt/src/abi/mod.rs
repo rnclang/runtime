@@ -175,6 +175,11 @@ pub static rcl_op_http_delete: OpRef = &crate::op::HTTP_DELETE;
 #[allow(non_upper_case_globals)] // The name of a C symbol.
 pub static rcl_op_http_check: OpRef = &crate::op::HTTP_CHECK;
 
+/// The operation `net.check`.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+#[allow(non_upper_case_globals)] // The name of a C symbol.
+pub static rcl_op_net_check: OpRef = &crate::op::NET_CHECK;
+
 /// The operation `net.download`.
 #[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 #[allow(non_upper_case_globals)] // The name of a C symbol.
@@ -224,7 +229,7 @@ pub fn sessions() -> [(&'static str, &'static SessionInfo); 3] {
 /// The symbols of the operations with their facts, for `abi.json` of a
 /// pack. `cargo xtask pack` checks that the bitcode defines these symbols
 /// and those of [`sessions`], and no other.
-pub fn operations() -> [(&'static str, &'static OpInfo); 25] {
+pub fn operations() -> [(&'static str, &'static OpInfo); 26] {
     [
         ("rcl_op_message", rcl_op_message.info()),
         ("rcl_op_exec", rcl_op_exec.info()),
@@ -249,6 +254,7 @@ pub fn operations() -> [(&'static str, &'static OpInfo); 25] {
         ("rcl_op_http_patch", rcl_op_http_patch.info()),
         ("rcl_op_http_delete", rcl_op_http_delete.info()),
         ("rcl_op_http_check", rcl_op_http_check.info()),
+        ("rcl_op_net_check", rcl_op_net_check.info()),
         ("rcl_op_net_download", rcl_op_net_download.info()),
         ("rcl_op_net_upload", rcl_op_net_upload.info()),
     ]
