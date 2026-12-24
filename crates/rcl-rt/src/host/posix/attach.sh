@@ -9,17 +9,18 @@
 rcl_state() {
 	printf '%s state %s\n' "$rcl_m" "$*"
 }
-rcl_me=$$
 rcl_system
-if mkdir -m 700 "$rcl_keep" 2>/dev/null; then
+if rcl_first; then
 	# The directory stays for a while: the first call can still be on its way.
-	# The file is for a later call, if the answer of this one is lost too.
+	# TCP gives up after about 15 minutes. The file is for a later call, if the
+	# answer of this one is lost too.
 	{ : >"$rcl_keep/none"; } 2>/dev/null
-	(rcl_me= && rcl_leave) </dev/null >/dev/null 2>&1 &
+	[ "$rcl_secs" -ge 1200 ] || rcl_secs=1200
+	(rcl_leave) </dev/null >/dev/null 2>&1 &
 	rcl_state absent "$rcl_b"
 	exit 0
 fi
-if [ ! -d "$rcl_keep" ]; then
+if [ ! -e "$rcl_keep/first" ]; then
 	rcl_state nowhere
 	exit 0
 fi
@@ -38,8 +39,8 @@ if [ "$rcl_a" != "$rcl_token" ] || [ -z "$rcl_w" ]; then
 	rcl_state strange
 	exit 0
 fi
-rcl_who "$rcl_me"
-{ printf '%s\n%s\n' "$rcl_me" "$rcl_t" >"$rcl_keep/held"; } 2>/dev/null
+rcl_who $$
+{ printf '%s\n%s\n' $$ "$rcl_t" >"$rcl_keep/held$rcl_call"; } 2>/dev/null
 # A cat of the first call that waits for the old connection holds the program
 # up as soon as the pipes are full.
 for rcl_i in 1 2; do
@@ -95,7 +96,6 @@ rcl_e=
 if [ "$rcl_i" = 2 ]; then
 	rcl_e=gone
 elif [ -e "$rcl_keep/whole" ]; then
-	{ IFS= read -r rcl_e <"$rcl_keep/end"; } 2>/dev/null || rcl_nap
-	[ -n "$rcl_e" ] || { IFS= read -r rcl_e <"$rcl_keep/end"; } 2>/dev/null
+	{ IFS= read -r rcl_e <"$rcl_keep/end"; } 2>/dev/null
 fi
 rcl_end ${rcl_e:-short}

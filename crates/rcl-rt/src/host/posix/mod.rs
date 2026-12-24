@@ -568,6 +568,8 @@ impl Machine for Posix {
         late: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
+        let mut kept = kept;
+        kept.calls += 1;
         let mut script = with_kept(Script::new(), &kept);
         script.var("rcl_o1", &kept.stdout.len().to_string());
         script.var("rcl_o2", &kept.stderr.len().to_string());
@@ -1366,6 +1368,7 @@ impl Script {
 fn with_kept(mut script: Script, kept: &Kept) -> Script {
     script.var("rcl_keep", &kept.dir);
     script.var("rcl_token", &kept.token);
+    script.var("rcl_call", &kept.calls.to_string());
     script.var("rcl_secs", &kept.hold.as_secs().to_string());
     script
 }

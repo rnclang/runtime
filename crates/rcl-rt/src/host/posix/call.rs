@@ -582,6 +582,13 @@ impl Call {
             if resumed && state.is_none() {
                 state = State::parse(&self.out.body, &self.mark);
             }
+            // What ends the wait: the deadline of the program only while the
+            // program runs.
+            let limit = match &state {
+                Some(State::Runs(_)) => watch,
+                None if !resumed => watch,
+                _ => late,
+            };
             let stop = match &state {
                 Some(State::Runs(_)) => watch.stop(),
                 Some(_) => late.stop(),
@@ -600,6 +607,10 @@ impl Call {
                         && Instant::now() < until
                         && self.step(Some(QUIET), output)
                     {}
+                    if self.end.is_some() {
+                        // It had ended before.
+                        break;
+                    }
                 }
                 let ended = matches!(state, Some(State::Ended));
                 let reached = (!resumed || state.is_some()) && self.kill(transport, output).1;
@@ -611,7 +622,7 @@ impl Call {
                     (false, _) => self.lost(code, Fate::Away(why(code).into())),
                 }));
             }
-            self.step(Some(poll(watch)), output);
+            self.step(Some(poll(limit)), output);
         }
         if resumed && state.is_none() {
             state = State::parse(&self.out.body, &self.mark);

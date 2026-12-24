@@ -293,6 +293,8 @@ pub struct Kept {
     pub(crate) system: String,
     /// Whether the machine said that the process starts.
     pub(crate) started: bool,
+    /// How many calls have asked for the directory.
+    pub(crate) calls: u32,
     /// How long the machine keeps the directory.
     pub(crate) hold: Duration,
     /// When the call was sent, on a clock that goes on while the computer

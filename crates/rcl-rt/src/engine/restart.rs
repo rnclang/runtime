@@ -35,19 +35,21 @@ pub(super) struct Target<'a, 'e, 'r> {
 
 impl<'a, 'e, 'r> Target<'a, 'e, 'r> {
     /// The session `session` of a try of the operation `op` with the limits
-    /// `need`.
+    /// `need`. `ready` is the connection that the try opened. Another
+    /// operation can have replaced it in the session since then.
     pub fn new(
         engine: &'a Engine<'e, 'r>,
         session: &'a Arc<Session>,
         need: Need<'a>,
         op: OpScope<'a>,
+        ready: Option<Ready>,
     ) -> Target<'a, 'e, 'r> {
         Target {
             engine,
             session,
             need,
             op,
-            ready: Mutex::new(session.current()),
+            ready: Mutex::new(ready.or_else(|| session.current())),
             through: Mutex::new(Vec::new()),
             waited: Cell::new(None),
         }

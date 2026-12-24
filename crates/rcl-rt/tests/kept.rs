@@ -41,6 +41,9 @@ enum Plan {
     /// The connection is lost, and the machine gets the call later, when
     /// [`Line::deliver`] says so.
     Late,
+    /// Nothing arrives for the time after the piece of the standard output
+    /// that brings the text. Then everything does.
+    Slow(String, Duration),
 }
 
 /// A transport that loses calls.
@@ -86,6 +89,14 @@ impl Transport for Line {
         let plan = self.plans.lock().unwrap().pop_front();
         let (text, stall) = match plan.unwrap_or(Plan::Pass) {
             Plan::Pass => return self.inner.start(command, input, stop),
+            Plan::Slow(text, time) => {
+                return Ok(Box::new(Slow {
+                    inner: self.inner.start(command, input, stop)?,
+                    text,
+                    time: Some(time),
+                    said: String::new(),
+                }));
+            }
             Plan::Cut(text) => (text, false),
             Plan::Stall(text) => (text, true),
             Plan::Never => return Ok(Box::new(Dead)),
@@ -142,6 +153,29 @@ impl Channel for Cutting {
             inner.detach();
         }
         Some(Event::Lost("the test cut it".into()))
+    }
+}
+
+/// A call whose connection stands still once.
+struct Slow {
+    inner: Box<dyn Channel>,
+    text: String,
+    time: Option<Duration>,
+    said: String,
+}
+
+impl Channel for Slow {
+    fn next(&mut self, wait: Option<Duration>) -> Option<Event> {
+        if self.said.contains(&self.text)
+            && let Some(time) = self.time.take()
+        {
+            std::thread::sleep(time);
+        }
+        let event = self.inner.next(wait)?;
+        if let Event::Output(Stream::Stdout, bytes) = &event {
+            self.said.push_str(&String::from_utf8_lossy(bytes));
+        }
+        Some(event)
     }
 }
 
@@ -393,6 +427,64 @@ fn a_program_that_did_not_start_cannot_start_any_more() {
     }
 }
 
+/// The `mkdir` of some systems succeeds for two calls that make a directory
+/// at the same moment. Only one of them has it all the same.
+#[test]
+fn only_one_call_has_the_directory() {
+    for shell in shells("both") {
+        let stub = shell.file("mkdir");
+        let real = which("mkdir").unwrap();
+        let text = format!(
+            "#!/bin/sh\n'{}' \"$@\" 2>/dev/null\nexit 0\n",
+            real.display()
+        );
+        fs::write(&stub, text).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        // The later call is first.
+        let (machine, line) = shell.machine(&[Plan::Pass, Plan::Late]);
+        let runs = shell.file("runs");
+        let lost = kept(exec(&machine, &request(&talker(&runs))).unwrap());
+        let place = dir(&lost);
+        let failure = resume(&machine, lost).unwrap_err();
+        assert_eq!(failure.progress, Progress::NotStarted, "{}", shell.name);
+        line.deliver();
+        assert!(!runs.exists(), "{}: the program started", shell.name);
+        fs::remove_dir_all(&place).unwrap();
+        // The program is first.
+        let (machine, _) = shell.machine(&[Plan::Pass, Plan::Cut("out 3\n".into())]);
+        let lost = kept(exec(&machine, &request(&talker(&runs))).unwrap());
+        let result = resume(&machine, lost).unwrap();
+        assert_eq!(result.exit, Exit::Code(5), "{}: {result:?}", shell.name);
+        assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n");
+    }
+}
+
+/// A call that was held up arrives while a later one reads. It takes nothing
+/// from the later one.
+#[test]
+fn an_older_call_takes_nothing_from_a_later_one() {
+    for shell in shells("older") {
+        let plans = [Plan::Pass, Plan::Cut("ready\n".into()), Plan::Late];
+        let (machine, line) = shell.machine(&plans);
+        let script = "echo ready; sleep 1.5; echo done; exit 3";
+        let lost = kept(exec(&machine, &request(script)).unwrap());
+        let lost = kept(resume(&machine, lost).unwrap());
+        let place = dir(&lost);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                until("the later call is not there", || {
+                    fs::read_to_string(place.join("held2")).is_ok_and(|t| t.lines().count() == 2)
+                });
+                line.deliver();
+            });
+            resume(&machine, lost).unwrap()
+        });
+        assert_eq!(result.exit, Exit::Code(3), "{}: {result:?}", shell.name);
+        assert_eq!(result.stdout, b"ready\ndone\n", "{}", shell.name);
+        until("the directory stays", || !place.exists());
+    }
+}
+
 /// The rest of a large output starts at the right byte, wherever the loss
 /// was.
 #[test]
@@ -631,6 +723,29 @@ fn the_deadline_ends_a_program_that_still_runs() {
     }
 }
 
+/// The program ended in time, and the machine told that only after the
+/// deadline: its result counts.
+#[test]
+fn an_end_that_arrives_after_the_deadline_counts() {
+    for shell in shells("slow") {
+        let slow = Plan::Slow(" go\n".into(), Duration::from_millis(2500));
+        let (machine, _) = shell.machine(&[Plan::Pass, Plan::Cut("ready\n".into()), slow]);
+        let clock = SystemClock::new();
+        let watch = within(&clock, Some(2));
+        let script = "echo ready; sleep 1; echo done; exit 3";
+        let lost = kept(
+            machine
+                .exec(&request(script), &watch, &mut |_, _| {})
+                .unwrap(),
+        );
+        let late = within(&clock, None);
+        let result = machine.resume(lost, &watch, &late, &mut |_, _| {}).unwrap();
+        assert_eq!(result.exit, Exit::Code(3), "{}: {result:?}", shell.name);
+        assert_eq!(result.stopped, None, "{}", shell.name);
+        assert_eq!(result.stdout, b"ready\ndone\n", "{}", shell.name);
+    }
+}
+
 /// A machine that cannot keep a process runs it as every other one, and is
 /// not asked again.
 #[test]
@@ -641,7 +756,7 @@ fn a_machine_that_cannot_keep_a_process_runs_it_directly() {
         fs::create_dir(&tools).unwrap();
         symlink(shell.file("sh"), tools.join("sh")).unwrap();
         for tool in [
-            "cat", "mkdir", "rm", "sleep", "ps", "sysctl", "dd", "wc", "stat",
+            "cat", "mkdir", "mv", "rm", "sleep", "ps", "sysctl", "dd", "wc", "stat",
         ] {
             if let Some(path) = which(tool) {
                 symlink(path, tools.join(tool)).unwrap();

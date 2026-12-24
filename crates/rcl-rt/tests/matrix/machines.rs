@@ -61,8 +61,8 @@ pub fn check(name: &str, rule: &str, test: fn(&On)) {
         Ok(opened) => test(&On::new(opened, rule)),
         Err(why) => {
             let required = std::env::var("RCL_TEST_MACHINES").unwrap_or_default();
-            let name = name.strip_prefix("kept_").unwrap_or(name);
-            let required = required.split(' ').any(|machine| machine == name);
+            let plain = name.strip_prefix("kept_").unwrap_or(name);
+            let required = required.split(' ').any(|m| m == name || m == plain);
             assert!(!required, "RCL_TEST_MACHINES asks for {name}: {why}");
             eprintln!("skipped: {why}");
         }

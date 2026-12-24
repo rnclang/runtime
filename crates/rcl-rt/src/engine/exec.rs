@@ -25,7 +25,7 @@ use crate::engine::output::Pieces;
 use crate::engine::repeat::{Limits, Place};
 use crate::engine::restart::Target;
 use crate::engine::run::{Change, Engine, Fault, Inside, Refused, Scope, SeqEnd, Tally, aggregate};
-use crate::engine::session::{Kept, Need, Session, Steps, Which};
+use crate::engine::session::{Kept, Need, Ready, Session, Steps, Which};
 use crate::engine::stream::TryStreams;
 use crate::engine::{
     Body, Frame, Invocation, Level, Param, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step,
@@ -878,6 +878,7 @@ impl Engine<'_, '_> {
                         &places,
                         target,
                         machine.as_deref(),
+                        ready.as_ref(),
                     );
                     // A call that failed with RCL5304 lost the connection:
                     // the next operation that needs the session opens it
@@ -1665,6 +1666,7 @@ impl Engine<'_, '_> {
         places: &Places,
         target: &dyn Machine,
         machine: Option<&str>,
+        ready: Option<&Ready>,
     ) -> TryEnd {
         let at = self.position(inv.pos).clone();
         let info = step_info(shape, &at, control, machine, title);
@@ -1754,7 +1756,7 @@ impl Engine<'_, '_> {
                     .target
                     .as_ref()
                     .filter(|s| !s.on_program())
-                    .map(|session| Target::new(self, session, need(), scope));
+                    .map(|session| Target::new(self, session, need(), scope, ready.cloned()));
                 let mut cx = OpCx {
                     clock: try_clock,
                     machine: scoped.as_deref().unwrap_or(target),
