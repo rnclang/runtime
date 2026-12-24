@@ -58,6 +58,11 @@ impl SessionType for SshType {
         &super::SESSION_SSH
     }
 
+    fn reconnect_timeout(&self, settings: &Settings) -> Option<i64> {
+        let timeout = settings.get(session_ssh::RECONNECT_TIMEOUT);
+        Some(timeout.as_duration().unwrap_or(0))
+    }
+
     fn open(
         &self,
         settings: &Settings,

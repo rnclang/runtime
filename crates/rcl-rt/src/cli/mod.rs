@@ -79,7 +79,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 20] = [
+pub const TOOL_OPTIONS: [&str; 21] = [
     "help",
     "version",
     "args-file",
@@ -96,6 +96,7 @@ pub const TOOL_OPTIONS: [&str; 20] = [
     "limit",
     "forks",
     "max-failures",
+    "reconnect-timeout",
     "run-handlers",
     "tags",
     "skip-tags",
@@ -336,6 +337,9 @@ pub struct Options {
     pub verbose: bool,
     /// `--run-handlers`: every handler of the run counts as notified.
     pub run_handlers: bool,
+    /// `--reconnect-timeout`: how long an `ssh` session waits for its machine
+    /// after a loss, in nanoseconds.
+    pub reconnect: Option<i64>,
     /// `--dry-run`: make a dry run (dry-run.md).
     pub dry_run: bool,
     /// `--exit-code`: a dry run that leaves work ends with
@@ -683,6 +687,19 @@ fn bind_over(
                 }
                 "help" | "version" | "verbose" | "run-handlers" | "dry-run" | "exit-code"
                 | "no-history" | "list-tags" => wrong(&mut errors, name, "takes no value"),
+                "reconnect-timeout" => {
+                    let value = value_of(inline, &args, &mut i);
+                    match value
+                        .and_then(|v| crate::value::parse_duration(&v))
+                        .filter(|d| *d >= 0)
+                    {
+                        None => wrong(&mut errors, name, "needs a duration such as 15m"),
+                        Some(_) if options.reconnect.is_some() => {
+                            wrong(&mut errors, name, "is given twice");
+                        }
+                        time => options.reconnect = time,
+                    }
+                }
                 "history" => {
                     let value = value_of(inline, &args, &mut i);
                     match value.filter(|v| !v.is_empty()) {
@@ -1549,6 +1566,7 @@ fn run_bound(
     let program = selected.map_or(program, |s| &s.program);
     let settings = Settings {
         run_handlers: options.run_handlers,
+        reconnect: options.reconnect,
         ..Settings::default()
     };
     let mode: &dyn Mode = if options.dry_run { &DryRun } else { &Run };

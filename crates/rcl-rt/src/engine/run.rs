@@ -33,6 +33,10 @@ pub struct Settings {
     /// Every handler counts as notified when its scope starts: the option
     /// `--run-handlers` (language.md, section 27.7).
     pub run_handlers: bool,
+    /// How long an `ssh` session waits for its machine after a loss, in
+    /// nanoseconds, in the place of its setting: the option
+    /// `--reconnect-timeout` (sessions.md, section 6.3).
+    pub reconnect: Option<i64>,
     /// The time limit of a cleanup in nanoseconds: how long hooks may run
     /// after a deadline around them has passed.
     pub cleanup: i64,
@@ -42,6 +46,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             run_handlers: false,
+            reconnect: None,
             cleanup: CLEANUP_LIMIT,
         }
     }

@@ -308,6 +308,9 @@ pub enum Event<'a> {
         wait: i64,
         /// The session that failed to open, if it was a session.
         session: Option<&'a str>,
+        /// How long the engine still waits for the machine of a session that
+        /// lost its connection, in nanoseconds.
+        remaining: Option<i64>,
     },
     /// A step ended, or was skipped. A skipped step has no `Started`.
     Finished {

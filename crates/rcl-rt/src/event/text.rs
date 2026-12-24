@@ -211,11 +211,16 @@ struct Running {
 
 impl Running {
     fn is(&self, step: &StepInfo<'_>) -> bool {
+        self.is_step(step) && self.machine.as_deref() == step.machine
+    }
+
+    /// Whether this is a try of `step`, on whatever machine: a wait for a
+    /// session names no machine.
+    fn is_step(&self, step: &StepInfo<'_>) -> bool {
         self.thread == thread::current().id()
             && self.at == *step.at
             && self.index == step.index
             && self.key.as_ref() == step.key
-            && self.machine.as_deref() == step.machine
     }
 }
 
@@ -616,11 +621,37 @@ impl<W: Write + Send> Text<W> {
             }
             // The step can fail while it waits, with the command of its
             // last try.
-            Event::Waiting { step, .. } => {
-                if let Some(running) = self.running.iter_mut().find(|r| r.is(step)) {
+            Event::Waiting {
+                step,
+                attempt,
+                session,
+                remaining,
+                ..
+            } => {
+                let waits = |r: &&mut Running| r.is(step) || (session.is_some() && r.is_step(step));
+                if let Some(running) = self.running.iter_mut().find(waits) {
                     running.waits = true;
                 }
-                Ok(())
+                match (session, remaining) {
+                    // One line for a wait that can be long.
+                    (Some(session), Some(remaining)) if *attempt == 1 => {
+                        self.clear()?;
+                        let indent = "  ".repeat(step.depth());
+                        let word = self.paint("33", "waiting");
+                        // Whole seconds: 4m59.999s are five minutes.
+                        let secs = remaining.saturating_add(999_999_999) / 1_000_000_000;
+                        let time = match secs {
+                            0..60 => format!("{secs}s"),
+                            _ => elapsed(secs * 1_000_000_000),
+                        };
+                        writeln!(
+                            self.out,
+                            "{indent}{word} for the machine of the session {session}: the connection was lost (up to {time})"
+                        )?;
+                        self.out.flush()
+                    }
+                    _ => Ok(()),
+                }
             }
             Event::Unwritten { message, .. } => {
                 self.clear()?;

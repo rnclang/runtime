@@ -803,6 +803,8 @@ struct Forward {
     streams: Arc<Mutex<Vec<TcpStream>>>,
     /// How many of the streams are frozen, from the first.
     frozen: Arc<AtomicUsize>,
+    /// How many of the next connections it closes at once.
+    refused: Arc<AtomicUsize>,
 }
 
 impl Forward {
@@ -814,12 +816,19 @@ impl Forward {
         let port = listener.local_addr().unwrap().port();
         let streams = Arc::new(Mutex::new(Vec::new()));
         let frozen = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicUsize::new(0));
         let to = (server.host.clone(), server.port);
         {
             let streams = Arc::clone(&streams);
             let frozen = Arc::clone(&frozen);
+            let refused = Arc::clone(&refused);
             thread::spawn(move || {
                 for client in listener.incoming().flatten() {
+                    let left = refused.load(Ordering::SeqCst);
+                    if left > 0 {
+                        refused.store(left - 1, Ordering::SeqCst);
+                        continue;
+                    }
                     let Ok(upstream) = TcpStream::connect((to.0.as_str(), to.1)) else {
                         continue;
                     };
@@ -843,7 +852,14 @@ impl Forward {
             port,
             streams,
             frozen,
+            refused,
         }
+    }
+
+    /// Closes every connection, and the next `tries` that come.
+    fn leave(&self, tries: usize) {
+        self.refused.store(tries, Ordering::SeqCst);
+        self.cut();
     }
 
     /// Closes every connection in both directions.
@@ -1057,6 +1073,61 @@ fn real_a_server_that_starts_late_is_reached_by_the_third_try() {
             "1s waiting web 3s",
             "4s opening web 127.0.0.1",
             "finished main.rcl:2:1 127.0.0.1 Linux",
+            "closed web 127.0.0.1",
+        ]
+    );
+}
+
+/// The network is away for longer than three tries take. The step that needs
+/// the machine waits for it, and a command that only reads and that the loss
+/// ended runs again (sessions.md, section 6.3; execution.md, section 3.2).
+#[test]
+fn real_a_run_waits_for_a_machine_that_was_away() {
+    let server = server_or_skip!();
+    let dir = Dir::new("away");
+    let forward = Arc::new(Forward::start(&server));
+    let row = server.row("127.0.0.1", forward.port, &dir.join("known_hosts"));
+    let mut sink = Lines::new();
+    let network = Arc::clone(&forward);
+    sink.on_first = Some(Box::new(move || network.leave(5)));
+    let read = |line, cmd: &[&str]| {
+        let exec = Invocation::new(&EXEC, at(line))
+            .arg("cmd", lit(at(line), strs(cmd)))
+            .unwrap()
+            .arg("readOnly", lit(at(line), Value::TRUE))
+            .unwrap();
+        Step::Invoke(exec.target(SessionAddr::Row {
+            outward: 0,
+            index: 0,
+        }))
+    };
+    let result = run_still(
+        vec![ssh_row("web")],
+        vec![
+            bind(0, 1, row),
+            read(2, &["echo", "one"]),
+            read(3, &["echo", "two"]),
+        ],
+        &mut sink,
+    );
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        sink.lines,
+        [
+            "0s opening web 127.0.0.1",
+            "finished main.rcl:2:1 127.0.0.1 one",
+            "0s opening web 127.0.0.1",
+            "0s waiting web 1s",
+            "1s opening web 127.0.0.1",
+            "1s waiting web 3s",
+            "4s opening web 127.0.0.1",
+            "4s waiting web 10s",
+            "14s opening web 127.0.0.1",
+            "14s waiting web 10s",
+            "24s opening web 127.0.0.1",
+            "24s waiting web 10s",
+            "34s opening web 127.0.0.1",
+            "finished main.rcl:3:1 127.0.0.1 two",
             "closed web 127.0.0.1",
         ]
     );

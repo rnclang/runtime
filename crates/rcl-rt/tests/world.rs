@@ -1570,7 +1570,7 @@ fn on(index: usize, line: u32, cmd: &str) -> Invocation {
 
 /// The request `open` for [`web`]: the settings that the declaration gives
 /// and the defaults, and no `via`.
-const OPEN_WEB: &str = r#"{"request":"open","type":"ssh","settings":{"host":"web01","port":22,"user":"deploy","os":"linux","identity":"PRIVATE KEY","agent":false,"verify":"known","connectTimeout":{"$duration":"30s"},"keepAlive":{"$duration":"30s"}}}"#;
+const OPEN_WEB: &str = r#"{"request":"open","type":"ssh","settings":{"host":"web01","port":22,"user":"deploy","os":"linux","identity":"PRIVATE KEY","agent":false,"verify":"known","connectTimeout":{"$duration":"30s"},"reconnectTimeout":{"$duration":"5m"},"keepAlive":{"$duration":"30s"}}}"#;
 
 const LINUX: &str = r#"{"machine":"web01","kernel":"Linux"}"#;
 const DONE: &str = r#"{"result":{"exitCode":0,"stdout":"","stderr":""}}"#;
@@ -1688,6 +1688,82 @@ fn a_try_that_the_harness_fails_is_made_again() {
         ]
     );
     assert_eq!(events, ["opening web web01"; 3]);
+}
+
+/// A step that is safe to repeat gets a further try after its connection was
+/// lost, also without a policy: at most three, without the delay of the
+/// policy, and `attempts` does not count them. A step that is not safe to
+/// repeat gets none (execution.md, section 3.2).
+#[test]
+fn a_loss_gives_a_step_a_further_try() {
+    let failed = r#"{"result":{"exitCode":1,"stdout":"","stderr":""}}"#;
+    let lost = Some(Code::CONNECTION_LOST);
+    let rows = [
+        (
+            "one loss",
+            (true, 1),
+            vec![LOST, DONE],
+            None,
+            "open call open call",
+        ),
+        (
+            "a loss at each try",
+            (true, 1),
+            vec![LOST; 4],
+            lost,
+            "open call open call open call open call",
+        ),
+        (
+            "a loss, and then a failure of the step",
+            (true, 2),
+            vec![LOST, failed, DONE],
+            None,
+            "open call open call sleep call",
+        ),
+        (
+            "a step that can have changed something",
+            (false, 3),
+            vec![LOST],
+            lost,
+            "open call",
+        ),
+    ];
+    for (name, (read_only, attempts), answers, code, want) in rows {
+        let step = on(0, 2, "status")
+            .arg("readOnly", lit(at(2), Value::bool(read_only)))
+            .unwrap()
+            .policy(Policy::Attempts, lit(at(2), Value::int(attempts)))
+            .policy(Policy::Delay, lit(at(2), Value::duration(7 * SECOND)));
+        let p = with_sessions(
+            vec![web()],
+            vec![bind(0, 1, &SSH, &deploy()), Step::Invoke(step)],
+        );
+        let args = match read_only {
+            true => r#"{"cmd":["status"],"readOnly":true}"#,
+            false => r#"{"cmd":["status"]}"#,
+        };
+        let world = answers
+            .into_iter()
+            .map(|a| entry("exec", args, a).on("web01"))
+            .collect();
+        let (result, _, t) = run_sessions(
+            &p,
+            Case {
+                world,
+                opens: vec![LINUX; 4],
+                ..Case::default()
+            },
+        );
+        assert_eq!(t.error, None, "{name}");
+        assert_eq!(error_code(&result), code, "{name}");
+        let kind = |r: &String| {
+            let kinds = ["open", "call", "sleep"];
+            let is = |k: &&str| r.starts_with(&format!(r#"{{"request":"{k}""#));
+            kinds.into_iter().find(is)
+        };
+        let requests: Vec<&str> = t.requests.iter().filter_map(kind).collect();
+        assert_eq!(requests.join(" "), want, "{name}");
+    }
 }
 
 /// A failure `RCL5304` of an opening closes the connection of the machine

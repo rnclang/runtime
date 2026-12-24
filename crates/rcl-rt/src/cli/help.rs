@@ -107,6 +107,11 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         out.push_str("  --max-failures <n>  After how many failed hosts no new host starts\n");
     }
     out.push_str("  --no-history        Write no record of the run\n");
+    out.push_str("  --reconnect-timeout <time>\n");
+    out.push_str(
+        "                      How long to wait for a machine whose connection was lost,\n",
+    );
+    out.push_str("                      such as 15m\n");
     out.push_str("  --run-handlers      Make every handler of the run count as notified\n");
     if !secrets.is_empty() {
         out.push_str("  --secret-env <name>=<variable>\n");
