@@ -76,7 +76,7 @@ impl Operation for Prompt {
                     Progress::NotStarted,
                     say!(
                         "the program has no terminal to ask: {}",
-                        Quote::new(text, args.public(prompt::TEXT))
+                        Quote::new(text, args.shows(prompt::TEXT))
                     ),
                 ),
                 Some(false),

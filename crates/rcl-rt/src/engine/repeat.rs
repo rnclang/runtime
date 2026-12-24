@@ -153,7 +153,7 @@ impl Engine<'_, '_> {
                     value: v.clone(),
                     // The names of `each` have the level of the collection
                     // (secrets.md, section 2).
-                    key: Some(if each.level.is_public() {
+                    key: Some(if each.level.is_public() && !self.hidden() {
                         k.clone()
                     } else {
                         Value::NOT_KEPT
@@ -177,12 +177,10 @@ impl Engine<'_, '_> {
         let started = self.now();
         let each = inv.each.as_ref().expect("a repeated step has each");
         let step = Frame::child(frame, STEP_SLOTS);
-        let prepared = self
-            .elements(each, &step)
-            .and_then(|elements| match elements {
-                None => Ok(None),
-                Some(elements) => Ok(self.limits(inv, &step)?.map(|l| (elements, l))),
-            });
+        let prepared = self.within(inv, |engine| match engine.elements(each, &step)? {
+            None => Ok(None),
+            Some(elements) => Ok(engine.limits(inv, &step)?.map(|l| (elements, l))),
+        });
         let has_output = has_output(inv);
         let (elements, limits) = match prepared {
             Ok(Some(prepared)) => prepared,

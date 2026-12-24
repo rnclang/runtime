@@ -11,8 +11,8 @@ use crate::engine::op::{self, Diff, Progress};
 use crate::engine::repeat::Limits;
 use crate::engine::session::{Session, Steps, Which};
 use crate::engine::{
-    Binding, Cx, Expr, Frame, Handler, Level, Match, Notify, Param, Program, STEP_SLOTS, Sequence,
-    Step, Stop, sequence_result,
+    Binding, Cx, Expr, Frame, Handler, Invocation, Level, Match, Notify, Param, Program,
+    STEP_SLOTS, Sequence, Step, Stop, sequence_result,
 };
 use crate::event::{DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo, StepState};
 use crate::host::Machine;
@@ -261,9 +261,10 @@ impl Sink for Locked<'_, '_> {
 pub(super) struct Engine<'s, 'r> {
     pub(super) env: &'s Shared<'r>,
     pub(super) cx: Cx,
-    /// The level that the steps inside an operation that is a module get
-    /// from the property `sensitive` of the operation, such as `file.line`
-    /// (secrets.md, section 7). No message inside quotes anything then.
+    /// The level that a step gets from the property `sensitive`: that of the
+    /// step itself, of a module around it, or of an operation that is a
+    /// module, such as `file.line` (secrets.md, section 7). If it is not
+    /// public, no message quotes anything and no event shows a value.
     pub(super) around: Level,
 }
 
@@ -288,6 +289,24 @@ impl<'s, 'r> Engine<'s, 'r> {
     /// The level of what a message can quote of a value of the level `own`.
     pub(super) fn level(&self, own: Level) -> Level {
         own.max(self.around)
+    }
+
+    /// Whether the events of a step hide its values, because of the property
+    /// `sensitive` of the step or of a module around it.
+    pub(super) fn hidden(&self) -> bool {
+        !self.around.is_public()
+    }
+
+    /// Runs `work` for the invocation `inv`. No message of a step with
+    /// `sensitive: true` quotes a value (secrets.md, section 7.1).
+    pub(super) fn within<T>(&mut self, inv: &Invocation, work: impl FnOnce(&mut Self) -> T) -> T {
+        let around = self.around;
+        if inv.private {
+            self.around = Level::Sensitive;
+        }
+        let done = work(self);
+        self.around = around;
+        done
     }
 }
 

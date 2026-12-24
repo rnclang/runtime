@@ -631,6 +631,10 @@ pub struct Invocation {
     /// 3): no piece of the output of a process is reported for such a
     /// field, and the event `finished` redacts it.
     pub sensitive: Vec<String>,
+    /// `sensitive: true`: no event shows an argument or the key of an
+    /// iteration, and the same holds for the steps inside a module
+    /// (secrets.md, section 7.1).
+    pub private: bool,
     /// The key `target`: the session before the head. An operation works on
     /// it, and a module has it as the target of its sequence.
     pub target: Option<SessionAddr>,
@@ -775,6 +779,7 @@ impl Invocation {
             concurrency: None,
             max_failures: None,
             sensitive: Vec::new(),
+            private: false,
             target: None,
             on: None,
             using: Vec::new(),
@@ -813,6 +818,13 @@ impl Invocation {
     #[must_use]
     pub fn sensitive(mut self, fields: Vec<String>) -> Invocation {
         self.sensitive = fields;
+        self
+    }
+
+    /// Hides the arguments of the invocation and the steps inside it.
+    #[must_use]
+    pub fn private(mut self) -> Invocation {
+        self.private = true;
         self
     }
 

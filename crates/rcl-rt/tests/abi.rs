@@ -22,7 +22,7 @@ fn every_field_of_a_table_is_a_word() {
         ("rcl_arg", 7),
         ("rcl_part", 3),
         ("rcl_prop", 6),
-        ("rcl_step", 13),
+        ("rcl_step", 14),
         ("rcl_param", 20),
         ("rcl_program", 21),
         ("rcl_source", 3),
@@ -50,7 +50,7 @@ fn every_field_of_a_table_is_a_word() {
         assert!(bad.is_empty(), "{name}: {bad:?} are not of pointer size");
         assert_eq!(words, want_words, "{name}");
     }
-    assert_eq!(size_of::<RclStep>(), 13 * size_of::<usize>());
+    assert_eq!(size_of::<RclStep>(), 14 * size_of::<usize>());
     assert_eq!(size_of::<RclParam>(), 20 * size_of::<usize>());
     assert_eq!(size_of::<Value>(), 16);
 }
@@ -201,6 +201,7 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             level: 0,
             sensitive: null(),
             sensitive_count: 0,
+            private: 0,
         },
         RclStep {
             kind: tables::KIND_INVOCATION,
@@ -216,6 +217,7 @@ fn table_for_n(ty: &'static str) -> &'static RclProgram {
             level: 0,
             sensitive: null(),
             sensitive_count: 0,
+            private: 0,
         },
     ]));
     Box::leak(Box::new(RclProgram {
@@ -421,6 +423,7 @@ fn run_value(thunk: Thunk) -> rcl_rt::engine::RunResult {
         level: 0,
         sensitive: null(),
         sensitive_count: 0,
+        private: 0,
     }]));
     let table: &'static RclProgram = Box::leak(Box::new(RclProgram {
         positions: positions.as_ptr(),
@@ -627,6 +630,7 @@ fn the_tables_name_their_fields() {
                 "level",
                 "sensitive",
                 "sensitive_count",
+                "private",
             ],
             &[
                 "op",
@@ -639,6 +643,7 @@ fn the_tables_name_their_fields() {
                 "level",
                 "sensitive",
                 "sensitive_count",
+                "private",
             ],
         ),
         (

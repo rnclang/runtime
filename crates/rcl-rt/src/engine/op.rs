@@ -242,6 +242,9 @@ pub struct Args {
     /// For an argument whose value is not public, its parts that are not:
     /// none of them for the whole value, as in [`Arg::parts`](super::Arg).
     hidden: Vec<Option<Vec<Part>>>,
+    /// No message quotes an argument, whatever its level: the step or a
+    /// module around it has `sensitive: true` (secrets.md, section 7.1).
+    private: bool,
 }
 
 impl Args {
@@ -250,7 +253,15 @@ impl Args {
         Args {
             values: vec![Value::MISSING; count],
             hidden: vec![None; count],
+            private: false,
         }
+    }
+
+    /// The same arguments, which no message quotes if `private`.
+    #[must_use]
+    pub fn private(mut self, private: bool) -> Args {
+        self.private = private;
+        self
     }
 
     /// Binds `value` to the argument `arg` of an invocation, with its level.
@@ -265,6 +276,7 @@ impl Args {
     pub fn take(&mut self, index: usize, args: &Args, from: usize) {
         self.values[index] = args.values[from].clone();
         self.hidden[index] = args.hidden[from].clone();
+        self.private |= args.private;
     }
 
     /// Whether the value of the argument at `index` is public. A
@@ -272,6 +284,11 @@ impl Args {
     /// (operations.md, section 4.2).
     pub fn public(&self, index: usize) -> bool {
         self.hidden[index].is_none()
+    }
+
+    /// Whether a message can quote the argument at `index`.
+    pub fn shows(&self, index: usize) -> bool {
+        !self.private && self.public(index)
     }
 
     /// Whether the value at `key` of the map in the argument at `index` is
@@ -289,7 +306,7 @@ impl Args {
 
     /// The level of the arguments together: public if each of them is.
     pub(crate) fn level(&self) -> Level {
-        if self.hidden.iter().all(Option::is_none) {
+        if !self.private && self.hidden.iter().all(Option::is_none) {
             Level::Public
         } else {
             Level::Sensitive
@@ -298,7 +315,8 @@ impl Args {
 
     /// The element `item` of the list in the argument at `index`, for a
     /// message. A list that was written in place is judged element by
-    /// element, and every other one as a whole (secrets.md, section 7).
+    /// element, and every other one as a whole (secrets.md, section 7). A
+    /// message names the program of a step also with `sensitive: true`.
     pub fn quote_item(&self, index: usize, item: usize) -> Quote {
         let public = match &self.hidden[index] {
             None => true,
@@ -316,6 +334,7 @@ impl Args {
             None => true,
             Some(parts) => !parts.is_empty(),
         };
+        let public = public && !self.private;
         Quote::new(format_args!("{key:?}"), public)
     }
 
