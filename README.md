@@ -69,7 +69,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-131 functions, 25 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+131 functions, 26 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -316,6 +316,7 @@ Pass the address of the operation symbol in a step. Each result starts with `sta
 | `rcl_op_http_patch` | `net/http.patch` | `url`, `headers`, `body`, `expect`, `maxBody`, `readOnly`, `user`, `password`, `ca`, `connectTimeout` | `statusCode`, `headers`, `body` | Send a PATCH request as `http.post` does. |
 | `rcl_op_http_delete` | `net/http.delete` | `url`, `headers`, `expect`, `maxBody`, `readOnly`, `user`, `password`, `ca`, `connectTimeout` | `statusCode`, `headers`, `body` | Send a DELETE request without a body as `http.put` does. |
 | `rcl_op_http_check` | `net/http.check` | `url`, `headers`, `expect`, `user`, `password`, `ca`, `connectTimeout` | `statusCode` | Send a GET request, follow no redirection, and check the status without reading the body. |
+| `rcl_op_net_check` | `net/net.check` | `host`, `port`, `connectTimeout` | | Open a TCP connection to the port and close it, without sending anything. |
 | `rcl_op_net_download` | `net/net.download` | `url`, `to`, `sha256`, `mode`, `headers`, `redirects`, `user`, `password`, `ca`, `connectTimeout` | | Make the file `to` have the content that `url` gives, in one step, as the write of `file` does. Send no request if the file has the digest `sha256` already. Fail with `RCL5506`, without another try, if the content has another digest. A failure leaves the old file. |
 | `rcl_op_net_upload` | `net/net.upload` | `path`, `to`, `method`, `headers`, `expect`, `user`, `password`, `ca`, `connectTimeout` | `statusCode` | Send the file `path` with its length to the URL `to` with the method `PUT` or `POST`. A URL whose path ends with `/` gets the name of the file. A failure before the request, such as a file that does not exist, sends nothing. |
 

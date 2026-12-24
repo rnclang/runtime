@@ -102,6 +102,19 @@ pub(super) fn request(
     })
 }
 
+/// `net.check`. The answer has no fields.
+pub(super) fn port(script: &dyn Answers, args: &Args, watch: &Watch<'_>) -> Result<(), Failure> {
+    let info = &contract::NET_CHECK;
+    let limit = arg(info, args, "connectTimeout").as_duration();
+    let limit = Value::duration(limit.unwrap_or(CONNECT_TIMEOUT));
+    let sent = [
+        ("host", arg(info, args, "host").clone()),
+        ("port", arg(info, args, "port").clone()),
+        ("connectTimeout", limit),
+    ];
+    script.answer(&sent, &[], watch).map(drop)
+}
+
 /// `net.download`. In a dry run the call has `dryRun: true`, and the answer
 /// can leave open whether the file changes.
 pub(super) fn download(

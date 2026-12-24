@@ -842,8 +842,8 @@ impl Local {
             .current_dir(&workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
+        own_session(&mut command);
         empty_signal_mask(&mut command);
         without_shell(&mut command, name)
             .map_err(|e| start_failed(say!("{} cannot be started: {}", called, e)))?;
@@ -909,6 +909,24 @@ pub(crate) fn empty_signal_mask(command: &mut Command) {
             let mut empty: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&raw mut empty);
             if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Gives the process of `command` a session of its own, and with it a
+/// process group. In the session of the program it could open `/dev/tty`,
+/// and the first read there would stop it for ever, because its group is not
+/// the one in the foreground (rnclang/runtime#337). Now it has no terminal,
+/// as on a machine behind SSH, and a program that wants to ask fails.
+fn own_session(command: &mut Command) {
+    // SAFETY: the function runs in the child between fork and exec, and
+    // calls only setsid(2), which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

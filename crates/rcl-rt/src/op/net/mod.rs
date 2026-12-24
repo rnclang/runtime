@@ -1,5 +1,6 @@
 //! The network operations (network.md): the requests `http.get` to
-//! `http.delete` and `http.check`, `net.download` and `net.upload`.
+//! `http.delete`, `http.check` and `net.check`, `net.download` and
+//! `net.upload`.
 //!
 //! The client is the module [`net`](crate::net). The operations check the
 //! arguments, follow redirections, keep the credentials at the first
@@ -7,6 +8,7 @@
 //! host and its port, and that only if the URL is public.
 
 mod download;
+mod port;
 mod request;
 #[cfg(feature = "world")]
 mod scripted;
@@ -15,6 +17,7 @@ mod upload;
 use std::time::Duration;
 
 pub use download::{Download, NET_DOWNLOAD};
+pub use port::{NET_CHECK, Port};
 pub use request::{HTTP_CHECK, HTTP_DELETE, HTTP_GET, HTTP_PATCH, HTTP_POST, HTTP_PUT, Http};
 pub use upload::{NET_UPLOAD, Upload};
 

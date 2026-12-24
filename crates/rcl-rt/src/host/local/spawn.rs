@@ -5,11 +5,10 @@
 //! A command is started without a shell and without a terminal, with its
 //! standard input and both outputs as pipes. Two threads read the outputs,
 //! a third copies the input and closes the pipe, and a fourth waits for the
-//! process. By default the process leads a new process group, as a server
-//! of SSH starts a command; a transport can also leave it in the group of
-//! the program, as `sudo` does.
+//! process. By default the process leads a new session and process group, as
+//! a server of SSH starts a command; a transport can also leave it in the
+//! group of the program, as `sudo` does.
 
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -40,8 +39,8 @@ impl Default for Spawn {
 }
 
 impl Spawn {
-    /// A transport whose processes lead new process groups, with the
-    /// environment of the program.
+    /// A transport whose processes lead new sessions, with the environment
+    /// of the program.
     pub fn new() -> Spawn {
         Spawn {
             leader: true,
@@ -49,7 +48,7 @@ impl Spawn {
         }
     }
 
-    /// The same transport; its processes lead new groups if `leader` is
+    /// The same transport; its processes lead new sessions if `leader` is
     /// true, and stay in the group of the program otherwise.
     #[must_use]
     pub fn leader(mut self, leader: bool) -> Spawn {
@@ -89,7 +88,7 @@ impl Transport for Spawn {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if self.leader {
-            cmd.process_group(0);
+            super::own_session(&mut cmd);
         }
         super::empty_signal_mask(&mut cmd);
         // A machine without the program of the transport, such as `sh` or

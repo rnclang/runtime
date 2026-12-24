@@ -2,7 +2,8 @@
 //! removes the variables that give secrets from the environment of its
 //! processes, and turns off its core dumps (secrets.md, section 8;
 //! design/runtime.md, section 8). A signal that ends it at the question for
-//! a secret leaves the terminal as it was.
+//! a secret leaves the terminal as it was. The processes of a scenario have
+//! no terminal at all.
 //!
 //! The test runs itself as the program: with the argument `--program`,
 //! this binary runs a scenario through `rcl_rt::cli::main` whose step
@@ -47,6 +48,7 @@ fn main() {
             std::process::exit(program(&args[2], &args[3..]))
         }
         Some("--prompt") => std::process::exit(prompt()),
+        Some("--asks") => std::process::exit(asks(&args[2])),
         _ => {}
     }
     // A program that waits for ever at its question fails the test.
@@ -60,6 +62,8 @@ fn main() {
     println!("test every_program_turns_off_its_core_dumps ... ok");
     a_signal_at_the_question_leaves_the_terminal_as_it_was();
     println!("test a_signal_at_the_question_leaves_the_terminal_as_it_was ... ok");
+    a_process_that_asks_on_the_terminal_does_not_wait();
+    println!("test a_process_that_asks_on_the_terminal_does_not_wait ... ok");
 }
 
 /// Whether the system writes no core dump of this process.
@@ -154,6 +158,26 @@ fn program(dir: &OsString, argv: &[OsString]) -> i32 {
     );
     std::fs::write(dumps, if has_no_core_dumps() { "off" } else { "on" }).unwrap();
     status
+}
+
+/// `exec` of a program that asks a question on the terminal, as `ssh` and
+/// `sudo` do. It writes into `dir` whether there is one.
+fn asks(dir: &OsString) -> i32 {
+    const ASK: &str = "if (read -r x </dev/tty) 2>/dev/null; then echo asked; \
+                       else echo no terminal; fi >\"$1/asked\"";
+    let dir = dir.to_str().unwrap();
+    let cmd = Value::list(["sh", "-c", ASK, "sh", dir].map(Value::str).into());
+    let exec = Invocation::new(&EXEC, Pos(0))
+        .arg("cmd", Expr::new(Pos(0), move |_, _| Ok(cmd.clone())))
+        .unwrap();
+    let program = Program {
+        positions: vec![Position::new("main.rcl", 1, 1)],
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(0, vec![Step::Invoke(exec)]),
+        },
+    };
+    rcl_rt::cli::main("asks", &program, &Sources::default(), &[], &[], &Local)
 }
 
 /// `prompt.secret text: "Secret token"`.
@@ -320,6 +344,20 @@ fn a_signal_at_the_question_leaves_the_terminal_as_it_was() {
         assert!(words.contains(&"-echonl"), "{row}: {shown}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A process of `exec` cannot open the terminal of the program. In a group
+/// of its own and in the same session, the system would stop it at the read.
+fn a_process_that_asks_on_the_terminal_does_not_wait() {
+    let dir = scratch("asks");
+    let (mut master, mut child) = shell("asks", "--asks", &dir);
+    let mut shown = String::new();
+    while show(&mut master, &mut shown) {}
+    child.wait().unwrap();
+    assert!(shown.contains("ended 0"), "{shown}");
+    let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
+    assert_eq!(asked, "no terminal\n", "{shown}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Starts a shell that runs this binary with the option `program` on a new

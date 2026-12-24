@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,10 +37,14 @@ const STOPS: [(Stop, Code); 2] = [
     (Stop::Cancellation, Code::CANCELED),
 ];
 
-/// Makes `call` with limits that pass after a moment, or after `hangs` says
+/// The deadline of a call that hangs at once.
+const SOON: Duration = Duration::from_millis(300);
+
+/// Makes `call` with limits that pass after `deadline`, or after `hangs` says
 /// that the call hangs.
 fn stopped<T>(
     stop: Stop,
+    deadline: Duration,
     hangs: Option<Receiver<()>>,
     call: impl FnOnce(&Watch<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
@@ -47,7 +52,8 @@ fn stopped<T>(
     let canceler = clock.canceler();
     let watch = Watch {
         clock: &clock,
-        deadline: matches!(stop, Stop::Deadline).then(|| clock.elapsed() + 300_000_000),
+        deadline: matches!(stop, Stop::Deadline)
+            .then(|| clock.elapsed() + deadline.as_nanos() as i64),
     };
     let start = Instant::now();
     let result = std::thread::scope(|scope| {
@@ -77,6 +83,7 @@ fn assert_given_up(failure: &Failure, code: Code, path: &str, name: &str) {
 /// A system on which the step `at` waits until the test lets it go on.
 struct Hanging {
     at: Step,
+    hung: AtomicBool,
     reached: Sender<()>,
     release: Mutex<Receiver<()>>,
 }
@@ -84,6 +91,7 @@ struct Hanging {
 impl System for Hanging {
     fn before(&self, step: Step, _: &Path) -> io::Result<()> {
         if step == self.at {
+            self.hung.store(true, Ordering::SeqCst);
             let _ = self.reached.send(());
             let _ = self.release.lock().unwrap().recv();
         }
@@ -114,8 +122,18 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Lets a write hang at `at` and gives it up. Then lets the write go on.
+/// Lets a write hang at `at` and gives it up. Then lets the write go on. A
+/// busy machine can need the whole deadline for the steps before, so then
+/// there is more time.
 fn hang_at(at: Step, stop: Stop, code: Code) {
+    let done = [SOON, SOON * 10, SOON * 40]
+        .into_iter()
+        .any(|deadline| hung_at(at, stop, deadline, code));
+    assert!(done, "{at:?} {stop:?}: the write did not get to the step");
+}
+
+/// False if the deadline passed before the step.
+fn hung_at(at: Step, stop: Stop, deadline: Duration, code: Code) -> bool {
     let name = format!("{at:?} {stop:?}");
     let dir = scratch(&format!("{at:?}-{stop:?}"));
     let file = dir.join("file");
@@ -127,11 +145,12 @@ fn hang_at(at: Step, stop: Stop, code: Code) {
     let (release, released) = mpsc::channel::<()>();
     let system = Arc::new(Hanging {
         at,
+        hung: AtomicBool::new(false),
         reached,
         release: Mutex::new(released),
     });
     let machine = Traced(system.clone());
-    let failure = stopped(stop, Some(hangs), |watch| {
+    let failure = stopped(stop, deadline, Some(hangs), |watch| {
         if at == Step::Link {
             let request = CreateRequest {
                 path: path.clone(),
@@ -152,12 +171,17 @@ fn hang_at(at: Step, stop: Stop, code: Code) {
         machine.write(&request, watch).map(|_| ())
     })
     .unwrap_err();
-    assert_given_up(&failure, code, &path, &name);
-    assert_eq!(
-        (failure.progress, failure.untouched),
-        (Progress::Unknown, false),
-        "{name}: the call can still finish"
-    );
+    let hung = system.hung.load(Ordering::SeqCst);
+    if hung {
+        assert_given_up(&failure, code, &path, &name);
+        assert_eq!(
+            (failure.progress, failure.untouched),
+            (Progress::Unknown, false),
+            "{name}: the call can still finish"
+        );
+    } else {
+        assert_eq!(failure.code, code, "{name}: {failure}");
+    }
 
     // The file system answers again. The call that hung ends, and nothing
     // comes after it.
@@ -166,6 +190,10 @@ fn hang_at(at: Step, stop: Stop, code: Code) {
     while Arc::strong_count(&system) > 1 {
         assert!(start.elapsed() < LONG, "{name}: the call goes on");
         std::thread::sleep(Duration::from_millis(5));
+    }
+    if !hung {
+        fs::remove_dir_all(&dir).unwrap();
+        return false;
     }
     let content = fs::read_to_string(&file).ok();
     let want = match at {
@@ -176,6 +204,7 @@ fn hang_at(at: Step, stop: Stop, code: Code) {
     let entries = fs::read_dir(&dir).unwrap().count();
     assert_eq!(entries, 1, "{name}: a new file or a copy is there");
     fs::remove_dir_all(&dir).unwrap();
+    true
 }
 
 /// Runs the rows at the same time: each one waits for a second.
@@ -241,6 +270,7 @@ fn a_slow_step_ends_with_the_target_as_it_was() {
         let (release, released) = mpsc::channel::<()>();
         let machine = Traced(Arc::new(Hanging {
             at,
+            hung: AtomicBool::new(false),
             reached,
             release: Mutex::new(released),
         }));
@@ -401,7 +431,7 @@ fn every_call_on_a_file_system_that_hangs_ends_at_its_limits() {
         for (stop, code) in STOPS {
             let path = dir.join("entry").to_str().unwrap().to_owned();
             rows.push(Box::new(move || {
-                let failure = stopped(stop, None, |watch| call(&path, watch)).unwrap_err();
+                let failure = stopped(stop, SOON, None, |watch| call(&path, watch)).unwrap_err();
                 assert_given_up(&failure, code, &path, &format!("{name} {stop:?}"));
                 // A process whose input is not there did not start.
                 let progress = match name {

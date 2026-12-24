@@ -22,7 +22,8 @@ use rcl_rt::engine::{
 use rcl_rt::event::{Event, Position, Sink, StepState};
 use rcl_rt::host::Machine;
 use rcl_rt::op::{
-    HTTP_CHECK, HTTP_DELETE, HTTP_GET, HTTP_PATCH, HTTP_POST, HTTP_PUT, NET_DOWNLOAD, NET_UPLOAD,
+    HTTP_CHECK, HTTP_DELETE, HTTP_GET, HTTP_PATCH, HTTP_POST, HTTP_PUT, NET_CHECK, NET_DOWNLOAD,
+    NET_UPLOAD,
 };
 use rcl_rt::value::{Type, Value, notation};
 use rcl_rt::{Code, Pos};
@@ -123,6 +124,12 @@ impl Call {
     }
 
     /// Marks these fields of the result as sensitive.
+    /// The property `sensitive: true`.
+    fn private(mut self) -> Call {
+        self.inv = self.inv.private();
+        self
+    }
+
     fn sensitive(mut self, fields: &[&str]) -> Call {
         let fields = fields.iter().map(|f| (*f).to_owned()).collect();
         self.inv = self.inv.sensitive(fields);
@@ -817,6 +824,62 @@ fn a_message_names_another_server_only_if_it_is_public() {
     }
 }
 
+/// `net.check` opens a connection and sends nothing. It is a check in a dry
+/// run as well.
+#[test]
+fn a_port_that_accepts_a_connection_passes_the_check() {
+    let machine = TestMachine::default();
+    let (seen, sent) = std::sync::mpsc::channel();
+    let open = listen(move |mut stream| {
+        let mut all = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stream, &mut all);
+        let _ = seen.send(all);
+    });
+    let check = |host: &str, port: u16| {
+        call(&NET_CHECK)
+            .text("host", host)
+            .arg("port", &port.to_string())
+    };
+    for host in ["127.0.0.1", "localhost"] {
+        for dry in [false, true] {
+            let call = check(host, open);
+            let ran = if dry {
+                call.dry_run(&machine)
+            } else {
+                call.run(&machine)
+            };
+            assert_eq!(ran.error, None, "{host} {dry}");
+            assert_eq!(ran.fields("outcome changed"), "\"completed\" false");
+            let got = sent.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(got, b"", "{host} {dry}");
+        }
+    }
+
+    let nobody = closed_port();
+    let place = format!("127.0.0.1:{} was not reached: ", nobody.port);
+    for (host, port, message) in [
+        ("127.0.0.1", nobody.port, place.as_str()),
+        ("name.invalid", 1, "name.invalid:1 was not reached: "),
+        // No address has this many groups.
+        ("1:2:3:4:5:6:7:8:9", 1, "[1:2:3:4:5:6:7:8:9]:1 was not"),
+    ] {
+        let ran = check(host, port).attempts(2).run(&machine);
+        assert_eq!(ran.code(), Some(Code::SERVER_UNREACHABLE), "{host}");
+        assert_eq!(
+            ran.fields("outcome changed attempts"),
+            "\"notStarted\" false 2",
+            "{host}"
+        );
+        let (_, line, said) = ran.error.unwrap();
+        assert_eq!(line, 1, "{host}");
+        assert!(said.starts_with(message), "{host}: {said}");
+
+        let ran = check(host, port).private().run(&machine);
+        let (_, _, said) = ran.error.unwrap();
+        assert!(said.starts_with("<redacted> was not reached: "), "{said}");
+    }
+}
+
 #[test]
 fn an_argument_outside_its_limits_starts_nothing() {
     let machine = TestMachine::default();
@@ -841,6 +904,9 @@ fn an_argument_outside_its_limits_starts_nothing() {
         (&HTTP_CHECK, vec![("url", COLON)], 2),
         (&NET_DOWNLOAD, vec![("url", COLON), ("to", "\"/x\"")], 2),
         (&NET_UPLOAD, vec![("path", "\"/x\""), ("to", COLON)], 3),
+        (&NET_CHECK, vec![("host", "\"\""), ("port", "1")], 2),
+        (&NET_CHECK, vec![("host", "\"a\""), ("port", "0")], 3),
+        (&NET_CHECK, vec![("host", "\"a\""), ("port", "65536")], 3),
         (
             &HTTP_GET,
             vec![good, ("headers", "{\"$map\":{\"A B\":\"secret\"}}")],
