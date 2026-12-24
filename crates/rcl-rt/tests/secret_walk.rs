@@ -570,7 +570,7 @@ fn outputs(program: &Program, mode: &dyn Mode, world: &World<'_>, dir: &Path) ->
     let error = {
         let mut events = Json::new(&mut json).verbose(true);
         let mut inner = Json::new(&mut unused);
-        let mut record = Recorded::start(&mut inner, &records, 0, &start);
+        let mut record = Recorded::start(&mut inner, &records, 0, &start, &mut Vec::new());
         rcl_rt::engine::run(
             program,
             &mut Env {

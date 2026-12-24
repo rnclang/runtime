@@ -31,6 +31,10 @@ or `RUNCIL_HISTORY` names another one, and `--no-history` or
 starts programs. The specification has the rules (`spec/tool.md`, "The
 record of a run").
 
+With `--otlp` the program also sends the run to a collector of
+OpenTelemetry, as spans and log records over HTTP. The variables
+`OTEL_EXPORTER_OTLP_...` name the collector (`spec/otlp.md`).
+
 The [template text module](crates/rcl-value/src/text.rs) evaluates guarded
 sections and inserts their fragments. The caller supplies literal spans
 after margin removal and folding. A section evaluates its separator after

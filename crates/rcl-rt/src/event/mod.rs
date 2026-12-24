@@ -93,6 +93,9 @@ pub struct StepInfo<'a> {
     pub key: Option<&'a Value>,
     /// The machine of an operation of `host`.
     pub machine: Option<&'a str>,
+    /// For the iteration over the hosts of an inventory in the wrapper: the
+    /// name of the host. No event has a field for it.
+    pub host: Option<&'a str>,
     /// Whether the step belongs to the wrapper of a run over an inventory
     /// (inventory.md, section 5). Only the event stream has such a step.
     pub wrapper: bool,
@@ -116,6 +119,7 @@ impl<'a> StepInfo<'a> {
             index: None,
             key: None,
             machine: None,
+            host: None,
             wrapper: false,
             outer: 0,
         }

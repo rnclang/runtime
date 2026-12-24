@@ -107,6 +107,8 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         out.push_str("  --max-failures <n>  After how many failed hosts no new host starts\n");
     }
     out.push_str("  --no-history        Write no record of the run\n");
+    out.push_str("  --otlp              Send the run to the collector of OpenTelemetry that the\n");
+    out.push_str("                      variables OTEL_EXPORTER_OTLP_... name\n");
     out.push_str(
         "  --progress <form>   Report the run as for a terminal, or as lines; auto looks at\n",
     );

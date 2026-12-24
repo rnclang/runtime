@@ -199,6 +199,9 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 ]
                 .iter()
                 .any(|name| s.contains(name))
+                    // Functions with equal code become one, and the name that
+                    // stays can be that of a type that the program lacks.
+                    && !s.contains("::drop_glue::<")
             })?;
             if !unexpected.is_empty() {
                 return Err(format!(
@@ -236,30 +239,21 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 lean.display()
             ));
         }
-        // Only the program `net` sends a request, and none opens an ssh
-        // session, so no other one may hold a client: their crates and C
-        // code stay out of a program that does not use them.
+        // None of these programs opens an ssh session, so none may hold the
+        // client. The https client is in every program, for `--otlp`.
         let all = [
-            &program, &lean, &suite, &record, &inventory, &functions, &cases,
+            &program, &lean, &suite, &record, &inventory, &functions, &cases, &net,
         ];
         for path in all.into_iter().chain(&world) {
             let (bytes, client) = client_code(&bin, path)?;
             if bytes >= CLIENT_CODE {
                 return Err(format!(
-                    "{mode}: {} holds {bytes} bytes of the ssh or https client {client:?}",
+                    "{mode}: {} holds {bytes} bytes of the ssh client {client:?}",
                     path.display()
                 ));
             }
         }
-        if client_code(&bin, &net)?.0 < CLIENT_CODE {
-            return Err(format!(
-                "{mode}: {} does not hold the https client, so the check cannot see one",
-                net.display()
-            ));
-        }
-        println!(
-            "ok   {mode}: linked; only the programs that use exec and the https client hold their code"
-        );
+        println!("ok   {mode}: linked; only the programs that use exec and ssh hold their code");
         let remote = check_ssh(&bin, &pack, &manifest, mode, &ssh, &dir)?;
         programs.push((
             mode, program, lean, suite, record, inventory, functions, cases, net, world, remote,
@@ -598,14 +592,15 @@ const MODULES: [&str; 10] = [
     "ssh",
 ];
 
-/// The largest program with one `message`, linked as runcil links it: the
-/// limit of 1.0 MB for 0.1 (design/runtime.md, section 10). The program for
+/// The largest program with one `message`, linked as runcil links it: 2.2 MB
+/// (design/runtime.md, section 10). Every program has a client for TLS,
+/// because `--otlp` sends any run to a collector. The program for
 /// `linux/amd64` is the largest.
-const MESSAGE_LIMIT: u64 = 1_000_000;
+const MESSAGE_LIMIT: u64 = 2_200_000;
 
 /// The largest program with `ssh` and `sudo`, linked as runcil links it:
-/// 3.5 MB (design/runtime.md, section 10).
-const SSH_LIMIT: u64 = 3_500_000;
+/// 4.2 MB (design/runtime.md, section 10).
+const SSH_LIMIT: u64 = 4_200_000;
 
 /// Fails if a function of `abi.json` is named by no module of the test, so
 /// that each export is called at least once.
@@ -914,17 +909,17 @@ fn exec_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
     })
 }
 
-/// From this many bytes of functions named after the ssh or the https
-/// client on, a program holds a client, which takes about 1 MB. Below it,
-/// it holds none: rustc merges functions with the same code, such as two
-/// instances of a generic of the standard library, and the one that stays
-/// can have the name of a copy in a client. Such functions take a few
-/// hundred bytes in a program without ssh.
+/// From this many bytes of functions named after the ssh client on, a
+/// program holds it, which takes about 1 MB. Below it, it holds none: rustc
+/// merges functions with the same code, such as two instances of a generic
+/// of the standard library, and the one that stays can have the name of a
+/// copy in the client. Such functions take a few hundred bytes in a program
+/// without ssh.
 const CLIENT_CODE: u64 = 16 * 1024;
 
 /// The bytes and the names of the functions of `program` that belong to the
-/// ssh or the https client by their names. The size of a function is the
-/// distance to the next one, which every object format gives.
+/// ssh client by their names. The size of a function is the distance to the
+/// next one, which every object format gives.
 fn client_code(bin: &Path, program: &Path) -> Result<(u64, Vec<String>)> {
     let text = run(Command::new(bin.join("llvm-nm"))
         .args(["--demangle", "--defined-only", "--numeric-sort"])
@@ -951,13 +946,12 @@ fn client_code(bin: &Path, program: &Path) -> Result<(u64, Vec<String>)> {
     Ok((bytes, names))
 }
 
-/// Whether a demangled symbol belongs to the ssh client or the https
-/// client: to one of their crates, or to the C code of `ring`.
+/// Whether a demangled symbol belongs to the ssh client. Its cryptography
+/// does not count, because the https client of every program has it too.
 fn client_symbol(symbol: &str) -> bool {
-    symbol.contains("ring_core_")
-        || ["russh", "tokio", "ring", "rustls", "webpki", "httparse"]
-            .iter()
-            .any(|name| names_crate(symbol, name))
+    ["russh", "tokio"]
+        .iter()
+        .any(|name| names_crate(symbol, name))
 }
 
 /// Whether `symbol` names a path in the crate `name`, as `name::` or
@@ -1229,19 +1223,18 @@ mod tests {
     #[test]
     fn client_symbols_are_told_from_others() {
         for (symbol, want) in [
-            ("t ring::digest::digest", true),
-            ("t <ring::aead::Key>::new", true),
-            ("T _ring_core_0_17_14__x25519_ge_scalarmult_base", true),
             ("t tokio::runtime::park::Inner::park", true),
+            ("t <tokio::io::Ready>::poll", true),
             ("t russh::client::connect", true),
             ("t russh_cryptovec::CryptoVec::new", true),
-            ("t rustls::client::client_conn::ClientConfig::builder", true),
-            ("t rustls_pki_types::pem::from_slice", true),
-            ("r webpki_roots::TLS_SERVER_ROOTS", true),
-            ("t <httparse::Response>::parse", true),
+            ("t ring::digest::digest", false),
+            ("T _ring_core_0_17_14__x25519_ge_scalarmult_base", false),
+            (
+                "t rustls::client::client_conn::ClientConfig::builder",
+                false,
+            ),
             ("t alloc::string::String::push", false),
-            ("t core::str::<impl str>::to_string", false),
-            ("t rcl_rt::host::Spring::new", false),
+            ("t rcl_rt::host::Mytokio::new", false),
         ] {
             assert_eq!(client_symbol(symbol), want, "{symbol}");
         }

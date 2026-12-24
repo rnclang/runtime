@@ -13,6 +13,7 @@ pub mod host;
 pub mod message;
 pub mod net;
 pub mod op;
+pub mod otlp;
 pub mod secure;
 pub mod session;
 pub mod terminal;

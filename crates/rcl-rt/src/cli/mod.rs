@@ -42,7 +42,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use crate::clock::{Clock, SystemClock, Timestamp};
+use crate::clock::{Clock, SystemClock};
 use crate::engine::mode::{DryRun, Mode, Run};
 use crate::engine::tags::{self, TagOptions};
 use crate::engine::{self, Env, Program, RunInfo, Settings};
@@ -55,6 +55,7 @@ use crate::func::document::{DecodeError, Node, pointer, to_value};
 use crate::func::{json, yaml};
 use crate::host::Machine;
 use crate::message::{Shown, public};
+use crate::otlp::{self, Config, Export, Root};
 use crate::session::{Direct, Provider};
 use crate::terminal::{Terminal, Tty};
 use crate::value::{Type, Value, notation};
@@ -79,7 +80,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 23] = [
+pub const TOOL_OPTIONS: [&str; 24] = [
     "help",
     "version",
     "args-file",
@@ -91,6 +92,7 @@ pub const TOOL_OPTIONS: [&str; 23] = [
     "exit-code",
     "events",
     "progress",
+    "otlp",
     "history",
     "no-history",
     "verbose",
@@ -177,8 +179,8 @@ pub enum Origin {
     MaxFailures,
     /// The name of the user that runs the program.
     User,
-    /// An answer on the terminal, and no other source. The documentation
-    /// comment of the secret is the question.
+    /// An answer on the terminal, or `--secrets-fd`, and no other source. The
+    /// documentation comment of the secret is the question.
     Prompt,
 }
 
@@ -356,6 +358,8 @@ pub struct Options {
     pub events: Events,
     /// `--progress`: whether the progress is for a terminal.
     pub progress: Progress,
+    /// `--otlp`: send the run to a collector of OpenTelemetry (otlp.md).
+    pub otlp: bool,
     /// `--history` and `--no-history`: where the record of the run goes.
     pub history: history::Choice,
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
@@ -716,6 +720,12 @@ fn bind_over(
                 "version" if inline.is_none() => return Ok(Bound::Version),
                 "verbose" if inline.is_none() => options.verbose = true,
                 "run-handlers" if inline.is_none() => options.run_handlers = true,
+                "otlp" if inline.is_none() => {
+                    if options.otlp {
+                        wrong(&mut errors, name, "is given twice");
+                    }
+                    options.otlp = true;
+                }
                 "dry-run" if inline.is_none() => options.dry_run = true,
                 "exit-code" if inline.is_none() => options.exit_code = true,
                 CHECK if inline.is_none() => options.check = true,
@@ -731,8 +741,10 @@ fn bind_over(
                     }
                     list_tags = true;
                 }
-                "help" | "version" | "verbose" | "run-handlers" | "dry-run" | "exit-code"
-                | "no-history" | "list-tags" => wrong(&mut errors, name, "takes no value"),
+                "help" | "version" | "verbose" | "run-handlers" | "otlp" | "dry-run"
+                | "exit-code" | "no-history" | "list-tags" => {
+                    wrong(&mut errors, name, "takes no value")
+                }
                 "reconnect-timeout" => {
                     let value = value_of(inline, &args, &mut i);
                     match value
@@ -1358,6 +1370,7 @@ pub fn main(
                 &local,
                 world,
                 &world.secrets(),
+                &sources.entry,
                 // The run of a case changes no machine, so it has no record.
                 None,
                 &mut std::io::stdout(),
@@ -1373,8 +1386,8 @@ pub fn main(
     let status = run_on(
         &clock,
         &Tty::controlling(),
-        &|given| {
-            scrub_environment(given);
+        &|options| {
+            scrub_environment(options);
             signals::watch(clock.canceler());
         },
         program_name,
@@ -1384,6 +1397,7 @@ pub fn main(
         machine,
         &Direct::default(),
         &secrets::System::new(closed),
+        &sources.entry,
         Some(History {
             surroundings: &Surroundings::system(),
             sources,
@@ -1396,16 +1410,18 @@ pub fn main(
     status
 }
 
-/// Removes the variables `RUNCIL_SECRET_…`, and those that `--secret-env`
-/// names in `given`, from the environment of the program once the secrets
-/// are loaded, so that no process inherits them (operations.md, section
-/// 3.2). The program has one thread here.
-fn scrub_environment(given: &[FromOption]) {
-    let gave = |name: &OsStr| {
-        given
-            .iter()
+/// Removes the variables `RUNCIL_SECRET_…`, those that `--secret-env`
+/// names, and with `--otlp` those with the headers for the collector from the
+/// environment of the program once they are read, so that no process inherits
+/// them (operations.md, section 3.2; otlp.md, section 1). The program has one
+/// thread here.
+fn scrub_environment(options: &Options) {
+    let gave =
+        |name: &OsStr| {
+            let private = options.otlp && otlp::PRIVATE.iter().any(|private| name == *private);
+            private || options.secrets.iter()
             .any(|(_, source)| matches!(source, secrets::Source::Env(var) if name == var.as_str()))
-    };
+        };
     let names: Vec<OsString> = std::env::vars_os()
         .map(|(name, _)| name)
         .filter(|name| {
@@ -1426,6 +1442,10 @@ fn scrub_environment(given: &[FromOption]) {
 /// style of the progress given, for tests and for hosts that embed a
 /// program. The sessions are those of a program: [`Direct`] opens them. It
 /// writes no record of the run.
+///
+/// It does not change the environment of the process, which belongs to the
+/// host. So a host that passes `--otlp` keeps the variables of
+/// [`otlp::PRIVATE`] from the processes of the scenario itself.
 #[allow(clippy::too_many_arguments)] // One parameter for each thing a host replaces.
 pub fn run_with(
     program_name: &str,
@@ -1450,6 +1470,7 @@ pub fn run_with(
         target,
         &Direct::default(),
         outside,
+        program_name,
         None,
         stdout,
         stderr,
@@ -1467,7 +1488,7 @@ pub fn run_with(
 fn run_on(
     clock: &dyn Clock,
     terminal: &dyn Terminal,
-    bound: &dyn Fn(&[FromOption]),
+    bound: &dyn Fn(&Options),
     program_name: &str,
     program: &Program,
     params: &[Parameter],
@@ -1475,6 +1496,7 @@ fn run_on(
     target: &dyn Machine,
     provider: &dyn Provider,
     outside: &dyn secrets::Outside,
+    entry: &str,
     history: Option<History<'_>>,
     stdout: &mut dyn Write,
     stderr: &mut (dyn Write + Send),
@@ -1495,6 +1517,15 @@ fn run_on(
             return exit::USAGE;
         }
     };
+    let otlp = match export(&options) {
+        Ok(otlp) => otlp,
+        Err(errors) => {
+            for e in &errors {
+                let _ = writeln!(stderr, "{program_name}: {e}");
+            }
+            return exit::USAGE;
+        }
+    };
     if options.check {
         return exit::SUCCESS;
     }
@@ -1507,7 +1538,7 @@ fn run_on(
             return exit::USAGE;
         }
     };
-    bound(&options.secrets);
+    bound(&options);
     let output = Output {
         program_name,
         target,
@@ -1517,9 +1548,22 @@ fn run_on(
         stderr,
         style: options.progress.style(style),
         written: Written::Json,
+        entry: entry.to_owned(),
+        otlp,
     };
     let programs = (program, selected.as_ref());
     run_bound(clock, programs, params, args, options, history, output)
+}
+
+/// Where the run goes with `--otlp`. An error is one of the command line.
+fn export(options: &Options) -> Result<Option<Config>, Vec<ArgError>> {
+    if !options.otlp {
+        return Ok(None);
+    }
+    let config = Config::of_environment();
+    config
+        .map(Some)
+        .map_err(|errors| errors.into_iter().map(ArgError::new).collect())
 }
 
 /// The names of the tags of a program.
@@ -1568,6 +1612,10 @@ struct Output<'a> {
     stderr: &'a mut (dyn Write + Send),
     style: Style,
     written: Written,
+    /// The path of the entry file, or another name of the program.
+    entry: String,
+    /// Where the run goes besides its report.
+    otlp: Option<Config>,
 }
 
 /// Runs the entry scenario with bound arguments, reports it on standard
@@ -1592,6 +1640,8 @@ fn run_bound(
         stderr,
         style,
         written,
+        entry,
+        otlp,
     } = out;
     // The run starts here (tool.md, "The record of a run").
     let run = match options.run {
@@ -1625,8 +1675,9 @@ fn run_bound(
     let mut report = (options.dry_run && written == Written::Json)
         .then(|| Report::new(&options.tags).verbose(options.verbose));
     let mut recorded;
+    let mut warnings = Vec::new();
     if let Some(history) = history.filter(|_| !options.dry_run)
-        && let Some((dir, days)) = place(history.surroundings, &options.history, sink, run.started)
+        && let Some((dir, days)) = place(history.surroundings, &options.history, &mut warnings)
     {
         let given = given(params, &args);
         let start = Start {
@@ -1637,11 +1688,23 @@ fn run_bound(
             user: &history.surroundings.user_name(),
             machine: &history::machine_name(),
         };
-        recorded = Recorded::start(sink, &dir, days, &start);
+        recorded = Recorded::start(sink, &dir, days, &start, &mut warnings);
         sink = &mut recorded;
     }
+    let mut exported;
+    if let Some(config) = otlp {
+        let root = Root {
+            run: &run,
+            entry: &entry,
+            dry_run: options.dry_run,
+            tags: &options.tags,
+        };
+        exported = Export::start(sink, clock, config, &root);
+        sink = &mut exported;
+    }
     let time = run.started;
-    if let Some(message) = selected.and_then(|s| s.warning.as_ref()) {
+    let selection = selected.and_then(|s| s.warning.as_ref());
+    for message in warnings.iter().chain(selection) {
         sink.event(&Event::Warning { time, message });
     }
     let program = selected.map_or(program, |s| &s.program);
@@ -1724,20 +1787,16 @@ fn given<'a>(params: &'a [Parameter], args: &'a [Option<Value>]) -> Vec<(&'a str
 }
 
 /// The directory of the record of a run and the days that old records are
-/// kept, or `None` for a run without a record. Reports what is wrong with
-/// the environment to `sink` as warnings.
+/// kept, or `None` for a run without a record. Adds what is wrong with the
+/// environment to `warnings`.
 fn place(
     surroundings: &Surroundings,
     choice: &history::Choice,
-    sink: &mut dyn Sink,
-    time: Timestamp,
+    warnings: &mut Vec<Shown>,
 ) -> Option<(PathBuf, u64)> {
     // The message is about the environment of the program, not about a value
     // of the scenario.
-    let mut warn = |message: String| {
-        let message = &Shown::from(public(message));
-        sink.event(&Event::Warning { time, message });
-    };
+    let mut warn = |message: String| warnings.push(Shown::from(public(message)));
     let dir = match surroundings.directory(choice) {
         Ok(dir) => dir?,
         Err(message) => {

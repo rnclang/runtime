@@ -31,9 +31,9 @@ use std::io::{Read, Write};
 
 use super::history::{Choice, History, Surroundings};
 use super::{
-    ArgError, Bound, Input, Output, Parameter, Written, bind, bind_over, descriptors, exit,
-    over_hosts, read_input, run_bound, scrub_environment, secrets, settle, signals, tag_names,
-    with_inventory, with_secrets,
+    ArgError, Bound, Input, Options, Output, Parameter, Written, bind, bind_over, descriptors,
+    exit, export, over_hosts, read_input, run_bound, scrub_environment, secrets, settle, signals,
+    tag_names, with_inventory, with_secrets,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::engine::{Program, tags};
@@ -214,7 +214,7 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
         return crate::world::with(program_name, &value, |world| {
             run_on(
                 world.clock(),
-                &|| {},
+                &|_| {},
                 program_name,
                 count,
                 load,
@@ -230,6 +230,8 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
                     stderr: &mut std::io::stderr(),
                     style: Style::for_stderr(),
                     written: Written::Notation,
+                    entry: String::new(),
+                    otlp: None,
                 },
             )
         });
@@ -237,9 +239,8 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
     let clock = SystemClock::new();
     let status = run_on(
         &clock,
-        &|| {
-            // Only a variable RUNCIL_SECRET_name gives a secret here.
-            scrub_environment(&[]);
+        &|options| {
+            scrub_environment(options);
             signals::watch(clock.canceler());
         },
         program_name,
@@ -257,6 +258,8 @@ pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]
             stderr: &mut std::io::stderr(),
             style: Style::for_stderr(),
             written: Written::Notation,
+            entry: String::new(),
+            otlp: None,
         },
     );
     clock.finish();
@@ -281,7 +284,7 @@ pub fn run_with(
     let clock = SystemClock::new();
     let status = run_on(
         &clock,
-        &|| {},
+        &|_| {},
         program_name,
         count,
         load,
@@ -297,6 +300,8 @@ pub fn run_with(
             stderr,
             style,
             written: Written::Notation,
+            entry: String::new(),
+            otlp: None,
         },
     );
     clock.finish();
@@ -309,7 +314,7 @@ pub fn run_with(
 #[allow(clippy::too_many_arguments)] // The parameters of run_with, the clock and `bound`.
 fn run_on(
     clock: &dyn Clock,
-    bound: &dyn Fn(),
+    bound: &dyn Fn(&Options),
     program_name: &str,
     count: usize,
     load: &Load<'_>,
@@ -381,6 +386,10 @@ fn run_on(
         Ok(selected) => selected,
         Err(e) => return usage(out.stderr, &[ArgError::new(e)]),
     };
+    let otlp = match export(&options) {
+        Ok(otlp) => otlp,
+        Err(errors) => return usage(out.stderr, &errors),
+    };
     if options.check {
         return exit::SUCCESS;
     }
@@ -388,12 +397,23 @@ fn run_on(
         Ok(args) => args,
         Err(errors) => return usage(out.stderr, &errors),
     };
-    bound();
+    bound(&options);
     let surroundings = matches!(options.history, Choice::Directory(_)).then(Surroundings::system);
     let history = surroundings.as_ref().map(|surroundings| History {
         surroundings,
         sources: &sources,
     });
     let programs = (&program, selected.as_ref());
+    // A program of cases can come without its sources. The entry file of a
+    // case is main.rcl.
+    let entry = match sources.entry.as_str() {
+        "" => "main.rcl",
+        entry => entry,
+    };
+    let out = Output {
+        entry: entry.to_owned(),
+        otlp,
+        ..out
+    };
     run_bound(clock, programs, &params, args, options, history, out)
 }
