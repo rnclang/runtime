@@ -175,14 +175,34 @@ impl<'a> Hosts<'a> {
         at.file == self.check.file
     }
 
-    /// A step as the other sinks see it.
-    fn step<'s>(&self, step: &StepInfo<'s>) -> StepInfo<'s> {
-        let wrapper = self.inside(step.at);
-        StepInfo {
-            wrapper,
-            outer: if wrapper { 0 } else { DEPTH },
-            ..*step
+    /// The index of the host of an iteration of one of the two groups.
+    fn host(&self, step: &StepInfo<'_>) -> Option<usize> {
+        let index = step.index?;
+        if *step.at == self.check {
+            return Some(index);
         }
+        if *step.at != self.run {
+            return None;
+        }
+        // The second group has the hosts that passed, in their order.
+        let mut passed = (0..self.hosts.len()).filter(|&i| self.hosts[i].passed);
+        passed.nth(index)
+    }
+
+    /// Passes the event of a step on, with the step as the other sinks see
+    /// it.
+    fn pass<'e>(&'e mut self, mut event: Event<'e>) {
+        if let Event::Started { step, .. }
+        | Event::Output { step, .. }
+        | Event::Waiting { step, .. }
+        | Event::Finished { step, .. } = &mut event
+        {
+            step.wrapper = self.inside(step.at);
+            step.outer = if step.wrapper { 0 } else { DEPTH };
+            let host = self.host(step);
+            step.host = host.map(|i| self.hosts[i].row.name.as_str());
+        }
+        self.sink.event(&event);
     }
 
     /// The end of an iteration of one of the two groups: the check of a
@@ -194,17 +214,8 @@ impl<'a> Hosts<'a> {
         result: &Value,
         error: Option<&RunError>,
     ) {
-        let Some(index) = step.index else { return };
         let checking = *step.at == self.check;
-        let host = if checking {
-            index
-        } else if *step.at == self.run {
-            // The second group has the hosts that passed, in their order.
-            let mut passed = (0..self.hosts.len()).filter(|&i| self.hosts[i].passed);
-            passed.nth(index).expect("a host that passed the check")
-        } else {
-            return;
-        };
+        let Some(host) = self.host(step) else { return };
         let field = |name| result.as_record().and_then(|r| r.field(name));
         if field("status").and_then(Value::as_str) != Some("failed") {
             if checking {
@@ -410,9 +421,8 @@ impl<'a> Hosts<'a> {
 
 impl Sink for Hosts<'_> {
     fn event(&mut self, event: &Event<'_>) {
-        let mut event = *event;
-        match &mut event {
-            Event::End { .. } => return self.end(&event),
+        match event {
+            Event::End { .. } => self.end(event),
             Event::Finished {
                 time,
                 step,
@@ -420,14 +430,12 @@ impl Sink for Hosts<'_> {
                 error,
                 ..
             } => {
-                let (time, inner, result, error) = (*time, *step, *result, *error);
                 // The step `fail` of the wrapper only ends the run.
-                if self.inside(inner.at) && inner.operation == "fail" {
+                if self.inside(step.at) && step.operation == "fail" {
                     return;
                 }
-                *step = self.step(&inner);
-                self.sink.event(&event);
-                return self.finished(time, &inner, result, error);
+                self.pass(*event);
+                self.finished(*time, step, result, *error);
             }
             Event::Started { step, .. }
             | Event::Output { step, .. }
@@ -435,11 +443,10 @@ impl Sink for Hosts<'_> {
                 if self.inside(step.at) && step.operation == "fail" {
                     return;
                 }
-                *step = self.step(step);
+                self.pass(*event);
             }
-            _ => {}
+            _ => self.sink.event(event),
         }
-        self.sink.event(&event);
     }
 
     fn wants_output(&self) -> bool {

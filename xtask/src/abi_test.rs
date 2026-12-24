@@ -598,10 +598,11 @@ const MODULES: [&str; 10] = [
     "ssh",
 ];
 
-/// The largest program with one `message`, linked as runcil links it: the
-/// limit of 1.0 MB for 0.1 (design/runtime.md, section 10). The program for
+/// The largest program with one `message`, linked as runcil links it: 2.1 MB
+/// (design/runtime.md, section 10). Every program has a client for TLS,
+/// because `--otlp` sends any run to a collector. The program for
 /// `linux/amd64` is the largest.
-const MESSAGE_LIMIT: u64 = 1_000_000;
+const MESSAGE_LIMIT: u64 = 2_100_000;
 
 /// The largest program with `ssh` and `sudo`, linked as runcil links it:
 /// 3.5 MB (design/runtime.md, section 10).

@@ -825,6 +825,8 @@ Options:
   --history <path>    Write the record of the run into this directory
   --list-tags         Print the tags of the scenario and run nothing
   --no-history        Write no record of the run
+  --otlp              Send the run to the collector of OpenTelemetry that the
+                      variables OTEL_EXPORTER_OTLP_... name
   --progress <form>   Report the run as for a terminal, or as lines; auto looks at
                       standard error
   --reconnect-timeout <time>
