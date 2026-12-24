@@ -224,6 +224,9 @@ impl Running {
     }
 }
 
+/// A minute in nanoseconds.
+const MINUTE: i64 = 60_000_000_000;
+
 /// The nanoseconds from `a` to `b`.
 fn between(a: Timestamp, b: Timestamp) -> i64 {
     (b.secs - a.secs)
@@ -676,7 +679,19 @@ impl<W: Write + Send> Text<W> {
                 writeln!(self.out, "{text}")
             }
             Event::Hosts { hosts, limit } => self.hosts(hosts, *limit),
-            Event::Opening { .. } | Event::Closed { .. } => Ok(()),
+            // After this, a try whose process its machine kept goes on
+            // without another event (sessions.md, section 5.4). If the
+            // opening failed, a wait or the end of the step follows at once.
+            Event::Opening { time, at, .. } => {
+                let thread = thread::current().id();
+                let waits = |r: &&mut Running| r.waits && r.thread == thread && r.at == **at;
+                for running in self.running.iter_mut().filter(waits) {
+                    running.waits = false;
+                    running.minutes = between(running.since, *time) / MINUTE;
+                }
+                Ok(())
+            }
+            Event::Closed { .. } => Ok(()),
         }
     }
 
@@ -688,7 +703,7 @@ impl<W: Write + Send> Text<W> {
         }
         let mut lines = Vec::new();
         for running in self.running.iter_mut().filter(|r| !r.waits) {
-            let minutes = between(running.since, now) / 60_000_000_000;
+            let minutes = between(running.since, now) / MINUTE;
             while running.minutes < minutes {
                 running.minutes += 1;
                 let on = running
@@ -701,7 +716,7 @@ impl<W: Write + Send> Text<W> {
                     running.indent,
                     format_args!("{:<STATUS_WIDTH$}", "running"),
                     running.label,
-                    elapsed(running.minutes * 60_000_000_000)
+                    elapsed(running.minutes * MINUTE)
                 ));
             }
         }

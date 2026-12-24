@@ -259,6 +259,9 @@ struct TryEnd {
     /// Whether the connection that the try lost is the one of a stream and
     /// not the one of its target.
     stream_lost: bool,
+    /// If the try waited for a process that its machine kept (sessions.md,
+    /// section 5.4): for how long the machine was away, in nanoseconds.
+    waited: Option<i64>,
 }
 
 impl TryEnd {
@@ -294,6 +297,7 @@ impl TryEnd {
             passed: None,
             inside: Inside::default(),
             stream_lost: false,
+            waited: None,
         }
     }
 
@@ -880,6 +884,7 @@ impl Engine<'_, '_> {
                     // again (design/runtime.md, section 13.18).
                     if let (Some(session), Some(ready)) = (&places.target, &ready)
                         && !end.stream_lost
+                        && end.waited.is_none()
                         && end
                             .failure
                             .as_ref()
@@ -958,11 +963,14 @@ impl Engine<'_, '_> {
             // A setting of a session that failed inside the sequence is a
             // failure of the binding, which is never tried again.
             let binding = end.inner.as_ref().is_some_and(|f| f.binding);
-            // The network failed, and not the operation.
+            // The network failed, and not the operation. A process that the
+            // machine kept can still run, so it gets a further try only if it
+            // did not start.
             let lost = losses < LOSSES
                 && !end.stream_lost
                 && matches!(inv.body, Body::Op(_))
-                && matches!(&end.failure, Some(f) if f.code == Code::CONNECTION_LOST)
+                && matches!(&end.failure, Some(f) if f.code == Code::CONNECTION_LOST
+                    && !(end.waited.is_some() && f.progress == Progress::Unknown))
                 && places
                     .target
                     .as_ref()
@@ -977,6 +985,7 @@ impl Engine<'_, '_> {
                         && (f.progress != Progress::Unknown || self.safe_to_repeat(inv, &bind))
                 }
             };
+            let away = end.waited.unwrap_or(0);
             last = Some(end);
             if !again {
                 break;
@@ -984,6 +993,11 @@ impl Engine<'_, '_> {
             if lost {
                 losses += 1;
                 lost_tries += 1;
+                // The process did not start, so the wait for its machine
+                // was the opening for the next try.
+                bound.deadline = bound.deadline.map(|d| d.saturating_add(away));
+                limit = earliest(bound.deadline);
+                watch.deadline = limit;
             }
             // A try starts only under a control that is not stopped, also
             // by the cancellation, which is no deadline of the watch.
@@ -1716,11 +1730,12 @@ impl Engine<'_, '_> {
                     clock: try_clock,
                     deadline: limit,
                 };
-                let scoped = target.scoped(OpScope {
+                let scope = OpScope {
                     name: contract.event_name(),
                     names: contract.args,
                     values: args.values(),
-                });
+                };
+                let scoped = target.scoped(scope);
                 let need = || Need {
                     watch,
                     control,
@@ -1739,7 +1754,7 @@ impl Engine<'_, '_> {
                     .target
                     .as_ref()
                     .filter(|s| !s.on_program())
-                    .map(|session| Target::new(self, session, need()));
+                    .map(|session| Target::new(self, session, need(), scope));
                 let mut cx = OpCx {
                     clock: try_clock,
                     machine: scoped.as_deref().unwrap_or(target),
@@ -1778,6 +1793,7 @@ impl Engine<'_, '_> {
                 }
                 let mut end = TryEnd::of(outcome, level);
                 end.stream_lost = streams.lost.load(Ordering::SeqCst);
+                end.waited = session.as_ref().and_then(Target::waited);
                 // A comparison that found a change, or cannot tell, leaves
                 // the change out (dry-run.md, section 5.2).
                 if *action == Action::Compare && end.failure.is_none() {

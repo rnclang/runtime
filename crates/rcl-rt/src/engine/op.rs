@@ -1,13 +1,15 @@
 //! The interface of an operation, and the result record that the engine
 //! builds around what an operation does (operations.md, section 1).
 
+use std::time::Duration;
+
 use super::stream::Streams;
 use super::{Arg, Level, Part};
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
 use crate::event::report;
+use crate::host::{ExecResult, Kept, Machine, Stream};
 pub use crate::host::{Failure, Progress};
-use crate::host::{Machine, Stream};
 use crate::message::{Message, Quote, Shown};
 use crate::terminal::Terminal;
 use crate::value::{RecordType, Value};
@@ -411,9 +413,25 @@ impl<'a> OpCx<'a> {
     }
 }
 
-/// The session of a try, for `reboot`: the operation that works on a session
-/// and not only on its machine (design/runtime.md, section 13.18).
+/// The session of a try: for `reboot`, the operation that works on a session
+/// and not only on its machine, and for a process that outlives its
+/// connection (design/runtime.md, section 13.18).
 pub trait SystemSession {
+    /// How long the session waits for its machine after a loss, or `None`
+    /// if it does not wait. Such a session keeps no process.
+    fn patience(&self) -> Option<Duration>;
+
+    /// Waits for the machine of `kept`, whose connection was lost during the
+    /// try, opens the session again and picks the process up
+    /// ([`Machine::resume`]). `deadline` is the one of the try. If the
+    /// machine does not come back, the result has the fate [`Fate::Away`].
+    fn resume(
+        &self,
+        kept: Kept,
+        deadline: Option<i64>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure>;
+
     /// Reads the boot id of the system through the connection that the
     /// session has now. A connection that is lost during the call is lost
     /// for the session too.

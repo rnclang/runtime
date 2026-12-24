@@ -89,8 +89,12 @@ through a transport that starts local processes, with each of `dash`,
 `bash` and the shell of BusyBox (design/runtime.md, section 4.3). It covers
 what the matrix cannot ask of every machine: a transport that breaks or
 waits, a tool of the machine that hangs, and a machine without `cmp`,
-`setsid` or a process group. A shell that the host lacks is skipped. CI on Linux installs BusyBox and sets
-`RCL_TEST_SHELLS=all`, which turns a missing shell into a failure.
+`setsid` or a process group. `crates/rcl-rt/tests/kept.rs` does the same for
+a process that outlives its connection (sessions.md, section 5.4): its
+transport loses a call at the place in the output that the test names, or
+stops to read it. A shell that the host lacks is skipped. CI on Linux
+installs BusyBox and sets `RCL_TEST_SHELLS=all`, which turns a missing shell
+into a failure.
 
 On macOS, run the tests in a Linux container to cover BusyBox and
 `setsid`:

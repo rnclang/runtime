@@ -57,6 +57,7 @@ impl Machine for Recorder {
             stderr,
             stopped: None,
             alone: false,
+            fate: rcl_rt::host::Fate::Ended,
         })
     }
 }

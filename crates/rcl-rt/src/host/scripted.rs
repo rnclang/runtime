@@ -15,7 +15,7 @@
 
 use std::sync::Mutex;
 
-use super::{ExecRequest, ExecResult, Exit, Failure, Machine, Stream};
+use super::{ExecRequest, ExecResult, Exit, Failure, Fate, Machine, Stream};
 use crate::clock::{Waited, Watch};
 use crate::diag::Code;
 
@@ -48,6 +48,7 @@ impl ExecEntry {
                 stderr: stderr.as_bytes().to_vec(),
                 stopped: None,
                 alone: false,
+                fate: Fate::Ended,
             }),
             duration: 0,
         }
@@ -193,6 +194,7 @@ impl Machine for Scripted {
             stderr: Vec::new(),
             stopped: Some(stopped),
             alone: false,
+            fate: Fate::Ended,
         })
     }
 }

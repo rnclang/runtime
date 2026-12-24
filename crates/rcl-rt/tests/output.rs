@@ -46,6 +46,7 @@ impl Machine for Printing {
             stderr,
             stopped: None,
             alone: false,
+            fate: rcl_rt::host::Fate::Ended,
         })
     }
 }

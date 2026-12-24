@@ -42,7 +42,8 @@ use rcl_rt::host::posix::{Posix, Transport};
 use rcl_rt::host::ssh::{Connection, Driver, Settings, Verify, known};
 use rcl_rt::host::sudo::Sudo;
 use rcl_rt::host::{
-    ExecRequest, ExecResult, Exit, Failure, Machine, Network, Progress, Removal, Route, Source,
+    ExecRequest, ExecResult, Exit, Failure, Fate, Keep, Machine, Network, Progress, Removal, Route,
+    Source,
 };
 use rcl_rt::op::contract::{session_ssh, session_sudo};
 use rcl_rt::op::{EXEC, REBOOT};
@@ -943,6 +944,210 @@ fn real_a_connection_that_is_cut_during_a_command() {
     let failure = run(&posix, &["true"], 10).expect_err("the connection is lost");
     assert_eq!(failure.code, Code::CONNECTION_LOST, "{failure}");
     assert_eq!(failure.progress, Progress::NotStarted, "{failure}");
+}
+
+/// A process goes on after its connection is cut or goes quiet, on Debian
+/// and with the tools of BusyBox, also below `sudo`, and a new connection
+/// picks it up with everything that it printed (sessions.md, section 5.4).
+/// `tests/kept.rs` has the other cases.
+#[test]
+fn real_a_process_outlives_its_connection() {
+    let server = server_or_skip!();
+    let dir = Dir::new("kept");
+    let alpine = std::env::var("RCL_TEST_SSH_ALPINE_PORT").ok();
+    let ports = [Some(server.port), alpine.map(|p| p.parse().unwrap())];
+    // It takes a second, and prints more than the connection holds back.
+    let script = "echo run >>\"$1\"; i=0; while [ $i -lt 5000 ]; do i=$((i+1)); \
+                  echo \"$i 0123456789012345678901234567890123456789\"; \
+                  [ $((i % 500)) != 0 ] || { echo \"err $i\" >&2; sleep 0.1; }; done; exit 7";
+    for (index, port) in ports.into_iter().flatten().enumerate() {
+        for (row, sudo, quiet, away) in [
+            ("a cut", false, false, 0),
+            ("a quiet connection", false, true, 0),
+            ("a program that has ended meanwhile", false, false, 3),
+            ("sudo and a cut", true, false, 0),
+            ("sudo and a quiet connection", true, true, 0),
+            ("sudo and a program that has ended", true, false, 3),
+        ] {
+            let row = format!("machine {index}, {row}");
+            let to = Server {
+                host: server.host.clone(),
+                port,
+                keys: server.keys.clone(),
+                password: server.password.clone(),
+            };
+            let forward = Forward::start(&to);
+            let known = dir.join(&format!("known-{index}"));
+            let mut settings = server.settings(forward.port, &known);
+            settings.keep_alive = Duration::from_secs(1);
+            let posix = || {
+                let connection = open(&settings).unwrap();
+                if !sudo {
+                    return machine(&connection);
+                }
+                let password = Some(server.password.as_bytes());
+                let over = Sudo::new(Arc::new(connection), "root", password, HANG).unwrap();
+                Posix::new("sudo", Arc::new(over))
+            };
+            let clock = SystemClock::new();
+            let watch = Watch {
+                clock: &clock,
+                deadline: Some(clock.elapsed() + 60 * SECOND),
+            };
+            let runs = format!(
+                "/tmp/rcl-test-{}-{index}-{sudo}-{quiet}-{away}",
+                std::process::id()
+            );
+            let request = ExecRequest {
+                cmd: ["sh", "-c", script, "sh", &runs]
+                    .map(str::to_owned)
+                    .to_vec(),
+                keep: Some(Keep {
+                    hold: HANG,
+                    private: false,
+                }),
+                ..ExecRequest::default()
+            };
+            let first = posix();
+            let mut lost = false;
+            let result = first
+                .exec(&request, &watch, &mut |_, _| {
+                    if !lost {
+                        lost = true;
+                        if quiet {
+                            forward.freeze()
+                        } else {
+                            forward.cut()
+                        }
+                    }
+                })
+                .unwrap();
+            assert_eq!(result.stopped, Some(Code::CONNECTION_LOST), "{row}");
+            let Fate::Kept(kept) = result.fate else {
+                panic!("{row}: the machine did not keep it: {:?}", result.fate);
+            };
+            let text = format!("{kept:?}");
+            let place = text
+                .split('"')
+                .find(|p| p.starts_with("/tmp/rcl-"))
+                .unwrap();
+            thread::sleep(Duration::from_secs(away));
+            let second = posix();
+            let result = second
+                .resume(*kept, &watch, &watch, &mut |_, _| {})
+                .unwrap();
+            assert_eq!(result.exit, Exit::Code(7), "{row}: {:?}", result.fate);
+            let out = String::from_utf8(result.stdout).unwrap();
+            let numbers: Vec<u32> = out
+                .lines()
+                .map(|l| l.split(' ').next().unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(numbers, (1..=5000).collect::<Vec<_>>(), "{row}");
+            let err = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(err.matches("err ").count(), 10, "{row}: {err}");
+            assert_eq!(output(&second, &["cat", &runs]), "run\n", "{row}");
+            let gone = "i=0; while [ -e \"$1\" ] && [ $i -lt 50 ]; do i=$((i+1)); sleep 0.2; done; [ ! -e \"$1\" ]";
+            output(&second, &["sh", "-c", gone, "sh", place]);
+            output(&second, &["rm", &runs]);
+        }
+    }
+}
+
+/// The network holds the call back, and the machine gets it after another
+/// connection has asked for the process. The program does not start then.
+#[test]
+fn real_a_late_call_starts_nothing() {
+    let server = server_or_skip!();
+    let dir = Dir::new("late");
+    let forward = Forward::start(&server);
+    let mut settings = server.settings(forward.port, &dir.join("known_hosts"));
+    settings.keep_alive = Duration::from_secs(1);
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: Some(clock.elapsed() + 60 * SECOND),
+    };
+    let runs = format!("/tmp/rcl-test-{}-late", std::process::id());
+    let request = |script: &str| ExecRequest {
+        cmd: ["sh", "-c", script, "sh", &runs]
+            .map(str::to_owned)
+            .to_vec(),
+        keep: Some(Keep {
+            hold: Duration::from_secs(5),
+            private: false,
+        }),
+        ..ExecRequest::default()
+    };
+    let first = machine(&open(&settings).unwrap());
+    // The connection knows its machine after this one.
+    first.exec(&request(":"), &watch, &mut |_, _| {}).unwrap();
+    forward.freeze();
+    let lost = first.exec(&request("echo run >>\"$1\""), &watch, &mut |_, _| {});
+    let second = machine(&open(&settings).unwrap());
+    let failure = match lost {
+        // Not even the channel of the call was open.
+        Err(failure) => failure,
+        Ok(result) => {
+            let Fate::Kept(kept) = result.fate else {
+                panic!("the call is not lost: {result:?}");
+            };
+            second
+                .resume(*kept, &watch, &watch, &mut |_, _| {})
+                .expect_err("the program started")
+        }
+    };
+    assert_eq!(failure.code, Code::CONNECTION_LOST, "{failure}");
+    assert_eq!(failure.progress, Progress::NotStarted, "{failure}");
+    forward.thaw();
+    thread::sleep(Duration::from_secs(2));
+    let there = ["sh", "-c", "[ ! -e \"$1\" ]", "sh", &runs];
+    output(&second, &there);
+}
+
+/// The same in a run: the step waits for its machine and has the result of
+/// the process, as one try.
+#[test]
+fn real_a_run_goes_on_with_a_process_after_a_loss() {
+    let server = server_or_skip!();
+    let dir = Dir::new("goes-on");
+    let forward = Arc::new(Forward::start(&server));
+    let row = server.row("127.0.0.1", forward.port, &dir.join("known_hosts"));
+    let mut sink = Lines::new();
+    let network = Arc::clone(&forward);
+    sink.on_first = Some(Box::new(move || {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            network.leave(3);
+        });
+    }));
+    let result = run_still(
+        vec![ssh_row("web")],
+        vec![
+            bind(0, 1, row),
+            exec_on(0, 2, &["echo", "one"]),
+            exec_on(0, 3, &["sh", "-c", "echo two; sleep 4; echo three"]),
+            exec_on(0, 4, &["echo", "four"]),
+        ],
+        &mut sink,
+    );
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        sink.lines,
+        [
+            "0s opening web 127.0.0.1",
+            "finished main.rcl:2:1 127.0.0.1 one",
+            "0s opening web 127.0.0.1",
+            "0s waiting web 1s",
+            "1s opening web 127.0.0.1",
+            "1s waiting web 3s",
+            "4s opening web 127.0.0.1",
+            "4s waiting web 10s",
+            "14s opening web 127.0.0.1",
+            "finished main.rcl:3:1 127.0.0.1 two\nthree",
+            "finished main.rcl:4:1 127.0.0.1 four",
+            "closed web 127.0.0.1",
+        ]
+    );
 }
 
 #[test]

@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use super::{
     Connection, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure,
-    FileInfo, Machine, NetSettings, Network, Progress, Removal, Route, Source, Stream,
+    Fate, FileInfo, Machine, NetSettings, Network, Progress, Removal, Route, Source, Stream,
     WriteRequest, Written,
 };
 
@@ -706,6 +706,7 @@ impl Local {
             workdir: request.workdir.clone(),
             stdin: Vec::new(),
             name: request.name.clone(),
+            keep: None,
         };
         let what = || match &request.workdir {
             Some(dir) => say!("the start of {} in {}", called, public(dir)),
@@ -793,6 +794,7 @@ impl Local {
             stderr,
             stopped,
             alone: false,
+            fate: Fate::Ended,
         })
     }
 

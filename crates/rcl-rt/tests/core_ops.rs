@@ -435,6 +435,7 @@ fn probe_accepts_every_exit_code_and_adds_ok() {
                     stderr: vec![],
                     stopped: None,
                     alone: false,
+                    fate: rcl_rt::host::Fate::Ended,
                 }),
                 ..ExecEntry::exit(&lookup, 0, "", "")
             }],

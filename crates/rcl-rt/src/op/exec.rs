@@ -10,11 +10,13 @@
 //!
 //! `sh` has no code here: the plan holds the `exec` of section 3.7.
 
+use std::time::Duration;
+
 use crate::clock::Watch;
 use crate::diag::Code;
-use crate::engine::op::ArgError;
+use crate::engine::op::{ArgError, SystemSession};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
-use crate::host::{ExecRequest, Exit, Failure, Machine, Progress};
+use crate::host::{ExecRequest, Exit, Failure, Fate, Keep, Machine, Progress};
 use crate::message::{Message, public};
 use crate::op::contract::EXEC as EXEC_INFO;
 pub(crate) use crate::op::contract::exec::{
@@ -30,6 +32,10 @@ pub struct Exec;
 
 /// The operation `exec`.
 pub static EXEC: Exec = Exec;
+
+/// How much longer than the engine waits for a machine the machine keeps a
+/// process that ended: the engine sees a loss later than the machine can.
+const HOLD: Duration = Duration::from_secs(60);
 
 fn bad(index: usize, message: impl Into<Message>) -> Result<(), ArgError> {
     Err(ArgError::new(index, message))
@@ -190,11 +196,21 @@ pub(crate) fn process(
         workdir: args.get(WORKDIR).as_str().map(str::to_owned),
         stdin: as_bytes(args.get(STDIN)).unwrap_or_default().to_vec(),
         name: Some(name.clone()),
+        // A process that only reads runs again after a loss, and a part of
+        // an input would look like all of it (sessions.md, section 5.4).
+        keep: cx
+            .session
+            .filter(|_| !read_only && args.get(STDIN).is_missing())
+            .and_then(SystemSession::patience)
+            .map(|patience| Keep {
+                hold: patience + HOLD,
+                private: cx.sensitive,
+            }),
     };
     let changed = if read_only { Some(false) } else { None };
 
     let watch = cx.watch();
-    let result = match args.get(STDIN).as_stream() {
+    let mut result = match args.get(STDIN).as_stream() {
         None => cx.machine.exec(&request, &watch, cx.output),
         Some(stream) => cx
             .streams
@@ -202,6 +218,15 @@ pub(crate) fn process(
             .map_err(Failure::before_start)
             .and_then(|input| cx.machine.exec_from(&request, input, &watch, cx.output)),
     };
+    // The connection was lost, and the machine keeps the process: the try
+    // goes on when it is back, however often that happens.
+    while let Ok(lost) = &mut result
+        && let Fate::Kept(kept) = &mut lost.fate
+        && let Some(session) = cx.session
+    {
+        let kept = std::mem::take(&mut **kept);
+        result = session.resume(kept, cx.deadline, cx.output);
+    }
     let result = match result {
         Ok(result) => result,
         Err(failure) => {
@@ -222,6 +247,30 @@ pub(crate) fn process(
                 Exit::Signal(_) | Exit::Unknown => Value::NULL,
             },
             result.stopped.map(|code| {
+                match &result.fate {
+                    Fate::Ended | Fate::Kept(_) => {}
+                    Fate::Away(why) => {
+                        let message = say!(
+                            "the connection to the machine of {} was lost, and the machine did not come back: {}; {} can go on there",
+                            name, why, name
+                        );
+                        return Failure::new(code, Progress::Unknown, message);
+                    }
+                    Fate::Gone => {
+                        let message = say!(
+                            "the connection to the machine of {} was lost, and {} is not there any longer: nobody knows how it ended",
+                            name, name
+                        );
+                        return Failure::new(code, Progress::Unknown, message);
+                    }
+                    Fate::Short => {
+                        let message = say!(
+                            "the connection to the machine of {} was lost, and {} ended meanwhile, but the machine could not keep all of its output",
+                            name, name
+                        );
+                        return Failure::new(code, Progress::Unknown, message);
+                    }
+                }
                 let why = match code {
                     Code::CANCELED => "the run was canceled while it ran",
                     Code::CONNECTION_LOST => "the connection to its machine was lost",

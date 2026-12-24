@@ -34,9 +34,11 @@
 //! id, the process would go on.
 
 mod call;
+mod keep;
 mod stream;
 
 use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -47,8 +49,9 @@ use stream::Received;
 use super::feed::Feed;
 use super::{
     CERTIFICATE_STORES, Connection, CreateRequest, Created, DirectoryRequest, ExecRequest,
-    ExecResult, Exit, Failure, FileInfo, FileKind, Machine, NetSettings, Network, PROXY_VARIABLES,
-    Progress, Removal, Route, STORE_MAX, Source, Stream, WriteRequest, Written, unsupported,
+    ExecResult, Exit, Failure, Fate, FileInfo, FileKind, Keep, Kept, Machine, NetSettings, Network,
+    PROXY_VARIABLES, Progress, Removal, Route, STORE_MAX, Source, Stream, WriteRequest, Written,
+    unsupported,
 };
 use crate::clock::Watch;
 use crate::diag::Code;
@@ -79,8 +82,11 @@ pub const BOOTSTRAP: &str = concat!(
 pub const COMMAND: [&str; 5] = ["sh", "-c", "eval \"$1\"", "rcl", BOOTSTRAP];
 
 /// The scripts, by name, for tests that read them.
-pub const SCRIPTS: [(&str, &str); 19] = [
+pub const SCRIPTS: [(&str, &str); 22] = [
     ("prelude.sh", PRELUDE),
+    ("system.sh", SYSTEM),
+    ("keep.sh", KEEP),
+    ("attach.sh", ATTACH),
     ("stat.sh", STAT),
     ("list.sh", LIST),
     ("read.sh", READ),
@@ -102,6 +108,9 @@ pub const SCRIPTS: [(&str, &str); 19] = [
 ];
 
 const PRELUDE: &str = include_str!("prelude.sh");
+const SYSTEM: &str = include_str!("system.sh");
+const KEEP: &str = include_str!("keep.sh");
+const ATTACH: &str = include_str!("attach.sh");
 const STAT: &str = include_str!("stat.sh");
 const LIST: &str = include_str!("list.sh");
 const READ: &str = include_str!("read.sh");
@@ -233,6 +242,11 @@ pub struct Posix {
     kernel: Option<String>,
     /// What the machine said about its network.
     network: Mutex<Option<NetSettings>>,
+    /// What the machine said about the start of its system.
+    system: Mutex<Option<String>>,
+    /// Whether the machine said that it cannot keep a process, for one
+    /// whose outputs are public and for one whose outputs are not.
+    unkept: [AtomicBool; 2],
 }
 
 impl Posix {
@@ -243,7 +257,58 @@ impl Posix {
             transport,
             kernel: None,
             network: Mutex::new(None),
+            system: Mutex::new(None),
+            unkept: [AtomicBool::new(false), AtomicBool::new(false)],
         }
+    }
+
+    /// A text that is new at every start of the system of the machine, or
+    /// an empty one if the machine has none. Every failure has the outcome
+    /// notStarted.
+    fn system(&self, watch: &Watch<'_>) -> Result<String, Failure> {
+        let known = || self.system.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(system) = known().clone() {
+            return Ok(system);
+        }
+        let system = match self.run(SYSTEM, Script::new(), empty(), watch) {
+            Ok(done) => text(&done.stdout).trim().to_owned(),
+            Err(failure)
+                if matches!(
+                    failure.code,
+                    Code::CONNECTION_LOST | Code::TIMEOUT | Code::CANCELED
+                ) =>
+            {
+                return Err(failure.before_start());
+            }
+            // Only the word of the machine is missing.
+            Err(_) => String::new(),
+        };
+        Ok(known().get_or_insert(system).clone())
+    }
+
+    /// Runs the program of `request` so that it outlives the connection, or
+    /// gives `None` if the machine cannot do that. Nothing started then.
+    fn exec_kept(
+        &self,
+        request: &ExecRequest,
+        keep: &Keep,
+        watch: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<Option<ExecResult>, Failure> {
+        let unkept = &self.unkept[usize::from(keep.private)];
+        if unkept.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let kept = keep::begin(keep, self.system(watch)?, request.program());
+        let script = self.script(request, None)?;
+        let script = with_kept(script, &kept).finish(&format!("{KEEP}{EXEC}"));
+        let call =
+            Call::start_kept(&*self.transport, &script, kept, watch).map_err(|lost| lost.0)?;
+        let result = call.exec_kept(&*self.transport, watch, watch, output)?;
+        if result.is_none() {
+            unkept.store(true, Ordering::Relaxed);
+        }
+        Ok(result)
     }
 
     /// The machine with the name of its kernel, which its session type
@@ -320,6 +385,14 @@ impl Posix {
         input: Input,
         watch: &Watch<'_>,
     ) -> Result<(Message, Call), Failure> {
+        let script = self.script(request, from)?.finish(EXEC);
+        let call = Call::start(&*self.transport, &script, input, Kind::Program, watch)?;
+        Ok((request.program(), call))
+    }
+
+    /// The variables of `exec.sh` for `request`, with the file `from` of the
+    /// machine as the input.
+    fn script(&self, request: &ExecRequest, from: Option<&str>) -> Result<Script, Failure> {
         let Some(name) = request.cmd.first() else {
             return Err(Failure::new(
                 Code::PROGRAM_NOT_FOUND,
@@ -353,14 +426,7 @@ impl Posix {
             no_nul(path)?;
             script.var("rcl_in", &operand(path));
         }
-        let call = Call::start(
-            &*self.transport,
-            &script.finish(EXEC),
-            input,
-            Kind::Program,
-            watch,
-        )?;
-        Ok((request.program(), call))
+        Ok(script)
     }
 
     /// Opens a regular file: its size, and a reader of its content.
@@ -485,9 +551,41 @@ impl Machine for Posix {
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
+        if let Some(keep) = &request.keep
+            && let Some(result) = self.exec_kept(request, keep, watch, output)?
+        {
+            return Ok(result);
+        }
         let input: Input = Box::new(Cursor::new(request.stdin.clone()));
         let (name, call) = self.program(request, None, input, watch)?;
         call.exec(&*self.transport, &name, None, watch, output)
+    }
+
+    fn resume(
+        &self,
+        kept: Kept,
+        watch: &Watch<'_>,
+        late: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let mut script = with_kept(Script::new(), &kept);
+        script.var("rcl_o1", &kept.stdout.len().to_string());
+        script.var("rcl_o2", &kept.stderr.len().to_string());
+        let script = script.finish(&format!("{KEEP}{ATTACH}"));
+        match Call::start_kept(&*self.transport, &script, kept, late) {
+            Ok(call) => call
+                .exec_kept(&*self.transport, watch, late, output)?
+                .ok_or_else(|| unsupported(&self.name, "exec.resume")),
+            Err(lost) => {
+                let (failure, kept) = *lost;
+                Ok(match failure.code {
+                    Code::CONNECTION_LOST => {
+                        ExecResult::lost(Kept::default(), failure.code, Fate::Kept(Box::new(kept)))
+                    }
+                    code => ExecResult::lost(kept, code, Fate::Away(failure.message)),
+                })
+            }
+        }
     }
 
     fn exec_from(
@@ -1199,8 +1297,20 @@ struct Script {
 
 impl Script {
     fn new() -> Script {
-        Script {
-            text: PRELUDE.to_owned(),
+        let mut script = Script {
+            text: String::new(),
+        };
+        script.code(PRELUDE);
+        script
+    }
+
+    /// Adds a script of this module without the lines of its comments. The
+    /// shell reads the script byte by byte.
+    fn code(&mut self, script: &str) {
+        for line in script.split_inclusive('\n') {
+            if !line.trim_start().starts_with('#') {
+                self.text.push_str(line);
+            }
         }
     }
 
@@ -1244,12 +1354,20 @@ impl Script {
     }
 
     fn finish(mut self, body: &str) -> String {
-        self.text.push_str(body);
+        self.code(body);
         if !self.text.ends_with('\n') {
             self.text.push('\n');
         }
         self.text
     }
+}
+
+/// `script` with the variables of `keep.sh`.
+fn with_kept(mut script: Script, kept: &Kept) -> Script {
+    script.var("rcl_keep", &kept.dir);
+    script.var("rcl_token", &kept.token);
+    script.var("rcl_secs", &kept.hold.as_secs().to_string());
+    script
 }
 
 /// A word of the shell with the text `s`.

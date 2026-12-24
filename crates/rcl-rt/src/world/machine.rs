@@ -11,6 +11,7 @@
 //! | `list` | `fs.list` with the arguments of the scope |
 //! | `open` | `fs.open` with `path`: a stream that another machine reads |
 //! | `exec`, `exec_from` | `exec` with the arguments of the scope; a `probe` has the name `exec` |
+//! | `resume` | `exec.resume` with the arguments of the scope: a process whose connection was lost and that goes on |
 //! | `write`, `write_from` | `file` with the arguments of the scope |
 //! | `directory`, `link`, `remove` | The operation of the scope with its arguments: `file`, `directory` or `link` |
 //! | `create` | `random.string` with the arguments of the scope |
@@ -41,8 +42,8 @@ use super::channel::{self, Channel, Request};
 use crate::clock::{Waited, Watch};
 use crate::diag::Code;
 use crate::host::{
-    self, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure,
-    FileInfo, FileKind, OpScope, Progress, Removal, Source, Stream, WriteRequest, Written,
+    self, CreateRequest, Created, DirectoryRequest, ExecRequest, ExecResult, Exit, Failure, Fate,
+    FileInfo, FileKind, Kept, OpScope, Progress, Removal, Source, Stream, WriteRequest, Written,
 };
 use crate::message::Message;
 use crate::op::contract::FILE_INFO_TYPE;
@@ -64,6 +65,8 @@ struct Reply {
     result: Option<Vec<(String, Json)>>,
     failure: Option<(Code, String)>,
     duration: i64,
+    /// What `exec.resume` found instead of the process.
+    state: Option<String>,
 }
 
 /// A failure of the protocol: the harness answered something that is not
@@ -131,10 +134,16 @@ impl Machine {
             Some(doc) => channel::duration(doc)
                 .ok_or_else(|| protocol(format!("the duration of {operation} is no duration")))?,
         };
+        let state = match answer.get("state") {
+            None => None,
+            Some(Json::String(state)) => Some(state.clone()),
+            Some(_) => return Err(protocol(format!("the state of {operation} is no string"))),
+        };
         Ok(Reply {
             result,
             failure,
             duration,
+            state,
         })
     }
 
@@ -217,6 +226,7 @@ impl Machine {
                 stderr: Vec::new(),
                 stopped: Some(code),
                 alone: false,
+                fate: Fate::Ended,
             });
         }
         let (failure, members) = match (reply.failure, reply.result) {
@@ -259,6 +269,7 @@ impl Machine {
             stderr,
             stopped,
             alone: false,
+            fate: Fate::Ended,
         })
     }
 }
@@ -460,6 +471,27 @@ pub(crate) fn stream_argument(source: Source<'_>, progress: Progress) -> Result<
     }
 }
 
+/// The result of a process that the machine keeps as `kept`: what arrived
+/// before stands in front of what `result` brought, and a lost connection is
+/// not the end.
+fn keep(result: Result<ExecResult, Failure>, mut kept: Kept) -> Result<ExecResult, Failure> {
+    let mut result = match result {
+        Err(failure) if failure.code == Code::CONNECTION_LOST => {
+            ExecResult::lost(Kept::default(), failure.code, Fate::Ended)
+        }
+        result => result?,
+    };
+    kept.stdout.append(&mut result.stdout);
+    kept.stderr.append(&mut result.stderr);
+    if result.stopped == Some(Code::CONNECTION_LOST) {
+        result.fate = Fate::Kept(Box::new(kept));
+    } else {
+        result.stdout = kept.stdout;
+        result.stderr = kept.stderr;
+    }
+    Ok(result)
+}
+
 impl Scoped<'_> {
     /// The arguments of the operation by name.
     fn args(&self) -> impl Iterator<Item = (&str, &Value)> {
@@ -536,12 +568,49 @@ impl host::Machine for Scoped<'_> {
 
     fn exec(
         &self,
-        _: &ExecRequest,
+        request: &ExecRequest,
         watch: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
         let reply = self.machine.call("exec", self.args())?;
-        self.machine.process(reply, watch, output)
+        let result = self.machine.process(reply, watch, output);
+        if request.keep.is_none() {
+            return result;
+        }
+        let kept = Kept {
+            name: request.program(),
+            ..Kept::default()
+        };
+        keep(result, kept)
+    }
+
+    /// The answer has `state` for a process that the machine does not have:
+    /// `absent`, `gone` or `short` (conformance/README.md). A process that
+    /// takes no time any more has ended.
+    fn resume(
+        &self,
+        kept: Kept,
+        watch: &Watch<'_>,
+        late: &Watch<'_>,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<ExecResult, Failure> {
+        let reply = self.machine.call("exec.resume", self.args())?;
+        let fate = match reply.state.as_deref() {
+            None => None,
+            Some("absent") => return Err(kept.not_started()),
+            Some("gone") => Some(Fate::Gone),
+            Some("short") => Some(Fate::Short),
+            Some(other) => {
+                return Err(protocol(format!(
+                    "the harness answered exec.resume with the state {other:?}"
+                )));
+            }
+        };
+        if let Some(fate) = fate {
+            return Ok(ExecResult::lost(kept, Code::CONNECTION_LOST, fate));
+        }
+        let watch = if reply.duration == 0 { late } else { watch };
+        keep(self.machine.process(reply, watch, output), kept)
     }
 
     fn exec_from(
