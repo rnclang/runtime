@@ -1,0 +1,14 @@
+name: Stress
+on: push
+permissions: {}
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 4, 12]
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash stress.sh ${{ matrix.n }}
