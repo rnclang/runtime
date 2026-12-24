@@ -7,6 +7,22 @@
 //! of a Rust program prevents this, but the `main` of a built program is not
 //! one.
 
+use std::fs::File;
+use std::io;
+use std::os::fd::FromRawFd;
+
+/// The open file behind a descriptor that the caller of the program handed
+/// over for one use. The descriptor is closed with the file.
+pub(super) fn take(fd: i32) -> io::Result<File> {
+    // SAFETY: fcntl(2) with F_GETFD only asks whether the descriptor is open.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: the descriptor is open, and the program has no other owner for
+    // it.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 /// Those of the descriptors 0, 1 and 2 that the caller of the program did
 /// not open, one bit for each.
 #[derive(Clone, Copy, Debug, Default)]

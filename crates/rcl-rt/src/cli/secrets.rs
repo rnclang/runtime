@@ -19,7 +19,6 @@
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::fd::FromRawFd;
 
 use super::descriptors::{self, Closed};
 use super::signals::Held;
@@ -117,15 +116,10 @@ impl Outside for System {
     }
 
     fn fd(&self, fd: i32) -> io::Result<Wiped> {
-        // SAFETY: fcntl(2) with F_GETFD only asks whether the descriptor
-        // is open.
-        if self.0.get().has(fd) || unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        if self.0.get().has(fd) {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
-        // SAFETY: the descriptor is open, and the program has no other
-        // owner for it: it was handed over for this secret. The file
-        // closes it when it is dropped.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut file = descriptors::take(fd)?;
         let mut out = Wiped::default();
         let read = file.read_to_end(&mut out.0);
         drop(file);

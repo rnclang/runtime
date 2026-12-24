@@ -36,6 +36,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 
 use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -109,6 +110,12 @@ pub const TOOL_OPTIONS: [&str; 20] = [
 /// has an option with a colon.
 const CHECK: &str = "runcil:check";
 
+/// The option, without `--`, that takes the place of `--inventory` for an
+/// inventory that `runcil` converted. Its value is the number of the descriptor
+/// of a regular file, which the check of [`CHECK`] and the run both read. As
+/// that one it is in no help.
+const CONVERTED: &str = "runcil:inventory";
+
 /// A row of the table of parameters.
 #[derive(Clone, Debug)]
 pub struct Parameter {
@@ -172,11 +179,12 @@ pub enum Origin {
 /// needs. Every other program is smaller without it.
 pub trait OverHosts: fmt::Debug + Sync {
     /// The hosts, as a value of the type `ty`, `Inventory`, that `limit`
-    /// selects from the file at `path` with the content `text`.
+    /// selects from the file at `path` with the content `text`. Without a path,
+    /// `text` is an inventory that `runcil` converted.
     fn read(
         &self,
         ty: &Type,
-        path: &str,
+        path: Option<&str>,
         text: &str,
         limit: Option<&str>,
     ) -> Result<(Value, Selection), Vec<ArgError>>;
@@ -455,6 +463,8 @@ pub enum Input<'a> {
     File(&'a str),
     /// Standard input: `--inventory -`.
     Stdin,
+    /// The regular file behind this descriptor, from its start.
+    Descriptor(i32),
 }
 
 /// The value of an option: after `=`, or the next argument.
@@ -596,6 +606,7 @@ fn bind_over(
     let inventory = params.iter().position(|p| inventory::binds(&p.ty));
     let over = over_hosts(params);
     let mut hosts: Option<String> = None;
+    let mut converted: Option<i32> = None;
     let mut limit: Option<String> = None;
     let primary = params.iter().position(|p| p.primary);
 
@@ -693,6 +704,16 @@ fn bind_over(
                             wrong(&mut errors, name, "is given twice");
                         }
                         Some(value) => *place = Some(value),
+                    }
+                }
+                CONVERTED if inventory.is_some() => {
+                    let value = value_of(inline, &args, &mut i);
+                    match value.and_then(|v| v.parse().ok()).filter(|n| *n > 2) {
+                        None => wrong(&mut errors, name, "needs the number of a descriptor"),
+                        Some(_) if converted.is_some() => {
+                            wrong(&mut errors, name, "is given twice");
+                        }
+                        number => converted = number,
                     }
                 }
                 "forks" | "max-failures" if over.is_some() => {
@@ -841,8 +862,17 @@ fn bind_over(
         given[index].positional = true;
     }
 
-    if let (Some(index), Some(path)) = (inventory, &hosts) {
-        match read_inventory(&params[index], path, limit.as_deref(), read) {
+    if hosts.is_some() && converted.is_some() {
+        wrong(&mut errors, CONVERTED, "takes the place of --inventory");
+    }
+    let file = match (hosts.as_deref(), converted) {
+        (Some("-"), _) => Some(Input::Stdin),
+        (Some(path), _) => Some(Input::File(path)),
+        (None, number) => number.map(Input::Descriptor),
+    };
+    let hosts_given = file.is_some();
+    if let (Some(index), Some(file)) = (inventory, file) {
+        match read_inventory(&params[index], file, limit.as_deref(), read) {
             Ok((value, selection)) => {
                 values[index] = Some(value);
                 options.hosts = Some(selection);
@@ -942,7 +972,7 @@ fn bind_over(
     // A parameter that the command line or the argument file gave, with an
     // error or not, is not reported again as missing.
     for (index, ((p, v), g)) in params.iter().zip(&values).zip(&given).enumerate() {
-        let hosts_given = inventory == Some(index) && hosts.is_some();
+        let hosts_given = inventory == Some(index) && hosts_given;
         if matches!(p.origin, Origin::Option | Origin::Inventory(_))
             && v.is_none()
             && p.required()
@@ -972,11 +1002,10 @@ fn bind_over(
     }
 }
 
-/// Reads the file of `--inventory` and gives the hosts that `limit`
-/// selects.
+/// Reads the inventory and gives the hosts that `limit` selects.
 fn read_inventory(
     param: &Parameter,
-    path: &str,
+    file: Input<'_>,
     limit: Option<&str>,
     read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
 ) -> Result<(Value, Selection), Vec<ArgError>> {
@@ -986,13 +1015,15 @@ fn read_inventory(
              reader of inventory files",
         )]);
     };
-    let input = match path {
-        "-" => Input::Stdin,
-        path => Input::File(path),
+    let path = match file {
+        Input::File(path) => Some(path),
+        Input::Stdin => Some("-"),
+        Input::Descriptor(_) => None,
     };
-    let text = read(input).map_err(|e| {
+    let text = read(file).map_err(|e| {
+        let name = path.unwrap_or("that runcil converted");
         vec![ArgError::new(format!(
-            "the inventory {path} cannot be read: {e}"
+            "the inventory {name} cannot be read: {e}"
         ))]
     })?;
     hosts.read(&param.ty, path, &text, limit)
@@ -1106,9 +1137,18 @@ fn read_args_file(
     Ok((out, errors))
 }
 
-/// Reads a file or standard input.
+/// Reads a file, standard input or an open file.
 fn read_input(input: Input<'_>) -> std::io::Result<String> {
     match input {
+        Input::Descriptor(number) => {
+            let file = descriptors::take(number)?;
+            // Another program that got the descriptor moved the position of
+            // the file, so it is not used.
+            let mut bytes = vec![0; file.metadata()?.len() as usize];
+            file.read_exact_at(&mut bytes, 0)?;
+            String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }
         Input::File(path) => std::fs::read_to_string(path),
         Input::Stdin => std::io::read_to_string(std::io::stdin().lock()),
     }
