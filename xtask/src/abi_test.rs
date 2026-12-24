@@ -199,6 +199,9 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 ]
                 .iter()
                 .any(|name| s.contains(name))
+                    // Functions with equal code become one, and the name that
+                    // stays can be that of a type that the program lacks.
+                    && !s.contains("::drop_glue::<")
             })?;
             if !unexpected.is_empty() {
                 return Err(format!(

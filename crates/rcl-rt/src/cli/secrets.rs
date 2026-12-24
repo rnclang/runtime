@@ -98,9 +98,11 @@ fn several(
     };
     let mut out = Vec::new();
     for (name, node) in members.iter() {
-        let index = params
-            .iter()
-            .position(|p| p.secret && p.named() && p.name == **name);
+        // One that is asked for has no option of its own, but the program that
+        // starts this one can have asked already.
+        let index = params.iter().position(|p| {
+            p.secret && (p.named() || matches!(p.origin, Origin::Prompt)) && p.name == **name
+        });
         let Some(index) = index else {
             fail(&format!("the scenario has no secret {name:?}"));
             continue;
@@ -277,7 +279,8 @@ pub fn obtain(
             }
             continue;
         }
-        // A secret of the wrapper has a question and no other source.
+        // A secret of the wrapper has a question, and --secrets-fd is its only
+        // other source.
         let question = p.doc.as_deref().unwrap_or(name);
         let asked = matches!(p.origin, Origin::Prompt);
         let more = more_values.iter().position(|(i, _)| *i == index);

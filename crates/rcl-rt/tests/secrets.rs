@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 use rcl_rt::cli::secrets::{self, Outside, Source};
-use rcl_rt::cli::{self, ArgError, Bound, Input, Parameter};
+use rcl_rt::cli::{self, ArgError, Bound, Input, Origin, Parameter};
 use rcl_rt::clock::{ManualClock, Timestamp, Watch};
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
@@ -1163,6 +1163,35 @@ fn the_prompt_names_the_secret() {
     };
     obtain(&[], &fake).unwrap();
     assert_eq!(*fake.prompts.borrow(), ["Secret token", "Secret key"]);
+}
+
+/// The program that starts this one can have asked the question already.
+#[test]
+fn a_secret_that_is_asked_for_can_come_from_the_object() {
+    let mut password = Parameter::secret("password", Type::String);
+    password.origin = Origin::Prompt;
+    password.doc = Some("Password for the login".into());
+    let params = [password];
+    let fake = |terminal| Fake {
+        fds: vec![(3, br#"{"password": "sent"}"#), (4, b"{}")],
+        vars: vec![("RUNCIL_SECRET_password", "variable")],
+        terminal,
+        ..Fake::default()
+    };
+    let got = |fd, fake: &Fake| {
+        let values = secrets::obtain(&params, &[], Some(fd), fake);
+        values.map(|v| v[0].1.as_str().unwrap().to_owned())
+    };
+    let away = fake(None);
+    assert_eq!(got(3, &away).unwrap(), "sent");
+    assert_eq!(
+        got(4, &away).unwrap_err()[0].message,
+        "Password for the login: the program has no terminal to ask on"
+    );
+    let here = fake(Some("typed"));
+    assert_eq!(got(3, &here).unwrap(), "sent");
+    assert!(here.prompts.borrow().is_empty());
+    assert_eq!(got(4, &here).unwrap(), "typed");
 }
 
 #[test]

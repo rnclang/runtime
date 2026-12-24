@@ -729,7 +729,7 @@ entry scenario:
 | `forks` | The option `--forks` |
 | `maxFailures` | The option `--max-failures` |
 | `user` | The name of the user that runs the program |
-| `prompt` | For a secret: the answer on the terminal to the question in `doc`. No other source gives it |
+| `prompt` | For a secret: the answer on the terminal to the question in `doc`. No other source than `--secrets-fd` gives it |
 
 A program with a parameter of the origin `given` is a wrapper. Its first
 group with a position checks the hosts of the inventory, one iteration for

@@ -179,8 +179,8 @@ pub enum Origin {
     MaxFailures,
     /// The name of the user that runs the program.
     User,
-    /// An answer on the terminal, and no other source. The documentation
-    /// comment of the secret is the question.
+    /// An answer on the terminal, or `--secrets-fd`, and no other source. The
+    /// documentation comment of the secret is the question.
     Prompt,
 }
 
