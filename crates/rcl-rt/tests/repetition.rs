@@ -12,8 +12,8 @@ use common::*;
 use rcl_rt::Pos;
 use rcl_rt::engine::mode::Run;
 use rcl_rt::engine::{
-    ELEMENT_SLOT, Env, Expr, FIRST_SLOT, Invocation, Module, Policy, Program, RunResult, Sequence,
-    Settings, Step, run,
+    ELEMENT_SLOT, Env, Expr, FIRST_SLOT, Invocation, Module, Param, Policy, Program, RunResult,
+    Sequence, Settings, Step, run,
 };
 use rcl_rt::event::RunStatus;
 use rcl_rt::event::json::Json;
@@ -182,22 +182,34 @@ fn the_path_of_a_step() {
     //     each: name, port in ports
     //     concurrency: 2
     //     steps:
-    //         deploy:
+    //         deploy "$name $h":
     //             each: h in ["a", "b"]
-    //             always: ping "hook"
-    let named = |line, name| ping(at(line), lit(at(line), Value::str(name)), 1, false);
+    //             always: ping "$name $h"
+    //
+    // The text of a copy: `h` is in the frame of the step deploy, which is
+    // `up` frames above, and `name` in the one of the group, two above that.
+    let copy = |line, up| {
+        Expr::new(at(line), move |_, f| {
+            let h = f.get(up, ELEMENT_SLOT).as_str().unwrap();
+            let name = f.get(up + 2, FIRST_SLOT).as_str().unwrap();
+            Ok(Value::str(&format!("{name} {h}")))
+        })
+    };
     let module = Arc::new(Module {
         name: "deploy".into(),
         file: "deploy.rcl".into(),
-        params: vec![],
-        seq: Arc::new(seq(0, vec![named(20, "step")])),
+        params: vec![Param::new("copy", 0)],
+        seq: Arc::new(seq(1, vec![ping(at(20), var(at(20), 1, 0), 1, false)])),
         operation: false,
         timeout: None,
         once: false,
     });
+    let hook = ping(at(7), copy(7, 2), 1, false);
     let deploy = Invocation::module(module, at(5))
+        .arg("copy", copy(5, 0))
+        .unwrap()
         .each(lit(at(6), strs(&["a", "b"])))
-        .always(Arc::new(seq(0, vec![named(7, "hook")])));
+        .always(Arc::new(seq(0, vec![hook])));
     let ports = vec![
         (Value::str("api"), Value::int(81)),
         (Value::str("web"), Value::int(80)),
@@ -219,32 +231,39 @@ fn the_path_of_a_step() {
     let result = run(&program(seq(0, vec![group])), &mut env, vec![]);
     assert_eq!(result.status, RunStatus::Success);
     let text = String::from_utf8(sink.into_inner()).unwrap();
-    // The place and the path of each step that an event of a kind names.
-    let places = |event: &str| {
+    // The place and the path of each step that an event of a kind names,
+    // and the text of its copy in the field `from`, if it has one.
+    let places = |event: &str, from: &str| {
         let event = format!(r#""event":"{event}""#);
+        let from = format!(r#""{from}":""#);
         let lines = text.lines().filter(|l| l.contains(&event));
         let places = lines.filter_map(|l| {
             let place = &l[l.find(r#""at":"#)?..];
-            Some(place.split_once(r#","operation""#)?.0.to_owned())
+            let (place, rest) = place.split_once(r#","operation""#)?;
+            let copy = rest.split_once(&from).and_then(|(_, r)| r.split_once('"'));
+            Some(format!("{} {place}", copy.map_or("", |(copy, _)| copy)))
         });
         sorted(places.collect())
     };
-    let mut want = vec![r#""at":"main.rcl:1:1","depth":0"#.to_owned(); 2];
+    let mut want = vec![r#" "at":"main.rcl:1:1","depth":0"#.to_owned(); 2];
     for (i, key) in [(0, "api"), (1, "web")] {
         let group = format!(r#"{{"at":"main.rcl:1:1","index":{i},"key":"{key}"}}"#);
-        for h in [0, 1] {
-            let deploy = format!(r#"{{"at":"main.rcl:5:1","index":{h}}}"#);
+        for (j, h) in [(0, "a"), (1, "b")] {
+            let deploy = format!(r#"{{"at":"main.rcl:5:1","index":{j}}}"#);
             for line in [7, 20] {
                 want.push(format!(
-                    r#""at":"main.rcl:{line}:1","path":[{group},{deploy}],"depth":2"#
+                    r#"{key} {h} "at":"main.rcl:{line}:1","path":[{group},{deploy}],"depth":2"#
                 ));
             }
-            want.push(format!(r#""at":"main.rcl:5:1","path":[{group}],"depth":1"#));
+            want.push(format!(
+                r#" "at":"main.rcl:5:1","path":[{group}],"depth":1"#
+            ));
         }
     }
     let want = sorted(want);
-    assert_eq!(places("started"), want, "{text}");
-    assert_eq!(places("finished"), want, "{text}");
+    // A ping has the text as its argument and in its result.
+    assert_eq!(places("started", "name"), want, "{text}");
+    assert_eq!(places("finished", "text"), want, "{text}");
 }
 
 #[test]
