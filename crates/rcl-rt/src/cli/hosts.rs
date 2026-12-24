@@ -10,8 +10,6 @@
 //! error has a position in it, and a step of it is marked, so that only the
 //! event stream shows it.
 
-use std::sync::Arc;
-
 use super::history::Surroundings;
 use super::{ArgError, Origin, OverHosts, Parameter, Selected, Selection, base, inventory};
 use crate::clock::Timestamp;
@@ -19,7 +17,6 @@ use crate::diag::Code;
 use crate::engine::{Body, Level, Program, Step};
 use crate::event::{Event, Outcome, Position, RunError, Sink, StepInfo};
 use crate::func::conversion;
-use crate::func::document::Place;
 use crate::message::{Quote, Shown, public};
 use crate::say;
 use crate::value::{Type, Value};
@@ -36,7 +33,7 @@ impl OverHosts for Wrapper {
     fn read(
         &self,
         ty: &Type,
-        path: &str,
+        path: Option<&str>,
         text: &str,
         limit: Option<&str>,
     ) -> Result<(Value, Selection), Vec<ArgError>> {
@@ -141,8 +138,6 @@ struct Hosts<'a> {
     /// The heads of the groups that check the hosts and run on them.
     check: Position,
     run: Position,
-    /// The inventory file.
-    file: Arc<str>,
     hosts: Vec<Host>,
 }
 
@@ -171,7 +166,6 @@ impl<'a> Hosts<'a> {
             given,
             check: check.expect("the group of the check").clone(),
             run: run.expect("the group of the run").clone(),
-            file: selection.path.into(),
             hosts: hosts.collect(),
         }
     }
@@ -189,10 +183,6 @@ impl<'a> Hosts<'a> {
             outer: if wrapper { 0 } else { DEPTH },
             ..*step
         }
-    }
-
-    fn at(&self, place: Place) -> Position {
-        Position::new(Arc::clone(&self.file), place.line, place.column)
     }
 
     /// The end of an iteration of one of the two groups: the check of a
@@ -262,11 +252,11 @@ impl<'a> Hosts<'a> {
         }
         error.frames.clear();
         let row = &self.hosts[host].row;
-        error.at = Some(self.at(row.at));
+        error.at = Some(row.at.clone());
         if error.code == Code::INVALID_EXTERNAL_DATA
             && let Some((place, message)) = self.unfit(row)
         {
-            error.at = Some(self.at(place));
+            error.at = Some(place);
             error.message = message;
         }
         error
@@ -303,7 +293,7 @@ impl<'a> Hosts<'a> {
 
     /// The first parameter that has no value on a host, or whose value in
     /// `vars` does not fit: the place and the message.
-    fn unfit(&self, row: &Selected) -> Option<(Place, Shown)> {
+    fn unfit(&self, row: &Selected) -> Option<(Position, Shown)> {
         let given = self.given.as_map()?;
         for p in self.rows().filter(|p| given.get(&p.name).is_none()) {
             let Some(var) = row.vars.iter().find(|v| v.name == p.name) else {
@@ -314,7 +304,7 @@ impl<'a> Hosts<'a> {
                         public(&p.name),
                         public(&row.name)
                     );
-                    return Some((row.at, message.shown(Level::Public)));
+                    return Some((row.at.clone(), message.shown(Level::Public)));
                 }
                 continue;
             };
@@ -334,7 +324,7 @@ impl<'a> Hosts<'a> {
                     Quote::new(e.message, !p.secret),
                     public(quote)
                 );
-                return Some((var.at, message.shown(Level::Public)));
+                return Some((var.at.clone(), message.shown(Level::Public)));
             }
         }
         None
@@ -405,7 +395,7 @@ impl<'a> Hosts<'a> {
             if error.at.as_ref().is_none_or(|at| self.inside(at)) {
                 let waiting = |h: &&Host| h.outcome == Some(Outcome::NotStarted);
                 let host = self.hosts.iter().find(waiting).or(self.hosts.first());
-                error.at = host.map(|h| self.at(h.row.at));
+                error.at = host.map(|h| h.row.at.clone());
             }
             Some(error)
         });
@@ -463,6 +453,8 @@ impl Sink for Hosts<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::Pos;
     use crate::engine::{Invocation, Scenario, Sequence};
@@ -508,11 +500,10 @@ mod tests {
     fn lines(ends: &[End<'_>], error: &RunError) -> String {
         let hosts = [("web1", 4), ("web2", 5)].map(|(name, line)| Selected {
             name: name.to_owned(),
-            at: Place { line, column: 3 },
+            at: Position::new("hosts.yaml", line, 3),
             vars: Vec::new(),
         });
         let selection = Selection {
-            path: "hosts.yaml".to_owned(),
             hosts: hosts.to_vec(),
         };
         let mut json = Json::new(Vec::new());

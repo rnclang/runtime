@@ -79,6 +79,21 @@ is internal: `runcil run` uses it before it runs a command that gives a
 secret, and no help names it. A program without the option reports it as an
 unknown option and runs nothing.
 
+The option `--runcil:inventory=N` is internal too. `runcil run` gives it in
+the place of `--inventory` for an inventory that it converted from Ansible,
+and only a program with a parameter of the type `Inventory` knows it. `N` is
+the number of a descriptor above 2, of a regular file that the caller leaves
+open. The program reads the file from its start, whatever its position is, so
+the check of the command line and the run can get the same open file. It
+holds one JSON object:
+
+| Member | Value |
+|---|---|
+| `path` | The path that a person gave, for messages |
+| `text` | An inventory file (inventory.md, section 2) |
+| `places` | An array of `[line, file, at]`: the lines of `text` from `line` up to that of the next element come from the line `at` of `file`. An error in them has that position. Empty if `text` is the file at `path` as a person wrote it: then the positions are those of `text`, and it is JSON if `path` ends in `.json` |
+| `hosts` | The names of the hosts that the play selects. `--limit` can name every host of `text`, and selects from these |
+
 A program of cases holds all evaluate or run cases of a conformance file,
 one entry scenario for each case (conformance/README.md, "Starting a
 case"). `rcl_run_case` takes an array of `count` pointers to `rcl_program`

@@ -6,11 +6,17 @@
 //! strictly as the language: a number where a string is expected is an
 //! error. Every error of the file is reported with its place, as
 //! `file:line:column`, and nothing runs.
+//!
+//! `runcil` converts an inventory of Ansible (section 8) and gives the program
+//! the result with `--runcil:inventory`. The places are then those in the files
+//! of Ansible.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::ArgError;
 use crate::diag::Code;
+use crate::event::Position;
 use crate::func::document::{Located, Node, Place, Resolved, resolve, to_value};
 use crate::func::{json, yaml};
 use crate::value::{Type, Value};
@@ -30,8 +36,6 @@ pub(super) fn binds(ty: &Type) -> bool {
 /// wrapper (inventory.md, section 7.2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Selection {
-    /// The path of the file, as `--inventory` gives it.
-    pub path: String,
     /// The hosts in ascending order of their names.
     pub hosts: Vec<Selected>,
 }
@@ -42,7 +46,7 @@ pub struct Selected {
     /// Its name.
     pub name: String,
     /// The place of the name under `hosts`.
-    pub at: Place,
+    pub at: Position,
     /// The entries of `vars`, of the host and of its groups.
     pub vars: Vec<Var>,
 }
@@ -55,25 +59,85 @@ pub struct Var {
     /// Its value.
     pub value: Value,
     /// The place of the value.
-    pub at: Place,
+    pub at: Position,
     /// The group that gives it. `None` for an entry of the host itself.
     pub group: Option<String>,
 }
 
+/// An inventory of Ansible after its conversion by `runcil`: one JSON object
+/// with these members (architecture.md, section 3.3).
+struct Converted {
+    /// The path that `--inventory` of `runcil` names.
+    path: String,
+    /// An inventory file.
+    text: String,
+    /// Where the lines of `text` come from, in their order: `[line, file, at]`
+    /// is the line `at` of `file`, for the lines from `line` up to that of the
+    /// next element. Empty if `text` is the file at `path` itself.
+    places: Vec<(u32, Position)>,
+    /// The hosts that the play selects.
+    hosts: BTreeSet<String>,
+}
+
+impl Converted {
+    /// `None` for a text of another layout.
+    fn parse(text: &str) -> Option<Converted> {
+        let string = |node: Located<'_>| match node.node {
+            Node::Str(text) => Some(text.to_string()),
+            _ => None,
+        };
+        let line = |node: Located<'_>| match node.node {
+            Node::Number(n) => n.parse::<u32>().ok(),
+            _ => None,
+        };
+        let document = json::parse_placed(text).ok()?;
+        let members: BTreeMap<_, _> = document.root().members().map(|(k, _, v)| (k, v)).collect();
+        let array = |name| {
+            let member = *members.get(name)?;
+            matches!(member.node, Node::Array(_)).then(|| member.items())
+        };
+        let places = array("places")?.map(|place| {
+            let [from, file, at] = place.items().collect::<Vec<_>>().try_into().ok()?;
+            Some((line(from)?, Position::new(string(file)?, line(at)?, 1)))
+        });
+        Some(Converted {
+            path: string(*members.get("path")?)?,
+            text: string(*members.get("text")?)?,
+            places: places.collect::<Option<_>>()?,
+            hosts: array("hosts")?.map(string).collect::<Option<_>>()?,
+        })
+    }
+}
+
 /// The value of the type `ty`, `Inventory`: the hosts that `limit` selects
 /// from the file at `path` with the content `text`. The places of the hosts
-/// come with it.
+/// come with it. Without a path, `text` is a [`Converted`] inventory.
 pub(super) fn read(
     ty: &Type,
-    path: &str,
+    path: Option<&str>,
     text: &str,
     limit: Option<&str>,
 ) -> Result<(Value, Selection), Vec<ArgError>> {
+    let converted = match path {
+        Some(_) => None,
+        None => Some(Converted::parse(text).ok_or_else(|| {
+            vec![ArgError::new(
+                "the converted inventory has another layout: runcil and the program do not fit \
+                 together",
+            )]
+        })?),
+    };
+    let (path, text) = match (&converted, path) {
+        (Some(c), _) => (&*c.path, &*c.text),
+        (None, path) => (path.unwrap_or_default(), text),
+    };
     let mut file = File {
-        path,
+        path: path.into(),
+        places: converted.as_ref().map_or(&[], |c| &c.places),
         errors: Vec::new(),
     };
-    let document = if path.ends_with(".json") {
+    // One that runcil wrote is YAML.
+    let document = if file.places.is_empty() && path.ends_with(".json") {
         json::parse_placed(text)
     } else {
         yaml::parse_placed(text)
@@ -89,7 +153,10 @@ pub(super) fn read(
     if !file.errors.is_empty() {
         return Err(file.errors());
     }
-    let selected = select(path, limit, &hosts, &groups)?;
+    let mut selected = select(path, limit, &hosts, &groups)?;
+    if let Some(converted) = &converted {
+        selected.retain(|h| converted.hosts.contains(h.name));
+    }
     let Type::Record(inventory, fields) = ty else {
         unreachable!("the parameter has the type Inventory");
     };
@@ -98,7 +165,6 @@ pub(super) fn read(
     };
     let hosts = selected.iter().map(|h| h.value(host)).collect();
     let selection = Selection {
-        path: path.to_owned(),
         hosts: selected.iter().map(|h| h.selected()).collect(),
     };
     Ok((
@@ -113,7 +179,7 @@ type Vars<'a> = BTreeMap<&'a str, Var>;
 /// A host of the file, with the values of `defaults` and of its groups.
 struct Host<'a> {
     name: &'a str,
-    at: Place,
+    at: Position,
     address: Option<Value>,
     port: Value,
     user: Option<Value>,
@@ -143,7 +209,7 @@ impl Host<'_> {
     fn selected(&self) -> Selected {
         Selected {
             name: self.name.to_owned(),
-            at: self.at,
+            at: self.at.clone(),
             vars: self.vars.values().cloned().collect(),
         }
     }
@@ -157,11 +223,22 @@ fn map<'a>(entries: impl Iterator<Item = (&'a str, Value)>) -> Value {
 
 /// The file of an inventory, and the errors that were found in it.
 struct File<'a> {
-    path: &'a str,
+    path: Arc<str>,
+    /// See [`Converted::places`]. Empty for a file that a person wrote.
+    places: &'a [(u32, Position)],
     errors: Vec<(Place, String)>,
 }
 
 impl File<'_> {
+    /// The position of a place in the file, or that from which it comes.
+    fn at(&self, Place { line, column }: Place) -> Position {
+        let next = self.places.partition_point(|(from, _)| *from <= line);
+        match next.checked_sub(1) {
+            Some(i) => self.places[i].1.clone(),
+            None => Position::new(Arc::clone(&self.path), line, column),
+        }
+    }
+
     fn error(&mut self, at: Place, message: &str) {
         self.errors.push((at, message.to_owned()));
     }
@@ -171,11 +248,9 @@ impl File<'_> {
     fn errors(mut self) -> Vec<ArgError> {
         self.errors.sort_by_key(|(at, _)| (at.line, at.column));
         self.errors.dedup();
-        let errors = self.errors.iter().map(|(at, message)| {
-            let Place { line, column } = at;
-            ArgError::new(format!("{}:{line}:{column}: {message}", self.path))
-        });
-        errors.collect()
+        let errors = self.errors.iter();
+        let errors = errors.map(|(at, message)| format!("{}: {message}", self.at(*at)));
+        errors.map(ArgError::new).collect()
     }
 
     fn coded(&mut self, at: Place, code: Code, message: &str) {
@@ -220,7 +295,7 @@ impl File<'_> {
             vars.extend(self.vars(host.get("vars"), None));
             let host = Host {
                 name,
-                at,
+                at: self.at(at),
                 address: host.get("address").map(|a| self.string(*a)),
                 port: (host.get("port").map(|p| self.port(*p)))
                     .or_else(|| port.clone())
@@ -320,7 +395,7 @@ impl File<'_> {
             let entry = Var {
                 name: name.to_owned(),
                 value: self.any(v),
-                at: v.place(),
+                at: self.at(v.place()),
                 group: group.map(str::to_owned),
             };
             (name, entry)

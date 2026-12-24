@@ -444,3 +444,132 @@ fn a_case_takes_the_options() {
     assert!(stderr.contains("the parameter all is required"), "{stderr}");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The object that `runcil` writes for an inventory of Ansible with the text
+/// `text` and with web1 to web3 as the hosts of the play.
+fn converted(text: &str) -> String {
+    let text = Value::str(text);
+    let text = json::encode(&text);
+    format!(
+        r#"{{"path":"hosts.ini","text":{text},"places":[[1,"hosts.ini",1],[2,"hosts.ini",7],[4,"group_vars/web.yml",3],[5,"hosts.ini",9]],"hosts":["web1","web2","gone"]}}"#
+    )
+}
+
+#[test]
+fn a_converted_inventory() {
+    let text = "hosts:\n  web1:\n    vars:\n      port: 1\n  web2: {}\n  db: {groups: [data]}\n";
+    let file = converted(text);
+    let names = |argv: &[&str]| {
+        let argv = [&["--runcil:inventory=7"], argv].concat();
+        bound(&argv, &file).map(|hosts| names(&hosts))
+    };
+    let all = Ok(vec!["web1".to_owned(), "web2".to_owned()]);
+    assert_eq!(names(&[]), all);
+    // The play does not select db, so the limit finds the host and the group,
+    // and selects nothing with them.
+    assert_eq!(names(&["--limit=db"]), Ok(vec![]));
+    assert_eq!(names(&["--limit=!data"]), all);
+    let unknown = "--limit: \"gone\" is no host and no group of hosts.ini";
+    assert_eq!(names(&["--limit=gone"]), Err(unknown.to_owned()));
+}
+
+#[test]
+fn errors_of_a_converted_inventory() {
+    let twice = "the option --runcil:inventory is given twice";
+    let number = "the option --runcil:inventory needs the number of a descriptor";
+    let required = "the parameter all is required: give it with --inventory";
+    let layout = "the converted inventory has another layout: runcil and the program do not fit \
+                  together";
+    let good = converted("hosts: {}\n");
+    let rows: [(&[&str], &str, String); 10] = [
+        (
+            &["--runcil:inventory"],
+            &good,
+            format!("{number}\n{required}"),
+        ),
+        (
+            &["--runcil:inventory=x"],
+            &good,
+            format!("{number}\n{required}"),
+        ),
+        // The standard descriptors belong to the scenario.
+        (
+            &["--runcil:inventory=2"],
+            &good,
+            format!("{number}\n{required}"),
+        ),
+        (
+            &["--runcil:inventory=7", "--runcil:inventory=8"],
+            &good,
+            twice.to_owned(),
+        ),
+        (
+            &["--runcil:inventory=7", "--inventory=x"],
+            "hosts: {}\n",
+            "the option --runcil:inventory takes the place of --inventory".to_owned(),
+        ),
+        (&["--runcil:inventory=7"], "hosts: {}\n", layout.to_owned()),
+        (
+            &["--runcil:inventory=7"],
+            r#"{"path":"a","text":"hosts: {}","places":[[1,"a"]],"hosts":[]}"#,
+            layout.to_owned(),
+        ),
+        // No list is not an empty one.
+        (
+            &["--runcil:inventory=7"],
+            r#"{"path":"a","text":"hosts: {}","places":[],"hosts":null}"#,
+            layout.to_owned(),
+        ),
+        (
+            &["--runcil:inventory=7"],
+            r#"{"path":"a","text":"hosts: {}","places":{},"hosts":[]}"#,
+            layout.to_owned(),
+        ),
+        // An error in a line has the place from which the line comes.
+        (
+            &["--runcil:inventory=7"],
+            &converted("hosts:\n  web1:\n    groups: []\n    port: x\n"),
+            String::new(),
+        ),
+    ];
+    for (argv, text, want) in rows {
+        let got = bound(argv, text).unwrap_err();
+        match &*want {
+            "" => assert!(got.starts_with("group_vars/web.yml:3:1: RCL"), "{got}"),
+            want => assert_eq!(got, want, "{argv:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_program_without_hosts_has_no_converted_inventory() {
+    let params = [Parameter::new("keep", Type::Int)];
+    assert_eq!(
+        first(&params, &["--runcil:inventory=7", "--keep=1"], ""),
+        Err("unknown option --runcil:inventory".to_owned())
+    );
+}
+
+/// An inventory file of a person that `runcil` passes on, for the hosts of a
+/// play: the places are its own.
+#[test]
+fn an_inventory_file_with_the_hosts_of_a_play() {
+    let file = |path: &str, text: &str| {
+        let text = json::encode(&Value::str(text));
+        format!(r#"{{"path":"{path}","text":{text},"places":[],"hosts":["a"]}}"#)
+    };
+    let argv = ["--runcil:inventory=7"];
+    let yaml = file("hosts.yaml", "hosts:\n  a: {}\n  b: {}\n");
+    assert_eq!(names(&bound(&argv, &yaml).unwrap()), ["a"]);
+    let json = r#"{"hosts": {"a": {"vars": {"tab": "\t"}}, "b": {}}}"#;
+    assert_eq!(
+        names(&bound(&argv, &file("hosts.json", json)).unwrap()),
+        ["a"]
+    );
+    let wrong = file("hosts.yaml", "hosts:\n  a: {port: x}\n");
+    let error = bound(&argv, &wrong).unwrap_err();
+    assert!(error.starts_with("hosts.yaml:2:13: RCL6103"), "{error}");
+    let wrong = file("hosts.json", "{\"hosts\": {a: {}}}");
+    let error = bound(&argv, &wrong).unwrap_err();
+    assert!(error.starts_with("hosts.json:1:12: RCL"), "{error}");
+}

@@ -8,6 +8,7 @@ mod common;
 
 use std::ffi::OsString;
 use std::fs;
+use std::os::fd::IntoRawFd;
 use std::sync::Arc;
 
 use common::{PING, seq, var};
@@ -284,6 +285,30 @@ fn run(file: &str, argv: &[&str]) -> (i32, String, String) {
     (status, text(stdout), text(stderr))
 }
 
+/// Runs the wrapper over an inventory that `runcil` converted, the open file
+/// `inventory`.
+fn run_converted(inventory: &fs::File, argv: &[&str]) -> (i32, String, String) {
+    let number = inventory.try_clone().unwrap().into_raw_fd();
+    let argv: Vec<OsString> = [format!("--runcil:inventory={number}").into()]
+        .into_iter()
+        .chain(argv.iter().map(OsString::from))
+        .collect();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let status = run_with(
+        "site",
+        &wrapper(),
+        &params(),
+        &argv,
+        &Scripted::new("local", Vec::new()),
+        &System::default(),
+        &mut stdout,
+        &mut stderr,
+        Style::default(),
+    );
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (status, text(stdout), text(stderr))
+}
+
 /// The part of the progress from the list of the hosts on, without the last
 /// line, which has a time.
 fn list(stderr: &str) -> &str {
@@ -478,6 +503,36 @@ fn a_check_of_the_command_line_runs_no_host() {
         stderr.contains("--limit") && stderr.contains("--forks"),
         "{stderr}"
     );
+}
+
+/// The errors of the hosts have places in the files of Ansible (inventory.md,
+/// section 8.1).
+#[test]
+fn a_run_over_a_converted_inventory() {
+    let id = std::thread::current().id();
+    let path = std::env::temp_dir().join(format!("rcl-converted-{}-{id:?}", std::process::id()));
+    let text = r#"hosts:\n  a:\n    vars:\n      release: 7\n  b: {}\n  c: {}\n"#;
+    let places = r#"[2,"hosts.ini",3],[4,"group_vars/all.yml",8],[5,"hosts.ini",4]"#;
+    let object =
+        format!(r#"{{"path":"hosts.ini","text":"{text}","places":[{places}],"hosts":["a","b"]}}"#);
+    fs::write(&path, object).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    // The check and the run get the same open file.
+    let nothing = (exit::SUCCESS, String::new(), String::new());
+    assert_eq!(run_converted(&file, &["--runcil:check"]), nothing);
+    let rows = [("a", "group_vars/all.yml:8:1"), ("b", "hosts.ini:4:1")];
+    for (host, at) in rows {
+        let limit = format!("--limit={host}");
+        let (status, _, stderr) = run_converted(&file, &["--events=json", &limit]);
+        assert_eq!(status, exit::FAILED, "{stderr}");
+        let last = stderr.lines().last().unwrap();
+        assert!(last.contains(&format!(r#""at":"{at}""#)), "{last}");
+    }
+    let (status, _, stderr) = run_converted(&file, &["--events=json", "--release=1"]);
+    assert_eq!(status, exit::SUCCESS, "{stderr}");
+    let hosts = stderr.lines().filter(|l| l.contains(r#""event":"host""#));
+    assert_eq!(hosts.count(), 2, "{stderr}");
 }
 
 #[test]
