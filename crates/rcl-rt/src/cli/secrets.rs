@@ -4,7 +4,8 @@
 //! gives the value:
 //!
 //! 1. `--secret-env name=VARIABLE`, `--secret-file name=path` or
-//!    `--secret-fd name=N`.
+//!    `--secret-fd name=N`; then the entry for the name in the JSON object
+//!    that `--secrets-fd N` gives.
 //! 2. The environment variable `RUNCIL_SECRET_` followed by the name.
 //! 3. A prompt on the terminal, without echo.
 //!
@@ -27,7 +28,8 @@ use crate::diag::Code;
 use crate::host::{Failure, Progress};
 use crate::secure::{self, Wiped};
 use crate::terminal;
-use crate::value::{Type, Value};
+use crate::value::json::{self, Json};
+use crate::value::{Type, Value, notation};
 
 /// The prefix of the environment variables that give secrets. A process of
 /// the scenario does not get them, and neither does it get a variable that
@@ -56,12 +58,63 @@ impl Source {
             "secret-env" => Ok(Source::Env(text.to_owned())),
             "secret-file" if text.is_empty() => Err("the path is empty".to_owned()),
             "secret-file" => Ok(Source::File(text.to_owned())),
-            _ => match text.parse::<i32>() {
-                Ok(fd) if fd >= 0 => Ok(Source::Fd(fd)),
-                _ => Err(format!("{text:?} is not the number of a file descriptor")),
+            _ => match descriptor(text) {
+                Some(fd) => Ok(Source::Fd(fd)),
+                None => Err(format!("{text:?} is not the number of a file descriptor")),
             },
         }
     }
+}
+
+/// The number of a file descriptor.
+pub(super) fn descriptor(text: &str) -> Option<i32> {
+    text.parse().ok().filter(|fd| *fd >= 0)
+}
+
+/// The values that `--secrets-fd` gives, by the index of the secret in
+/// `params`. No error shows anything of the text but the names in it.
+fn several(
+    params: &[Parameter],
+    fd: i32,
+    outside: &dyn Outside,
+    errors: &mut Vec<ArgError>,
+) -> Vec<(usize, Result<Value, String>)> {
+    let mut fail = |what: &str| {
+        errors.push(ArgError::new(format!("the option --secrets-fd: {what}")));
+    };
+    let raw = match outside.fd(fd) {
+        Ok(raw) => raw,
+        Err(e) => {
+            fail(&format!("the file descriptor {fd} cannot be read: {e}"));
+            return Vec::new();
+        }
+    };
+    let node = std::str::from_utf8(&raw.0)
+        .ok()
+        .and_then(|text| json::parse(text).ok());
+    let Some(Json::Object(members)) = node else {
+        fail("the text is not one complete JSON object");
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, node) in members.iter() {
+        let index = params
+            .iter()
+            .position(|p| p.secret && p.named() && p.name == **name);
+        let Some(index) = index else {
+            fail(&format!("the scenario has no secret {name:?}"));
+            continue;
+        };
+        let ty = base(&params[index].ty);
+        let value = notation::from_json(node, ty).map_err(|_| match ty {
+            Type::Bytes => {
+                "--secrets-fd gives no {\"$bytes\": \"…\"} with a text in base64".to_owned()
+            }
+            _ => "--secrets-fd gives no string".to_owned(),
+        });
+        out.push((index, value));
+    }
+    out
 }
 
 /// What a program reads secrets from. [`System`] is the real one; tests
@@ -193,8 +246,9 @@ fn value(ty: &Type, kind: Kind, mut raw: Wiped) -> Result<Value, String> {
 }
 
 /// Obtains the secrets of `params` in their order. `given` holds the
-/// sources of the options by the index of the parameter. Gives the values
-/// by that index, or all errors.
+/// sources of the options by the index of the parameter, and `more` is the
+/// file descriptor of `--secrets-fd`. Gives the values by that index, or all
+/// errors.
 ///
 /// Core dumps are turned off before the first source is read, also for a
 /// program without a parameter of the kind `secret`: its steps can make a
@@ -202,6 +256,7 @@ fn value(ty: &Type, kind: Kind, mut raw: Wiped) -> Result<Value, String> {
 pub fn obtain(
     params: &[Parameter],
     given: &[(usize, Source)],
+    more: Option<i32>,
     outside: &dyn Outside,
 ) -> Result<Vec<(usize, Value)>, Vec<ArgError>> {
     let mut errors = Vec::new();
@@ -210,6 +265,8 @@ pub fn obtain(
             "core dumps cannot be turned off: {e}"
         )));
     }
+    let mut more_values =
+        more.map_or_else(Vec::new, |fd| several(params, fd, outside, &mut errors));
     let mut values = Vec::new();
     for (index, p) in params.iter().enumerate().filter(|(_, p)| p.secret) {
         let name = &p.name;
@@ -223,6 +280,8 @@ pub fn obtain(
         // A secret of the wrapper has a question and no other source.
         let question = p.doc.as_deref().unwrap_or(name);
         let asked = matches!(p.origin, Origin::Prompt);
+        let more = more_values.iter().position(|(i, _)| *i == index);
+        let more = more.map(|at| more_values.swap_remove(at).1);
         let got = match given.iter().find(|(i, _)| *i == index).map(|(_, s)| s) {
             Some(Source::Env(var)) => match outside.var(var) {
                 None => Err(format!("the variable {var} is not set")),
@@ -236,6 +295,7 @@ pub fn obtain(
                 .fd(*fd)
                 .map_err(|e| format!("the file descriptor {fd} cannot be read: {e}"))
                 .and_then(|raw| value(&p.ty, Kind::Bytes, raw)),
+            None if more.is_some() => more.expect("it is there"),
             None => {
                 let var = format!("{ENV_PREFIX}{name}");
                 match outside.var(&var).filter(|_| !asked) {

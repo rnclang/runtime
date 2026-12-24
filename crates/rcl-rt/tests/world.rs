@@ -994,12 +994,13 @@ fn secrets_come_from_the_harness() {
         Parameter::secret("token", Type::String),
         Parameter::secret("key", Type::Bytes),
     ];
-    let values = secrets::obtain(&params, &[], &world.secrets()).unwrap();
+    let values = secrets::obtain(&params, &[], None, &world.secrets()).unwrap();
     let values: Vec<String> = values.iter().map(|(_, v)| notation::write(v)).collect();
     assert_eq!(values, [r#""s3cr3t""#, r#"{"$bytes":"AP8Q"}"#]);
     let errors = secrets::obtain(
         &[Parameter::secret("gone", Type::String)],
         &[],
+        None,
         &world.secrets(),
     )
     .unwrap_err();
@@ -2069,6 +2070,7 @@ fn a_broken_channel_ends_the_run() {
     let errors = secrets::obtain(
         &[Parameter::secret("token", Type::String)],
         &[],
+        None,
         &world.secrets(),
     )
     .unwrap_err();

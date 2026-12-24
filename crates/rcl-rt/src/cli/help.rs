@@ -107,6 +107,10 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         out.push_str("  --max-failures <n>  After how many failed hosts no new host starts\n");
     }
     out.push_str("  --no-history        Write no record of the run\n");
+    out.push_str(
+        "  --progress <form>   Report the run as for a terminal, or as lines; auto looks at\n",
+    );
+    out.push_str("                      standard error\n");
     out.push_str("  --reconnect-timeout <time>\n");
     out.push_str(
         "                      How long to wait for a machine whose connection was lost,\n",
@@ -123,6 +127,10 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         out.push_str("                      Read the secret from the open file descriptor n\n");
         out.push_str("  --secret-file <name>=<path>\n");
         out.push_str("                      Read the secret from a file\n");
+        out.push_str(
+            "  --secrets-fd <n>    Read a JSON object with the values of secrets from the open\n",
+        );
+        out.push_str("                      file descriptor n\n");
     }
     out.push_str("  --skip-tags <list>  Leave out the steps with one of these tags\n");
     out.push_str(

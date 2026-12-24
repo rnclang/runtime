@@ -39,9 +39,10 @@ fn main() {
         }
         _ => {}
     }
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         ("the_place_of_the_record", the_place_of_the_record),
         ("a_run_without_a_record", a_run_without_a_record),
+        ("the_caller_can_choose_the_id", the_caller_can_choose_the_id),
         (
             "a_check_of_the_command_line_runs_nothing",
             a_check_of_the_command_line_runs_nothing,
@@ -309,6 +310,21 @@ fn a_run_without_a_record() {
         );
         assert!(dir.files().is_empty(), "{args:?}: {:?}", dir.files());
     }
+}
+
+/// `runcil run --remote` chooses the id of the run before its start.
+fn the_caller_can_choose_the_id() {
+    let id = "0b8f3c52-6a51-4a0e-9d1b-2f6f0c9f1a77";
+    let dir = Dir::new("id");
+    let option = format!("--runcil:run={id}");
+    let out = dir.program(&[], &["--history=a", &option]).output();
+    let out = out.unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let files = dir.files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let name = files[0].file_name().unwrap().to_str().unwrap();
+    let text = fs::read_to_string(&files[0]).unwrap();
+    assert!(name.contains(id) && text.contains(id), "{name}: {text}");
 }
 
 /// With the internal option the program asks for no secret, starts no step and

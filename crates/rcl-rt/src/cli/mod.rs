@@ -79,16 +79,18 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 21] = [
+pub const TOOL_OPTIONS: [&str; 23] = [
     "help",
     "version",
     "args-file",
     "secret-env",
     "secret-file",
     "secret-fd",
+    "secrets-fd",
     "dry-run",
     "exit-code",
     "events",
+    "progress",
     "history",
     "no-history",
     "verbose",
@@ -116,6 +118,11 @@ const CHECK: &str = "runcil:check";
 /// of a regular file, which the check of [`CHECK`] and the run both read. As
 /// that one it is in no help.
 const CONVERTED: &str = "runcil:inventory";
+
+/// The option, without `--`, that gives the run its id, a UUID in lower case.
+/// `runcil run --remote` chooses the id before the program starts (tool.md,
+/// section "A run on a remote machine"). As those above it is in no help.
+const RUN_ID: &str = "runcil:run";
 
 /// A row of the table of parameters.
 #[derive(Clone, Debug)]
@@ -347,17 +354,23 @@ pub struct Options {
     pub exit_code: bool,
     /// `--events`: what the run reports on standard error.
     pub events: Events,
+    /// `--progress`: whether the progress is for a terminal.
+    pub progress: Progress,
     /// `--history` and `--no-history`: where the record of the run goes.
     pub history: history::Choice,
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
     /// give, by the index of the secret in the parameters.
     pub secrets: Vec<FromOption>,
+    /// `--secrets-fd`: the file descriptor with the values of other secrets.
+    pub more_secrets: Option<i32>,
     /// `--inventory` and `--limit`: the selected hosts.
     pub hosts: Option<Selection>,
     /// `--tags` and `--skip-tags`: the selected steps.
     pub tags: TagOptions,
     /// `--runcil:check`: nothing runs after the check of the command line.
     pub check: bool,
+    /// `--runcil:run`: the id of the run.
+    pub run: Option<String>,
 }
 
 /// A source that an option names for the secret with this index.
@@ -371,6 +384,29 @@ pub enum Events {
     Text,
     /// `json`: the event stream of events.md, one JSON object a line.
     Json,
+}
+
+/// The value of `--progress`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Progress {
+    /// `auto`: as standard error is. The default.
+    #[default]
+    Auto,
+    /// `terminal`: for a terminal, also if standard error is none.
+    Terminal,
+    /// `lines`: finished lines without escape sequences.
+    Lines,
+}
+
+impl Progress {
+    /// The style of the progress, where `auto` is that of standard error.
+    fn style(self, auto: Style) -> Style {
+        match self {
+            Progress::Auto => auto,
+            Progress::Terminal => Style::detect(true, std::env::var_os("NO_COLOR").as_deref()),
+            Progress::Lines => Style::default(),
+        }
+    }
 }
 
 /// What the arguments ask for.
@@ -561,6 +597,15 @@ fn spells(option: &str, name: &str) -> bool {
     plain(option).eq(plain(name))
 }
 
+/// Whether the text is a UUID in lower case, as the id of a run.
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
 /// Adds the tags of a list with commas to those that an option gave before.
 /// Gives whether the text is such a list: a tag is a symbol of the language
 /// (language.md, section 40.1).
@@ -604,6 +649,7 @@ fn bind_over(
     let mut args_file: Option<String> = None;
     let mut options = Options::default();
     let mut events_given = false;
+    let mut progress: Option<Progress> = None;
     let mut history: Option<String> = None;
     let mut no_history = false;
     let mut list_tags = false;
@@ -755,6 +801,26 @@ fn bind_over(
                     }
                     events_given = true;
                 }
+                RUN_ID => match value_of(inline, &args, &mut i).filter(|v| is_uuid(v)) {
+                    None => wrong(&mut errors, name, "needs a UUID in lower case"),
+                    id => options.run = id,
+                },
+                "progress" => {
+                    let value = value_of(inline, &args, &mut i);
+                    let form = match value.as_deref() {
+                        Some("auto") => Some(Progress::Auto),
+                        Some("terminal") => Some(Progress::Terminal),
+                        Some("lines") => Some(Progress::Lines),
+                        _ => None,
+                    };
+                    match form {
+                        None => wrong(&mut errors, name, "takes auto, terminal or lines"),
+                        Some(_) if progress.is_some() => {
+                            wrong(&mut errors, name, "is given twice");
+                        }
+                        form => progress = form,
+                    }
+                }
                 "tags" | "skip-tags" => {
                     let tags = match name {
                         "tags" => &mut options.tags.tags,
@@ -774,6 +840,16 @@ fn bind_over(
                 "secret-env" | "secret-file" | "secret-fd" => {
                     let value = value_of(inline, &args, &mut i);
                     secret_option(params, name, value.as_deref(), &mut options, &mut errors);
+                }
+                "secrets-fd" => {
+                    let value = value_of(inline, &args, &mut i);
+                    match value.and_then(|v| secrets::descriptor(&v)) {
+                        None => wrong(&mut errors, name, "needs the number of a file descriptor"),
+                        Some(_) if options.more_secrets.is_some() => {
+                            wrong(&mut errors, name, "is given twice");
+                        }
+                        number => options.more_secrets = number,
+                    }
                 }
                 "args-file" => {
                     let value = value_of(inline, &args, &mut i);
@@ -812,6 +888,7 @@ fn bind_over(
         g.values.push(value);
     }
 
+    options.progress = progress.unwrap_or_default();
     // The tags are those of the program, so no argument is bound.
     if list_tags {
         return match errors.is_empty() {
@@ -1438,7 +1515,7 @@ fn run_on(
         terminal,
         stdout,
         stderr,
-        style,
+        style: options.progress.style(style),
         written: Written::Json,
     };
     let programs = (program, selected.as_ref());
@@ -1459,7 +1536,7 @@ fn with_secrets(
     options: &Options,
     outside: &dyn secrets::Outside,
 ) -> Result<Vec<Option<Value>>, Vec<ArgError>> {
-    for (index, value) in secrets::obtain(shown, &options.secrets, outside)? {
+    for (index, value) in secrets::obtain(shown, &options.secrets, options.more_secrets, outside)? {
         args[index] = Some(value);
     }
     Ok(match over_hosts(params) {
@@ -1517,7 +1594,11 @@ fn run_bound(
         written,
     } = out;
     // The run starts here (tool.md, "The record of a run").
-    let run = match RunInfo::start(clock) {
+    let run = match options.run {
+        Some(ref id) => Ok(RunInfo::with_id(clock, id.clone())),
+        None => RunInfo::start(clock),
+    };
+    let run = match run {
         Ok(run) => run,
         Err(e) => {
             let _ = writeln!(stderr, "{program_name}: cannot make the id of the run: {e}");
