@@ -67,13 +67,23 @@ rcl_leave() {
 	rm -rf "$rcl_keep"
 	exit 0
 }
+# rcl_tee FILE: tee, with only three descriptors besides its input and its
+# outputs. The tee of Ubuntu 26.04 copies through two pipes of its own, and
+# ends in the middle if the second one is smaller than the first. That happens
+# when the user has as many pipes as the system allows. Here it can open one
+# pipe only, and then it reads and writes as every other tee.
+rcl_tee() (
+	exec 3>&- 4>&- 5>&- 6>&- 7>&-
+	ulimit -n 6
+	exec tee "$1"
+)
 # rcl_copy N: copies its input to the file N and to its output. An output
 # that nobody takes any longer, or a full disk, does not disturb the program.
 # The signals that end the program do not end its copies: it can still print
 # something. attach.sh ends a cat whose reader is gone and that waits for it.
 rcl_copy() {
 	trap '' HUP INT TERM
-	{ tee "$rcl_keep/$1" || rm -f "$rcl_keep/whole"; } | {
+	{ rcl_tee "$rcl_keep/$1" || rm -f "$rcl_keep/whole"; } | {
 		exec 7<&0
 		cat <&7 &
 		rcl_i=$!
