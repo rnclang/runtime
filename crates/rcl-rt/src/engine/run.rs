@@ -871,7 +871,7 @@ impl Engine<'_, '_> {
         let at = self.position(handler.pos).clone();
         self.env.event(&Event::Finished {
             time,
-            step: StepInfo::new(&at, "", control.depth),
+            step: StepInfo::new(&at, "", control.path()),
             attempt: 0,
             result: &Value::UNKNOWN,
             error: None,
@@ -897,6 +897,7 @@ impl Engine<'_, '_> {
         self.env.event(&Event::Handler {
             time,
             at: &at,
+            path: control.path(),
             name: &handler.name,
             state: "pending",
             machine: &machine,

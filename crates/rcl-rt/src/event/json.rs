@@ -12,7 +12,7 @@
 
 use std::io::{self, Write};
 
-use super::{DryEnd, Event, Outcome, Position, RunError, Sink, StepInfo, inside};
+use super::{Around, DryEnd, Event, Outcome, Position, RunError, Sink, StepInfo, inside};
 use crate::clock::Timestamp;
 use crate::engine::Diff;
 use crate::engine::tags::TagOptions;
@@ -159,10 +159,38 @@ fn of_step(kind: &str, t: Timestamp, s: &StepInfo<'_>, attempt: u32) -> Object {
     o
 }
 
+/// The field `path` (events.md, section 2), which is absent if nothing is
+/// around the step.
+fn path(o: &mut Object, path: &[Around]) {
+    if path.is_empty() {
+        return;
+    }
+    let entries: Vec<String> = path.iter().map(entry).collect();
+    o.raw("path", &format!("[{}]", entries.join(",")));
+}
+
+fn entry(around: &Around) -> String {
+    let mut o = Object::new();
+    o.str("at", &around.at.to_string());
+    iteration(&mut o, around.index, around.key.as_ref());
+    o.end()
+}
+
+/// The fields of an iteration.
+fn iteration(o: &mut Object, index: Option<usize>, key: Option<&Value>) {
+    if let Some(index) = index {
+        o.raw("index", &index.to_string());
+    }
+    if let Some(key) = key {
+        notation::write_to(o.key("key"), key);
+    }
+}
+
 /// The fields of a step, events.md, section 3, from `at`.
 pub(super) fn step(o: &mut Object, step: &StepInfo<'_>, attempt: u32) {
     o.str("at", &step.at.to_string());
-    o.raw("depth", &step.depth.to_string());
+    path(o, step.path);
+    o.raw("depth", &step.depth().to_string());
     if !step.operation.is_empty() {
         o.str("operation", step.operation);
     }
@@ -175,12 +203,7 @@ pub(super) fn step(o: &mut Object, step: &StepInfo<'_>, attempt: u32) {
     if let Some(title) = step.title {
         o.str("title", title);
     }
-    if let Some(index) = step.index {
-        o.raw("index", &index.to_string());
-    }
-    if let Some(key) = step.key {
-        notation::write_to(o.key("key"), key);
-    }
+    iteration(o, step.index, step.key);
     // A step that was skipped, or that failed before its operation
     // started, made no try.
     if attempt > 0 {
@@ -353,10 +376,12 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
         Event::Opening {
             time,
             at,
+            path: around,
             session,
             machine,
         } => {
             let mut o = head("opening", *time, Some(at));
+            path(&mut o, around);
             o.str("session", session);
             o.str("machine", machine);
             o.end()
@@ -380,11 +405,13 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
         Event::Handler {
             time,
             at,
+            path: around,
             name,
             state,
             machine,
         } => {
             let mut o = head("handler", *time, Some(at));
+            path(&mut o, around);
             o.str("name", name);
             o.str("state", state);
             o.str("machine", machine);

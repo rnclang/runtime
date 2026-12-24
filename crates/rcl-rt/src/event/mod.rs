@@ -50,6 +50,19 @@ impl fmt::Display for Position {
     }
 }
 
+/// A group, a module invocation or a hook around a step: an entry of the
+/// field `path` of an event (events.md, section 2).
+#[derive(Clone, Debug)]
+pub struct Around {
+    /// The position of the head of the step: of the group, of the
+    /// invocation, or of the step that has the hook.
+    pub at: Position,
+    /// For an iteration: its place in the collection, from 0.
+    pub index: Option<usize>,
+    /// For an iteration over a map: its key, as in [`StepInfo::key`].
+    pub key: Option<Value>,
+}
+
 /// What the events of one step have in common (events.md, section 3).
 ///
 /// A step is an operation, a module invocation, a group, or an iteration of
@@ -68,8 +81,9 @@ pub struct StepInfo<'a> {
     /// Whether the step is an operation that is a module (language.md,
     /// section 13.16), such as `package`. No event has a field for it.
     pub composed: bool,
-    /// The number of groups, module invocations and hooks around the step.
-    pub depth: usize,
+    /// The groups, module invocations and hooks around the step, from the
+    /// outermost to the innermost.
+    pub path: &'a [Around],
     /// The title of the step, if it has one.
     pub title: Option<&'a str>,
     /// For an iteration: its place in the collection, from 0.
@@ -82,25 +96,35 @@ pub struct StepInfo<'a> {
     /// Whether the step belongs to the wrapper of a run over an inventory
     /// (inventory.md, section 5). Only the event stream has such a step.
     pub wrapper: bool,
+    /// How many entries at the start of `path` are steps of the wrapper
+    /// around the entry scenario. The depth does not count them.
+    pub outer: usize,
 }
 
 impl<'a> StepInfo<'a> {
-    /// The step of the operation `operation` at `at`, at `depth`, without
+    /// The step of the operation `operation` at `at`, inside `path`, without
     /// title and machine.
-    pub fn new(at: &'a Position, operation: &'a str, depth: usize) -> StepInfo<'a> {
+    pub fn new(at: &'a Position, operation: &'a str, path: &'a [Around]) -> StepInfo<'a> {
         StepInfo {
             at,
             operation,
             module: None,
             group: false,
             composed: false,
-            depth,
+            path,
             title: None,
             index: None,
             key: None,
             machine: None,
             wrapper: false,
+            outer: 0,
         }
+    }
+
+    /// The number of groups, module invocations and hooks around the step in
+    /// the entry scenario.
+    pub fn depth(&self) -> usize {
+        self.path.len().saturating_sub(self.outer)
     }
 }
 
@@ -309,6 +333,8 @@ pub enum Event<'a> {
         time: Timestamp,
         /// The position of the name of the handler in its declaration.
         at: &'a Position,
+        /// The path of the steps of its scope ([`StepInfo::path`]).
+        path: &'a [Around],
         /// The name of the handler.
         name: &'a str,
         /// The state: `"pending"`.
@@ -322,6 +348,8 @@ pub enum Event<'a> {
         time: Timestamp,
         /// The position of the step that needs the session.
         at: &'a Position,
+        /// The path of that step ([`StepInfo::path`]).
+        path: &'a [Around],
         /// The name of the session.
         session: &'a str,
         /// The machine that the try reached or tried to reach.

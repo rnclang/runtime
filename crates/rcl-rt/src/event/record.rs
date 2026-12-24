@@ -466,6 +466,7 @@ mod tests {
             sink.event(&Event::Handler {
                 time,
                 at: &at,
+                path: &[],
                 name: "restart",
                 state: "pending",
                 machine: "local",

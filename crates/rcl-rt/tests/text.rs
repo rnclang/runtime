@@ -13,7 +13,7 @@ use rcl_rt::engine::{
 };
 use rcl_rt::engine::{Changed, Planning};
 use rcl_rt::event::text::{Style, Text};
-use rcl_rt::event::{DryEnd, Event, Position, RunStatus, Sink, StepInfo};
+use rcl_rt::event::{Around, DryEnd, Event, Position, RunStatus, Sink, StepInfo};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::Value;
@@ -300,6 +300,15 @@ fn a_step_reports_an_expression_error_once_at_the_expression() {
     }
 }
 
+/// The path of a step in a group of the entry scenario.
+fn around() -> [Around; 1] {
+    [Around {
+        at: Position::new("deploy.rcl", 1, 1),
+        index: None,
+        key: None,
+    }]
+}
+
 #[test]
 fn a_skipped_step_with_a_title() {
     // An operation can skip itself after its title was evaluated, as
@@ -319,9 +328,10 @@ fn a_skipped_step_with_a_title() {
     fields.extend([Value::MISSING; 5]);
     let result = Value::record(&rcl_rt::op::contract::EXEC_RESULT, fields);
     let at = Position::new("deploy.rcl", 3, 5);
+    let around = around();
     let step = StepInfo {
         title: Some("Unpack the archive"),
-        ..StepInfo::new(&at, "exec", 1)
+        ..StepInfo::new(&at, "exec", &around)
     };
     let mut sink = Text::new(Vec::new(), Style::default());
     let time = Timestamp::default();
@@ -372,7 +382,7 @@ fn a_module_with_the_alias_message_is_no_message() {
     let shown = |name, module, arg, end: Option<&Value>| {
         let step = StepInfo {
             module,
-            ..StepInfo::new(&at, name, 0)
+            ..StepInfo::new(&at, name, &[])
         };
         let mut sink = Text::new(Vec::new(), Style::default());
         sink.event(&Event::Started {
@@ -415,7 +425,7 @@ fn a_failure_has_the_command_of_its_own_try() {
     let at = Position::new("deploy.rcl", 3, 5);
     let step = StepInfo {
         machine: Some("10.0.0.1"),
-        ..StepInfo::new(&at, "exec", 0)
+        ..StepInfo::new(&at, "exec", &[])
     };
     let result = failed_exec();
     let sink = Mutex::new(Text::new(Vec::new(), Style::default()));
@@ -476,17 +486,18 @@ enum Told {
 fn a_failure_has_no_command_of_another_step() {
     use Told::{Failed, Started, Waits};
     let lines: Vec<Position> = (1..=3).map(|l| Position::new("a.rcl", l, 1)).collect();
-    let exec = StepInfo::new(&lines[0], "exec", 1);
+    let around = around();
+    let exec = StepInfo::new(&lines[0], "exec", &around);
     let group = StepInfo {
         group: true,
-        ..StepInfo::new(&lines[1], "group", 0)
+        ..StepInfo::new(&lines[1], "group", &[])
     };
     let module = StepInfo {
         module: Some("site.rcl"),
-        ..StepInfo::new(&lines[1], "site", 0)
+        ..StepInfo::new(&lines[1], "site", &[])
     };
-    let file = StepInfo::new(&lines[2], "file", 0);
-    let hook = StepInfo::new(&lines[2], "exec", 1);
+    let file = StepInfo::new(&lines[2], "file", &[]);
+    let hook = StepInfo::new(&lines[2], "exec", &around);
     let rows = [
         (
             "a step without a try after a process",

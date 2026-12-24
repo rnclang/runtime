@@ -36,7 +36,7 @@ use super::control::Control;
 use super::run::{Change, Engine, Scope};
 use super::{Level, SessionAddr, SessionKind, SessionRow};
 use crate::clock::{Clock, Waited, Watch};
-use crate::diag::{Code, Pos};
+use crate::diag::Code;
 use crate::event::{Event, StepInfo};
 use crate::host::{Failure, Machine, Progress};
 use crate::message::{Message, public};
@@ -439,13 +439,13 @@ fn fresh(open: &Open, below: Option<&Ready>) -> bool {
 
 /// What an opening needs from the operation that needs the session.
 pub(super) struct Need<'a> {
-    /// The position of the operation, for `opening`.
-    pub at: Pos,
     /// The limits of the try of the operation.
     pub watch: Watch<'a>,
     /// The control of the operation.
     pub control: &'a Control,
-    /// The step, for the `waiting` events between two tries.
+    /// The step, for `opening` and for the `waiting` events between two
+    /// tries. Inside an operation that is a module, it is the invocation of
+    /// that operation ([`Control::operation`]).
     pub step: StepInfo<'a>,
 }
 
@@ -732,10 +732,10 @@ impl Engine<'_, '_> {
                 .env
                 .provider
                 .open(ty, &settings, below_arg, &need.watch);
-            let at = self.position(need.at).clone();
             self.env.event(&Event::Opening {
                 time: self.env.clock.now(),
-                at: &at,
+                at: need.step.at,
+                path: need.step.path,
                 session: &session.name,
                 machine: &opened.machine,
             });

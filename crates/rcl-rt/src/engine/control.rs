@@ -1,7 +1,7 @@
 //! The control: what the function that runs a sequence passes down to
 //! everything that it starts (design/runtime.md, section 13.8).
 //!
-//! A control holds the depth for events, whether the sequence is inside an
+//! A control holds the path for events, whether the sequence is inside an
 //! operation that is a module, the target, the deadlines of the groups and
 //! module invocations around, and the end of a cleanup. A control is stopped when
 //! the run is canceled, or one of its deadlines or its cleanup has passed.
@@ -16,14 +16,15 @@ use std::sync::Arc;
 
 use super::session::Session;
 use crate::clock::Cancellation;
-use crate::diag::{Code, Pos};
+use crate::diag::Code;
+use crate::event::{Around, StepInfo};
 
 /// The control of a run of a sequence.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Control {
-    /// The number of groups, module invocations and hooks around a step,
-    /// for events (events.md, section 3).
-    pub depth: usize,
+    /// The groups, module invocations and hooks around a step, for events
+    /// (events.md, section 2).
+    path: Arc<[Around]>,
     /// The sequence is inside an operation that is a module: no step
     /// reports an event, and no invocation has a default deadline.
     pub quiet: bool,
@@ -31,9 +32,8 @@ pub(super) struct Control {
     /// works on (design/runtime.md, section 13.17). Only a control that
     /// the run did not start has none.
     target: Option<Arc<Session>>,
-    /// The invocation of the operation that is a module around the
-    /// sequence.
-    operation: Option<Pos>,
+    /// The outermost operation that is a module around the sequence.
+    operation: Option<Arc<Composed>>,
     /// The deadlines of the groups and module invocations around, as
     /// values of [`Clock::elapsed`](crate::clock::Clock).
     deadlines: Vec<i64>,
@@ -49,14 +49,35 @@ pub(super) struct Control {
     pub after_left_out: bool,
 }
 
+/// An execution of an operation that is a module, as its events name it.
+#[derive(Debug)]
+pub(super) struct Composed {
+    /// Its position, and its iteration.
+    pub step: Around,
+    /// Its name.
+    pub name: String,
+    /// Its title, if it has one.
+    pub title: Option<String>,
+}
+
 impl Control {
-    /// The control of the steps of a group, a module or a hook: one level
-    /// deeper.
-    pub fn deeper(&self) -> Control {
+    /// The control of the steps of the group, the module or the hook
+    /// `around`. A quiet control stays as it is: its steps have no events.
+    pub fn deeper(&self, around: Around) -> Control {
+        let path = if self.quiet {
+            Arc::clone(&self.path)
+        } else {
+            self.path.iter().cloned().chain([around]).collect()
+        };
         Control {
-            depth: self.depth + 1,
+            path,
             ..self.clone()
         }
+    }
+
+    /// The groups, module invocations and hooks around a step.
+    pub fn path(&self) -> &[Around] {
+        &self.path
     }
 
     /// The same control with the target `target`.
@@ -92,22 +113,27 @@ impl Control {
         }
     }
 
-    /// The same control, quiet, inside the operation that is a module at
-    /// `at`.
-    pub fn quiet(&self, at: Pos) -> Control {
+    /// The same control, quiet, inside `operation`.
+    pub fn quiet(&self, operation: Composed) -> Control {
         Control {
             quiet: true,
-            operation: self.operation.or(Some(at)),
+            operation: self.operation.clone().or(Some(Arc::new(operation))),
             ..self.clone()
         }
     }
 
-    /// The position of the invocation of the outermost operation that is a
-    /// module around the sequence, if there is one: the field `at` of the
-    /// events of a session that a step inside it opens (design/runtime.md,
-    /// section 13.20).
-    pub fn operation(&self) -> Option<Pos> {
-        self.operation
+    /// The outermost operation that is a module around the sequence, if
+    /// there is one: the step of the events of a session that a step inside
+    /// it opens (design/runtime.md, section 13.20).
+    pub fn operation(&self) -> Option<StepInfo<'_>> {
+        let operation = self.operation.as_deref()?;
+        Some(StepInfo {
+            composed: true,
+            title: operation.title.as_deref(),
+            index: operation.step.index,
+            key: operation.step.key.as_ref(),
+            ..StepInfo::new(&operation.step.at, &operation.name, &self.path)
+        })
     }
 
     /// The earliest moment of the control: of its deadlines and its
@@ -171,10 +197,10 @@ impl Control {
             end = end.min(ran);
         }
         Control {
-            depth: self.depth,
+            path: Arc::clone(&self.path),
             quiet: self.quiet,
             target: self.target.clone(),
-            operation: self.operation,
+            operation: self.operation.clone(),
             deadlines: self
                 .deadlines
                 .iter()

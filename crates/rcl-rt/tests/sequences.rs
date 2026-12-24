@@ -162,7 +162,7 @@ impl Sink for Recorder {
                     step.operation,
                     step.module.map(|m| format!("@{m}")).unwrap_or_default(),
                     step.at,
-                    step.depth,
+                    step.depth(),
                     args.join(" ")
                 )
             }
@@ -172,7 +172,7 @@ impl Sink for Recorder {
                     "finished {} {} d{} {} {}",
                     step.operation,
                     step.at,
-                    step.depth,
+                    step.depth(),
                     r.field("status").unwrap().as_str().unwrap(),
                     r.field("outcome").unwrap().as_str().unwrap(),
                 )
