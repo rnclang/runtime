@@ -9,7 +9,6 @@ use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::local::Local;
 use crate::host::{Failure, Network, Route};
-use crate::message::public;
 use crate::op::contract::{self, net_check};
 use crate::op::fs::check_range;
 use crate::say;
@@ -60,7 +59,7 @@ fn connect(cx: &OpCx<'_>, args: &Args) -> Result<(), Failure> {
                 format!("{host}:{port}")
             };
             Failure {
-                message: say!("{} was not reached: {}", public(place), failure.message),
+                message: say!("{} was not reached: {}", place, failure.message),
                 ..failure
             }
         })

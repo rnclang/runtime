@@ -124,6 +124,12 @@ impl Call {
     }
 
     /// Marks these fields of the result as sensitive.
+    /// The property `sensitive: true`.
+    fn private(mut self) -> Call {
+        self.inv = self.inv.private();
+        self
+    }
+
     fn sensitive(mut self, fields: &[&str]) -> Call {
         let fields = fields.iter().map(|f| (*f).to_owned()).collect();
         self.inv = self.inv.sensitive(fields);
@@ -867,6 +873,11 @@ fn a_port_that_accepts_a_connection_passes_the_check() {
         let (_, line, said) = ran.error.unwrap();
         assert_eq!(line, 1, "{host}");
         assert!(said.starts_with(message), "{host}: {said}");
+
+        let ran = check(host, port).private().run(&machine);
+        let (_, _, said) = ran.error.unwrap();
+        assert!(!said.contains(host), "{said}");
+        assert!(said.contains(" was not reached: "), "{said}");
     }
 }
 

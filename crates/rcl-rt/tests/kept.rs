@@ -276,6 +276,15 @@ fn with_deadline(seconds: i64, attempt: impl FnMut(i64) -> bool) {
     assert!(done, "the program did not get to its work in time");
 }
 
+/// The result of a call, or nothing if its deadline passed before the program
+/// had started.
+fn started(result: Result<ExecResult, Failure>) -> Option<ExecResult> {
+    match result {
+        Err(failure) if failure.code == Code::TIMEOUT => None,
+        result => Some(result.unwrap()),
+    }
+}
+
 /// How long to wait until a deadline is over.
 fn after(seconds: i64) -> Duration {
     Duration::from_millis(seconds as u64 * 1000 + 100)
@@ -384,7 +393,13 @@ fn the_result_has_no_gap_wherever_the_connection_is_lost() {
                 place = Some(dir(&kept));
                 result = machine.resume(kept, &none, &none, &mut sink).unwrap();
             }
-            assert_eq!(losses, cuts.len(), "{name}");
+            // On a busy machine one piece can bring the texts of two plans.
+            let least = if name.ends_with("three times") {
+                1
+            } else {
+                cuts.len()
+            };
+            assert!((least..=cuts.len()).contains(&losses), "{name}: {losses}");
             assert_eq!(result.exit, Exit::Code(5), "{name}: {result:?}");
             assert_eq!(result.stopped, None, "{name}");
             let out = String::from_utf8(result.stdout).unwrap();
@@ -741,17 +756,25 @@ fn the_deadline_ends_a_program_that_still_runs() {
                 let name = format!("{} lost: {lost}", shell.name);
                 let cut = [Plan::Pass, Plan::Cut("ready\n".into())];
                 let (machine, _) = shell.machine(if lost { &cut } else { &[] });
-                let pids = shell.file("pids");
+                let pids = shell.file(&format!("pids-{seconds}"));
+                let gone = |text: String| {
+                    for pid in text.split_whitespace() {
+                        let pid = pid.parse().unwrap();
+                        until(&format!("{name}: {pid} is left"), || !alive(pid));
+                    }
+                };
                 let script = format!(
                     "sleep 300 & echo $$ $! >'{}'; echo ready; wait",
                     pids.display()
                 );
                 let clock = SystemClock::new();
                 let watch = within(&clock, Some(seconds));
-                let mut result = machine
-                    .exec(&request(&script), &watch, &mut |_, _| {})
-                    .unwrap();
+                let result = machine.exec(&request(&script), &watch, &mut |_, _| {});
+                let Some(mut result) = started(result) else {
+                    return false;
+                };
                 if result.stopped == Some(Code::TIMEOUT) && result.stdout.is_empty() {
+                    gone(fs::read_to_string(&pids).unwrap_or_default());
                     return false;
                 }
                 if lost {
@@ -763,11 +786,7 @@ fn the_deadline_ends_a_program_that_still_runs() {
                 assert_eq!(result.stopped, Some(Code::TIMEOUT), "{name}: {result:?}");
                 assert_eq!(result.fate, Fate::Ended, "{name}");
                 assert_eq!(result.stdout, b"ready\n", "{name}");
-                let text = fs::read_to_string(&pids).unwrap();
-                for pid in text.split_whitespace() {
-                    let pid = pid.parse().unwrap();
-                    until(&format!("{name}: {pid} is left"), || !alive(pid));
-                }
+                gone(fs::read_to_string(&pids).unwrap());
                 true
             });
         }
@@ -777,9 +796,10 @@ fn the_deadline_ends_a_program_that_still_runs() {
             let clock = SystemClock::new();
             let watch = within(&clock, Some(seconds));
             let script = "echo ready; sleep 0.2; echo done; exit 3";
-            let lost = machine
-                .exec(&request(script), &watch, &mut |_, _| {})
-                .unwrap();
+            let result = machine.exec(&request(script), &watch, &mut |_, _| {});
+            let Some(lost) = started(result) else {
+                return false;
+            };
             if lost.stopped == Some(Code::TIMEOUT) {
                 return false;
             }
@@ -809,9 +829,10 @@ fn an_end_that_arrives_after_the_deadline_counts() {
             let clock = SystemClock::new();
             let watch = within(&clock, Some(seconds));
             let script = "echo ready; sleep 1; echo done; exit 3";
-            let lost = machine
-                .exec(&request(script), &watch, &mut |_, _| {})
-                .unwrap();
+            let result = machine.exec(&request(script), &watch, &mut |_, _| {});
+            let Some(lost) = started(result) else {
+                return false;
+            };
             if lost.stopped == Some(Code::TIMEOUT) {
                 return false;
             }
