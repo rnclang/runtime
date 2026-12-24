@@ -427,7 +427,7 @@ a session, or null. That setting is no argument of the step of the kind
 |---|---|---|---|---|
 | `rcl_session_local` | `core/local` | | | The machine of the program. It is always ready, reports no event and is never closed. The target of the entry scenario is such a session, which no table names. |
 | `rcl_session_sudo` | `core/sudo` | `via`, `user`, `password`, `connectTimeout` | `via` | Runs every command of the session below as `user` through `sudo`, and tests the elevation once when it opens. Without `via` it works through the target. The machine is `user@<machine below>`. |
-| `rcl_session_ssh` | `ssh/ssh` | `host`, `port`, `user`, `os`, `identity`, `passphrase`, `password`, `agent`, `verify`, `knownHosts`, `hostKey`, `via`, `connectTimeout`, `keepAlive` | `via` | Connects to `host` over SSH, through the `ssh` session of `via` if it is given, checks the key of the machine, logs in with the key, the agent or the password, and reads the name of the kernel. The machine is `host`. |
+| `rcl_session_ssh` | `ssh/ssh` | `host`, `port`, `user`, `os`, `identity`, `passphrase`, `password`, `agent`, `verify`, `knownHosts`, `hostKey`, `via`, `connectTimeout`, `reconnectTimeout`, `keepAlive` | `via` | Connects to `host` over SSH, through the `ssh` session of `via` if it is given, checks the key of the machine, logs in with the key, the agent or the password, and reads the name of the kernel. The machine is `host`. |
 
 ## Symbol of the selection
 
