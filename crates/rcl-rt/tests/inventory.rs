@@ -481,7 +481,7 @@ fn errors_of_a_converted_inventory() {
     let layout = "the converted inventory has another layout: runcil and the program do not fit \
                   together";
     let good = converted("hosts: {}\n");
-    let rows: [(&[&str], &str, String); 8] = [
+    let rows: [(&[&str], &str, String); 10] = [
         (
             &["--runcil:inventory"],
             &good,
@@ -512,6 +512,17 @@ fn errors_of_a_converted_inventory() {
         (
             &["--runcil:inventory=7"],
             r#"{"path":"a","text":"hosts: {}","places":[[1,"a"]],"hosts":[]}"#,
+            layout.to_owned(),
+        ),
+        // No list is not an empty one.
+        (
+            &["--runcil:inventory=7"],
+            r#"{"path":"a","text":"hosts: {}","places":[],"hosts":null}"#,
+            layout.to_owned(),
+        ),
+        (
+            &["--runcil:inventory=7"],
+            r#"{"path":"a","text":"hosts: {}","places":{},"hosts":[]}"#,
             layout.to_owned(),
         ),
         // An error in a line has the place from which the line comes.

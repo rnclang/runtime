@@ -92,7 +92,11 @@ impl Converted {
         };
         let document = json::parse_placed(text).ok()?;
         let members: BTreeMap<_, _> = document.root().members().map(|(k, _, v)| (k, v)).collect();
-        let places = members.get("places")?.items().map(|place| {
+        let array = |name| {
+            let member = *members.get(name)?;
+            matches!(member.node, Node::Array(_)).then(|| member.items())
+        };
+        let places = array("places")?.map(|place| {
             let [from, file, at] = place.items().collect::<Vec<_>>().try_into().ok()?;
             Some((line(from)?, Position::new(string(file)?, line(at)?, 1)))
         });
@@ -100,7 +104,7 @@ impl Converted {
             path: string(*members.get("path")?)?,
             text: string(*members.get("text")?)?,
             places: places.collect::<Option<_>>()?,
-            hosts: (members.get("hosts")?.items().map(string)).collect::<Option<_>>()?,
+            hosts: array("hosts")?.map(string).collect::<Option<_>>()?,
         })
     }
 }
