@@ -32,7 +32,8 @@ use rcl_rt::value::Value;
 use rcl_rt::{Code, EvalError, say};
 
 /// A type that reaches its machine by the setting `host`, as `ssh` does.
-struct Remote(&'static SessionInfo);
+/// It waits for a machine for the time of its second part.
+struct Remote(&'static SessionInfo, Option<i64>);
 
 /// The settings of the types of the test.
 const SETTINGS: &[Setting] = &[
@@ -79,8 +80,9 @@ static SERIAL_INFO: SessionInfo = SessionInfo {
     concurrent: false,
 };
 
-static REMOTE: Remote = Remote(&REMOTE_INFO);
-static SERIAL: Remote = Remote(&SERIAL_INFO);
+static REMOTE: Remote = Remote(&REMOTE_INFO, None);
+static PATIENT: Remote = Remote(&REMOTE_INFO, Some(20 * SECOND));
+static SERIAL: Remote = Remote(&SERIAL_INFO, None);
 
 impl SessionType for Remote {
     fn info(&self) -> &'static SessionInfo {
@@ -89,6 +91,10 @@ impl SessionType for Remote {
 
     fn open(&self, _: &Bound, _: Below<'_>, _: &Watch<'_>, _: &Means) -> Opened {
         unreachable!("the provider of the test opens every session")
+    }
+
+    fn reconnect_timeout(&self, _: &Bound) -> Option<i64> {
+        self.1
     }
 }
 
@@ -1007,6 +1013,134 @@ fn a_lost_session_without_reconnect_stays_lost() {
         "0s finished where main.rcl:3:1 - \"failed\" \"notStarted\""
     );
     assert_eq!(lab.log(), ["open tty0"]);
+}
+
+/// A row of `sessions` named `name` that waits for its machine for 20s.
+fn patient(name: &str) -> SessionRow {
+    SessionRow::new(SessionKind::Managed, name, Some(&PATIENT))
+}
+
+/// A script for `web01`: the first opening succeeds, and `away` tries fail.
+fn away(tries: usize) -> Lab {
+    let failures = vec![("web01", Some(Code::HOST_UNREACHABLE)); tries];
+    Lab {
+        script: Mutex::new([vec![("web01", None)], failures].concat()),
+        ..Lab::default()
+    }
+}
+
+/// `where` at `line` that loses the connection of the row `session`.
+fn losing(line: u32, session: SessionAddr) -> Step {
+    let step = failing(line, Code::CONNECTION_LOST).target(session);
+    Step::Invoke(step.policy(Policy::AllowFail, lit(at(line), Value::TRUE)))
+}
+
+/// Only the lines of openings and waits.
+fn openings(lines: &[String]) -> Vec<&str> {
+    let of_session = |l: &&str| l.contains("opening") || l.contains("waiting");
+    lines
+        .iter()
+        .map(String::as_str)
+        .filter(of_session)
+        .collect()
+}
+
+/// Operations at the same time wait for one opening after a loss, and the
+/// timeout of each of them stands still meanwhile (sessions.md, section 6.3;
+/// execution.md, section 3.5).
+#[test]
+fn timeouts_stand_still_while_a_lost_session_opens_again() {
+    let limited = |line| {
+        let limit = lit(at(line), Value::duration(2 * SECOND));
+        let time = lit(at(line), Value::duration(SECOND));
+        let step = here(line).arg("time", time).unwrap().target(outer(0));
+        Step::Invoke(step.policy(Policy::Timeout, limit))
+    };
+    let group = steps(vec![], (3..=5).map(limited).collect());
+    let p = program(steps(
+        vec![patient("web")],
+        vec![
+            bind(0, 1, "web01"),
+            losing(2, row(0)),
+            Step::Invoke(
+                Invocation::group(Arc::new(group), at(6)).concurrency(lit(at(6), Value::int(3))),
+            ),
+        ],
+    ));
+    let lab = away(3);
+    let (result, lines) = go(&p, &lab, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+    assert_eq!(lab.log().len(), 1 + 4 + 1, "{lines:#?}");
+    let started = lines.iter().filter(|l| l.starts_with("14s started where"));
+    assert_eq!(started.count(), 3, "{lines:#?}");
+}
+
+/// After a loss the tries go on every ten seconds until the time is over.
+/// Then an opening makes three tries, as a first one does. An opening that
+/// a deadline around the operation ended does not count as one that failed.
+#[test]
+fn a_session_waits_for_a_lost_machine_until_its_time_is_over() {
+    let inside = |line| {
+        let group = steps(vec![], vec![Step::Invoke(here(line).target(outer(0)))]);
+        let limit = lit(at(line), Value::duration(2 * SECOND));
+        Invocation::group(Arc::new(group), at(line)).policy(Policy::Timeout, limit)
+    };
+    let tolerated =
+        |i: Invocation, line| Step::Invoke(i.policy(Policy::AllowFail, lit(at(line), Value::TRUE)));
+    let three = [
+        "0s opening web web01",
+        "0s waiting web 1s",
+        "1s opening web web01",
+    ];
+    let rows: [(&str, Vec<Step>, Vec<&str>); 2] = [
+        (
+            "two operations",
+            vec![
+                tolerated(here(3).target(row(0)), 3),
+                tolerated(here(4).target(row(0)), 4),
+            ],
+            vec![
+                "1s waiting web 3s",
+                "4s opening web web01",
+                "4s waiting web 10s",
+                "14s opening web web01",
+                "14s opening web web01",
+                "14s waiting web 1s",
+                "15s opening web web01",
+                "15s waiting web 3s",
+                "18s opening web web01",
+            ],
+        ),
+        (
+            "a deadline around the first one",
+            vec![
+                tolerated(inside(3), 3),
+                tolerated(here(4).target(row(0)), 4),
+            ],
+            vec![
+                "1s waiting web 3s",
+                "2s opening web web01",
+                "2s waiting web 1s",
+                "3s opening web web01",
+                "3s waiting web 3s",
+                "6s opening web web01",
+                "6s waiting web 10s",
+                "16s opening web web01",
+            ],
+        ),
+    ];
+    for (name, after, want) in rows {
+        let mut all = vec![bind(0, 1, "web01"), losing(2, row(0))];
+        all.extend(after);
+        let p = program(steps(vec![patient("web")], all));
+        let (_, lines) = go(&p, &away(20), &Virtual::new());
+        let shown: Vec<String> = openings(&lines)
+            .iter()
+            .skip(1)
+            .map(|l| l.split(" main.rcl").next().unwrap_or(l).to_owned())
+            .collect();
+        assert_eq!(shown, [&three[..], &want[..]].concat(), "{name}");
+    }
 }
 
 /// Operations on several threads that need one session wait for one

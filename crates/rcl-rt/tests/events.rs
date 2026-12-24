@@ -203,6 +203,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
             attempt: 1,
             wait: 1_500_000_000,
             session: Some("web"),
+            remaining: Some(299_000_000_000),
         },
         Event::Opening {
             time: EPOCH,
@@ -345,6 +346,7 @@ fn minutes(style: Style, seconds: i64, wait: bool) -> String {
             attempt: 1,
             wait: SECOND,
             session: None,
+            remaining: None,
         });
         beats(&mut sink, 120);
     }

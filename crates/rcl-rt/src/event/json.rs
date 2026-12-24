@@ -340,11 +340,15 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
             attempt,
             wait,
             session,
+            remaining,
         } => {
             let mut o = of_step("waiting", *time, s, *attempt);
             o.str("wait", &format_duration(*wait));
             if let Some(session) = session {
                 o.str("session", session);
+            }
+            if let Some(remaining) = remaining {
+                o.str("remaining", &format_duration(*remaining));
             }
             o.end()
         }

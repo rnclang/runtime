@@ -472,6 +472,35 @@ fn a_failure_has_the_command_of_its_own_try() {
     assert_eq!(commands, want, "{got}");
 }
 
+/// One line says that the run waits for a machine, at the first wait after a
+/// loss. A first opening and a wait of the policy show nothing.
+#[test]
+fn a_wait_for_a_lost_machine_has_one_line() {
+    let position = Position::new("a.rcl", 4, 1);
+    let step = StepInfo::new(&position, "exec", &[]);
+    let mut sink = Text::new(Vec::new(), Style::default());
+    for (attempt, session, remaining) in [
+        (1, None, None),
+        (1, Some("web"), None),
+        (1, Some("web"), Some(300_000_000_000)),
+        (2, Some("web"), Some(299_000_000_000)),
+        (3, Some("web"), Some(296_000_000_000)),
+    ] {
+        sink.event(&Event::Waiting {
+            time: Timestamp::default(),
+            step,
+            attempt,
+            wait: 1_000_000_000,
+            session,
+            remaining,
+        });
+    }
+    assert_eq!(
+        String::from_utf8(sink.into_inner()).unwrap(),
+        "waiting for the machine of the session web: the connection was lost (up to 5m00s)\n"
+    );
+}
+
 /// What the text sink is told about a step.
 #[derive(Clone, Copy)]
 enum Told {
@@ -558,6 +587,7 @@ fn a_failure_has_no_command_of_another_step() {
                     attempt: 1,
                     wait: 1_000_000_000,
                     session: None,
+                    remaining: None,
                 }),
                 Failed => sink.event(&Event::Finished {
                     time,

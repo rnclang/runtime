@@ -616,11 +616,31 @@ impl<W: Write + Send> Text<W> {
             }
             // The step can fail while it waits, with the command of its
             // last try.
-            Event::Waiting { step, .. } => {
+            Event::Waiting {
+                step,
+                attempt,
+                session,
+                remaining,
+                ..
+            } => {
                 if let Some(running) = self.running.iter_mut().find(|r| r.is(step)) {
                     running.waits = true;
                 }
-                Ok(())
+                match (session, remaining) {
+                    // One line for a wait that can be long.
+                    (Some(session), Some(remaining)) if *attempt == 1 => {
+                        self.clear()?;
+                        let indent = "  ".repeat(step.depth());
+                        let word = self.paint("33", "waiting");
+                        let time = elapsed(*remaining);
+                        writeln!(
+                            self.out,
+                            "{indent}{word} for the machine of the session {session}: the connection was lost (up to {time})"
+                        )?;
+                        self.out.flush()
+                    }
+                    _ => Ok(()),
+                }
             }
             Event::Unwritten { message, .. } => {
                 self.clear()?;

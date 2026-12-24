@@ -347,6 +347,14 @@ pub trait SessionType: Send + Sync {
         watch: &Watch<'_>,
         means: &Means,
     ) -> Opened;
+
+    /// How long a session with these settings waits for its machine after its
+    /// connection was lost, in nanoseconds. `None` for a type without a
+    /// connection of its own.
+    fn reconnect_timeout(&self, settings: &Settings) -> Option<i64> {
+        let _ = settings;
+        None
+    }
 }
 
 /// What the session types of one run share, such as the driver of the SSH

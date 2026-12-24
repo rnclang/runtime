@@ -304,6 +304,21 @@ error: unexpected argument "s": release takes one value"#,
             "error: the options --history and --no-history exclude each other",
         ),
         (
+            "--reconnect-timeout with a number",
+            &["r", "--reconnect-timeout=15"],
+            "error: the option --reconnect-timeout needs a duration such as 15m",
+        ),
+        (
+            "--reconnect-timeout with a time before zero",
+            &["r", "--reconnect-timeout=-15m"],
+            "error: the option --reconnect-timeout needs a duration such as 15m",
+        ),
+        (
+            "--reconnect-timeout twice",
+            &["r", "--reconnect-timeout", "15m", "--reconnect-timeout=1h"],
+            "error: the option --reconnect-timeout is given twice",
+        ),
+        (
             "--exit-code without --dry-run",
             &["r", "--exit-code"],
             "error: the option --exit-code needs --dry-run",
@@ -785,6 +800,9 @@ Options:
   --history <path>    Write the record of the run into this directory
   --list-tags         Print the tags of the scenario and run nothing
   --no-history        Write no record of the run
+  --reconnect-timeout <time>
+                      How long to wait for a machine whose connection was lost,
+                      such as 15m
   --run-handlers      Make every handler of the run count as notified
   --skip-tags <list>  Leave out the steps with one of these tags
   --tags <list>       Perform only the steps with one of these tags, separated by

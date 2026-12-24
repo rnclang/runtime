@@ -8,6 +8,7 @@
 //! output of the invocation, the hooks, `notify` and the publication are
 //! the same code for all of them.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -37,6 +38,10 @@ use crate::ops;
 use crate::say;
 use crate::session::Settings;
 use crate::value::{Kind, RecordType, Value};
+
+/// How many further tries an execution gets because an `ssh` session lost its
+/// connection (execution.md, section 3.2).
+const LOSSES: u32 = 3;
 
 /// The common fields of a result (operations.md, section 1.1).
 struct Common {
@@ -692,10 +697,9 @@ impl Engine<'_, '_> {
 
         // 5. The tries. A try runs until the earliest of the deadline of
         // the execution and the moments of its control.
-        let limit = [bound.deadline, control.limit()]
-            .into_iter()
-            .flatten()
-            .min();
+        let mut bound = bound;
+        let earliest = |own: Option<i64>| own.into_iter().chain(control.limit()).min();
+        let mut limit = earliest(bound.deadline);
         // The steps of the cleanup that the cancellation started wait on a
         // clock that the cancellation no longer stops.
         let cleanup_clock = InCleanup(self.env.clock);
@@ -704,10 +708,14 @@ impl Engine<'_, '_> {
         } else {
             self.env.clock
         };
-        let watch = Watch {
+        let mut watch = Watch {
             clock,
             deadline: limit,
         };
+        // The losses of the connection that gave a further try, and how many
+        // of them ended a try (execution.md, section 3.2).
+        let mut losses: u32 = 0;
+        let mut lost_tries: u32 = 0;
         let stop_code = |engine: &Engine<'_, '_>| engine.stop_of(control).unwrap_or(Code::TIMEOUT);
         let mut tries: u32 = 0;
         // `changed` over the tries before the last one.
@@ -748,8 +756,18 @@ impl Engine<'_, '_> {
                         watch,
                         control,
                         step: control.operation().unwrap_or(step),
+                        still: true,
+                        since: Cell::new(None),
+                        stood: Cell::new(0),
                     };
-                    Some(self.ready(session, &need))
+                    let ready = self.ready(session, &need);
+                    let stood = need.stood.get();
+                    if stood > 0 {
+                        bound.deadline = bound.deadline.map(|d| d.saturating_add(stood));
+                        limit = earliest(bound.deadline);
+                        watch.deadline = limit;
+                    }
+                    Some(ready)
                 }
                 _ => None,
             };
@@ -815,13 +833,18 @@ impl Engine<'_, '_> {
                             }
                             Ok(true) => break,
                             Err(failure) => {
-                                if let Some(previous) = &last {
-                                    before = aggregate(before, previous.changed);
-                                }
                                 if let (Some(session), Some(ready), Code::CONNECTION_LOST) =
                                     (&places.target, &ready, failure.code)
                                 {
                                     session.lose(ready);
+                                    // The check is made again. It is no try.
+                                    if losses < LOSSES && self.patience(session) > 0 {
+                                        losses += 1;
+                                        continue;
+                                    }
+                                }
+                                if let Some(previous) = &last {
+                                    before = aggregate(before, previous.changed);
                                 }
                                 // The process does not start, however far
                                 // the check itself got.
@@ -935,11 +958,20 @@ impl Engine<'_, '_> {
             // A setting of a session that failed inside the sequence is a
             // failure of the binding, which is never tried again.
             let binding = end.inner.as_ref().is_some_and(|f| f.binding);
+            // The network failed, and not the operation.
+            let lost = losses < LOSSES
+                && !end.stream_lost
+                && matches!(inv.body, Body::Op(_))
+                && matches!(&end.failure, Some(f) if f.code == Code::CONNECTION_LOST)
+                && places
+                    .target
+                    .as_ref()
+                    .is_some_and(|session| self.patience(session) > 0);
             let again = match &end.failure {
                 None => false,
                 Some(_) if cause.is_some() || binding => false,
                 Some(f) => {
-                    i64::from(tries) < attempts
+                    (lost || i64::from(tries - lost_tries) < attempts)
                         && retried(f.code)
                         && !f.explicit
                         && (f.progress != Progress::Unknown || self.safe_to_repeat(inv, &bind))
@@ -949,13 +981,18 @@ impl Engine<'_, '_> {
             if !again {
                 break;
             }
+            if lost {
+                losses += 1;
+                lost_tries += 1;
+            }
             // A try starts only under a control that is not stopped, also
             // by the cancellation, which is no deadline of the watch.
             if watch.passed() || self.stop_of(control).is_some() {
                 last = Some(expired(last, stop_code(self)));
                 break;
             }
-            if bound.delay > 0 {
+            // The opening of the session waits for the machine.
+            if bound.delay > 0 && !lost {
                 if !control.quiet {
                     let at = self.position(inv.pos).clone();
                     let time = self.env.clock.now();
@@ -965,6 +1002,7 @@ impl Engine<'_, '_> {
                         attempt: tries,
                         wait: bound.delay,
                         session: None,
+                        remaining: None,
                     });
                 }
                 match watch.wait(bound.delay) {
@@ -1687,6 +1725,9 @@ impl Engine<'_, '_> {
                     watch,
                     control,
                     step: control.operation().unwrap_or(info),
+                    still: false,
+                    since: Cell::new(None),
+                    stood: Cell::new(0),
                 };
                 let streams = TryStreams {
                     engine: &*self,
