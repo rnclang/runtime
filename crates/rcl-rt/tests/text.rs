@@ -482,9 +482,10 @@ fn a_wait_for_a_lost_machine_has_one_line() {
     for (attempt, session, remaining) in [
         (1, None, None),
         (1, Some("web"), None),
-        (1, Some("web"), Some(300_000_000_000)),
+        (1, Some("web"), Some(299_999_999_178)),
         (2, Some("web"), Some(299_000_000_000)),
         (3, Some("web"), Some(296_000_000_000)),
+        (1, Some("db"), Some(15_000_000_000)),
     ] {
         sink.event(&Event::Waiting {
             time: Timestamp::default(),
@@ -497,7 +498,8 @@ fn a_wait_for_a_lost_machine_has_one_line() {
     }
     assert_eq!(
         String::from_utf8(sink.into_inner()).unwrap(),
-        "waiting for the machine of the session web: the connection was lost (up to 5m00s)\n"
+        "waiting for the machine of the session web: the connection was lost (up to 5m00s)\n\
+         waiting for the machine of the session db: the connection was lost (up to 15s)\n"
     );
 }
 

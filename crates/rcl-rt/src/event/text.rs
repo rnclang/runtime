@@ -632,7 +632,12 @@ impl<W: Write + Send> Text<W> {
                         self.clear()?;
                         let indent = "  ".repeat(step.depth());
                         let word = self.paint("33", "waiting");
-                        let time = elapsed(*remaining);
+                        // Whole seconds: 4m59.999s are five minutes.
+                        let secs = remaining.saturating_add(999_999_999) / 1_000_000_000;
+                        let time = match secs {
+                            0..60 => format!("{secs}s"),
+                            _ => elapsed(secs * 1_000_000_000),
+                        };
                         writeln!(
                             self.out,
                             "{indent}{word} for the machine of the session {session}: the connection was lost (up to {time})"
