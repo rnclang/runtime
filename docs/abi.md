@@ -1106,8 +1106,10 @@ task links in both link modes, `merged` and `objects` (docs/pack.md). It
 also links `crates/rcl-rt-pack/tests/message.ll`, which uses `message` and
 not `exec`, and fails if that program holds a symbol of `exec`
 (`rcl_op_exec` or an item of `rcl_rt::op::exec`), or if the program of
-`abi.ll` holds none. Only the program of
-`crates/rcl-rt-pack/tests/net.ll` sends requests, and only the program of
+`abi.ll` holds none. It gives `message.ll` the digest of another layout too
+(docs/pack.md, section "Files") and fails if a link mode accepts it. Only
+the program of `crates/rcl-rt-pack/tests/net.ll` sends requests, and only
+the program of
 `crates/rcl-rt-pack/tests/ssh.ll` opens an ssh session, so the task also
 fails if another one holds the ssh client or the https client: 16 KiB or
 more of functions named after the crates `russh`, `tokio`, `rustls`,

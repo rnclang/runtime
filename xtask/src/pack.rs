@@ -200,8 +200,13 @@ pub fn build(target: &Target, variant: Variant) -> Result<PathBuf> {
     let abi = module.abi()?;
     module.check_operations()?;
     check_world(&bin, &dir, &ir, variant)?;
-    write(&dir.join("abi.ll"), &module.declarations(abi))?;
     write(&dir.join("abi.json"), &json_text(&module.abi_json(abi)))?;
+    let layout = layout_symbol(&sha256(&dir.join("abi.json"))?);
+    define_layout(&bin, target, &module, &layout, &rt.bitcode, &dir)?;
+    write(
+        &dir.join("abi.ll"),
+        &(module.declarations(abi) + &layout_reference(&layout)),
+    )?;
     if target.darwin() {
         let work = rt.bitcode.with_file_name("whole.dylib");
         write(
@@ -452,11 +457,7 @@ fn compile(
 /// file. Without such libraries the archive is empty.
 fn native(bin: &Path, target: &Target, libs: &[PathBuf], dir: &Path) -> Result<()> {
     let ar = bin.join("llvm-ar");
-    let format = if target.darwin() {
-        "--format=darwin"
-    } else {
-        "--format=gnu"
-    };
+    let format = archive_format(target);
     let archive = dir.join("rt-native.a");
     // `L` adds the members of each archive in the place of the archive.
     // llvm-ar writes the time 0 and the owner 0 by default.
@@ -484,6 +485,68 @@ fn native(bin: &Path, target: &Target, libs: &[PathBuf], dir: &Path) -> Result<(
         return Err(format!("rt.a still holds objects of rt-native.a: {left:?}"));
     }
     Ok(())
+}
+
+/// The option of `llvm-ar` for the format of the archives of `target`.
+fn archive_format(target: &Target) -> &'static str {
+    if target.darwin() {
+        "--format=darwin"
+    } else {
+        "--format=gnu"
+    }
+}
+
+/// The name of the symbol that stands for the layout of the interface, from
+/// the SHA-256 of `abi.json`, which holds all that a generated module knows
+/// about the runtime.
+fn layout_symbol(digest: &str) -> String {
+    format!("rcl_layout_{digest}")
+}
+
+/// Adds an object that defines the symbol `layout` to `rt-native.a`, which
+/// both link modes name. `bitcode` is a file of the build directory, where
+/// the object is made.
+fn define_layout(
+    bin: &Path,
+    target: &Target,
+    module: &Module,
+    layout: &str,
+    bitcode: &Path,
+    dir: &Path,
+) -> Result<()> {
+    let source = bitcode.with_file_name("rcl_layout.ll");
+    let object = bitcode.with_file_name("rcl_layout.o");
+    write(
+        &source,
+        &format!(
+            "source_filename = \"rcl_layout\"\ntarget datalayout = \"{}\"\ntarget triple = \"{}\"\n\n@{layout} = constant i8 0\n",
+            module.datalayout, module.triple
+        ),
+    )?;
+    run(Command::new(bin.join("llc"))
+        .arg("-filetype=obj")
+        .arg(&source)
+        .arg("-o")
+        .arg(&object))?;
+    run(Command::new(bin.join("llvm-ar"))
+        .arg(archive_format(target))
+        .arg("qc")
+        .arg(dir.join("rt-native.a"))
+        .arg(&object))?;
+    Ok(())
+}
+
+/// The end of `abi.ll`: a reference to the symbol `layout`. `llvm.used`
+/// keeps it in the program, so a link with a pack of another layout fails
+/// and names the symbol. `llvm.used` alone would not do: LLVM writes no
+/// reference for a declaration that it lists.
+fn layout_reference(layout: &str) -> String {
+    format!(
+        "; The layout that this module is made for: the SHA-256 of abi.json. Only a pack with the same layout defines the symbol.\n\
+         @{layout} = external constant i8\n\
+         @rcl_layout = internal constant ptr @{layout}\n\
+         @llvm.used = appending global [1 x ptr] [ptr @rcl_layout], section \"llvm.metadata\"\n"
+    )
 }
 
 /// The names of the members of an archive, read with the program `ar`.
