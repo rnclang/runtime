@@ -15,7 +15,7 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::keep::{Keeping, State, Told, Word};
+use super::keep::{Keeping, State, Told, Word, never_started};
 use super::{COMMAND, Channel, Event, Input, KILL, POLL, Script, Transport, empty, how, with_said};
 use crate::clock::{SystemClock, Watch};
 use crate::diag::Code;
@@ -641,10 +641,10 @@ impl Call {
             (_, Some(State::Absent(system))) => {
                 self.let_go();
                 let kept = kept(&self).unwrap_or_default();
-                if kept.started || system.is_empty() || system != kept.system {
-                    return Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone)));
+                if never_started(&kept, &system) {
+                    return Err(kept.not_started());
                 }
-                Err(kept.not_started())
+                Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone)))
             }
             (Some(End::Lost(_)), _) => Ok(Some(self.lost_connection())),
             (_, Some(State::Lost)) => {

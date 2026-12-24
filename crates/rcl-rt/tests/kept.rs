@@ -388,8 +388,70 @@ fn a_program_that_did_not_start_cannot_start_any_more() {
             assert_eq!(failure.progress, Progress::NotStarted, "{name}");
             line.deliver();
             assert!(!runs.exists(), "{name}: the program started");
-            fs::remove_dir(&place).unwrap_or_else(|e| panic!("{name}: {e}"));
+            fs::remove_dir_all(&place).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+    }
+}
+
+/// The rest of a large output starts at the right byte, wherever the loss
+/// was.
+#[test]
+fn a_large_output_goes_on_at_the_right_byte() {
+    let whole: String = (1..=30000).map(|n| format!("{n}\n")).collect();
+    for shell in shells("large") {
+        for cut in ["\n9\n", "\n13000\n", "\n29999\n"] {
+            let name = format!("{} {cut:?}", shell.name);
+            let (machine, _) = shell.machine(&[Plan::Pass, Plan::Cut(cut.to_owned())]);
+            let script = "i=0; while [ $i -lt 30000 ]; do i=$((i+1)); echo $i; done; sleep 0.3";
+            let lost = kept(exec(&machine, &request(script)).unwrap());
+            let result = resume(&machine, lost).unwrap();
+            assert_eq!(result.exit, Exit::Code(0), "{name}");
+            assert!(
+                result.stdout == whole.as_bytes(),
+                "{name}: the output differs"
+            );
+        }
+    }
+}
+
+/// The answer that the program did not start can be lost too. The next call
+/// gives it again.
+#[test]
+fn the_answer_that_nothing_started_can_be_lost_too() {
+    for shell in shells("again") {
+        let plans = [Plan::Pass, Plan::Never, Plan::Cut(String::new())];
+        let (machine, _) = shell.machine(&plans);
+        let lost = kept(exec(&machine, &request("echo done")).unwrap());
+        let place = dir(&lost);
+        let lost = kept(resume(&machine, lost).unwrap());
+        until("the lost call does nothing", || place.join("none").exists());
+        let failure = resume(&machine, lost).unwrap_err();
+        assert_eq!(failure.progress, Progress::NotStarted, "{}", shell.name);
+        fs::remove_dir_all(&place).unwrap();
+    }
+}
+
+/// The program ran, nobody heard of its start, and the machine has removed
+/// its directory by the time that the engine asks, as after a laptop slept.
+/// The engine must not take that for a program that did not start.
+#[test]
+fn a_directory_that_is_too_old_proves_nothing() {
+    for shell in shells("old") {
+        let (machine, _) = shell.machine(&[Plan::Pass, Plan::Cut(String::new())]);
+        let runs = shell.file("runs");
+        let mut request = request(&format!("echo run >>'{}'", runs.display()));
+        request.keep = Some(Keep {
+            hold: Duration::from_secs(1),
+            private: false,
+        });
+        let lost = kept(exec(&machine, &request).unwrap());
+        let place = dir(&lost);
+        // The loss can be faster than the shell. Then nothing starts.
+        std::thread::sleep(Duration::from_millis(1100));
+        until("the directory stays", || !place.exists());
+        let result = resume(&machine, lost).unwrap();
+        assert_eq!(result.fate, Fate::Gone, "{}: {result:?}", shell.name);
+        fs::remove_dir_all(&place).unwrap();
     }
 }
 
@@ -579,7 +641,7 @@ fn a_machine_that_cannot_keep_a_process_runs_it_directly() {
         fs::create_dir(&tools).unwrap();
         symlink(shell.file("sh"), tools.join("sh")).unwrap();
         for tool in [
-            "cat", "mkdir", "rm", "sleep", "ps", "sysctl", "tail", "wc", "stat",
+            "cat", "mkdir", "rm", "sleep", "ps", "sysctl", "dd", "wc", "stat",
         ] {
             if let Some(path) = which(tool) {
                 symlink(path, tools.join(tool)).unwrap();

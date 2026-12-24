@@ -295,6 +295,9 @@ pub struct Kept {
     pub(crate) started: bool,
     /// How long the machine keeps the directory.
     pub(crate) hold: Duration,
+    /// When the call was sent, on a clock that goes on while the computer
+    /// sleeps.
+    pub(crate) sent: Option<Duration>,
     /// What messages call the program.
     pub(crate) name: Message,
     /// The standard output that arrived.

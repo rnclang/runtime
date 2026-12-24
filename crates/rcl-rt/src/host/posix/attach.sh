@@ -13,6 +13,8 @@ rcl_me=$$
 rcl_system
 if mkdir -m 700 "$rcl_keep" 2>/dev/null; then
 	# The directory stays for a while: the first call can still be on its way.
+	# The file is for a later call, if the answer of this one is lost too.
+	{ : >"$rcl_keep/none"; } 2>/dev/null
 	(rcl_me= && rcl_leave) </dev/null >/dev/null 2>&1 &
 	rcl_state absent "$rcl_b"
 	exit 0
@@ -24,6 +26,10 @@ fi
 # The first call can be about to fill the directory.
 rcl_n=0 rcl_a= rcl_p= rcl_w=
 until { { IFS= read -r rcl_a && IFS= read -r rcl_p && IFS= read -r rcl_w; } <"$rcl_keep/who"; } 2>/dev/null; do
+	if [ -e "$rcl_keep/none" ]; then
+		rcl_state absent "$rcl_b"
+		exit 0
+	fi
 	rcl_n=$((rcl_n + 1))
 	[ $rcl_n -le 10 ] || break
 	sleep 1
@@ -65,9 +71,16 @@ for rcl_i in 1 2; do
 	if [ $rcl_i = 1 ]; then rcl_h=$rcl_o1; else rcl_h=$rcl_o2; fi
 	until [ $(wc -c <"$rcl_keep/$rcl_i") -ge "$rcl_h" ] || rcl_over; do rcl_nap; done
 done
+# rcl_skip N: reads N bytes of its input, so that the next reader of the same
+# descriptor goes on behind them. tail does not move the descriptor on every
+# system: the one of Ubuntu 26.04 leaves it at the start.
+rcl_skip() {
+	[ "$1" -lt 65536 ] || dd bs=65536 count=$(($1 / 65536)) of=/dev/null
+	[ $(($1 % 65536)) = 0 ] || dd bs=$(($1 % 65536)) count=1 of=/dev/null
+} 2>/dev/null
 exec 3<"$rcl_keep/1" 4<"$rcl_keep/2"
-tail -c "+$((rcl_o1 + 1))" <&3
-tail -c "+$((rcl_o2 + 1))" <&4 >&2
+rcl_skip "$rcl_o1" <&3
+rcl_skip "$rcl_o2" <&4
 while :; do
 	rcl_over
 	rcl_i=$rcl_n

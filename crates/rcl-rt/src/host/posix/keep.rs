@@ -31,6 +31,40 @@ fn place(keep: &Keep) -> &'static str {
     if keep.private { "/dev/shm" } else { "/tmp" }
 }
 
+/// The time since a fixed moment. Unlike [`std::time::Instant`], it counts
+/// the time that the computer sleeps.
+fn now() -> Option<Duration> {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a timespec that the call may write.
+    if unsafe { libc::clock_gettime(CLOCK, &raw mut time) } != 0 {
+        return None;
+    }
+    let secs = u64::try_from(time.tv_sec).ok()?;
+    Some(Duration::new(secs, u32::try_from(time.tv_nsec).ok()?))
+}
+
+/// Whether a missing directory proves that the program of `kept` did not
+/// start. A machine keeps the directory for a while after the program has
+/// ended. After that time the program can have run, also if nobody heard of
+/// its start: a laptop can sleep for hours.
+pub(super) fn never_started(kept: &Kept, system: &str) -> bool {
+    let age = now()
+        .zip(kept.sent)
+        .and_then(|(now, sent)| now.checked_sub(sent));
+    !kept.started
+        && !system.is_empty()
+        && system == kept.system
+        // The machine counts whole seconds.
+        && age.is_some_and(|age| age.as_secs() < kept.hold.as_secs())
+}
+
 /// A new directory for a call on a machine whose system said `system`.
 pub(super) fn begin(keep: &Keep, system: String, name: Message) -> Kept {
     let id = mark();
@@ -40,6 +74,7 @@ pub(super) fn begin(keep: &Keep, system: String, name: Message) -> Kept {
         token: mark(),
         system,
         hold: keep.hold,
+        sent: now(),
         name,
         ..Kept::default()
     }

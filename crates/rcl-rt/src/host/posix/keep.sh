@@ -74,7 +74,7 @@ rcl_copy() {
 rcl_kept() {
 	PATH=$rcl_sys
 	[ "$rcl_g" = 1 ] || rcl_unkept
-	for rcl_i in cat rm sleep tail tee wc; do
+	for rcl_i in cat dd rm sleep tee wc; do
 		command -v $rcl_i >/dev/null 2>&1 || rcl_unkept
 	done
 	# bash leaves a subshell without its trap when the program cannot start.
@@ -108,6 +108,9 @@ rcl_kept() {
 		{
 			{
 				{
+					# From 5.1 on, bash does not say that a signal ended the program
+					# when it runs under the name sh, in its POSIX mode.
+					[ -z "$BASH_VERSION" ] || set +o posix
 					(
 						[ "$rcl_haspath" != 1 ] || PATH=$rcl_path
 						rcl_run "$@"
