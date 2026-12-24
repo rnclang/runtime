@@ -1131,19 +1131,16 @@ not `exec`, and fails if that program holds a symbol of `exec`
 (`rcl_op_exec` or an item of `rcl_rt::op::exec`), or if the program of
 `abi.ll` holds none. It gives `message.ll` the digest of another layout too
 (docs/pack.md, section "Files") and fails if a link mode accepts it. Only
-the program of `crates/rcl-rt-pack/tests/net.ll` sends requests, and only
-the program of
-`crates/rcl-rt-pack/tests/ssh.ll` opens an ssh session, so the task also
-fails if another one holds the ssh client or the https client: 16 KiB or
-more of functions named after the crates `russh`, `tokio`, `rustls`,
-`webpki`, `webpki-roots`, `httparse` or `ring`, or after the C code of
-`ring` (`ring_core_…`). The size of a function is the distance to the next
-symbol. A program without a client can show a few such names in a few
-hundred bytes: functions with the same code are merged, such as two
-instances of a generic of the standard library, and the one that stays can
-have the name of a copy in a client. A client takes about 1 MB. The task
-fails too if one of these two programs holds less than 16 KiB of the
-clients. The module `ssh.ll` has an `ssh` session and a `sudo` session
+the program of `crates/rcl-rt-pack/tests/ssh.ll` opens an ssh session, so
+the task also fails if another one holds the ssh client: 16 KiB or more of
+functions named after the crates `russh` and `tokio`. The https client is in
+every program, because `--otlp` sends any run to a collector. The size of a
+function is the distance to the next symbol. A program without the client
+can show a few such names in a few hundred bytes: functions with the same
+code are merged, such as two instances of a generic of the standard library,
+and the one that stays can have the name of a copy in the client. The task
+fails too if the program of `ssh.ll` holds less than 16 KiB of the client.
+The module `ssh.ll` has an `ssh` session and a `sudo` session
 through it, and its program must not have more than 3.5 MB when it is
 linked as runcil links a program, with `--strip-all` for ELF and `-S -x`
 for Mach-O (design/runtime.md, section 10). The task runs that program only

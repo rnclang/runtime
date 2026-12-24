@@ -228,8 +228,8 @@ can see such code.
 
 `cargo xtask abi-test --target <triple>` builds the pack, links modules
 written in IR against it in both link modes, checks that a program holds no
-symbol of an operation that it does not use, and neither the ssh client nor
-the https client unless it opens an ssh session or sends requests, checks
+symbol of an operation that it does not use, and the ssh client only if it
+opens an ssh session, checks
 the sizes of the program with one `message` and of the program with `ssh`
 and `sudo`, and runs the programs where the machine can (docs/abi.md,
 section Tests). A change that makes a program larger than its limit in
