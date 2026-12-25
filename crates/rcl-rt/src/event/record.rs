@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use super::json::{Object, error, host, step, time};
 use super::{Event, RunError, RunStatus, Sink, StepInfo, inside};
+use crate::cli::Labels;
 use crate::clock::Timestamp;
 use crate::engine::RunInfo;
 use crate::engine::tags::TagOptions;
@@ -50,6 +51,8 @@ pub struct Start<'a> {
     pub args: &'a [(&'a str, &'a Value)],
     /// What `--tags` and `--skip-tags` gave.
     pub tags: &'a TagOptions,
+    /// What `--run-label` gave.
+    pub labels: &'a Labels,
     /// The name or the id of the user that runs the program.
     pub user: &'a str,
     /// The host name of the machine that runs the program.
@@ -80,6 +83,13 @@ impl Start<'_> {
         }
         o.raw("args", &args.end());
         o.tags(self.tags);
+        if !self.labels.is_empty() {
+            let mut labels = Object::new();
+            for (key, value) in self.labels {
+                labels.str(key, value);
+            }
+            o.raw("labels", &labels.end());
+        }
         o.str("user", self.user);
         o.str("machine", self.machine);
         o.end()

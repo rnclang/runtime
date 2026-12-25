@@ -99,6 +99,7 @@ fn recorded(dir: &Path, days: u64, events: &dyn Fn(&mut dyn Sink)) -> String {
             sources: &sources(),
             args: &[("release", &release)],
             tags: &TagOptions::default(),
+            labels: &Default::default(),
             user: "deploy",
             machine: "build01",
         },

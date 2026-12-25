@@ -31,7 +31,7 @@ mod signals;
 
 pub use inventory::{Selected, Selection, Var};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 
@@ -85,7 +85,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 24] = [
+pub const TOOL_OPTIONS: [&str; 25] = [
     "help",
     "version",
     "args-file",
@@ -107,6 +107,7 @@ pub const TOOL_OPTIONS: [&str; 24] = [
     "max-failures",
     "reconnect-timeout",
     "run-handlers",
+    "run-label",
     "tags",
     "skip-tags",
     "list-tags",
@@ -343,6 +344,27 @@ impl fmt::Display for ArgError {
     }
 }
 
+/// The labels of a run by their keys (tool.md, section "Labels").
+pub type Labels = BTreeMap<String, String>;
+
+/// How many labels a run has at most.
+const LABELS: usize = 32;
+
+/// The key and the value that `--run-label` gives. `None` for a text of
+/// another form.
+fn label(text: &str) -> Option<(&str, &str)> {
+    let (key, value) = text.split_once('=')?;
+    let in_key = |b: u8| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/')
+    };
+    let good = key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key.len() <= 63
+        && key.bytes().all(in_key)
+        && (1..=256).contains(&value.chars().count())
+        && !value.contains(char::is_control);
+    good.then_some((key, value))
+}
+
 /// The options of the tool that a run uses (tool.md).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
@@ -367,6 +389,8 @@ pub struct Options {
     pub otlp: bool,
     /// `--history` and `--no-history`: where the record of the run goes.
     pub history: history::Choice,
+    /// `--run-label`: values of the caller for the record of the run.
+    pub labels: Labels,
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
     /// give, by the index of the secret in the parameters.
     pub secrets: Vec<FromOption>,
@@ -423,7 +447,7 @@ impl Progress {
 pub enum Bound {
     /// A run, with one entry for each parameter: its value, or `None` for
     /// its default, and the options of the tool.
-    Run(Vec<Option<Value>>, Options),
+    Run(Vec<Option<Value>>, Box<Options>),
     /// The help text.
     Help,
     /// The program name and runtime version.
@@ -761,6 +785,28 @@ fn bind_over(
                             wrong(&mut errors, name, "is given twice");
                         }
                         time => options.reconnect = time,
+                    }
+                }
+                "run-label" => {
+                    let value = value_of(inline, &args, &mut i);
+                    match value.as_deref().and_then(label) {
+                        None => wrong(
+                            &mut errors,
+                            name,
+                            "needs key=value: a key of at most 63 lower-case letters, digits, \
+                             ., _, - and / that starts with a letter, and a value of 1 to 256 \
+                             characters without a control character",
+                        ),
+                        Some((key, _)) if options.labels.contains_key(key) => {
+                            let twice = format!("gives the key {key} twice");
+                            wrong(&mut errors, name, &twice);
+                        }
+                        Some(_) if options.labels.len() == LABELS => {
+                            wrong(&mut errors, name, "is given more than 32 times");
+                        }
+                        Some((key, value)) => {
+                            options.labels.insert(key.to_owned(), value.to_owned());
+                        }
                     }
                 }
                 "history" => {
@@ -1107,7 +1153,7 @@ fn bind_over(
     }
 
     if errors.is_empty() {
-        Ok(Bound::Run(values, options))
+        Ok(Bound::Run(values, Box::new(options)))
     } else {
         Err(errors)
     }
@@ -1306,7 +1352,7 @@ fn settle(
         })
     };
     match bound {
-        Ok(Bound::Run(values, options)) => Ok((values, options)),
+        Ok(Bound::Run(values, options)) => Ok((values, *options)),
         Ok(Bound::Version) => {
             let version = env!("CARGO_PKG_VERSION");
             print(&format!("{program} (Runcil runtime {version})\n"))
@@ -1690,6 +1736,7 @@ fn run_bound(
             sources: history.sources,
             args: &given,
             tags: &options.tags,
+            labels: &options.labels,
             user: &history.surroundings.user_name(),
             machine: &history::machine_name(),
         };
@@ -1703,6 +1750,7 @@ fn run_bound(
             entry: &entry,
             dry_run: options.dry_run,
             tags: &options.tags,
+            labels: &options.labels,
         };
         exported = Export::start(sink, clock, config, &root);
         sink = &mut exported;

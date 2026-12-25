@@ -121,6 +121,8 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     );
     out.push_str("                      such as 15m\n");
     out.push_str("  --run-handlers      Make every handler of the run count as notified\n");
+    out.push_str("  --run-label <key>=<value>\n");
+    out.push_str("                      Put a value of the caller into the record of the run\n");
     if !secrets.is_empty() {
         out.push_str("  --secret-env <name>=<variable>\n");
         out.push_str(

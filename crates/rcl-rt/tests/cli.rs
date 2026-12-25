@@ -289,6 +289,21 @@ error: unexpected argument "s": release takes one value"#,
             "error: the option --history is given twice",
         ),
         (
+            "--run-label without an equals sign",
+            &["r", "--run-label=revision"],
+            "error: the option --run-label needs key=value: a key of at most 63 lower-case letters, digits, ., _, - and / that starts with a letter, and a value of 1 to 256 characters without a control character",
+        ),
+        (
+            "--run-label with a line feed",
+            &["r", "--run-label", "note=a\nb"],
+            "error: the option --run-label needs key=value: a key of at most 63 lower-case letters, digits, ., _, - and / that starts with a letter, and a value of 1 to 256 characters without a control character",
+        ),
+        (
+            "--run-label with a key twice",
+            &["r", "--run-label=a=1", "--run-label=a=2"],
+            "error: the option --run-label gives the key a twice",
+        ),
+        (
             "--no-history with a value",
             &["r", "--no-history=true"],
             "error: the option --no-history takes no value",
@@ -833,6 +848,8 @@ Options:
                       How long to wait for a machine whose connection was lost,
                       such as 15m
   --run-handlers      Make every handler of the run count as notified
+  --run-label <key>=<value>
+                      Put a value of the caller into the record of the run
   --skip-tags <list>  Leave out the steps with one of these tags
   --tags <list>       Perform only the steps with one of these tags, separated by
                       commas, and the steps with the tag always
