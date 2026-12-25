@@ -36,7 +36,7 @@ use super::{
     tag_names, with_inventory, with_secrets,
 };
 use crate::clock::{Clock, SystemClock};
-use crate::engine::{Program, tags};
+use crate::engine::{Program, notified, tags};
 use crate::event::record::Sources;
 use crate::event::text::Style;
 use crate::host::Machine;
@@ -382,7 +382,12 @@ fn run_on(
         Ok(bound) => bound,
         Err(status) => return status,
     };
-    let selected = match tags::select(&program, &options.tags, options.run_handlers) {
+    let notified = notified::find(&program, &options.run_handlers);
+    let selected = notified.and_then(|notified| {
+        let selected = tags::select(&program, &options.tags, &notified)?;
+        Ok((selected, notified))
+    });
+    let (selected, notified) = match selected {
         Ok(selected) => selected,
         Err(e) => return usage(out.stderr, &[ArgError::new(e)]),
     };
@@ -403,7 +408,7 @@ fn run_on(
         surroundings,
         sources: &sources,
     });
-    let programs = (&program, selected.as_ref());
+    let programs = (&program, selected.as_ref(), notified);
     // A program of cases can come without its sources. The entry file of a
     // case is main.rcl.
     let entry = match sources.entry.as_str() {

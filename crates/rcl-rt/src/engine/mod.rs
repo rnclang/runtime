@@ -29,6 +29,7 @@ mod control;
 mod exec;
 mod frame;
 pub mod mode;
+pub mod notified;
 pub mod op;
 mod output;
 mod repeat;
