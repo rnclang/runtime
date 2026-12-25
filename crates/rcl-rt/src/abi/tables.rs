@@ -65,7 +65,7 @@ pub const KIND_SESSION: usize = 4;
 /// The numbers of [`RclParam::origin`] by name. A scenario has parameters of
 /// the first one only; the others are for the wrapper of a run over an
 /// inventory (inventory.md, section 5.3).
-pub const ORIGINS: [(&str, usize); 7] = [
+pub const ORIGINS: [(&str, usize); 8] = [
     ("option", ORIGIN_OPTION),
     ("default", ORIGIN_DEFAULT),
     ("given", ORIGIN_GIVEN),
@@ -73,6 +73,7 @@ pub const ORIGINS: [(&str, usize); 7] = [
     ("maxFailures", ORIGIN_MAX_FAILURES),
     ("user", ORIGIN_USER),
     ("prompt", ORIGIN_PROMPT),
+    ("plays", ORIGIN_PLAYS),
 ];
 
 const ORIGIN_OPTION: usize = 0;
@@ -82,6 +83,7 @@ const ORIGIN_FORKS: usize = 3;
 const ORIGIN_MAX_FAILURES: usize = 4;
 const ORIGIN_USER: usize = 5;
 const ORIGIN_PROMPT: usize = 6;
+const ORIGIN_PLAYS: usize = 7;
 
 /// The kinds of [`RclSession::kind`] by name (design/runtime.md, section
 /// 13.15).
@@ -404,9 +406,11 @@ crate::table! {
         optional tags: *const RclTag,
         /// The number of tags.
         optional tag_count: usize,
-        /// The module where the selection starts, for the wrapper of a run
+        /// The modules where the selection starts, for the wrapper of a run
         /// over an inventory. Null: the selection starts at the program.
-        optional select: *const RclModule,
+        optional select: *const *const RclModule,
+        /// The number of these modules.
+        optional select_count: usize,
         /// The symbol `rcl_selection`, for a program with tags.
         optional selection: *const Selection,
         /// The bytes of the name and the version of the tool that built the
@@ -822,6 +826,7 @@ unsafe fn origin(p: &RclParam) -> Origin {
         ORIGIN_MAX_FAILURES => Origin::MaxFailures,
         ORIGIN_USER => Origin::User,
         ORIGIN_PROMPT => Origin::Prompt,
+        ORIGIN_PLAYS => Origin::Plays,
         other => panic!("{other} is no origin of a parameter"),
     }
 }
@@ -1056,7 +1061,7 @@ impl Loader {
         seq
     }
 
-    /// The tags of the program, and the module where their selection starts.
+    /// The tags of the program, and the modules where their selection starts.
     ///
     /// # Safety
     ///
@@ -1075,13 +1080,15 @@ impl Loader {
             names.windows(2).all(|pair| pair[0] < pair[1]),
             "the tags of a program are in ascending order"
         );
-        let start = (!table.select.is_null()).then(|| {
-            let module = self.modules.get(&(table.select as usize));
-            Arc::clone(module.expect("select names a module that a step invokes"))
+        // SAFETY: by the contract of the function.
+        let start = unsafe { items(table.select, table.select_count) }.iter();
+        let start = start.map(|module| {
+            let module = self.modules.get(&(*module as usize));
+            Arc::clone(module.expect("select names modules that a step invokes"))
         });
         ProgramTags {
             names,
-            start,
+            start: start.collect(),
             pass: tags::pass,
         }
     }

@@ -31,7 +31,7 @@ pub mod library;
 pub mod secrets;
 mod signals;
 
-pub use inventory::{Selected, Selection, Var};
+pub use inventory::{Play, Selected, Selection, Var};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -205,6 +205,8 @@ pub enum Origin {
     /// An answer on the terminal, or `--secrets-fd`, and no other source. The
     /// documentation comment of the secret is the question.
     Prompt,
+    /// The names of the hosts of each play of a playbook, a list of lists.
+    Plays,
 }
 
 /// The code that only a program with a parameter of the type `Inventory`
@@ -240,7 +242,12 @@ pub trait OverHosts: fmt::Debug + Sync {
     /// The arguments of the entry scenario from the values of the
     /// parameters that [`OverHosts::shown`] gives. Those of a program
     /// without a wrapper are the values.
-    fn arguments(&self, params: &[Parameter], values: Vec<Option<Value>>) -> Vec<Option<Value>>;
+    fn arguments(
+        &self,
+        params: &[Parameter],
+        values: Vec<Option<Value>>,
+        hosts: Option<&Selection>,
+    ) -> Vec<Option<Value>>;
 
     /// The parameters of the scenario that the wrapper runs, and the map of
     /// the values that the command line gave them. `None` for a program
@@ -1725,7 +1732,7 @@ fn with_secrets(
         args[index] = Some(value);
     }
     Ok(match over_hosts(params) {
-        Some(over) => over.arguments(params, args),
+        Some(over) => over.arguments(params, args, options.hosts.as_ref()),
         None => args,
     })
 }

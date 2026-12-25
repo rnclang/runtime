@@ -80,10 +80,10 @@ pub type Pass = fn(&Program, &TagOptions, &Notified) -> Result<Selected, String>
 pub struct ProgramTags {
     /// The names, each once, in ascending order of their bytes.
     pub names: Vec<String>,
-    /// The module where the selection starts, for a program that a tool
-    /// writes around an entry scenario (inventory.md, section 7.4). `None`:
-    /// the selection starts at the program.
-    pub start: Option<Arc<Module>>,
+    /// The modules where the selection starts, for a program that a tool
+    /// writes around an entry scenario, or around the plays of a playbook
+    /// (inventory.md, sections 7.4 and 8.4). Empty: it starts at the program.
+    pub start: Vec<Arc<Module>>,
     /// The pass.
     pub pass: Pass,
 }
@@ -302,7 +302,7 @@ struct Known {
 struct Walk<'a> {
     program: &'a Program,
     names: &'a [String],
-    start: Option<&'a Arc<Module>>,
+    start: &'a [Arc<Module>],
     options: &'a TagOptions,
     run_handlers: &'a Notified,
     modules: Vec<Known>,
@@ -365,7 +365,7 @@ pub fn pass(
     let mut walk = Walk {
         program,
         names,
-        start: tags.and_then(|t| t.start.as_ref()),
+        start: tags.map_or(&[], |t| &t.start),
         options,
         run_handlers,
         modules: Vec::new(),
@@ -374,8 +374,8 @@ pub fn pass(
         refused: None,
     };
     let state = match walk.start {
-        Some(_) => State::Outside,
-        None => walk.first(&scenario.seq),
+        [_, ..] => State::Outside,
+        [] => walk.first(&scenario.seq),
     };
     let copy = walk.sequence(&Place::new(&scenario.seq, state, None));
     if options.given() && !walk.selected {
@@ -664,7 +664,7 @@ impl Walk<'_> {
     /// state `state`.
     fn module(&mut self, module: &Arc<Module>, state: State) -> Known {
         let state = match state {
-            State::Outside if self.start.is_some_and(|m| Arc::ptr_eq(m, module)) => {
+            State::Outside if self.start.iter().any(|m| Arc::ptr_eq(m, module)) => {
                 self.first(&module.seq)
             }
             state => self.scenario(state, &module.seq),

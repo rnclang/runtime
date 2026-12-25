@@ -177,8 +177,8 @@ fn module(seq: Sequence) -> Arc<Module> {
 }
 
 /// The program with the entry sequence `seq`, whose selection starts at the
-/// module `start`.
-fn program_from(mut seq: Sequence, start: Option<Arc<Module>>) -> Program {
+/// modules `start`.
+fn program_from(mut seq: Sequence, start: Vec<Arc<Module>>) -> Program {
     seq.sel.as_mut().unwrap().program = Some(ProgramTags {
         names: TAGS.map(str::to_owned).to_vec(),
         start,
@@ -188,7 +188,7 @@ fn program_from(mut seq: Sequence, start: Option<Arc<Module>>) -> Program {
 }
 
 fn program(seq: Sequence) -> Program {
-    program_from(seq, None)
+    program_from(seq, Vec::new())
 }
 
 /// `--tags=a,b --skip-tags=c`, from the words `a b -c`.
@@ -688,7 +688,7 @@ fn a_run_without_a_selection_makes_no_copy() {
         let mut seq = steps(&[]);
         seq.sel.as_mut().unwrap().program = Some(ProgramTags {
             names: names.iter().map(|&n| n.to_owned()).collect(),
-            start: None,
+            start: Vec::new(),
             pass: tags::pass,
         });
         common::program(seq)
@@ -1206,7 +1206,7 @@ fn the_selection_starts_at_the_entry_scenario() {
     let steps = with_output(steps, vec![output(6, 0, 1)], |f| {
         common::get(f.get(0, 0), "output").clone()
     });
-    let p = program_from(steps, Some(entry));
+    let p = program_from(steps, vec![entry]);
     check(
         &p,
         &[
@@ -1224,6 +1224,29 @@ fn the_selection_starts_at_the_entry_scenario() {
     assert_eq!(output("patch"), None);
 }
 
+/// Each play of a playbook is a module of its own, and the tags select in
+/// all of them (inventory.md, section 8.4).
+#[test]
+fn the_selection_starts_at_each_play() {
+    // The plays: @tags(config) before a, and @tags(patch) before b; then c.
+    let web = module(sequence(0, vec![op(11, "a").tags(&["config"])]));
+    let db = sequence(0, vec![op(12, "b").tags(&["patch"]), op(13, "c")]);
+    let db = module(db);
+    // The wrapper: check; web; db; end.
+    let steps = vec![op(1, "check"), call(2, &web), call(3, &db), op(4, "end")];
+    let p = program_from(sequence(0, steps), vec![web, db]);
+    check(
+        &p,
+        &[
+            ("", "check a b c end"),
+            ("config", "check a end"),
+            ("patch", "check b end"),
+            ("-config", "check b c end"),
+            ("deploy", NOTHING),
+        ],
+    );
+}
+
 /// The invocation of the entry scenario is outside the selection, so it has
 /// a result also if the run performs no step of the scenario.
 #[test]
@@ -1235,7 +1258,7 @@ fn an_entry_scenario_without_a_step_of_the_run_has_a_result() {
         call(1, &entry).with(|inv| inv.slot(0)),
         op(2, "end").read(read(2, 0, 0)),
     ];
-    let p = program_from(sequence(1, steps), Some(entry));
+    let p = program_from(sequence(1, steps), vec![entry]);
     check(&p, &[("", "end"), ("rollback", "a end")]);
 }
 

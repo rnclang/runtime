@@ -1021,12 +1021,9 @@ pub(super) fn validate(
         name: request.validator.clone(),
         ..ExecRequest::default()
     };
-    let result = Local.exec(&request, watch, &mut |_, _| {}).map_err(|f| {
-        fail(
-            Code::VALIDATION_FAILED,
-            say!("the command of validate cannot run: {}", f.message),
-        )
-    })?;
+    let result = Local
+        .exec(&request, watch, &mut |_, _| {})
+        .map_err(not_started)?;
     if let Some(code) = result.stopped {
         // The outcome of a deadline and of a cancellation is unknown, as on
         // every other machine (operations.md, chapter 7).
@@ -1055,6 +1052,17 @@ pub(super) fn validate(
         message.push(say!(": {}", tail));
     }
     Err(fail(Code::VALIDATION_FAILED, message))
+}
+
+/// The failure of a command of `validate` that did not start. A start that
+/// hangs ends with the deadline or with the cancellation, and says nothing
+/// about the file.
+fn not_started(failure: Failure) -> Failure {
+    let message = say!("the command of validate cannot run: {}", failure.message);
+    match failure.code {
+        Code::TIMEOUT | Code::CANCELED => Failure { message, ..failure },
+        _ => fail(Code::VALIDATION_FAILED, message),
+    }
 }
 
 /// The end of an output, as text.
@@ -1507,4 +1515,28 @@ fn replace_link(path: &Path, to: &str, caller: &Caller) -> Result<(), Failure> {
         }
     }
     unreachable!("the names do not end")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only an error of the start itself says that the command failed.
+    #[test]
+    fn a_command_of_validate_that_does_not_start() {
+        for (code, progress, want) in [
+            (Code::TIMEOUT, Progress::Unknown, Code::TIMEOUT),
+            (Code::CANCELED, Progress::Unknown, Code::CANCELED),
+            (
+                Code::PROGRAM_NOT_FOUND,
+                Progress::Completed,
+                Code::VALIDATION_FAILED,
+            ),
+        ] {
+            let failure = not_started(Failure::new(code, progress, "why"));
+            assert_eq!((failure.code, failure.progress), (want, progress), "{code}");
+            let text = "the command of validate cannot run: why";
+            assert_eq!(failure.message.to_string(), text);
+        }
+    }
 }

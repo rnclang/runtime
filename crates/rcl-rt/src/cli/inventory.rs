@@ -38,6 +38,18 @@ pub(super) fn binds(ty: &Type) -> bool {
 pub struct Selection {
     /// The hosts in ascending order of their names.
     pub hosts: Vec<Selected>,
+    /// The plays of a playbook with more than one, in their order. Empty for
+    /// one scenario, which runs on every host.
+    pub plays: Vec<Play>,
+}
+
+/// A play of a playbook.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Play {
+    /// The names of its hosts.
+    pub hosts: BTreeSet<String>,
+    /// The names of its parameters.
+    pub params: BTreeSet<String>,
 }
 
 /// A selected host.
@@ -75,28 +87,50 @@ struct Converted {
     /// is the line `at` of `file`, for the lines from `line` up to that of the
     /// next element. Empty if `text` is the file at `path` itself.
     places: Vec<(u32, Position)>,
-    /// The hosts that the play selects.
+    /// The hosts that the plays select.
     hosts: BTreeSet<String>,
+    /// The hosts of the plays on this machine that `text` can leave out.
+    local: Vec<String>,
+    /// See [`Selection::plays`].
+    plays: Vec<Play>,
 }
 
 impl Converted {
     /// `None` for a text of another layout.
     fn parse(text: &str) -> Option<Converted> {
-        let string = |node: Located<'_>| match node.node {
-            Node::Str(text) => Some(text.to_string()),
-            _ => None,
-        };
-        let line = |node: Located<'_>| match node.node {
-            Node::Number(n) => n.parse::<u32>().ok(),
-            _ => None,
-        };
-        let document = json::parse_placed(text).ok()?;
-        let members: BTreeMap<_, _> = document.root().members().map(|(k, _, v)| (k, v)).collect();
-        let array = |name| {
+        type Members<'a> = BTreeMap<&'a str, Located<'a>>;
+        fn string(node: Located<'_>) -> Option<String> {
+            match node.node {
+                Node::Str(text) => Some(text.to_string()),
+                _ => None,
+            }
+        }
+        fn line(node: Located<'_>) -> Option<u32> {
+            match node.node {
+                Node::Number(n) => n.parse().ok(),
+                _ => None,
+            }
+        }
+        fn members_of(node: Located<'_>) -> Members<'_> {
+            node.members().map(|(k, _, v)| (k, v)).collect()
+        }
+        fn array<'a>(members: &Members<'a>, name: &str) -> Option<Vec<Located<'a>>> {
             let member = *members.get(name)?;
-            matches!(member.node, Node::Array(_)).then(|| member.items())
-        };
-        let places = array("places")?.map(|place| {
+            matches!(member.node, Node::Array(_)).then(|| member.items().collect())
+        }
+        fn names(members: &Members<'_>, name: &str) -> Option<BTreeSet<String>> {
+            array(members, name)?.into_iter().map(string).collect()
+        }
+        let document = json::parse_placed(text).ok()?;
+        let members = members_of(document.root());
+        let plays = array(&members, "plays")?.into_iter().map(|play| {
+            let play = members_of(play);
+            Some(Play {
+                hosts: names(&play, "hosts")?,
+                params: names(&play, "params")?,
+            })
+        });
+        let places = array(&members, "places")?.into_iter().map(|place| {
             let [from, file, at] = place.items().collect::<Vec<_>>().try_into().ok()?;
             Some((line(from)?, Position::new(string(file)?, line(at)?, 1)))
         });
@@ -104,7 +138,9 @@ impl Converted {
             path: string(*members.get("path")?)?,
             text: string(*members.get("text")?)?,
             places: places.collect::<Option<_>>()?,
-            hosts: array("hosts")?.map(string).collect::<Option<_>>()?,
+            hosts: names(&members, "hosts")?,
+            local: names(&members, "local")?.into_iter().collect(),
+            plays: plays.collect::<Option<_>>()?,
         })
     }
 }
@@ -149,7 +185,19 @@ pub(super) fn read(
             return Err(file.errors());
         }
     };
-    let (hosts, groups) = file.hosts(document.root());
+    let (mut hosts, groups) = file.hosts(document.root());
+    for name in converted.iter().flat_map(|c| &c.local) {
+        let Err(place) = hosts.binary_search_by(|host| host.name.cmp(name)) else {
+            continue;
+        };
+        if groups.contains(name.as_str()) {
+            let text = format!(
+                "{name} is the name of a group, and a play on this machine has it as a host"
+            );
+            file.error(Place::START, &text);
+        }
+        hosts.insert(place, Host::local(name, file.at(Place::START)));
+    }
     if !file.errors.is_empty() {
         return Err(file.errors());
     }
@@ -166,6 +214,7 @@ pub(super) fn read(
     let hosts = selected.iter().map(|h| h.value(host)).collect();
     let selection = Selection {
         hosts: selected.iter().map(|h| h.selected()).collect(),
+        plays: converted.map(|c| c.plays).unwrap_or_default(),
     };
     Ok((
         Value::record(inventory, vec![Value::list(hosts)]),
@@ -187,7 +236,20 @@ struct Host<'a> {
     vars: Vars<'a>,
 }
 
-impl Host<'_> {
+impl<'a> Host<'a> {
+    /// A host that the file does not have. No session goes to it.
+    fn local(name: &'a str, at: Position) -> Host<'a> {
+        Host {
+            name,
+            at,
+            address: None,
+            port: Value::int(22),
+            user: None,
+            groups: BTreeSet::new(),
+            vars: Vars::new(),
+        }
+    }
+
     /// The value of the type `ty`, `Host`.
     fn value(&self, ty: &Type) -> Value {
         let Type::Record(host, _) = ty else {

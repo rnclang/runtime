@@ -59,7 +59,7 @@
 %read = type { ptr, i64, i64 }
 %sel.step = type { ptr, i64, ptr, i64, i64 }
 %sel = type { ptr, ptr, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.tool = private unnamed_addr constant [12 x i8] c"runcil 0.3.1"
@@ -202,7 +202,7 @@
   ptr null, i64 0,
   ptr @sessions, i64 1,
   ptr @s.file, i64 8, ptr @sources, i64 1,
-  ptr @sel, ptr @tags, i64 2, ptr null, ptr @rcl_selection,
+  ptr @sel, ptr @tags, i64 2, ptr null, i64 0, ptr @rcl_selection,
   ptr @s.tool, i64 12
 }
 

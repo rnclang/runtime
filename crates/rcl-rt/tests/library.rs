@@ -162,6 +162,7 @@ fn table_with(origin: usize) -> &'static RclProgram {
         tags: null(),
         tag_count: 0,
         select: null(),
+        select_count: 0,
         selection: null(),
         tool: null(),
         tool_len: 0,
