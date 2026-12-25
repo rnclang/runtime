@@ -92,12 +92,12 @@ pub(super) fn time(t: Timestamp) -> String {
 }
 
 /// An object written key by key.
-pub(super) struct Object {
+pub(crate) struct Object {
     text: String,
 }
 
 impl Object {
-    pub(super) fn new() -> Object {
+    pub(crate) fn new() -> Object {
         Object {
             text: String::from("{"),
         }
@@ -112,32 +112,38 @@ impl Object {
         &mut self.text
     }
 
-    pub(super) fn str(&mut self, key: &str, value: &str) {
+    pub(crate) fn str(&mut self, key: &str, value: &str) {
         let out = self.key(key);
         json::write_str(out, value);
     }
 
-    pub(super) fn raw(&mut self, key: &str, value: &str) {
+    pub(crate) fn raw(&mut self, key: &str, value: &str) {
         self.key(key).push_str(value);
     }
 
     /// The fields `tags` and `skipTags` of a run with a selection.
     pub(super) fn tags(&mut self, tags: &TagOptions) {
         for (key, names) in [("tags", &tags.tags), ("skipTags", &tags.skip_tags)] {
-            if let [first, rest @ ..] = names.as_slice() {
-                let out = self.key(key);
-                out.push('[');
-                json::write_str(out, first);
-                for name in rest {
-                    out.push(',');
-                    json::write_str(out, name);
-                }
-                out.push(']');
+            if !names.is_empty() {
+                self.strs(key, names);
             }
         }
     }
 
-    pub(super) fn end(mut self) -> String {
+    /// A list of texts.
+    pub(crate) fn strs(&mut self, key: &str, texts: &[String]) {
+        let out = self.key(key);
+        out.push('[');
+        for (i, text) in texts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json::write_str(out, text);
+        }
+        out.push(']');
+    }
+
+    pub(crate) fn end(mut self) -> String {
         self.text.push('}');
         self.text
     }

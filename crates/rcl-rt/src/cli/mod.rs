@@ -21,6 +21,7 @@
 //! reported together, and nothing runs.
 
 pub mod case;
+mod describe;
 pub mod descriptors;
 mod help;
 pub mod history;
@@ -61,6 +62,8 @@ use crate::session::{Direct, Provider};
 use crate::terminal::{Terminal, Tty};
 use crate::value::{Type, Value, notation};
 
+pub use describe::About;
+use describe::describe;
 pub use help::help;
 use history::{History, Surroundings};
 
@@ -86,7 +89,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 25] = [
+pub const TOOL_OPTIONS: [&str; 26] = [
     "help",
     "version",
     "args-file",
@@ -112,6 +115,7 @@ pub const TOOL_OPTIONS: [&str; 25] = [
     "tags",
     "skip-tags",
     "list-tags",
+    "describe",
 ];
 
 /// The option, without `--`, with which a program only checks its command
@@ -455,6 +459,8 @@ pub enum Bound {
     Version,
     /// The tags of the program.
     Tags,
+    /// The description of the program.
+    Description,
 }
 
 /// Whether a value of the type can be written on the command line.
@@ -700,6 +706,7 @@ fn bind_over(
     let mut history: Option<String> = None;
     let mut no_history = false;
     let mut list_tags = false;
+    let mut description = false;
     let inventory = params.iter().position(|p| inventory::binds(&p.ty));
     let over = over_hosts(params);
     let mut hosts: Option<String> = None;
@@ -777,6 +784,12 @@ fn bind_over(
                     }
                     no_history = true;
                 }
+                "describe" if inline.is_none() => {
+                    if description {
+                        wrong(&mut errors, name, "is given twice");
+                    }
+                    description = true;
+                }
                 "list-tags" if inline.is_none() => {
                     if list_tags {
                         wrong(&mut errors, name, "is given twice");
@@ -784,7 +797,9 @@ fn bind_over(
                     list_tags = true;
                 }
                 "help" | "version" | "verbose" | "otlp" | "dry-run" | "exit-code"
-                | "no-history" | "list-tags" => wrong(&mut errors, name, "takes no value"),
+                | "no-history" | "list-tags" | "describe" => {
+                    wrong(&mut errors, name, "takes no value")
+                }
                 "reconnect-timeout" => {
                     let value = value_of(inline, &args, &mut i);
                     match value
@@ -977,9 +992,10 @@ fn bind_over(
     }
 
     options.progress = progress.unwrap_or_default();
-    // The tags are those of the program, so no argument is bound.
-    if list_tags {
+    // Both are facts of the program, so no argument is bound.
+    if description || list_tags {
         return match errors.is_empty() {
+            true if description => Ok(Bound::Description),
             true => Ok(Bound::Tags),
             false => Err(errors),
         };
@@ -1340,33 +1356,24 @@ fn read_input(input: Input<'_>) -> std::io::Result<String> {
 /// program or errors. Gives the arguments and the options for a run, or the
 /// exit status if nothing runs.
 pub fn arguments(
-    program: &str,
-    params: &[Parameter],
-    tags: &[String],
+    about: &About<'_>,
     argv: &[OsString],
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
 ) -> Result<(Vec<Option<Value>>, Options), i32> {
-    settle(
-        program,
-        params,
-        tags,
-        bind(params, argv, &read_input),
-        stdout,
-        stderr,
-    )
+    let bound = bind(about.params, argv, &read_input);
+    settle(about, bound, stdout, stderr)
 }
 
 /// Prints what a command line gave instead of a run: help, the version, the
-/// tags or errors.
+/// tags, the description or errors.
 fn settle(
-    program: &str,
-    params: &[Parameter],
-    tags: &[String],
+    about: &About<'_>,
     bound: Result<Bound, Vec<ArgError>>,
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
 ) -> Result<(Vec<Option<Value>>, Options), i32> {
+    let program = about.program;
     let mut print = |text: &str| {
         Err(match put(stdout, text) {
             Ok(()) => exit::SUCCESS,
@@ -1382,9 +1389,10 @@ fn settle(
             let version = env!("CARGO_PKG_VERSION");
             print(&format!("{program} (Runcil runtime {version})\n"))
         }
-        Ok(Bound::Help) => print(&help(program, params)),
+        Ok(Bound::Help) => print(&help(program, about.params)),
+        Ok(Bound::Description) => print(&describe(about)),
         Ok(Bound::Tags) => {
-            let lines: String = tags.iter().map(|tag| format!("{tag}\n")).collect();
+            let lines: String = about.tags.iter().map(|tag| format!("{tag}\n")).collect();
             print(&lines)
         }
         Err(errors) => {
@@ -1580,8 +1588,14 @@ fn run_on(
 ) -> i32 {
     let shown = over_hosts(params).and_then(|over| over.shown(params));
     let shown = shown.as_deref().unwrap_or(params);
-    let names = tag_names(program);
-    let bound_to = arguments(program_name, shown, names, argv, stdout, stderr);
+    let unknown = Sources::default();
+    let about = About {
+        program: program_name,
+        params: shown,
+        tags: tag_names(program),
+        sources: history.as_ref().map_or(&unknown, |h| h.sources),
+    };
+    let bound_to = arguments(&about, argv, stdout, stderr);
     let (args, options) = match bound_to {
         Ok(bound) => bound,
         Err(status) => return status,
