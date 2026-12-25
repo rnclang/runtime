@@ -187,9 +187,16 @@ pub(super) fn read(
     };
     let (mut hosts, groups) = file.hosts(document.root());
     for name in converted.iter().flat_map(|c| &c.local) {
-        if let Err(place) = hosts.binary_search_by(|host| host.name.cmp(name)) {
-            hosts.insert(place, Host::local(name, file.at(Place::START)));
+        let Err(place) = hosts.binary_search_by(|host| host.name.cmp(name)) else {
+            continue;
+        };
+        if groups.contains(name.as_str()) {
+            let text = format!(
+                "{name} is the name of a group, and a play on this machine has it as a host"
+            );
+            file.error(Place::START, &text);
         }
+        hosts.insert(place, Host::local(name, file.at(Place::START)));
     }
     if !file.errors.is_empty() {
         return Err(file.errors());

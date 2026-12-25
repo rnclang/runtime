@@ -499,6 +499,11 @@ fn a_converted_inventory_with_several_plays() {
     // One that the file has stands there once.
     let text = "hosts:\n  localhost: {}\n  web1: {}\n";
     assert_eq!(names(text, &[]), of(&["localhost", "web1"]));
+    // A name cannot be both, or --limit would select two things with it.
+    let text = "hosts:\n  web1: {groups: [localhost]}\n";
+    let error = names(text, &[]).unwrap_err();
+    let both = "localhost is the name of a group, and a play on this machine has it as a host";
+    assert!(error.ends_with(both), "{error}");
 }
 
 #[test]
