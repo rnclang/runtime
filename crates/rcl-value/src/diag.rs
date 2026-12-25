@@ -37,6 +37,9 @@ impl Code {
     pub const INVALID_COMPUTED_PATTERN: Code = Code(4011);
     /// `RCL4012`: a value or a computation exceeds a limit of the runtime.
     pub const LIMIT_EXCEEDED: Code = Code(4012);
+    /// `RCL4014`: a value with a line break is inserted beside other text of
+    /// a line.
+    pub const LINE_BREAK_IN_VALUE: Code = Code(4014);
     /// `RCL5001`: the operation `fail` ran.
     pub const EXPLICIT_FAILURE: Code = Code(5001);
     /// `RCL5003`: an operation did not end before its deadline.
@@ -130,6 +133,7 @@ impl Code {
             4011 => "InvalidComputedPattern",
             4012 => "LimitExceeded",
             4013 => "ValueNotKept",
+            4014 => "LineBreakInValue",
             5001 => "ExplicitFailure",
             5002 => "NoPrivateDelivery",
             5003 => "Timeout",

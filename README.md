@@ -69,7 +69,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-131 functions, 26 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+132 functions, 26 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -172,6 +172,7 @@ contract against each target's `abi.json`.
 | `void rcl_float_neg(ptr a, ptr out)` | Negate a finite binary64 number. |
 | `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
 | `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
+| `i32 rcl_one_line(ptr ctx, i32 pos, ptr text, ptr out)` | Copy a string that a template inserts beside other text of a line. Report `RCL4014` at the dollar sign if it has a line feed or a carriage return. |
 
 ### Standard functions and text
 

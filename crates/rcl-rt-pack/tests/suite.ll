@@ -232,9 +232,16 @@ test:
   %narrow.truth = call i32 @rcl_v_truth(ptr %flag)
   %narrow.matches = icmp eq i32 %narrow.truth, 1
   %narrow.through = and i1 %is_int.through, %narrow.matches
+  %one_line.code = call i32 @rcl_one_line(ptr %ctx, i32 2, ptr %key, ptr %tmp)
+  %one_line.ok = icmp eq i32 %one_line.code, 0
+  call void @rcl_eq(ptr %key, ptr %tmp, ptr %flag)
+  %one_line.truth = call i32 @rcl_v_truth(ptr %flag)
+  %one_line.matches = icmp eq i32 %one_line.truth, 1
+  %one_line.valid = and i1 %one_line.ok, %one_line.matches
+  %one_line.through = and i1 %narrow.through, %one_line.valid
   br label %drop
 drop:
-  %passed = phi i1 [ false, %entry ], [ %narrow.through, %test ]
+  %passed = phi i1 [ false, %entry ], [ %one_line.through, %test ]
   call void @rcl_v_drop(ptr %seven)
   call void @rcl_v_drop(ptr %two)
   call void @rcl_v_drop(ptr %zero)
