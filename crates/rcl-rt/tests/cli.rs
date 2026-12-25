@@ -66,6 +66,7 @@ fn params() -> Vec<Parameter> {
 fn about<'a>(params: &'a [Parameter], tags: &'a [String]) -> About<'a> {
     static SOURCES: LazyLock<Sources> = LazyLock::new(|| Sources {
         entry: "a/deploy.rcl".to_owned(),
+        tool: "runcil 0.3.1".to_owned(),
         files: vec![("a/deploy.rcl".to_owned(), [0xab; 32])],
     });
     About {
@@ -1265,7 +1266,9 @@ fn describe_prints_what_a_program_takes() {
     };
     let files = format!(r#"{{"a/deploy.rcl":"{}"}}"#, "ab".repeat(32));
     let want = [
-        format!(r#"{{"version":1,"program":{{"entry":"a/deploy.rcl","files":{files}}},"#),
+        format!(
+            r#"{{"version":1,"program":{{"entry":"a/deploy.rcl","tool":"runcil 0.3.1","files":{files}}},"#
+        ),
         format!(r#""language":1,"target":"{os}/{arch}","params":["#),
         r#"{"name":"release","option":"--release","positional":true,"type":"string","#.into(),
         r#""required":true,"doc":"The release to deploy.\nA tag of the repository."},"#.into(),

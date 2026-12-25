@@ -76,6 +76,7 @@ fn digest(hex: &str) -> [u8; 32] {
 fn sources() -> Sources {
     Sources {
         entry: "app.rcl".to_owned(),
+        tool: "runcil 0.3.1".to_owned(),
         files: vec![(
             "app.rcl".to_owned(),
             digest("1ff419a7c424917975fa7661c652fe31f4310492aca877684a1719adeca5309b"),

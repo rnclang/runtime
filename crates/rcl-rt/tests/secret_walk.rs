@@ -557,6 +557,7 @@ fn outputs(program: &Program, mode: &dyn Mode, world: &World<'_>, dir: &Path) ->
     };
     let sources = Sources {
         entry: "main.rcl".to_owned(),
+        tool: String::new(),
         files: vec![],
     };
     let start = Start {

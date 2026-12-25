@@ -409,6 +409,11 @@ crate::table! {
         optional select: *const RclModule,
         /// The symbol `rcl_selection`, for a program with tags.
         optional selection: *const Selection,
+        /// The bytes of the name and the version of the tool that built the
+        /// program, as in `runcil 0.3.1`.
+        optional tool: *const u8,
+        /// The length of that text.
+        optional tool_len: usize,
     }
 }
 
@@ -802,9 +807,9 @@ unsafe fn origin(p: &RclParam) -> Origin {
     }
 }
 
-/// The files that a program was built from, for the record of its run. A
-/// generator that does not know the fields leaves them zero, and the record
-/// then names no file.
+/// The files that a program was built from, and the tool, for the record of
+/// its run. A generator that does not know the fields leaves them zero, and
+/// the record then names no file and no tool.
 ///
 /// # Safety
 ///
@@ -814,6 +819,9 @@ pub unsafe fn sources(table: &RclProgram) -> Sources {
     unsafe {
         Sources {
             entry: text(table.entry, table.entry_len)
+                .unwrap_or_default()
+                .to_owned(),
+            tool: text(table.tool, table.tool_len)
                 .unwrap_or_default()
                 .to_owned(),
             files: items(table.sources, table.source_count)
