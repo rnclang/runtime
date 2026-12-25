@@ -558,6 +558,11 @@ impl<'a> Held<'a> {
         Held { sink, end: None }
     }
 
+    /// The code of the error of the run, after a run that failed.
+    pub(crate) fn code(&self) -> Option<Code> {
+        Some(self.end.as_ref()?.error.as_ref()?.code)
+    }
+
     /// Passes the end of the run on, after the failure `unwritten` to write
     /// the output.
     pub(crate) fn release(self, unwritten: Option<&Shown>) {

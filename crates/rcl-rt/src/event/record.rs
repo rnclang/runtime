@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use super::json::{Object, error, host, step, time};
 use super::{Event, RunError, RunStatus, Sink, StepInfo, inside};
-use crate::cli::Labels;
+use crate::cli::{Labels, exit};
 use crate::clock::Timestamp;
 use crate::engine::RunInfo;
 use crate::engine::tags::TagOptions;
@@ -386,10 +386,11 @@ impl<'a> Recorded<'a> {
                 o.str("ended", &time(*t));
                 o.str("status", status.as_str());
                 let exit = match status {
-                    RunStatus::Success if !self.unwritten => "0",
-                    _ => "1",
+                    RunStatus::Success if !self.unwritten => exit::SUCCESS,
+                    RunStatus::Success => exit::FAILED,
+                    RunStatus::Failed => exit::failed(e.map(|e| e.code)),
                 };
-                o.raw("exitStatus", exit);
+                o.raw("exitStatus", &exit.to_string());
                 if let Some(e) = e {
                     o.raw("error", &error(e));
                 }

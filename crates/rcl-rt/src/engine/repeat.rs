@@ -64,6 +64,32 @@ pub(super) struct Done {
     pub tally: Tally,
 }
 
+/// Counts the end of a piece of work whose failure is `fault`. After a
+/// request for a restart no further piece starts, whatever the limit is
+/// (execution.md, section 8.1).
+fn count_failure(failures: &mut usize, fault: &Fault) {
+    *failures = match fault.asks_restart() {
+        true => usize::MAX,
+        false => failures.saturating_add(1),
+    };
+}
+
+/// The failure that ends the work: the first of `faults` in their order,
+/// then the stop. A request for a restart comes after every other failure.
+fn ending<'a>(
+    faults: impl Iterator<Item = &'a Fault>,
+    stop: Option<&'a Fault>,
+) -> Option<&'a Fault> {
+    let mut restart = None;
+    for fault in faults.chain(stop) {
+        if !fault.asks_restart() {
+            return Some(fault);
+        }
+        restart = restart.or(Some(fault));
+    }
+    restart
+}
+
 /// The state of the work that workers share: the next one to start, the
 /// failures so far, and the stop that ended the work.
 struct Queue {
@@ -215,11 +241,11 @@ impl Engine<'_, '_> {
         for d in &mut done {
             tally.merge(std::mem::replace(&mut d.tally, Tally::new()));
         }
-        let fault = done
-            .iter()
-            .find_map(|d| d.end.as_ref().err())
-            .or(stop.as_ref())
-            .cloned();
+        let fault = ending(
+            done.iter().filter_map(|d| d.end.as_ref().err()),
+            stop.as_ref(),
+        )
+        .cloned();
         let r = self.repeated(
             &done,
             fault.as_ref(),
@@ -257,8 +283,8 @@ impl Engine<'_, '_> {
                     return (done, Some(stop));
                 }
                 let d = piece(self, i);
-                if d.end.is_err() {
-                    failures += 1;
+                if let Err(fault) = &d.end {
+                    count_failure(&mut failures, fault);
                 }
                 done.push(d);
             }
@@ -301,11 +327,9 @@ impl Engine<'_, '_> {
                             q.next - 1
                         };
                         let d = piece(&mut engine, i);
-                        if d.end.is_err() {
-                            queue
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .failures += 1;
+                        if let Err(fault) = &d.end {
+                            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                            count_failure(&mut q.failures, fault);
                         }
                         *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(d);
                     }
@@ -356,7 +380,7 @@ impl Engine<'_, '_> {
             };
             Done { result, end, tally }
         });
-        let mut fault = None;
+        let mut faults = Vec::new();
         for (step, d) in steps.iter().zip(done) {
             let slot = match step {
                 Step::Invoke(inv) => inv.slot,
@@ -367,12 +391,10 @@ impl Engine<'_, '_> {
                 frame.set(slot, d.result);
             }
             tally.merge(d.tally);
-            if let Err(f) = d.end {
-                fault.get_or_insert(f);
-            }
+            faults.extend(d.end.err());
         }
-        match fault.or(stop) {
-            Some(f) => Err(f),
+        match ending(faults.iter(), stop.as_ref()) {
+            Some(f) => Err(f.clone()),
             None => Ok(()),
         }
     }

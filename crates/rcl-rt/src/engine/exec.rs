@@ -402,6 +402,8 @@ fn retried(code: Code) -> bool {
         Code::EXPLICIT_FAILURE,
         Code::TIMEOUT,
         Code::CANCELED,
+        // Only the caller can restart the machine (section 8.1).
+        Code::RESTART_NEEDED,
         Code::UNSUPPORTED_SYSTEM,
         // A wrong key or password does not get better by repeating
         // (sessions.md, section 6.1).
@@ -1155,7 +1157,9 @@ impl Engine<'_, '_> {
             &shape,
             &mut step,
             &r,
-            fault.is_some(),
+            // A request for a restart is no failure to react to
+            // (execution.md, section 8.1).
+            fault.as_ref().is_some_and(|f| !f.asks_restart()),
             carried,
             scope,
             &hook_control,
@@ -1207,6 +1211,7 @@ impl Engine<'_, '_> {
             Some(f) if f.code != Code::CANCELED && self.canceled_hook(hook.clone()).is_some() => {
                 Err(hook.expect("a hook step failed"))
             }
+            Some(f) if f.asks_restart() => Err(hook.filter(|h| !h.asks_restart()).unwrap_or(f)),
             Some(f)
                 if !bound.allow_fail
                     || binding
@@ -2122,7 +2127,11 @@ impl Engine<'_, '_> {
                 ran = earliest(ran, fault.cleanup);
                 // A hook step that the cancellation ended gives the error
                 // of the run, also after an earlier failure of a hook.
-                if first.is_none()
+                // Any failure comes before a request for a restart, and the
+                // first of two requests stays.
+                if first
+                    .as_ref()
+                    .is_none_or(|f: &Fault| f.asks_restart() && !fault.asks_restart())
                     || (self.canceled_hook(Some(fault.clone())).is_some()
                         && self.canceled_hook(first.clone()).is_none())
                 {

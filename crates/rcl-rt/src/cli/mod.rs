@@ -85,6 +85,17 @@ pub mod exit {
     /// machine differs: work is left, and no planned operation has
     /// `changed: true`.
     pub const CANNOT_SAY: i32 = 5;
+    /// The scenario asks for a restart of the machine that runs the program
+    /// (`RCL5010`).
+    pub const RESTART: i32 = 6;
+
+    /// The status of a run that failed with `code`.
+    pub fn failed(code: Option<crate::diag::Code>) -> i32 {
+        match code {
+            Some(crate::diag::Code::RESTART_NEEDED) => RESTART,
+            _ => FAILED,
+        }
+    }
 }
 
 /// The options of a tool after the path of the scenario. A parameter whose
@@ -1848,6 +1859,8 @@ fn run_bound(
     };
     let lost = text.and_then(|text| put(stdout, &text).err());
     let lost = lost.map(|e| Shown::from(public(format!("{what} cannot be written: {e}"))));
+    // The error of a run over hosts is that of a host.
+    let failed = exit::failed(held.code());
     held.release(lost.as_ref());
     match result.status {
         _ if lost.is_some() => exit::FAILED,
@@ -1856,7 +1869,7 @@ fn run_bound(
             Some(left) if options.exit_code && left.any() => exit::CANNOT_SAY,
             _ => exit::SUCCESS,
         },
-        RunStatus::Failed => exit::FAILED,
+        RunStatus::Failed => failed,
     }
 }
 

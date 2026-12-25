@@ -57,6 +57,9 @@ impl Code {
     pub const DATA_TOO_LARGE: Code = Code(5008);
     /// `RCL5009`: a prompt has no terminal and no `default`.
     pub const NO_TERMINAL: Code = Code(5009);
+    /// `RCL5010`: `reboot` ran on the machine of the program, and asks its
+    /// caller for the restart.
+    pub const RESTART_NEEDED: Code = Code(5010);
     /// `RCL5101`: a process ended with an exit code that is not accepted.
     pub const UNACCEPTED_EXIT_CODE: Code = Code(5101);
     /// `RCL5102`: no program has the name or the path that the operation gives.
@@ -143,6 +146,7 @@ impl Code {
             5007 => "UnsupportedSystem",
             5008 => "DataTooLarge",
             5009 => "NoTerminal",
+            5010 => "RestartNeeded",
             5101 => "UnacceptedExitCode",
             5102 => "ProgramNotFound",
             5103 => "StartFailed",
