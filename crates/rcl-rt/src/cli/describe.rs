@@ -24,8 +24,9 @@ pub struct About<'a> {
     pub sources: &'a Sources,
 }
 
-/// The object, with a line break.
-pub(super) fn describe(about: &About<'_>) -> String {
+/// The object, with a line break. `has` says which of the options that the
+/// parameters allow there are.
+pub(super) fn describe(about: &About<'_>, has: &dyn Fn(&str) -> bool) -> String {
     let (secrets, params): (Vec<&Parameter>, Vec<&Parameter>) = about
         .params
         .iter()
@@ -46,6 +47,7 @@ pub(super) fn describe(about: &About<'_>) -> String {
     o.raw("secrets", &list(secrets.into_iter().map(secret)));
     o.strs("tags", about.tags);
     let mut options: Vec<String> = options(about.params)
+        .filter(|option| has(option))
         .map(|option| format!("--{option}"))
         .collect();
     options.sort_unstable();

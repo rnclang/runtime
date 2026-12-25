@@ -69,7 +69,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-132 functions, 26 operation symbols, 3 session type symbols and 25 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+139 functions, 26 operation symbols, 3 session type symbols and 25 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -80,6 +80,18 @@ contract against each target's `abi.json`.
 | `i32 rcl_run_inventory(i32 argc, ptr argv, ptr program)` | As `rcl_run`, for an entry scenario with a parameter of the type `Inventory`: `--inventory` and `--limit` give it the hosts of a file. Only a program that calls this function holds the reader of the file. |
 | `i32 rcl_run_case(i32 argc, ptr argv, ptr programs, i64 count)` | Read the case number and typed arguments from stdin and run that program of the `count` programs. Write progress to stderr and the output in the typed notation to stdout. Return 0 for success, 1 for failure or 2 for an invalid request, case or argument. |
 | `i32 rcl_run_tests(ptr positions, i64 position_count, ptr tests, i64 test_count)` | Run every compiled check in a fresh context and frame. Report failed tests and evaluation errors on stderr. Return 0 if all pass or the table is empty, 1 otherwise. |
+
+### Scenario in a library
+
+| Function | Meaning |
+|---|---|
+| `void rcl_library_describe(ptr program, ptr hosts, ptr kept, ptr out)` | Write the text of `describe` to `out`. `kept` points to a word of the module that starts as null: it holds the text after the first call. |
+| `ptr rcl_library_create(ptr program, ptr hosts, ptr request)` | Copy the `runcil_request` and return a run that has not started. |
+| `i32 rcl_library_perform(ptr run)` | Run the scenario on a thread that blocks every signal, and return its exit status. A second call returns the status of the first. |
+| `void rcl_library_cancel(ptr run)` | Cancel the run. A second call ends its cleanup. |
+| `void rcl_library_result(ptr run, ptr out)` | Write the text of `result` to `out`, or an empty one before the end of the run. |
+| `void rcl_library_destroy(ptr run)` | Release the run. `run` can be null. |
+| `void rcl_library_hosts(ptr params)` | A value for `hosts`. A module only names it and does not call it. |
 
 ### Values and ownership
 

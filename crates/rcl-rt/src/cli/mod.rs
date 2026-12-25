@@ -27,6 +27,7 @@ mod help;
 pub mod history;
 mod hosts;
 mod inventory;
+pub mod library;
 pub mod secrets;
 mod signals;
 
@@ -696,14 +697,16 @@ pub fn bind(
     argv: &[OsString],
     read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
 ) -> Result<Bound, Vec<ArgError>> {
-    bind_over(params, vec![None; params.len()], argv, read)
+    bind_over(params, vec![None; params.len()], None, argv, read)
 }
 
 /// [`bind`] for parameters that have the values `values` already. The
-/// command line wins over them.
+/// command line wins over them. `given_text` is the argument file, in JSON, of
+/// a host that has no command line.
 fn bind_over(
     params: &[Parameter],
     mut values: Vec<Option<Value>>,
+    given_text: Option<&str>,
     argv: &[OsString],
     read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
 ) -> Result<Bound, Vec<ArgError>> {
@@ -1096,8 +1099,13 @@ fn bind_over(
     }
     // Whether the argument file gives the parameter, with an error or not.
     let mut in_file = vec![false; params.len()];
-    if let Some(path) = &args_file {
-        match read_args_file(params, path, read) {
+    let document = match (&args_file, given_text) {
+        (Some(path), _) => Some(read_args_file(params, path, read)),
+        (None, Some(text)) => Some(args_document(params, "the arguments", true, text)),
+        (None, None) => None,
+    };
+    if let Some(document) = document {
+        match document {
             Ok((file, wrong)) => {
                 for (index, value) in file {
                     in_file[index] = true;
@@ -1191,15 +1199,17 @@ fn bind_over(
             && !hosts_given
         {
             let how = if inventory == Some(index) {
-                "--inventory".to_owned()
+                ": give it with --inventory".to_owned()
+            } else if given_text.is_some() {
+                String::new()
             } else if p.primary {
-                format!("--{} or the positional argument", p.option)
+                format!(": give it with --{} or the positional argument", p.option)
             } else {
-                format!("--{}", p.option)
+                format!(": give it with --{}", p.option)
             };
             report(
                 &mut errors,
-                format_args!("the parameter {} is required: give it with {how}", p.name),
+                format_args!("the parameter {} is required{how}", p.name),
             );
         }
     }
@@ -1289,16 +1299,28 @@ fn read_args_file(
     path: &str,
     read: &dyn Fn(Input<'_>) -> std::io::Result<String>,
 ) -> Result<(FileArgs, Vec<ArgError>), ArgError> {
-    let fail = |e: DecodeError| ArgError::new(format!("the argument file {path}: {} {e}", e.code));
     let text = read(Input::File(path))
         .map_err(|e| ArgError::new(format!("the argument file {path} cannot be read: {e}")))?;
+    let what = format!("the argument file {path}");
+    args_document(params, &what, path.ends_with(".json"), &text)
+}
+
+/// The arguments in the text of an argument file, JSON or YAML. `what` names
+/// it in an error.
+fn args_document(
+    params: &[Parameter],
+    what: &str,
+    is_json: bool,
+    text: &str,
+) -> Result<(FileArgs, Vec<ArgError>), ArgError> {
+    let fail = |e: DecodeError| ArgError::new(format!("{what}: {} {e}", e.code));
     if text.trim().is_empty() {
         return Ok(Default::default());
     }
-    let doc = if path.ends_with(".json") {
-        json::parse(&text)
+    let doc = if is_json {
+        json::parse(text)
     } else {
-        yaml::parse(&text)
+        yaml::parse(text)
     }
     .map_err(fail)?;
     let members = match doc {
@@ -1307,7 +1329,7 @@ fn read_args_file(
         Node::Plain(ref text) if text.is_empty() => return Ok(Default::default()),
         _ => {
             return Err(ArgError::new(format!(
-                "the argument file {path}: the document is not an object of arguments"
+                "{what}: the document is not an object of arguments"
             )));
         }
     };
@@ -1319,14 +1341,12 @@ fn read_args_file(
         let Some(index) = params.iter().position(|p| p.named() && p.name == **key) else {
             report(
                 &mut errors,
-                format_args!(
-                    "the argument file {path}: {at}: the scenario has no parameter {key:?}"
-                ),
+                format_args!("{what}: {at}: the scenario has no parameter {key:?}"),
             );
             continue;
         };
         if params[index].secret {
-            let at = format!("the argument file {path}: {at}");
+            let at = format!("{what}: {at}");
             no_secret(&mut errors, &at, key);
             continue;
         }
@@ -1334,7 +1354,7 @@ fn read_args_file(
             report(
                 &mut errors,
                 format_args!(
-                    "the argument file {path}: {at}: --inventory gives the parameter {key} \
+                    "{what}: {at}: --inventory gives the parameter {key} \
                  its hosts, and an argument file never does"
                 ),
             );
@@ -1401,7 +1421,7 @@ fn settle(
             print(&format!("{program} (Runcil runtime {version})\n"))
         }
         Ok(Bound::Help) => print(&help(program, about.params)),
-        Ok(Bound::Description) => print(&describe(about)),
+        Ok(Bound::Description) => print(&describe(about, &|_| true)),
         Ok(Bound::Tags) => {
             let lines: String = about.tags.iter().map(|tag| format!("{tag}\n")).collect();
             print(&lines)
@@ -1611,38 +1631,26 @@ fn run_on(
         Ok(bound) => bound,
         Err(status) => return status,
     };
-    let notified = notified::find(program, &options.run_handlers);
-    let selected = notified.and_then(|notified| {
-        let selected = tags::select(program, &options.tags, &notified)?;
-        Ok((selected, notified))
-    });
-    let (selected, notified) = match selected {
-        Ok(selected) => selected,
-        Err(e) => {
+    let mut usage = |errors: Vec<ArgError>| {
+        for e in &errors {
             let _ = writeln!(stderr, "{program_name}: {e}");
-            return exit::USAGE;
         }
+        exit::USAGE
     };
-    let otlp = match export(&options) {
-        Ok(otlp) => otlp,
-        Err(errors) => {
-            for e in &errors {
-                let _ = writeln!(stderr, "{program_name}: {e}");
-            }
-            return exit::USAGE;
-        }
+    let Chosen {
+        selected,
+        notified,
+        otlp,
+    } = match choose(program, &options) {
+        Ok(chosen) => chosen,
+        Err(errors) => return usage(errors),
     };
     if options.check {
         return exit::SUCCESS;
     }
     let args = match with_secrets(params, shown, args, &options, outside) {
         Ok(args) => args,
-        Err(errors) => {
-            for e in &errors {
-                let _ = writeln!(stderr, "{program_name}: {e}");
-            }
-            return exit::USAGE;
-        }
+        Err(errors) => return usage(errors),
     };
     bound(&options);
     let output = Output {
@@ -1659,6 +1667,27 @@ fn run_on(
     };
     let programs = (program, selected.as_ref(), notified);
     run_bound(clock, programs, params, args, options, history, output)
+}
+
+/// What the options of a run choose: its steps, the handlers that count as
+/// notified, and where it goes with `--otlp`.
+struct Chosen {
+    selected: Option<tags::Selected>,
+    notified: Notified,
+    otlp: Option<Config>,
+}
+
+/// Finds what `options` choose in `program`. An error is one of the command
+/// line.
+fn choose(program: &Program, options: &Options) -> Result<Chosen, Vec<ArgError>> {
+    let wrong = |e: &dyn fmt::Display| vec![ArgError::new(e.to_string())];
+    let notified = notified::find(program, &options.run_handlers).map_err(|e| wrong(&e))?;
+    let selected = tags::select(program, &options.tags, &notified).map_err(|e| wrong(&e))?;
+    Ok(Chosen {
+        selected,
+        notified,
+        otlp: export(options)?,
+    })
 }
 
 /// Where the run goes with `--otlp`. An error is one of the command line.
@@ -1698,6 +1727,9 @@ fn with_secrets(
 /// How a run writes the output of the entry scenario on standard output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Written {
+    /// As JSON, and nothing in a dry run, whose report is in the events: the
+    /// form of a library.
+    Alone,
     /// As JSON, as `json(output)` gives it: the form of a built program.
     Json,
     /// In the notation of values.md, section 16, which keeps the type of
@@ -1850,8 +1882,10 @@ fn run_bound(
     let (what, text) = match report {
         Some(report) => ("the report of the dry run", Some(report.finish())),
         None => {
-            let line = result.output.as_ref().map(|output| match written {
-                Written::Json => json::encode(output),
+            let kept = !(options.dry_run && written == Written::Alone);
+            let output = result.output.as_ref().filter(|_| kept);
+            let line = output.map(|output| match written {
+                Written::Json | Written::Alone => json::encode(output),
                 Written::Notation => notation::write(output),
             });
             ("the output", line.map(|line| line + "\n"))

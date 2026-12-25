@@ -39,6 +39,7 @@ rcl-value = { path = "../rcl-value" }
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem", "crypto"] }
 rcl-spec = { path = "../rcl-spec" }
+serde_json = "1.0.157"
 
 # The test runs itself as a program that installs the signal thread, which
 # needs a process with one thread.

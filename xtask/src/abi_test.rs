@@ -132,6 +132,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
     let suite = assemble(&bin, &pack, &manifest, &dir, "suite")?;
     let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
     let inventory = assemble(&bin, &pack, &manifest, &dir, "inventory")?;
+    let library = assemble(&bin, &pack, &manifest, &dir, "library")?;
     let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
     let cases = assemble(&bin, &pack, &manifest, &dir, "cases")?;
     let net = assemble(&bin, &pack, &manifest, &dir, "net")?;
@@ -146,8 +147,11 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         check_message(&bin, &pack, &manifest, &lean, &dir)?;
     }
 
+    let host_program = check_library(&bin, &pack, &manifest, &library, &inventory, &dir)?;
+
     let mut programs = Vec::new();
     for mode in MODES {
+        let library = link(&bin, &pack, &manifest, mode, &library, &dir)?;
         let program = link(&bin, &pack, &manifest, mode, &sample, &dir)?;
         let lean = link(&bin, &pack, &manifest, mode, &lean, &dir)?;
         let suite = link(&bin, &pack, &manifest, mode, &suite, &dir)?;
@@ -242,7 +246,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         // None of these programs opens an ssh session, so none may hold the
         // client. The https client is in every program, for `--otlp`.
         let all = [
-            &program, &lean, &suite, &record, &inventory, &functions, &cases, &net,
+            &program, &lean, &suite, &record, &inventory, &library, &functions, &cases, &net,
         ];
         for path in all.into_iter().chain(&world) {
             let (bytes, client) = client_code(&bin, path)?;
@@ -256,7 +260,8 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         println!("ok   {mode}: linked; only the programs that use exec and ssh hold their code");
         let remote = check_ssh(&bin, &pack, &manifest, mode, &ssh, &dir)?;
         programs.push((
-            mode, program, lean, suite, record, inventory, functions, cases, net, world, remote,
+            mode, program, lean, suite, record, inventory, library, functions, cases, net, world,
+            remote,
         ));
     }
 
@@ -266,8 +271,20 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         return Ok(());
     }
     let mut outputs = Vec::new();
-    for (mode, program, lean, suite, record, inventory, functions, cases, net, world, remote) in
-        &programs
+    for (
+        mode,
+        program,
+        lean,
+        suite,
+        record,
+        inventory,
+        library,
+        functions,
+        cases,
+        net,
+        world,
+        remote,
+    ) in &programs
     {
         let Some(out) = run_cases(mode, triple, program)? else {
             return Ok(());
@@ -290,6 +307,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         run_suite(mode, suite)?;
         run_record(mode, record, &dir)?;
         run_inventory(mode, inventory, &dir)?;
+        run_library(mode, library)?;
         run_functions(mode, functions)?;
         run_program_of_cases(mode, cases)?;
         run_net(mode, net, &dir)?;
@@ -317,6 +335,9 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         return Err("the programs of the two link modes print differently".to_owned());
     }
     println!("ok   the programs of both link modes print the same");
+    if let Some(program) = host_program {
+        run_host(program, &dir)?;
+    }
     Ok(())
 }
 
@@ -430,6 +451,135 @@ fn run_inventory(mode: &str, program: &Path, dir: &Path) -> Result<()> {
         return Err(format!("{mode}: an invalid inventory: {out:?}"));
     }
     println!("ok   {mode}: bind the hosts of an inventory");
+    Ok(())
+}
+
+/// The program that calls its library as a host does writes the events to
+/// standard error, and the description and the result to standard output.
+fn run_library(mode: &str, program: &Path) -> Result<()> {
+    let out = start(program).output().map_err(|e| e.to_string())?;
+    let lines = |bytes: &[u8]| -> Vec<Value> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_default())
+            .collect()
+    };
+    let (stdout, events) = (lines(&out.stdout), lines(&out.stderr));
+    let kinds: Vec<&Value> = events.iter().map(|e| &e["event"]).collect();
+    let good = out.status.success()
+        && kinds == ["started", "finished", "end"]
+        && stdout.len() == 2
+        && stdout[0]["secrets"][0]["name"] == "token"
+        && stdout[1] == json!({"status": 0, "output": "0", "end": events[2]});
+    if !good {
+        return Err(format!("{mode}: a run of a library: {out:?}"));
+    }
+    println!("ok   {mode}: a library gives its events and its result");
+    Ok(())
+}
+
+/// The shared libraries of `library.ll` and `inventory.ll`, and `library.c`
+/// as the program that loads them.
+struct HostProgram {
+    program: PathBuf,
+    libraries: [PathBuf; 2],
+}
+
+/// Links the two libraries if the pack can, checks what they hold, and
+/// compiles the host with the header of the specification.
+fn check_library(
+    bin: &Path,
+    pack: &Path,
+    manifest: &Value,
+    library: &Path,
+    inventory: &Path,
+    dir: &Path,
+) -> Result<Option<HostProgram>> {
+    if manifest["link"]["library"].is_null() {
+        println!("skip the pack links no shared library");
+        return Ok(None);
+    }
+    let shared = |input: &Path, name: &str| -> Result<PathBuf> {
+        let output = dir.join(format!("lib{name}.dylib"));
+        let symbol = format!("{name}_library");
+        link_to(bin, pack, manifest, "library", input, &output, &symbol, &[])?;
+        let exported = run(Command::new(bin.join("llvm-nm"))
+            .args(["--extern-only", "--defined-only", "--format=just-symbols"])
+            .arg(&output))?;
+        if exported.trim() != format!("_{symbol}") {
+            return Err(format!("{} exports {exported:?}", output.display()));
+        }
+        Ok(output)
+    };
+    let libraries = [shared(library, "site")?, shared(inventory, "fleet")?];
+    let hosts = |s: &str| s.contains("rcl_rt::cli::hosts::");
+    let unused = symbols_matching(bin, &libraries[0], hosts)?;
+    if !unused.is_empty() || symbols_matching(bin, &libraries[1], hosts)?.is_empty() {
+        return Err(format!(
+            "only a library that names rcl_library_hosts holds the code of a run over hosts: {} holds {unused:?}",
+            libraries[0].display()
+        ));
+    }
+    // What only a program does to its process (library.md, section 7).
+    let process = |s: &str| {
+        [
+            "rcl_rt::secure::no_core_dumps",
+            "rcl_rt::cli::signals::watch",
+        ]
+        .iter()
+        .any(|name| s.contains(name))
+    };
+    let unused = symbols_matching(bin, &libraries[0], process)?;
+    if !unused.is_empty() {
+        return Err(format!(
+            "{} holds what only a program needs: {unused:?}",
+            libraries[0].display()
+        ));
+    }
+    println!("ok   a library exports one function");
+
+    let source = text(&rcl_spec::dir().join("spec/library.md"))?;
+    let header = source
+        .split_once("```c\n")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .ok_or("library.md has no header")?
+        .0;
+    let path = dir.join("library.h");
+    fs::write(&path, header).map_err(|e| format!("{}: {e}", path.display()))?;
+    let program = dir.join("library-host");
+    run(Command::new("cc")
+        .args(["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-arch"])
+        .arg(match manifest["target"].as_str() {
+            Some("x86_64-apple-darwin") => "x86_64",
+            _ => "arm64",
+        })
+        .arg("-I")
+        .arg(dir)
+        .arg(root().join("crates/rcl-rt-pack/tests/library.c"))
+        .arg("-o")
+        .arg(&program))?;
+    Ok(Some(HostProgram { program, libraries }))
+}
+
+/// Runs `library.c`.
+fn run_host(host: HostProgram, dir: &Path) -> Result<()> {
+    let inventory = dir.join("fleet.yaml");
+    let hosts = "hosts:\n  db: {}\n  www: {groups: [web]}\n";
+    fs::write(&inventory, hosts).map_err(|e| e.to_string())?;
+    let history = dir.join("library-history");
+    let out = Command::new(&host.program)
+        .env("RUNCIL_HISTORY", &history)
+        .args(&host.libraries)
+        .arg(&inventory)
+        .output()
+        .map_err(|e| format!("{}: {e}", host.program.display()))?;
+    if !out.status.success() || !out.stdout.is_empty() || !out.stderr.is_empty() {
+        return Err(format!("the host of two libraries: {out:?}"));
+    }
+    if history.exists() {
+        return Err(format!("a library wrote a record to {}", history.display()));
+    }
+    println!("ok   a host runs two libraries, and its process stays as it was");
     Ok(())
 }
 
@@ -579,12 +729,13 @@ fn run_net(mode: &str, program: &Path, dir: &Path) -> Result<()> {
 
 /// The modules of the test, without the extension, in
 /// `crates/rcl-rt-pack/tests`.
-const MODULES: [&str; 10] = [
+const MODULES: [&str; 11] = [
     "abi",
     "message",
     "suite",
     "record",
     "inventory",
+    "library",
     "functions",
     "cases",
     "net",
@@ -870,6 +1021,24 @@ fn link_with(
 ) -> Result<PathBuf> {
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
     let program = dir.join(format!("{stem}-{mode}{suffix}"));
+    link_to(bin, pack, manifest, mode, input, &program, "", extra)?;
+    Ok(program)
+}
+
+/// Links `input` into `output` in a link mode. `symbol` is the function that
+/// a library exports.
+#[allow(clippy::too_many_arguments)] // The parts of one link.
+fn link_to(
+    bin: &Path,
+    pack: &Path,
+    manifest: &Value,
+    mode: &str,
+    input: &Path,
+    output: &Path,
+    symbol: &str,
+    extra: &[&str],
+) -> Result<()> {
+    let name = output.file_name().unwrap_or_default().to_string_lossy();
     let link = &manifest["link"];
     let flavor = link["flavor"]
         .as_str()
@@ -884,7 +1053,9 @@ fn link_with(
                 &[
                     ("pack", &pack.to_string_lossy()),
                     ("input", &input.to_string_lossy()),
-                    ("output", &program.to_string_lossy()),
+                    ("output", &output.to_string_lossy()),
+                    ("symbol", symbol),
+                    ("name", &name),
                 ],
             )
         })
@@ -896,9 +1067,9 @@ fn link_with(
     if cfg!(target_os = "macos") && flavor == "darwin" {
         run(Command::new("codesign")
             .args(["--verify", "--strict"])
-            .arg(&program))?;
+            .arg(output))?;
     }
-    Ok(program)
+    Ok(())
 }
 
 /// The symbols of a program that belong to the operation `exec`: its data

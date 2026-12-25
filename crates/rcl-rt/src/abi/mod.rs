@@ -20,6 +20,7 @@
 
 mod collect;
 mod function;
+mod library;
 mod operator;
 mod render;
 mod selection;
@@ -40,6 +41,11 @@ use crate::value::{RecordType, Value};
 
 pub use collect::{RclFragment, rcl_block_build, rcl_collect};
 pub use function::*;
+pub use library::{
+    RclHosts, RclRequest, RclRun, RclSecret, RclText, rcl_library_cancel, rcl_library_create,
+    rcl_library_describe, rcl_library_destroy, rcl_library_hosts, rcl_library_perform,
+    rcl_library_result,
+};
 pub use operator::{
     rcl_any_field, rcl_any_index, rcl_datetime_add, rcl_datetime_diff, rcl_datetime_sub,
     rcl_duration_add, rcl_duration_div, rcl_duration_mul, rcl_duration_neg, rcl_duration_ratio,

@@ -1191,6 +1191,7 @@ dependencies = [
  "ring",
  "russh",
  "rustls",
+ "serde_json",
  "sha2",
  "tokio",
  "webpki-roots",
