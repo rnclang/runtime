@@ -24,7 +24,7 @@
 %prop = type { i64, i64, ptr, ptr, i64, ptr }
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, i64 }
 %session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.cmd = private unnamed_addr constant [3 x i8] c"cmd"
@@ -68,7 +68,8 @@
   ptr @output,
   ptr null, i64 0,
   ptr null, i64 0, ptr null, i64 0, ptr null, i64 0,
-  ptr null, ptr null, i64 0, ptr null, ptr null
+  ptr null, ptr null, i64 0, ptr null, ptr null,
+  ptr null, i64 0
 }
 
 ; The kind comes from `session_kinds` of abi.json: undeclared = 2.
@@ -93,7 +94,8 @@
   ptr null,
   ptr null, i64 0,
   ptr @sessions, i64 1, ptr null, i64 0, ptr null, i64 0,
-  ptr null, ptr null, i64 0, ptr null, ptr null
+  ptr null, ptr null, i64 0, ptr null, ptr null,
+  ptr null, i64 0
 }
 
 @cases = private constant [2 x ptr] [ptr @program, ptr @program.sudo]
