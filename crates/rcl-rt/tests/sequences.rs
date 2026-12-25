@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rcl_rt::clock::{ManualClock, Timestamp, Waited};
 use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::notified::{Notified, Wanted, find};
 use rcl_rt::engine::{
     Args, DEFAULT_TIMEOUT, Env, Expr, Failure, Invocation, Match, Module, OpCx, OpInfo, Operation,
     Outcome, Param, Policy, Program, Progress, RESULT_SLOT, RunResult, Scenario, Sequence,
@@ -742,12 +743,12 @@ fn the_text_sink_lists_the_pending_handlers() {
 #[test]
 fn run_handlers_makes_every_handler_count_as_notified() {
     let settings = Settings {
-        run_handlers: true,
+        run_handlers: Notified::All,
         ..Settings::default()
     };
     let (result, events) = execute_with(
         &program(vec![], with_handlers(vec![note(at(1), "step")])),
-        settings,
+        settings.clone(),
     );
     assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
     assert_eq!(notes(&events), ["step", "restart", "reload"]);
@@ -761,6 +762,52 @@ fn run_handlers_makes_every_handler_count_as_notified() {
         events.iter().filter(|e| e.starts_with("handler ")).count(),
         2
     );
+}
+
+#[test]
+fn run_handlers_finds_handlers_by_name_and_by_position() {
+    let restart = |line| Arc::new(seq(0, vec![note(at(line), "restart")]));
+    let scope = |line| Arc::new(seq(0, vec![]).handler("restart", at(line), restart(line + 1)));
+    let module = Arc::new(Module {
+        name: "web".into(),
+        params: vec![],
+        seq: scope(30),
+        ..Module::clone(&module(0, false))
+    });
+    // One handler in a group, one in a hook, one in a module that two steps
+    // invoke, and those of the scenario.
+    let p = program(
+        vec![],
+        with_handlers(vec![
+            Invocation::group(scope(10), at(1)).always(scope(15)),
+            Invocation::module(Arc::clone(&module), at(2)),
+            Invocation::module(module, at(3)),
+        ]),
+    );
+    let listed = |words: &[&str]| {
+        let words = words.iter().map(ToString::to_string).collect();
+        find(&p, &Wanted::Listed(words))
+    };
+    let position = |line| p.position(at(line)).unwrap().to_string();
+    assert_eq!(
+        listed(&["restart"]),
+        Ok(Notified::These(vec![at(20), at(10), at(15), at(30)]))
+    );
+    assert_eq!(
+        listed(&[&position(30), "reload"]),
+        Ok(Notified::These(vec![at(30), at(22)]))
+    );
+    for (word, what) in [("stop", "the handler"), (&*position(31), "the position")] {
+        assert_eq!(
+            listed(&["restart", word]),
+            Err(format!(
+                "the option --run-handlers names {what} {word:?}, and the program has no such \
+                 handler"
+            ))
+        );
+    }
+    assert_eq!(find(&p, &Wanted::Nothing), Ok(Notified::Nothing));
+    assert_eq!(find(&p, &Wanted::All), Ok(Notified::All));
 }
 
 /// The module of lib.rcl: `param name: string`, `param greeting: string =

@@ -120,7 +120,13 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
         "                      How long to wait for a machine whose connection was lost,\n",
     );
     out.push_str("                      such as 15m\n");
-    out.push_str("  --run-handlers      Make every handler of the run count as notified\n");
+    out.push_str("  --run-handlers <list>\n");
+    out.push_str(
+        "                      Run these handlers although nothing notified them: names\n",
+    );
+    out.push_str("                      and positions with commas between them, or all\n");
+    out.push_str("  --run-label <key>=<value>\n");
+    out.push_str("                      Put a value of the caller into the record of the run\n");
     if !secrets.is_empty() {
         out.push_str("  --secret-env <name>=<variable>\n");
         out.push_str(

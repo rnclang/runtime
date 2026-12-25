@@ -564,6 +564,7 @@ fn outputs(program: &Program, mode: &dyn Mode, world: &World<'_>, dir: &Path) ->
         sources: &sources,
         args: &[],
         tags: &TagOptions::default(),
+        labels: &Default::default(),
         user: "u",
         machine: "m",
     };

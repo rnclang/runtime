@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 
 use rcl_rt::cli::{self, ArgError, Bound, Events, Input, Parameter, bind, exit, option_name};
+use rcl_rt::engine::notified::Wanted;
 use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
 use rcl_rt::event::text::Style;
@@ -287,6 +288,21 @@ error: unexpected argument "s": release takes one value"#,
             "--history twice",
             &["r", "--history=a", "--history=b"],
             "error: the option --history is given twice",
+        ),
+        (
+            "--run-label without an equals sign",
+            &["r", "--run-label=revision"],
+            "error: the option --run-label needs key=value: a key of at most 63 lower-case letters, digits, ., _, - and / that starts with a letter, and a value of 1 to 256 characters without a control character",
+        ),
+        (
+            "--run-label with a line feed",
+            &["r", "--run-label", "note=a\nb"],
+            "error: the option --run-label needs key=value: a key of at most 63 lower-case letters, digits, ., _, - and / that starts with a letter, and a value of 1 to 256 characters without a control character",
+        ),
+        (
+            "--run-label with a key twice",
+            &["r", "--run-label=a=1", "--run-label=a=2"],
+            "error: the option --run-label gives the key a twice",
         ),
         (
             "--no-history with a value",
@@ -832,7 +848,11 @@ Options:
   --reconnect-timeout <time>
                       How long to wait for a machine whose connection was lost,
                       such as 15m
-  --run-handlers      Make every handler of the run count as notified
+  --run-handlers <list>
+                      Run these handlers although nothing notified them: names
+                      and positions with commas between them, or all
+  --run-label <key>=<value>
+                      Put a value of the caller into the record of the run
   --skip-tags <list>  Leave out the steps with one of these tags
   --tags <list>       Perform only the steps with one of these tags, separated by
                       commas, and the steps with the tag always
@@ -1011,6 +1031,47 @@ fn verbose_is_an_option_of_the_tool() {
             Ok(Bound::Run(_, options)) => assert_eq!(options.verbose, verbose, "{argv:?}"),
             other => panic!("{argv:?}: {other:?}"),
         }
+    }
+}
+
+#[test]
+fn run_handlers_takes_all_or_a_list() {
+    let listed = |words: &[&str]| Wanted::Listed(words.iter().map(ToString::to_string).collect());
+    let rows: [(&[&str], Wanted); 5] = [
+        (&["r"], Wanted::Nothing),
+        (&["r", "--run-handlers", "all"], Wanted::All),
+        (&["--run-handlers", "restart", "r"], listed(&["restart"])),
+        (
+            &["r", "--run-handlers=restart,a/b.rcl:3:9"],
+            listed(&["restart", "a/b.rcl:3:9"]),
+        ),
+        (&["r", "--run-handlers=a.rcl:3:9"], listed(&["a.rcl:3:9"])),
+    ];
+    for (argv, wanted) in rows {
+        match run(argv) {
+            Ok(Bound::Run(_, options)) => assert_eq!(options.run_handlers, wanted, "{argv:?}"),
+            other => panic!("{argv:?}: {other:?}"),
+        }
+    }
+    let needs = "the option --run-handlers needs all, or names and positions of handlers with \
+                 commas between them";
+    let twice = "the option --run-handlers is given twice";
+    let rows: [(&[&str], &str); 7] = [
+        (&["r", "--run-handlers"], needs),
+        (&["r", "--run-handlers="], needs),
+        (&["r", "--run-handlers=restart,"], needs),
+        (&["r", "--run-handlers=restart,,reload"], needs),
+        (&["r", "--run-handlers=all,restart"], needs),
+        (&["r", "--run-handlers=all", "--run-handlers=all"], twice),
+        (
+            &["r", "--run-handlers=restart", "--run-handlers=reload"],
+            twice,
+        ),
+    ];
+    for (argv, message) in rows {
+        let errors = run(argv).expect_err("an error");
+        let texts: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(texts, [message], "{argv:?}");
     }
 }
 

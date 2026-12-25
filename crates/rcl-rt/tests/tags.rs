@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::{SECOND, at, calls, execute, lit, ping};
 use rcl_rt::cli::secrets::{Outside, System};
 use rcl_rt::cli::{Parameter, case, exit, run_with};
+use rcl_rt::engine::notified::Notified;
 use rcl_rt::engine::tags::{
     self, LeftOut, ProgramTags, Read, Sel, SelStep, TagOptions, Why, select,
 };
@@ -203,7 +204,7 @@ fn options(words: &str) -> TagOptions {
 
 /// The names of the pings that a run performs, or why it does not start.
 fn performed(p: &Program, words: &str) -> Result<String, String> {
-    let selected = select(p, &options(words), false)?;
+    let selected = select(p, &options(words), &Notified::Nothing)?;
     let (result, events) = execute(selected.as_ref().map_or(p, |s| &s.program));
     assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
     let names: Vec<String> = calls(&events)
@@ -611,7 +612,11 @@ fn an_operation_that_is_a_module_is_selected_as_a_whole() {
             op(3, "d").tags(&["config"]),
         ],
     ));
-    let selected = |words| select(&p, &options(words), false).unwrap().unwrap();
+    let selected = |words| {
+        select(&p, &options(words), &Notified::Nothing)
+            .unwrap()
+            .unwrap()
+    };
     let program = selected("deploy").program;
     let steps = &program.scenario.seq.steps;
     assert_eq!(steps.len(), 1);
@@ -651,7 +656,9 @@ fn a_module_is_copied_once_for_each_state() {
         lib = module(with_output(sequence(2, twice), reads, |_| Value::NULL));
     }
     let p = program(sequence(0, vec![call(1, &lib), call(2, &lib)]));
-    let run = select(&p, &options("config"), false).unwrap().unwrap();
+    let run = select(&p, &options("config"), &Notified::Nothing)
+        .unwrap()
+        .unwrap();
     assert_eq!(run.left_out.len(), 1, "{:?}", run.left_out);
     assert!(Arc::ptr_eq(
         &module_at(&run.program, 0),
@@ -687,11 +694,17 @@ fn a_run_without_a_selection_makes_no_copy() {
     };
     let none = TagOptions::default();
     let without = common::program(Sequence::new(0, vec![op(1, "a").step]));
-    assert!(matches!(select(&without, &none, false), Ok(None)));
-    assert!(matches!(select(&names(&["patch"]), &none, false), Ok(None)));
+    assert!(matches!(
+        select(&without, &none, &Notified::Nothing),
+        Ok(None)
+    ));
+    assert!(matches!(
+        select(&names(&["patch"]), &none, &Notified::Nothing),
+        Ok(None)
+    ));
     // A list with `never` leaves its step out of a run without options.
     assert!(matches!(
-        select(&names(&["never"]), &none, false),
+        select(&names(&["never"]), &none, &Notified::Nothing),
         Ok(Some(_))
     ));
     check(
@@ -827,7 +840,11 @@ fn a_hook_and_a_handler_read_for_their_step() {
         ],
     );
     // With --run-handlers every handler of an entered sequence reads.
-    let error = |words| select(&p, &options(words), true).err().unwrap_or_default();
+    let error = |words| {
+        select(&p, &options(words), &Notified::All)
+            .err()
+            .unwrap_or_default()
+    };
     assert!(error("rollback").contains("main.rcl:10:1: RCL2012"));
     // The handlers of a group that the run does not enter do not.
     let outer = Arc::new(sequence(0, vec![op(10, "r").read(read(10, 2, 0))]));
@@ -836,9 +853,9 @@ fn a_hook_and_a_handler_read_for_their_step() {
         1,
         vec![first(), group(5, body), op(7, "f").tags(&["patch"])],
     ));
-    assert!(select(&p, &options("patch"), true).is_ok());
-    assert!(select(&p, &options("deploy"), false).is_ok());
-    assert!(select(&p, &options("deploy"), true).is_err());
+    assert!(select(&p, &options("patch"), &Notified::All).is_ok());
+    assert!(select(&p, &options("deploy"), &Notified::Nothing).is_ok());
+    assert!(select(&p, &options("deploy"), &Notified::All).is_err());
 }
 
 /// A read of the output of a group, of a `match` step and of a module goes
@@ -930,7 +947,9 @@ fn what_reads_a_step_that_is_left_out_is_not_evaluated() {
     let p = program(with_output(steps, vec![output(7, 0, 0)], |_| {
         panic!("the output of the scenario")
     }));
-    let run = select(&p, &options("patch"), false).unwrap().unwrap();
+    let run = select(&p, &options("patch"), &Notified::Nothing)
+        .unwrap()
+        .unwrap();
     let warning = "the run writes no output: the output reads the result of the step at main.rcl:2:1, \
                    which the run leaves out";
     assert_eq!(run.warning.as_deref(), Some(warning));
@@ -957,7 +976,13 @@ fn a_result_of_an_entered_step_counts_what_ran() {
         common::get(f.get(0, 0), "changed").clone()
     }));
     let run = |words: &str| -> RunResult {
-        execute(&select(&p, &options(words), false).unwrap().unwrap().program).0
+        execute(
+            &select(&p, &options(words), &Notified::Nothing)
+                .unwrap()
+                .unwrap()
+                .program,
+        )
+        .0
     };
     assert_eq!(run("patch").output, Some(Value::FALSE));
     assert_eq!(run("config").output, Some(Value::TRUE));
@@ -1010,15 +1035,19 @@ fn a_session_reads_for_the_step_that_uses_it() {
             1,
             vec![x(), group(5, sessions(sequence(0, rows)))],
         ));
-        let error = select(&p, &options("patch"), false).err().unwrap();
+        let error = select(&p, &options("patch"), &Notified::Nothing)
+            .err()
+            .unwrap();
         // The chain of reads starts in the setting.
         assert!(
             error.starts_with("main.rcl:2:1: RCL2012") && error.contains("main.rcl:1:1, "),
             "{error}"
         );
-        assert!(select(&p, &options("rollback"), false).is_ok());
+        assert!(select(&p, &options("rollback"), &Notified::Nothing).is_ok());
         // No step of the run uses the session: its settings stay unbound.
-        let run = select(&p, &options("deploy"), false).unwrap().unwrap();
+        let run = select(&p, &options("deploy"), &Notified::Nothing)
+            .unwrap()
+            .unwrap();
         let Step::Invoke(inv) = &run.program.scenario.seq.steps[0] else {
             panic!("the group");
         };
@@ -1044,7 +1073,9 @@ fn a_session_reads_for_the_step_that_uses_it() {
         1,
         vec![x(), group(5, body).with(|inv| inv.on(SessionAddr::Own(1)))],
     ));
-    let error = select(&p, &options("patch"), false).err().unwrap();
+    let error = select(&p, &options("patch"), &Notified::Nothing)
+        .err()
+        .unwrap();
     assert!(error.starts_with("main.rcl:2:1: RCL2012"), "{error}");
 }
 
@@ -1113,7 +1144,7 @@ fn the_steps_that_are_left_out_are_listed_with_the_reason() {
             group(10, no_operation(11)),
         ],
     ));
-    let run = select(&p, &options("patch -config"), false)
+    let run = select(&p, &options("patch -config"), &Notified::Nothing)
         .unwrap()
         .unwrap();
     let left_out = |line, tags: &[&str], why| LeftOut {
@@ -1185,7 +1216,7 @@ fn the_selection_starts_at_the_entry_scenario() {
         ],
     );
     let output = |words: &str| {
-        let run = select(&p, &options(words), false).unwrap();
+        let run = select(&p, &options(words), &Notified::Nothing).unwrap();
         execute(run.as_ref().map_or(&p, |r| &r.program)).0.output
     };
     assert_eq!(output("config"), Some(Value::str("a")));
@@ -1487,6 +1518,8 @@ fn the_first_read_is_that_of_the_first_file() {
         place("a.rcl", 8),
         place("a.rcl", 9),
     ];
-    let error = select(&p, &options("-config"), false).err().unwrap();
+    let error = select(&p, &options("-config"), &Notified::Nothing)
+        .err()
+        .unwrap();
     assert!(error.starts_with("a.rcl:9:1: RCL2012"), "{error}");
 }

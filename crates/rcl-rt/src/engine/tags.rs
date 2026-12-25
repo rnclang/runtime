@@ -20,6 +20,7 @@ use super::{
     Binding, Body, Expr, Level, Match, Module, Program, Scenario, Sequence, SessionAddr, Step,
 };
 use crate::diag::Pos;
+use crate::engine::notified::Notified;
 use crate::message::{Shown, public};
 use crate::say;
 use crate::value::Value;
@@ -73,7 +74,7 @@ pub struct Read {
 
 /// The pass that makes the program of a run, [`pass`], as a value: only a
 /// program with tags holds its code.
-pub type Pass = fn(&Program, &TagOptions, bool) -> Result<Selected, String>;
+pub type Pass = fn(&Program, &TagOptions, &Notified) -> Result<Selected, String>;
 
 /// The tags of a program.
 pub struct ProgramTags {
@@ -303,7 +304,7 @@ struct Walk<'a> {
     names: &'a [String],
     start: Option<&'a Arc<Module>>,
     options: &'a TagOptions,
-    run_handlers: bool,
+    run_handlers: &'a Notified,
     modules: Vec<Known>,
     /// Whether an operation is selected.
     selected: bool,
@@ -315,7 +316,7 @@ struct Walk<'a> {
 
 /// Makes the program of a run with the options `options`: without the steps
 /// that the run leaves out. `None` if the run performs every step.
-/// `run_handlers` is the option `--run-handlers`.
+/// `run_handlers` are the handlers that `--run-handlers` names.
 ///
 /// The error is a text for the person who gave the options: a tag that the
 /// program does not have, a selection without an operation, or `RCL2012`, a
@@ -324,7 +325,7 @@ struct Walk<'a> {
 pub fn select(
     program: &Program,
     options: &TagOptions,
-    run_handlers: bool,
+    run_handlers: &Notified,
 ) -> Result<Option<Selected>, String> {
     match program_tags(program) {
         Some(tags) if options.given() || tags.names.iter().any(|name| name == NEVER) => {
@@ -350,7 +351,7 @@ fn unknown(option: &str, tag: &str, known: &str) -> String {
 pub fn pass(
     program: &Program,
     options: &TagOptions,
-    run_handlers: bool,
+    run_handlers: &Notified,
 ) -> Result<Selected, String> {
     let scenario = &program.scenario;
     let tags = program_tags(program);
@@ -570,8 +571,10 @@ impl Walk<'_> {
         }
         let mut handlers = seq.handlers.clone();
         if held.entered(place.state) {
-            if self.run_handlers {
-                (0..handlers.len()).for_each(|index| place.notify(index));
+            for (index, handler) in seq.handlers.iter().enumerate() {
+                if self.run_handlers.has(handler) {
+                    place.notify(index);
+                }
             }
             // A handler that runs can notify another one.
             let mut next = 0;

@@ -31,7 +31,7 @@ mod signals;
 
 pub use inventory::{Selected, Selection, Var};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 
@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use crate::clock::{Clock, SystemClock};
 use crate::engine::mode::{DryRun, Mode, Run};
+use crate::engine::notified::{self, Notified, Wanted};
 use crate::engine::tags::{self, TagOptions};
 use crate::engine::{self, Env, Program, RunInfo, Settings};
 use crate::event::json::Json;
@@ -85,7 +86,7 @@ pub mod exit {
 
 /// The options of a tool after the path of the scenario. A parameter whose
 /// option is one of these is the error `RCL2210` of the check.
-pub const TOOL_OPTIONS: [&str; 24] = [
+pub const TOOL_OPTIONS: [&str; 25] = [
     "help",
     "version",
     "args-file",
@@ -107,6 +108,7 @@ pub const TOOL_OPTIONS: [&str; 24] = [
     "max-failures",
     "reconnect-timeout",
     "run-handlers",
+    "run-label",
     "tags",
     "skip-tags",
     "list-tags",
@@ -343,14 +345,35 @@ impl fmt::Display for ArgError {
     }
 }
 
+/// The labels of a run by their keys (tool.md, section "Labels").
+pub type Labels = BTreeMap<String, String>;
+
+/// How many labels a run has at most.
+const LABELS: usize = 32;
+
+/// The key and the value that `--run-label` gives. `None` for a text of
+/// another form.
+fn label(text: &str) -> Option<(&str, &str)> {
+    let (key, value) = text.split_once('=')?;
+    let in_key = |b: u8| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/')
+    };
+    let good = key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key.len() <= 63
+        && key.bytes().all(in_key)
+        && (1..=256).contains(&value.chars().count())
+        && !value.contains(char::is_control);
+    good.then_some((key, value))
+}
+
 /// The options of the tool that a run uses (tool.md).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     /// `--verbose`: show the output of processes, and long lists whole in the
     /// report of a dry run.
     pub verbose: bool,
-    /// `--run-handlers`: every handler of the run counts as notified.
-    pub run_handlers: bool,
+    /// `--run-handlers`: the handlers that count as notified.
+    pub run_handlers: Wanted,
     /// `--reconnect-timeout`: how long an `ssh` session waits for its machine
     /// after a loss, in nanoseconds.
     pub reconnect: Option<i64>,
@@ -367,6 +390,8 @@ pub struct Options {
     pub otlp: bool,
     /// `--history` and `--no-history`: where the record of the run goes.
     pub history: history::Choice,
+    /// `--run-label`: values of the caller for the record of the run.
+    pub labels: Labels,
     /// The sources that `--secret-env`, `--secret-file` and `--secret-fd`
     /// give, by the index of the secret in the parameters.
     pub secrets: Vec<FromOption>,
@@ -423,7 +448,7 @@ impl Progress {
 pub enum Bound {
     /// A run, with one entry for each parameter: its value, or `None` for
     /// its default, and the options of the tool.
-    Run(Vec<Option<Value>>, Options),
+    Run(Vec<Option<Value>>, Box<Options>),
     /// The help text.
     Help,
     /// The program name and runtime version.
@@ -632,6 +657,19 @@ fn add_tags(tags: &mut Vec<String>, list: &str) -> bool {
     })
 }
 
+/// Reads the value of `--run-handlers`. `None` for a list with an empty place
+/// and for `all` beside another entry.
+fn handlers(list: &str) -> Option<Wanted> {
+    if list == "all" {
+        return Some(Wanted::All);
+    }
+    let listed: Vec<String> = list.split(',').map(str::to_owned).collect();
+    let good = listed
+        .iter()
+        .all(|entry| !entry.is_empty() && entry != "all");
+    good.then_some(Wanted::Listed(listed))
+}
+
 /// Binds the arguments of the command line to the parameters.
 ///
 /// `read` reads the files of `--args-file` and `--inventory`. Every error is
@@ -724,7 +762,6 @@ fn bind_over(
                 "help" if inline.is_none() => return Ok(Bound::Help),
                 "version" if inline.is_none() => return Ok(Bound::Version),
                 "verbose" if inline.is_none() => options.verbose = true,
-                "run-handlers" if inline.is_none() => options.run_handlers = true,
                 "otlp" if inline.is_none() => {
                     if options.otlp {
                         wrong(&mut errors, name, "is given twice");
@@ -746,10 +783,8 @@ fn bind_over(
                     }
                     list_tags = true;
                 }
-                "help" | "version" | "verbose" | "run-handlers" | "otlp" | "dry-run"
-                | "exit-code" | "no-history" | "list-tags" => {
-                    wrong(&mut errors, name, "takes no value")
-                }
+                "help" | "version" | "verbose" | "otlp" | "dry-run" | "exit-code"
+                | "no-history" | "list-tags" => wrong(&mut errors, name, "takes no value"),
                 "reconnect-timeout" => {
                     let value = value_of(inline, &args, &mut i);
                     match value
@@ -761,6 +796,42 @@ fn bind_over(
                             wrong(&mut errors, name, "is given twice");
                         }
                         time => options.reconnect = time,
+                    }
+                }
+                "run-handlers" => {
+                    let value = value_of(inline, &args, &mut i);
+                    match value.as_deref().and_then(handlers) {
+                        None => wrong(
+                            &mut errors,
+                            name,
+                            "needs all, or names and positions of handlers with commas between them",
+                        ),
+                        Some(_) if options.run_handlers != Wanted::Nothing => {
+                            wrong(&mut errors, name, "is given twice");
+                        }
+                        Some(wanted) => options.run_handlers = wanted,
+                    }
+                }
+                "run-label" => {
+                    let value = value_of(inline, &args, &mut i);
+                    match value.as_deref().and_then(label) {
+                        None => wrong(
+                            &mut errors,
+                            name,
+                            "needs key=value: a key of at most 63 lower-case letters, digits, \
+                             ., _, - and / that starts with a letter, and a value of 1 to 256 \
+                             characters without a control character",
+                        ),
+                        Some((key, _)) if options.labels.contains_key(key) => {
+                            let twice = format!("gives the key {key} twice");
+                            wrong(&mut errors, name, &twice);
+                        }
+                        Some(_) if options.labels.len() == LABELS => {
+                            wrong(&mut errors, name, "is given more than 32 times");
+                        }
+                        Some((key, value)) => {
+                            options.labels.insert(key.to_owned(), value.to_owned());
+                        }
                     }
                 }
                 "history" => {
@@ -1107,7 +1178,7 @@ fn bind_over(
     }
 
     if errors.is_empty() {
-        Ok(Bound::Run(values, options))
+        Ok(Bound::Run(values, Box::new(options)))
     } else {
         Err(errors)
     }
@@ -1306,7 +1377,7 @@ fn settle(
         })
     };
     match bound {
-        Ok(Bound::Run(values, options)) => Ok((values, options)),
+        Ok(Bound::Run(values, options)) => Ok((values, *options)),
         Ok(Bound::Version) => {
             let version = env!("CARGO_PKG_VERSION");
             print(&format!("{program} (Runcil runtime {version})\n"))
@@ -1515,7 +1586,12 @@ fn run_on(
         Ok(bound) => bound,
         Err(status) => return status,
     };
-    let selected = match tags::select(program, &options.tags, options.run_handlers) {
+    let notified = notified::find(program, &options.run_handlers);
+    let selected = notified.and_then(|notified| {
+        let selected = tags::select(program, &options.tags, &notified)?;
+        Ok((selected, notified))
+    });
+    let (selected, notified) = match selected {
         Ok(selected) => selected,
         Err(e) => {
             let _ = writeln!(stderr, "{program_name}: {e}");
@@ -1556,7 +1632,7 @@ fn run_on(
         entry: entry.to_owned(),
         otlp,
     };
-    let programs = (program, selected.as_ref());
+    let programs = (program, selected.as_ref(), notified);
     run_bound(clock, programs, params, args, options, history, output)
 }
 
@@ -1625,11 +1701,11 @@ struct Output<'a> {
 
 /// Runs the entry scenario with bound arguments, reports it on standard
 /// error, and writes its output. `selected` takes the place of `program` in
-/// a run with a selection. `history` is what the record of the run needs, if
+/// a run with a selection, and the handlers count as notified. `history` is what the record of the run needs, if
 /// the run can have one. Gives the exit status.
 fn run_bound(
     clock: &dyn Clock,
-    (program, selected): (&Program, Option<&tags::Selected>),
+    (program, selected, run_handlers): (&Program, Option<&tags::Selected>, Notified),
     params: &[Parameter],
     args: Vec<Option<Value>>,
     options: Options,
@@ -1690,6 +1766,7 @@ fn run_bound(
             sources: history.sources,
             args: &given,
             tags: &options.tags,
+            labels: &options.labels,
             user: &history.surroundings.user_name(),
             machine: &history::machine_name(),
         };
@@ -1703,6 +1780,7 @@ fn run_bound(
             entry: &entry,
             dry_run: options.dry_run,
             tags: &options.tags,
+            labels: &options.labels,
         };
         exported = Export::start(sink, clock, config, &root);
         sink = &mut exported;
@@ -1714,7 +1792,7 @@ fn run_bound(
     }
     let program = selected.map_or(program, |s| &s.program);
     let settings = Settings {
-        run_handlers: options.run_handlers,
+        run_handlers,
         reconnect: options.reconnect,
         ..Settings::default()
     };

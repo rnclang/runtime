@@ -3,6 +3,8 @@
 //! Both forms come from one tree: a field has its number for Protobuf and
 //! its name for JSON. The numbers are those of opentelemetry-proto 1.
 
+use std::borrow::Cow;
+
 use crate::value::json;
 
 /// The value of an attribute.
@@ -15,7 +17,7 @@ pub(super) enum Attr {
 }
 
 /// The attributes of something, by name.
-pub(super) type Attrs = Vec<(&'static str, Attr)>;
+pub(super) type Attrs = Vec<(Cow<'static, str>, Attr)>;
 
 /// A span that has ended.
 #[derive(Clone, Debug)]
@@ -244,7 +246,7 @@ fn wrap(
 }
 
 fn attributes(attrs: &Attrs) -> Node {
-    let one = |(key, value): &(&'static str, Attr)| {
+    let one = |(key, value): &(Cow<'static, str>, Attr)| {
         let value = match value {
             Attr::Str(text) => string(text),
             Attr::Bool(on) => Node::Message(vec![Field(2, "boolValue", Node::Bool(*on))]),
@@ -412,14 +414,14 @@ mod tests {
             start: 1,
             end: 2,
             attrs: vec![
-                ("i", Attr::Int(-1)),
-                ("b", Attr::Bool(true)),
-                ("l", Attr::List(vec!["x".to_owned(), "y".to_owned()])),
+                ("i".into(), Attr::Int(-1)),
+                ("b".into(), Attr::Bool(true)),
+                ("l".into(), Attr::List(vec!["x".to_owned(), "y".to_owned()])),
             ],
             events: vec![Moment {
                 time: 3,
                 name: "e",
-                attrs: vec![("s", Attr::Str("t".to_owned()))],
+                attrs: vec![("s".into(), Attr::Str("t".to_owned()))],
             }],
             error: Some("m".to_owned()),
         };

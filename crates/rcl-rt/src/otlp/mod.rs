@@ -18,6 +18,7 @@ pub use config::{Config, PRIVATE};
 use encode::{Attr, Attrs, Common, Moment, Record, Severity, Span};
 use send::{Lane, Lost};
 
+use crate::cli::Labels;
 use crate::clock::{Clock, Timestamp};
 use crate::engine::RunInfo;
 use crate::engine::tags::TagOptions;
@@ -36,6 +37,8 @@ pub struct Root<'a> {
     pub dry_run: bool,
     /// The selection of the run.
     pub tags: &'a TagOptions,
+    /// What `--run-label` gave.
+    pub labels: &'a Labels,
 }
 
 /// A step: the positions around it and its own, each with the place of an
@@ -78,17 +81,21 @@ impl<'a> Export<'a> {
             trace,
             resource: config.resource,
         };
-        let mut attrs: Attrs = vec![("runcil.run.id", Attr::Str(root.run.id.clone()))];
+        let mut attrs: Attrs = vec![("runcil.run.id".into(), Attr::Str(root.run.id.clone()))];
         if root.dry_run {
-            attrs.push(("runcil.dry_run", Attr::Bool(true)));
+            attrs.push(("runcil.dry_run".into(), Attr::Bool(true)));
         }
         for (name, tags) in [
             ("runcil.tags", &root.tags.tags),
             ("runcil.skip_tags", &root.tags.skip_tags),
         ] {
             if !tags.is_empty() {
-                attrs.push((name, Attr::List(tags.clone())));
+                attrs.push((name.into(), Attr::List(tags.clone())));
             }
+        }
+        for (key, value) in root.labels {
+            let name = format!("runcil.label.{key}");
+            attrs.push((name.into(), Attr::Str(value.clone())));
         }
         let start = nanos(root.run.started);
         let entry = root.entry.rsplit('/').next().unwrap_or(root.entry);
@@ -138,7 +145,10 @@ impl<'a> Export<'a> {
 
     /// The span of a step that starts at `time`.
     fn begin(&mut self, time: Timestamp, step: &StepInfo<'_>) -> Span {
-        let mut attrs: Attrs = vec![("runcil.operation", Attr::Str(step.operation.to_owned()))];
+        let mut attrs: Attrs = vec![(
+            "runcil.operation".into(),
+            Attr::Str(step.operation.to_owned()),
+        )];
         let texts = [
             ("runcil.module", step.module),
             ("runcil.host", step.host),
@@ -147,17 +157,20 @@ impl<'a> Export<'a> {
         attrs.extend(
             texts
                 .into_iter()
-                .filter_map(|(name, text)| Some((name, Attr::Str(text?.to_owned())))),
+                .filter_map(|(name, text)| Some((name.into(), Attr::Str(text?.to_owned())))),
         );
         if let Some(index) = step.index {
-            attrs.push(("runcil.index", number(index)));
+            attrs.push(("runcil.index".into(), number(index)));
         }
         if let Some(key) = step.key.filter(|key| shown(key)) {
-            attrs.push(("runcil.key", Attr::Str(notation::write(key))));
+            attrs.push(("runcil.key".into(), Attr::Str(notation::write(key))));
         }
-        attrs.push(("code.file.path", Attr::Str(step.at.file.to_string())));
-        attrs.push(("code.line.number", Attr::Int(step.at.line.into())));
-        attrs.push(("code.column.number", Attr::Int(step.at.column.into())));
+        attrs.push(("code.file.path".into(), Attr::Str(step.at.file.to_string())));
+        attrs.push(("code.line.number".into(), Attr::Int(step.at.line.into())));
+        attrs.push((
+            "code.column.number".into(),
+            Attr::Int(step.at.column.into()),
+        ));
         let parent = self.around(step.path);
         let (parent, start) = (parent.id, nanos(time).max(parent.start));
         Span {
@@ -204,7 +217,7 @@ impl<'a> Export<'a> {
             Some(span) => span.events.push(Moment {
                 time: nanos(time),
                 name: "runcil.attempt",
-                attrs: vec![("runcil.attempt", Attr::Int(attempt.into()))],
+                attrs: vec![("runcil.attempt".into(), Attr::Int(attempt.into()))],
             }),
             None => {
                 let span = self.begin(time, step);
@@ -240,18 +253,19 @@ impl<'a> Export<'a> {
         span.end = nanos(time).max(span.start);
         if let Some(status) = status {
             span.attrs
-                .push(("runcil.status", Attr::Str(status.to_owned())));
+                .push(("runcil.status".into(), Attr::Str(status.to_owned())));
         }
         if let Some(changed) = field("changed").and_then(Value::as_bool) {
-            span.attrs.push(("runcil.changed", Attr::Bool(changed)));
+            span.attrs
+                .push(("runcil.changed".into(), Attr::Bool(changed)));
         }
         if attempt > 1 {
             span.attrs
-                .push(("runcil.attempts", Attr::Int(attempt.into())));
+                .push(("runcil.attempts".into(), Attr::Int(attempt.into())));
         }
         if let Some(state) = state {
             span.attrs
-                .push(("runcil.state", Attr::Str(state.to_owned())));
+                .push(("runcil.state".into(), Attr::Str(state.to_owned())));
         }
         if status == Some("failed") {
             let error = field("error").and_then(Value::as_record);
@@ -260,7 +274,7 @@ impl<'a> Export<'a> {
                 value.map(str::to_owned)
             };
             if let Some(code) = text("code") {
-                span.attrs.push(("error.type", Attr::Str(code)));
+                span.attrs.push(("error.type".into(), Attr::Str(code)));
             }
             span.error = Some(text("message").unwrap_or_default());
         }
@@ -281,7 +295,7 @@ impl<'a> Export<'a> {
             root.error = Some(error.map(|e| e.message.to_string()).unwrap_or_default());
         }
         if let Some(error) = error {
-            let code = ("error.type", Attr::Str(error.code.to_string()));
+            let code = ("error.type".into(), Attr::Str(error.code.to_string()));
             root.attrs.push(code.clone());
             self.log(time, Severity::Error, &error.message, vec![code], root.id);
         }
@@ -353,7 +367,7 @@ impl Sink for Export<'_> {
                     Stream::Stdout => "stdout",
                     Stream::Stderr => "stderr",
                 };
-                let attrs = vec![("log.iostream", Attr::Str(stream.to_owned()))];
+                let attrs = vec![("log.iostream".into(), Attr::Str(stream.to_owned()))];
                 let span = self.of(step).id;
                 self.log(*time, Severity::Info, text, attrs, span);
             }
@@ -364,9 +378,9 @@ impl Sink for Export<'_> {
                 session,
                 ..
             } => {
-                let mut attrs = vec![("runcil.wait", Attr::Str(format_duration(*wait)))];
+                let mut attrs = vec![("runcil.wait".into(), Attr::Str(format_duration(*wait)))];
                 if let Some(session) = session {
-                    attrs.push(("runcil.session", Attr::Str((*session).to_owned())));
+                    attrs.push(("runcil.session".into(), Attr::Str((*session).to_owned())));
                 }
                 self.of(step).events.push(Moment {
                     time: nanos(*time),
@@ -429,8 +443,8 @@ impl Sink for Export<'_> {
 
 fn named(session: &str, machine: &str) -> Attrs {
     vec![
-        ("runcil.session", Attr::Str(session.to_owned())),
-        ("runcil.machine", Attr::Str(machine.to_owned())),
+        ("runcil.session".into(), Attr::Str(session.to_owned())),
+        ("runcil.machine".into(), Attr::Str(machine.to_owned())),
     ]
 }
 

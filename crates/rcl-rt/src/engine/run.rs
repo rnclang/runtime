@@ -7,6 +7,7 @@ use crate::clock::{Clock, Timestamp};
 use crate::diag::{Code, EvalError, Pos};
 use crate::engine::control::Control;
 use crate::engine::mode::Mode;
+use crate::engine::notified::Notified;
 use crate::engine::op::{self, Diff, Progress};
 use crate::engine::repeat::Limits;
 use crate::engine::session::{Session, Steps, Which};
@@ -30,11 +31,11 @@ use crate::value::{Kind, RecordType, StrRef, Value, notation};
 pub const CLEANUP_LIMIT: i64 = 30 * 1_000_000_000;
 
 /// The settings of the engine for a run.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Settings {
-    /// Every handler counts as notified when its scope starts: the option
-    /// `--run-handlers` (language.md, section 27.7).
-    pub run_handlers: bool,
+    /// The handlers that count as notified when their scope starts: the
+    /// option `--run-handlers` (language.md, section 27.7).
+    pub run_handlers: Notified,
     /// How long an `ssh` session waits for its machine after a loss, in
     /// nanoseconds, in the place of its setting: the option
     /// `--reconnect-timeout` (sessions.md, section 6.3).
@@ -47,7 +48,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            run_handlers: false,
+            run_handlers: Notified::Nothing,
             reconnect: None,
             cleanup: CLEANUP_LIMIT,
         }
@@ -167,7 +168,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         mode: env.mode,
         target: env.target,
         provider: env.provider,
-        settings: env.settings,
+        settings: env.settings.clone(),
         terminal: env.terminal,
         run: env.run.value(),
         sink: Mutex::new((&mut *env.sink, Left::default())),
@@ -556,14 +557,14 @@ impl<'p> Scope<'p> {
     fn new(
         seq: &'p Sequence,
         parent: Option<&'p Scope<'p>>,
-        run_handlers: bool,
+        run_handlers: &Notified,
         sessions: Vec<Arc<Session>>,
     ) -> Scope<'p> {
-        let notified = if run_handlers {
-            (0..seq.handlers.len()).collect()
-        } else {
-            Vec::new()
-        };
+        let handlers = seq.handlers.iter().enumerate();
+        let notified = handlers
+            .filter(|(_, handler)| run_handlers.has(handler))
+            .map(|(index, _)| index)
+            .collect();
         Scope {
             handlers: &seq.handlers,
             notified: Mutex::new(notified),
@@ -851,7 +852,7 @@ impl Engine<'_, '_> {
         sessions: Vec<Arc<Session>>,
         close: Which,
     ) -> SeqEnd {
-        let scope = Scope::new(seq, parent, self.env.settings.run_handlers, sessions);
+        let scope = Scope::new(seq, parent, &self.env.settings.run_handlers, sessions);
         let mut tally = Tally::new();
         let steps = &seq.steps[from..];
         let mut result = self.steps(steps, frame, &scope, control, &mut tally, limits);

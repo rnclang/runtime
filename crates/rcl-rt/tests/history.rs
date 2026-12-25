@@ -40,8 +40,9 @@ fn main() {
         }
         _ => {}
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 9] = [
         ("the_place_of_the_record", the_place_of_the_record),
+        ("labels_of_the_caller", labels_of_the_caller),
         ("a_run_without_a_record", a_run_without_a_record),
         ("the_caller_can_choose_the_id", the_caller_can_choose_the_id),
         (
@@ -293,6 +294,32 @@ fn the_place_of_the_record() {
             "ab".repeat(32)
         );
         assert!(text.contains(&program), "{name}: {text}");
+    }
+}
+
+/// The first line of a record has the labels in the order of their keys, and
+/// no field `labels` without the option (tool.md, section "Labels").
+fn labels_of_the_caller() {
+    let args = [
+        "--run-label",
+        "trigger=schedule",
+        "--run-label=revision=a=\"b\"",
+    ];
+    for (args, want) in [
+        (
+            &args[..],
+            Some(r#""labels":{"revision":"a=\"b\"","trigger":"schedule"},"user":"#),
+        ),
+        (&[][..], None),
+    ] {
+        let dir = Dir::new("labels");
+        let out = dir.program(&[], args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = fs::read_to_string(&dir.files()[0]).unwrap();
+        match want {
+            Some(want) => assert!(text.lines().next().unwrap().contains(want), "{text}"),
+            None => assert!(!text.contains("labels"), "{text}"),
+        }
     }
 }
 

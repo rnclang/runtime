@@ -151,12 +151,14 @@ fn export_on(clock: &dyn Clock, config: Config, events: &dyn Fn(&mut dyn Sink)) 
         tags: vec!["web".to_owned()],
         ..TagOptions::default()
     };
+    let labels = [("revision".to_owned(), "3f1c0a7".to_owned())].into();
     let mut stream = Json::new(Vec::new()).verbose(true);
     let root = Root {
         run: &run,
         entry: "deploy/site.rcl",
         dry_run: false,
         tags: &tags,
+        labels: &labels,
     };
     let mut sink = Export::start(&mut stream, clock, config, &root);
     assert!(sink.wants_output());
@@ -428,7 +430,8 @@ fn a_run_is_a_tree_of_spans() {
     assert_eq!(text(get(root, "status.message")), "it ended with 1");
     assert_eq!(attrs(root)[0], format!("runcil.run.id={RUN}"));
     assert!(attrs(root)[1].starts_with("runcil.tags=") && attrs(root)[1].contains("web"));
-    assert_eq!(attrs(root)[2], "error.type=RCL5101");
+    assert_eq!(attrs(root)[2], "runcil.label.revision=3f1c0a7");
+    assert_eq!(attrs(root)[3], "error.type=RCL5101");
     // The step that needs a session has not started when it is opened.
     let opened = get(root, "events.0");
     assert_eq!(text(get(opened, "name")), "runcil.opening");
