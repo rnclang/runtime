@@ -74,11 +74,21 @@ pub(super) struct Held {
 impl Held {
     /// Blocks the signals.
     pub(super) fn new() -> Held {
-        let set = set_of(&ENDING);
+        Held::of(&set_of(&ENDING))
+    }
+
+    /// Blocks every signal, for the start of a thread that takes none.
+    pub(super) fn all() -> Held {
+        let mut set = set_of(&[]);
+        // SAFETY: the set is valid and written.
+        unsafe { libc::sigfillset(&raw mut set) };
+        Held::of(&set)
+    }
+
+    fn of(set: &libc::sigset_t) -> Held {
         let mut before = set_of(&[]);
         // SAFETY: both sets are valid, and the second is written.
-        let done =
-            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut before) };
+        let done = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, set, &raw mut before) };
         Held {
             before: (done == 0).then_some(before),
         }

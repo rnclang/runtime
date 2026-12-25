@@ -122,6 +122,11 @@ fn several(
 /// What a program reads secrets from. [`System`] is the real one; tests
 /// give their own.
 pub trait Outside {
+    /// Keeps the memory of the program out of core dumps, before the first
+    /// source is read. A library leaves the process of its host as it is.
+    fn protect(&self) -> io::Result<()> {
+        secure::no_core_dumps()
+    }
     /// The value of an environment variable.
     fn var(&self, name: &str) -> Option<OsString>;
     /// The content of a file.
@@ -222,7 +227,7 @@ impl Outside for System {
 
 /// How a value came, for its rules.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// A variable or a prompt: text.
     Text,
     /// A file or a file descriptor: bytes, with one line end removed for a
@@ -231,7 +236,7 @@ enum Kind {
 }
 
 /// The value of a secret of the type `ty` from what its source gave.
-fn value(ty: &Type, kind: Kind, mut raw: Wiped) -> Result<Value, String> {
+pub(super) fn value(ty: &Type, kind: Kind, mut raw: Wiped) -> Result<Value, String> {
     if matches!(base(ty), Type::Bytes) {
         return Ok(Value::bytes(std::mem::take(&mut raw.0)));
     }
@@ -262,7 +267,7 @@ pub fn obtain(
     outside: &dyn Outside,
 ) -> Result<Vec<(usize, Value)>, Vec<ArgError>> {
     let mut errors = Vec::new();
-    if let Err(e) = secure::no_core_dumps() {
+    if let Err(e) = outside.protect() {
         errors.push(ArgError::new(format!(
             "core dumps cannot be turned off: {e}"
         )));

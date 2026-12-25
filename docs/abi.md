@@ -116,6 +116,24 @@ parameter, a missing required argument and a value that does not fit its
 type give status 2 and a message on standard error, and nothing runs. The
 run of a case writes a record only if the command line has `--history`.
 
+A module for a scenario in a library ([library.md](https://github.com/rnclang/rnclang/blob/master/spec/library.md))
+defines the function `<name>_library` instead of `main`. It returns a constant
+table `runcil_library`: the version 0 as an `i32`, and then the addresses of
+six functions. `perform`, `cancel` and `destroy` are functions of the runtime.
+The module defines the other three, which give a text by value or need the
+program table:
+
+```text
+{ptr, i64} describe()          calls rcl_library_describe
+ptr        create(ptr request) calls rcl_library_create
+{ptr, i64} result(ptr run)     calls rcl_library_result
+```
+
+A text is a pointer and a length, `{ptr, i64}`. The program table lives as long
+as the library. `hosts` is null, or `rcl_library_hosts` for an entry scenario
+with a parameter of the type `Inventory`: only a library that names it holds
+the reader of the file. `crates/rcl-rt-pack/tests/library.ll` is such a module.
+
 For a standard function the module supplies an array of `rcl_type` rows
 in type parameter order and an array of `count` values in argument order.
 `parse[T](text)` takes one type and one value. `len` and `trim` each take one
@@ -150,6 +168,18 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 | `i32 rcl_run_inventory(i32 argc, ptr argv, ptr program)` | As `rcl_run`, for an entry scenario with a parameter of the type `Inventory`: `--inventory` and `--limit` give it the hosts of a file. Only a program that calls this function holds the reader of the file. |
 | `i32 rcl_run_case(i32 argc, ptr argv, ptr programs, i64 count)` | Read the case number and typed arguments from stdin and run that program of the `count` programs. Write progress to stderr and the output in the typed notation to stdout. Return 0 for success, 1 for failure or 2 for an invalid request, case or argument. |
 | `i32 rcl_run_tests(ptr positions, i64 position_count, ptr tests, i64 test_count)` | Run every compiled check in a fresh context and frame. Report failed tests and evaluation errors on stderr. Return 0 if all pass or the table is empty, 1 otherwise. |
+
+### Scenario in a library
+
+| Function | Meaning |
+|---|---|
+| `void rcl_library_describe(ptr program, ptr hosts, ptr kept, ptr out)` | Write the text of `describe` to `out`. `kept` points to a word of the module that starts as null: it holds the text after the first call. |
+| `ptr rcl_library_create(ptr program, ptr hosts, ptr request)` | Copy the `runcil_request` and return a run that has not started. |
+| `i32 rcl_library_perform(ptr run)` | Run the scenario on a thread that blocks every signal, and return its exit status. A second call returns the status of the first. |
+| `void rcl_library_cancel(ptr run)` | Cancel the run. A second call ends its cleanup. |
+| `void rcl_library_result(ptr run, ptr out)` | Write the text of `result` to `out`, or an empty one before the end of the run. |
+| `void rcl_library_destroy(ptr run)` | Release the run. `run` can be null. |
+| `void rcl_library_hosts(ptr params)` | A value for `hosts`. A module only names it and does not call it. |
 
 ### Values and ownership
 
@@ -1165,7 +1195,15 @@ The module `ssh.ll` has an `ssh` session and a `sudo` session
 through it, and its program must not have more than 4.2 MB when it is
 linked as runcil links a program, with `--strip-all` for ELF and `-S -x`
 for Mach-O (design/runtime.md, section 10). The task runs that program only
-with `--help`, which loads its tables. If the machine can run the programs,
+with `--help`, which loads its tables. The module `library.ll` is one for a
+library, with a `main` that calls it as a host does, so every target runs it
+as a program. If the pack links shared libraries, the task links one of
+`library.ll` and one of `inventory.ll`. Each must export its one function, and
+the first may hold neither the reader of inventories nor the code with which a
+program forbids core dumps and waits for signals. Then `library.c`, compiled
+with the header of library.md, loads both and checks the events, the results,
+`cancel`, runs at the same time, and that its process stays as it was. No run
+may write a record. If the machine can run the programs,
 it runs the program of `net.ll` against a server that it starts on
 127.0.0.1, and each program of `abi.ll` with a list of command lines, compares
 the exit status and

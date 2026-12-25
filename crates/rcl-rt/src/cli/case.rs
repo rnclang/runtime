@@ -381,7 +381,7 @@ fn run_on(
         Ok(given) => given,
         Err(errors) => return usage(out.stderr, &errors),
     };
-    let run = bind_over(shown, given, argv, &read);
+    let run = bind_over(shown, given, None, argv, &read);
     let about = About {
         program: program_name,
         params: shown,

@@ -88,11 +88,15 @@ the release before.
 | `link.flavor` | The flavor of `rust-lld`: `gnu` or `darwin` |
 | `link.merged` | The arguments of `rust-lld -flavor <flavor>` for the link mode `merged`, which names `rt.bc` and `rt-native.a` |
 | `link.objects` | The arguments for the link mode `objects`, which names `rt.a` in the place of `rt.bc` |
+| `link.library` | The arguments for a shared library of a scenario (docs/abi.md, section "Functions of the module"), with `rt.bc`. Only in a pack for macOS: a library for Linux needs a runtime for glibc, and the packs are built for musl |
 | `files` | The SHA-256 of every other file of the pack, by its path |
 
 In the arguments, `{pack}` stands for the directory of the pack, `{input}`
-for the bitcode of the scenario, and `{output}` for the program. `runcil`
-replaces them and passes each argument as it is, without a shell.
+for the bitcode of the scenario, and `{output}` for the program. In
+`link.library`, `{output}` is the library, `{name}` its file name, and
+`{symbol}` the function that it exports, such as `site_library`. The name of
+the library for the loader is `@rpath/{name}`. `runcil` replaces them and
+passes each argument as it is, without a shell.
 
 The two link modes (design/architecture.md, section 4.3) differ in the
 runtime only. `merged`, the default of `runcil build`, takes the bitcode of

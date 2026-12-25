@@ -1049,6 +1049,10 @@ fn tbd(bin: &Path, module: &Module, dir: &Path, work: &Path) -> Result<String> {
 /// `rt.a`. Both take `rt-native.a`. `{pack}` stands for the directory of
 /// the pack, `{input}` for the bitcode of the scenario and `{output}` for
 /// the program.
+///
+/// `library` links a shared library with `rt.bc`, only for macOS: one for
+/// Linux needs a runtime for glibc. `{symbol}` is the function that it exports
+/// and `{name}` its file name.
 fn link(target: &Target, module: &Module) -> Result<Value> {
     let darwin = if target.darwin() {
         Some(darwin(&module.triple)?)
@@ -1096,11 +1100,26 @@ fn link(target: &Target, module: &Module) -> Result<Value> {
         };
         list.into_iter().map(str::to_owned).collect()
     };
-    Ok(json!({
+    let mut link = json!({
         "flavor": if darwin.is_some() { "darwin" } else { "gnu" },
         "merged": args("{pack}/rt.bc"),
         "objects": args("{pack}/rt.a"),
-    }))
+    });
+    if darwin.is_some() {
+        let mut library = args("{pack}/rt.bc");
+        library.extend(
+            [
+                "-dylib",
+                "-install_name",
+                "@rpath/{name}",
+                "-exported_symbol",
+                "_{symbol}",
+            ]
+            .map(str::to_owned),
+        );
+        link["library"] = library.into();
+    }
+    Ok(link)
 }
 
 /// The files of a directory with their sizes, by their paths from it.
