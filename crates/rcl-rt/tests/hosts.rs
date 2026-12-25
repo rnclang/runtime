@@ -2,7 +2,7 @@
 //! the parameters of the wrapper, the outcome of every host, the error of
 //! the run and the record. The program has the shape that the generator
 //! gives the wrapper: a group that checks the hosts, and a group that
-//! invokes the scenario on those that passed.
+//! invokes the scenario on those that passed, or one for each play.
 
 mod common;
 
@@ -34,6 +34,8 @@ const ENTRY: Pos = Pos(3);
 const END: Pos = Pos(4);
 const STEP: Pos = Pos(5);
 const RESTART: Pos = Pos(6);
+const RUN_SECOND: Pos = Pos(7);
+const ENTRY_SECOND: Pos = Pos(8);
 
 /// The slots of the frame of the wrapper.
 const HOSTS: usize = 0;
@@ -44,6 +46,7 @@ const USER: usize = 4;
 const FAILED: usize = 5;
 const READY: usize = 6;
 const RESULT: usize = 7;
+const PLAYS: usize = 8;
 
 fn inventory() -> Type {
     let field = |ty: &str, optional: bool| Field {
@@ -262,6 +265,46 @@ fn wrapper() -> Program {
     }
 }
 
+/// The wrapper of a playbook with two plays, and its parameters. Both plays
+/// do what `site` does.
+fn two_plays() -> (Program, Vec<Parameter>) {
+    let mut program = wrapper();
+    let lines = [30, 32].map(|line| Position::new("<inventory>", line, 1));
+    program.positions.extend(lines);
+    let scenario = &mut program.scenario;
+    scenario.params.push(param("plays", PLAYS, None));
+    scenario.seq.slots += 1;
+    let of_play = |pos, play: usize| {
+        Expr::new(pos, move |_, f| {
+            let name = f.get(0, ELEMENT_SLOT).as_record().unwrap().field("name");
+            let hosts = &f.get(1, PLAYS).as_list().unwrap()[play];
+            let names = hosts.as_list().unwrap();
+            Ok(Value::bool(names.contains(name.unwrap())))
+        })
+    };
+    let host = var(ENTRY_SECOND, 2, ELEMENT_SLOT);
+    let invoke = Invocation::module(Arc::new(site()), ENTRY_SECOND)
+        .arg("host", host)
+        .unwrap();
+    let mut second = Invocation::group(Arc::new(seq(0, vec![invoke])), RUN_SECOND)
+        .each(var(RUN_SECOND, 1, READY))
+        .concurrency(var(RUN_SECOND, 1, FORKS));
+    second.guard = Some(of_play(RUN_SECOND, 1));
+    let Step::Invoke(first) = &mut scenario.seq.steps[3] else {
+        panic!("the group of the run");
+    };
+    first.guard = Some(of_play(RUN, 0));
+    scenario.seq.steps.insert(4, Step::Invoke(second));
+    let mut params = params();
+    params.push(parameter(
+        "plays",
+        "list[list[string]]",
+        None,
+        Origin::Plays,
+    ));
+    (program, params)
+}
+
 /// The exit status, standard output and standard error of a run over the
 /// inventory `file` with the options `argv`.
 fn run(file: &str, argv: &[&str]) -> (i32, String, String) {
@@ -297,6 +340,16 @@ fn run(file: &str, argv: &[&str]) -> (i32, String, String) {
 /// Runs the wrapper over an inventory that `runcil` converted, the open file
 /// `inventory`.
 fn run_converted(inventory: &fs::File, argv: &[&str]) -> (i32, String, String) {
+    run_program(&wrapper(), &params(), inventory, argv)
+}
+
+/// Runs the wrapper `program` with the parameters `params`.
+fn run_program(
+    program: &Program,
+    params: &[Parameter],
+    inventory: &fs::File,
+    argv: &[&str],
+) -> (i32, String, String) {
     let number = inventory.try_clone().unwrap().into_raw_fd();
     let argv: Vec<OsString> = [format!("--runcil:inventory={number}").into()]
         .into_iter()
@@ -305,8 +358,8 @@ fn run_converted(inventory: &fs::File, argv: &[&str]) -> (i32, String, String) {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let status = run_with(
         "site",
-        &wrapper(),
-        &params(),
+        program,
+        params,
         &argv,
         &Scripted::new("local", Vec::new()),
         &System::default(),
@@ -549,8 +602,9 @@ fn a_run_over_a_converted_inventory() {
     let path = std::env::temp_dir().join(format!("rcl-converted-{}-{id:?}", std::process::id()));
     let text = r#"hosts:\n  a:\n    vars:\n      release: 7\n  b: {}\n  c: {}\n"#;
     let places = r#"[2,"hosts.ini",3],[4,"group_vars/all.yml",8],[5,"hosts.ini",4]"#;
-    let object =
-        format!(r#"{{"path":"hosts.ini","text":"{text}","places":[{places}],"hosts":["a","b"]}}"#);
+    let object = format!(
+        r#"{{"path":"hosts.ini","text":"{text}","places":[{places}],"hosts":["a","b"],"local":[],"plays":[]}}"#
+    );
     fs::write(&path, object).unwrap();
     let file = fs::File::open(&path).unwrap();
     fs::remove_file(&path).unwrap();
@@ -569,6 +623,57 @@ fn a_run_over_a_converted_inventory() {
     assert_eq!(status, exit::SUCCESS, "{stderr}");
     let hosts = stderr.lines().filter(|l| l.contains(r#""event":"host""#));
     assert_eq!(hosts.count(), 2, "{stderr}");
+}
+
+/// A host has one outcome for all plays that have it, and a play runs on its
+/// own hosts only (inventory.md, section 8.4).
+#[test]
+fn a_run_of_several_plays() {
+    let (program, params) = two_plays();
+    // The outcomes of a run over a, which both plays have, b, which the first
+    // one has, and c, which the second one has. `does` is what a play does on
+    // a host.
+    let outcomes = |does: [(&str, &str); 3], argv: &[&str]| {
+        let id = std::thread::current().id();
+        let file = format!("rcl-plays-{}-{id:?}", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        let host = |(name, run)| format!(r"  {name}: {{vars: {{release: x, run: {run}}}}}\n");
+        let text = does.map(host).concat();
+        let first = r#"{"hosts":["a","b"],"params":["release"]}"#;
+        let second = r#"{"hosts":["a","c"],"params":["keep"]}"#;
+        let object = format!(
+            r#"{{"path":"hosts.yaml","text":"hosts:\n{text}","places":[],"hosts":["a","b","c"],"local":[],"plays":[{first},{second}]}}"#
+        );
+        fs::write(&path, object).unwrap();
+        let file = fs::File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let argv = [&["--events=json", "--forks=1"], argv].concat();
+        let (status, _, stderr) = run_program(&program, &params, &file, &argv);
+        let mut outcomes = Vec::new();
+        for line in stderr.lines().filter(|l| l.contains(r#""event":"host""#)) {
+            let field = |name: &str| {
+                let from = line.split_once(&format!(r#""{name}":""#)).unwrap().1;
+                from.split_once('"').unwrap().0.to_owned()
+            };
+            outcomes.push(format!("{} {}", field("name"), field("outcome")));
+        }
+        // The pings of the plays, the evidence of what ran.
+        let pings = stderr
+            .lines()
+            .filter(|l| l.contains(r#""event":"finished""#) && l.contains(r#""title":"Ping""#));
+        (status, outcomes.join(", "), pings.count())
+    };
+    let ok = |hosts: &str, pings| (exit::SUCCESS, hosts.to_owned(), pings);
+    // b is done after the first play, a and c after the second one.
+    let changes = [("a", "change"), ("b", "nothing"), ("c", "change")];
+    let got = outcomes(changes, &[]);
+    assert_eq!(got, ok("b unchanged, a changed, c changed", 4));
+    let got = outcomes(changes, &["--limit=c"]);
+    assert_eq!(got, ok("c changed", 1));
+    // The second play does not start after a host failed in the first one.
+    let fails = [("a", "change"), ("b", "fail"), ("c", "change")];
+    let want = "b failed, a notStarted, c notStarted".to_owned();
+    assert_eq!(outcomes(fails, &[]), (exit::FAILED, want, 2));
 }
 
 #[test]

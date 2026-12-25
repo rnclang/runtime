@@ -92,7 +92,9 @@ holds one JSON object:
 | `path` | The path that a person gave, for messages |
 | `text` | An inventory file (inventory.md, section 2) |
 | `places` | An array of `[line, file, at]`: the lines of `text` from `line` up to that of the next element come from the line `at` of `file`. An error in them has that position. Empty if `text` is the file at `path` as a person wrote it: then the positions are those of `text`, and it is JSON if `path` ends in `.json` |
-| `hosts` | The names of the hosts that the play selects. `--limit` can name every host of `text`, and selects from these |
+| `hosts` | The names of the hosts that the plays select. `--limit` can name every host of `text`, and selects from these |
+| `local` | The names of the hosts of the plays on this machine. One that `text` does not have is a host without groups and `vars` |
+| `plays` | For a playbook with several plays, one object for each in their order: `hosts`, the names of its hosts, and `params`, the names of its parameters. Empty for one scenario, which runs on every host |
 
 A program of cases holds all evaluate or run cases of a conformance file,
 one entry scenario for each case (conformance/README.md, "Starting a
@@ -762,13 +764,18 @@ entry scenario:
 | `maxFailures` | The option `--max-failures` |
 | `user` | The name of the user that runs the program |
 | `prompt` | For a secret: the answer on the terminal to the question in `doc`. No other source than `--secrets-fd` gives it |
+| `plays` | A list with one element for each play of a playbook: the list of the names of its hosts, from `plays` of the converted inventory |
 
 A program with a parameter of the origin `given` is a wrapper. Its first
 group with a position checks the hosts of the inventory, one iteration for
 each in their order, and its second group runs the scenario on the hosts
-that passed. The runtime reports the hosts by outcome from the ends of
-these iterations. It takes every position in the file of the first group
-for one of the wrapper, and never shows it as the place of an error.
+that passed. For a playbook with several plays, each play has such a group,
+in the order of the plays. Each of them has an iteration for every host that
+passed, and skips it for a host that the play does not have. The runtime
+reports the hosts by outcome from the ends of these iterations, each host
+once: when it failed, or when the last play that has it ended. It takes
+every position in the file of the first group for one of the wrapper, and
+never shows it as the place of an error.
 
 ### `rcl_program`
 
@@ -798,10 +805,11 @@ The entry scenario stays in the program table. The loader reads it like an
 | 16 | `sel` | yes | The data of the selection for the steps of the entry scenario |
 | 17 | `tags` | yes | The `rcl_tag` rows of the program |
 | 18 | `tag_count` | yes | Their number; 0 for a program without tags |
-| 19 | `select` | yes | The `rcl_module` where the selection starts, in the wrapper of a run over an inventory; null for the program itself. It has no effect without `tags` |
-| 20 | `selection` | yes | The symbol `rcl_selection` for a program with `tags`, null for any other |
-| 21 | `tool` | yes | The name and the version of the tool that built the program, as in `runcil 0.3.1`, for the record of a run and for `--describe` |
-| 22 | `tool_len` | yes | Its length in bytes |
+| 19 | `select` | yes | Pointers to the `rcl_module` tables where the selection starts, in the wrapper of a run over an inventory: the scenario, or each play. Null for the program itself. It has no effect without `tags` |
+| 20 | `select_count` | yes | Their number |
+| 21 | `selection` | yes | The symbol `rcl_selection` for a program with `tags`, null for any other |
+| 22 | `tool` | yes | The name and the version of the tool that built the program, as in `runcil 0.3.1`, for the record of a run and for `--describe` |
+| 23 | `tool_len` | yes | Its length in bytes |
 
 The generator writes `sel`, `tags` and `selection`, and `sel` of an
 `rcl_seq`, only for a program with a tag. The steps of a wrapper outside of
@@ -992,8 +1000,8 @@ The loader refuses this table in a program without tags, `steps` missing for
 a sequence with steps, `unit_tags` outside of the sequence of a scenario, an
 index that is not less than `tag_count`, tags on a row of the kind `value`
 or `session`, tags of a program that are not in ascending order, `tags`
-without `selection` or `selection` without `tags`, a `select` that no step
-invokes, and a read that names no row of a sequence around its
+without `selection` or `selection` without `tags`, a module of `select` that
+no step invokes, and a read that names no row of a sequence around its
 place, a row without a slot, or a row of its own sequence that is not before
 it.
 

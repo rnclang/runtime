@@ -408,8 +408,12 @@ fn the_result_has_no_gap_wherever_the_connection_is_lost() {
             assert_eq!(err, lines("err", ""), "{name}");
             assert_eq!(String::from_utf8(seen).unwrap(), out, "{name}: the events");
             assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n", "{name}");
-            if let Some(place) = place {
-                until("the directory stays", || !place.exists());
+            // The piece with the text of the last cut can also bring the end of
+            // both outputs. Then the result is complete, and the cut takes
+            // only the word that lets the machine remove the directory.
+            if let Some(place) = place.filter(|_| losses == cuts.len()) {
+                let stays = format!("{name}: the directory stays");
+                until(&stays, || !place.exists());
             }
         }
     }

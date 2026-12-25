@@ -448,10 +448,16 @@ fn a_case_takes_the_options() {
 /// The object that `runcil` writes for an inventory of Ansible with the text
 /// `text` and with web1 to web3 as the hosts of the play.
 fn converted(text: &str) -> String {
+    converted_plays(text, r#"["web1","web2","gone"]"#, "[]", "[]")
+}
+
+/// The same for the hosts `hosts` of the plays `plays`, of which `local` are
+/// this machine.
+fn converted_plays(text: &str, hosts: &str, local: &str, plays: &str) -> String {
     let text = Value::str(text);
     let text = json::encode(&text);
     format!(
-        r#"{{"path":"hosts.ini","text":{text},"places":[[1,"hosts.ini",1],[2,"hosts.ini",7],[4,"group_vars/web.yml",3],[5,"hosts.ini",9]],"hosts":["web1","web2","gone"]}}"#
+        r#"{{"path":"hosts.ini","text":{text},"places":[[1,"hosts.ini",1],[2,"hosts.ini",7],[4,"group_vars/web.yml",3],[5,"hosts.ini",9]],"hosts":{hosts},"local":{local},"plays":{plays}}}"#
     )
 }
 
@@ -473,6 +479,28 @@ fn a_converted_inventory() {
     assert_eq!(names(&["--limit=gone"]), Err(unknown.to_owned()));
 }
 
+/// A play on this machine has the host `localhost`, also if the inventory
+/// does not name it (inventory.md, section 8.4).
+#[test]
+fn a_converted_inventory_with_several_plays() {
+    let hosts = r#"["localhost","web1"]"#;
+    let plays = r#"[{"hosts":["web1"],"params":["release"]},{"hosts":["localhost"],"params":[]}]"#;
+    let names = |text: &str, argv: &[&str]| {
+        let file = converted_plays(text, hosts, r#"["localhost"]"#, plays);
+        let argv = [&["--runcil:inventory=7"], argv].concat();
+        bound(&argv, &file).map(|hosts| names(&hosts))
+    };
+    let of = |hosts: &[&str]| Ok(hosts.iter().map(|&h| h.to_owned()).collect::<Vec<_>>());
+    let text = "hosts:\n  web1: {groups: [web]}\n  web2: {}\n";
+    assert_eq!(names(text, &[]), of(&["localhost", "web1"]));
+    assert_eq!(names(text, &["--limit=localhost"]), of(&["localhost"]));
+    assert_eq!(names(text, &["--limit=web"]), of(&["web1"]));
+    assert_eq!(names(text, &["--limit=!localhost"]), of(&["web1"]));
+    // One that the file has stands there once.
+    let text = "hosts:\n  localhost: {}\n  web1: {}\n";
+    assert_eq!(names(text, &[]), of(&["localhost", "web1"]));
+}
+
 #[test]
 fn errors_of_a_converted_inventory() {
     let twice = "the option --runcil:inventory is given twice";
@@ -481,7 +509,7 @@ fn errors_of_a_converted_inventory() {
     let layout = "the converted inventory has another layout: runcil and the program do not fit \
                   together";
     let good = converted("hosts: {}\n");
-    let rows: [(&[&str], &str, String); 10] = [
+    let rows: [(&[&str], &str, String); 12] = [
         (
             &["--runcil:inventory"],
             &good,
@@ -511,18 +539,29 @@ fn errors_of_a_converted_inventory() {
         (&["--runcil:inventory=7"], "hosts: {}\n", layout.to_owned()),
         (
             &["--runcil:inventory=7"],
-            r#"{"path":"a","text":"hosts: {}","places":[[1,"a"]],"hosts":[]}"#,
+            r#"{"path":"a","text":"hosts: {}","places":[[1,"a"]],"hosts":[],"local":[],"plays":[]}"#,
             layout.to_owned(),
         ),
         // No list is not an empty one.
         (
             &["--runcil:inventory=7"],
-            r#"{"path":"a","text":"hosts: {}","places":[],"hosts":null}"#,
+            r#"{"path":"a","text":"hosts: {}","places":[],"hosts":null,"local":[],"plays":[]}"#,
             layout.to_owned(),
         ),
         (
             &["--runcil:inventory=7"],
-            r#"{"path":"a","text":"hosts: {}","places":{},"hosts":[]}"#,
+            r#"{"path":"a","text":"hosts: {}","places":{},"hosts":[],"local":[],"plays":[]}"#,
+            layout.to_owned(),
+        ),
+        // That of a runcil that knows one play only.
+        (
+            &["--runcil:inventory=7"],
+            r#"{"path":"a","text":"hosts: {}","places":[],"hosts":[]}"#,
+            layout.to_owned(),
+        ),
+        (
+            &["--runcil:inventory=7"],
+            r#"{"path":"a","text":"hosts: {}","places":[],"hosts":[],"local":[],"plays":[["a"]]}"#,
             layout.to_owned(),
         ),
         // An error in a line has the place from which the line comes.
@@ -556,7 +595,9 @@ fn a_program_without_hosts_has_no_converted_inventory() {
 fn an_inventory_file_with_the_hosts_of_a_play() {
     let file = |path: &str, text: &str| {
         let text = json::encode(&Value::str(text));
-        format!(r#"{{"path":"{path}","text":{text},"places":[],"hosts":["a"]}}"#)
+        format!(
+            r#"{{"path":"{path}","text":{text},"places":[],"hosts":["a"],"local":[],"plays":[]}}"#
+        )
     };
     let argv = ["--runcil:inventory=7"];
     let yaml = file("hosts.yaml", "hosts:\n  a: {}\n  b: {}\n");
