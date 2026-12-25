@@ -135,6 +135,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
     if runs {
         run_host(target, &libraries, &dir)?;
     }
+    check_layout(&bin, &pack, &manifest, &dir)?;
     if manifest["link"]["merged"].is_null() {
         println!("ok   the pack links libraries only");
         return Ok(());
@@ -153,7 +154,6 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         Variant::Test => Some(assemble(&bin, &pack, &manifest, &dir, "world")?),
     };
 
-    check_layout(&bin, &pack, &manifest, &dir)?;
     if variant == Variant::Normal {
         check_message(&bin, &pack, &manifest, &lean, &dir)?;
     }
@@ -573,8 +573,18 @@ fn run_host(target: &Target, libraries: &[PathBuf; 2], dir: &Path) -> Result<()>
         .env("RUNCIL_HISTORY", &history)
         .args(libraries)
         .arg(&inventory)
-        .output()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
+        .output();
+    let out = match out {
+        Ok(out) => out,
+        Err(e) if e.raw_os_error() == Some(BAD_ARCH) => {
+            println!(
+                "skip this machine cannot run a program for {}: {e}",
+                target.triple
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(format!("{}: {e}", program.display())),
+    };
     if !out.status.success() || !out.stdout.is_empty() || !out.stderr.is_empty() {
         return Err(format!("the host of two libraries: {out:?}"));
     }
@@ -849,38 +859,45 @@ fn run_suite(mode: &str, program: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Fails unless a link mode refuses the module `message` made for a pack of
-/// another layout, with an error that names the symbol of that layout.
+/// Fails unless every link mode of the pack refuses the module `library` made
+/// for a pack of another layout, with an error that names the symbol of that
+/// layout.
 fn check_layout(bin: &Path, pack: &Path, manifest: &Value, dir: &Path) -> Result<()> {
     let digest = manifest["files"]["abi.json"]
         .as_str()
         .ok_or("pack.json has no digest of abi.json")?;
     let other = "0".repeat(digest.len());
     let abi = text(&pack.join("abi.ll"))?;
-    if !abi.contains(&format!("@rcl_layout_{digest} = external")) {
+    if !abi.contains(&format!("@rcl_layout_{digest} = external hidden")) {
         return Err(format!(
             "abi.ll does not refer to the symbol of its layout, rcl_layout_{digest}"
         ));
     }
     let abi = abi.replace(digest, &other);
-    let module = assemble_with(bin, manifest, dir, "message", "other-layout", &abi)?;
-    for mode in MODES {
-        match link(bin, pack, manifest, mode, &module, dir) {
+    let module = assemble_with(bin, manifest, dir, "library", "other-layout", &abi)?;
+    let output = dir.join("other-layout");
+    let modes = ["merged", "objects", "library"];
+    for mode in modes {
+        if manifest["link"][mode].is_null() {
+            continue;
+        }
+        let symbol = "site_library";
+        match link_to(bin, pack, manifest, mode, &module, &output, symbol, &[]) {
             Err(e) if e.contains(&format!("rcl_layout_{other}")) => {}
             Err(e) => {
                 return Err(format!(
                     "{mode}: the link of a module for another layout fails for another reason: {e}"
                 ));
             }
-            Ok(program) => {
+            Ok(()) => {
                 return Err(format!(
                     "{mode}: a module for another layout links into {}",
-                    program.display()
+                    output.display()
                 ));
             }
         }
     }
-    println!("ok   both link modes refuse a module for a pack of another layout");
+    println!("ok   every link mode refuses a module for a pack of another layout");
     Ok(())
 }
 

@@ -74,8 +74,10 @@ The task fails if the data symbols of `rt.bc` differ from the lists of
 `rcl_layout_<digest>`, with the SHA-256 of `abi.json`, which `pack.json`
 gives under `files`. The end of `abi.ll` refers to it. A module that was made
 for a pack with other functions, tables or operations therefore does not
-link, in either mode, and the error of the linker names the symbol that is
-missing. Without it, the program would start and read wrong offsets.
+link, in any mode, and the error of the linker names the symbol that is
+missing. Without it, the program would start and read wrong offsets. The
+symbol is hidden: a shared library for musl may leave symbols to its host, but
+not a hidden one.
 
 `libSystem.tbd` lists the symbols that a link of the whole runtime imports,
 plus `dyld_stub_binder`, which a program needs and a library does not. The

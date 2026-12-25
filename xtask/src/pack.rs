@@ -551,7 +551,7 @@ fn layout_symbol(digest: &str) -> String {
 }
 
 /// Adds an object that defines the symbol `layout` to `rt-native.a`, which
-/// both link modes name. `bitcode` is a file of the build directory, where
+/// every link mode names. `bitcode` is a file of the build directory, where
 /// the object is made.
 fn define_layout(
     bin: &Path,
@@ -566,7 +566,7 @@ fn define_layout(
     write(
         &source,
         &format!(
-            "source_filename = \"rcl_layout\"\ntarget datalayout = \"{}\"\ntarget triple = \"{}\"\n\n@{layout} = constant i8 0\n",
+            "source_filename = \"rcl_layout\"\ntarget datalayout = \"{}\"\ntarget triple = \"{}\"\n\n@{layout} = hidden constant i8 0\n",
             module.datalayout, module.triple
         ),
     )?;
@@ -586,11 +586,12 @@ fn define_layout(
 /// The end of `abi.ll`: a reference to the symbol `layout`. `llvm.used`
 /// keeps it in the program, so a link with a pack of another layout fails
 /// and names the symbol. `llvm.used` alone would not do: LLVM writes no
-/// reference for a declaration that it lists.
+/// reference for a declaration that it lists. The symbol is hidden, so a
+/// shared library cannot leave it to the program that loads it.
 fn layout_reference(layout: &str) -> String {
     format!(
         "; The layout that this module is made for: the SHA-256 of abi.json. Only a pack with the same layout defines the symbol.\n\
-         @{layout} = external constant i8\n\
+         @{layout} = external hidden constant i8\n\
          @rcl_layout = internal constant ptr @{layout}\n\
          @llvm.used = appending global [1 x ptr] [ptr @rcl_layout], section \"llvm.metadata\"\n"
     )
