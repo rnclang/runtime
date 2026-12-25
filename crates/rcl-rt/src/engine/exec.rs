@@ -1176,6 +1176,7 @@ impl Engine<'_, '_> {
         let dry = DryEnd {
             // A step that failed is in no other state.
             state: state.filter(|_| fault.is_none()),
+            failed_after: state.filter(|_| fault.is_some()),
             diff: diff.as_ref(),
             diffs: &inside.diffs,
             failure: passed.as_ref(),

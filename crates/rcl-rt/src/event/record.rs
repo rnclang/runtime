@@ -480,6 +480,7 @@ mod tests {
             status: RunStatus::Success,
             duration: 0,
             error: None,
+            left: None,
         });
         let text = String::from_utf8(json.into_inner()).unwrap();
         let _ = fs::remove_file(&path);

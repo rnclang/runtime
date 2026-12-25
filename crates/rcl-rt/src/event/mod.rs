@@ -158,6 +158,9 @@ impl StepState {
 pub struct DryEnd<'a> {
     /// `planned` or `unknown`; `None` for a step in another state.
     pub state: Option<StepState>,
+    /// The state that a failed step had before its output failed: its work
+    /// is left all the same. No event has a field for it.
+    pub failed_after: Option<StepState>,
     /// For `file`: the old and the new content. An event has the field
     /// `diff` only if both are text ([`Diff::texts`]).
     pub diff: Option<&'a Diff>,
@@ -456,6 +459,8 @@ pub enum Event<'a> {
         duration: i64,
         /// The error of a failed run.
         error: Option<&'a RunError>,
+        /// What a dry run left. `None` for a run.
+        left: Option<Left>,
     },
 }
 
@@ -498,11 +503,53 @@ impl Sink for Both<'_> {
     }
 }
 
+/// The work that a dry run left (events.md, section 6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Left {
+    /// The operations in the state planned.
+    pub planned: u64,
+    /// Those of them whose result has `changed: true`.
+    pub changed: u64,
+    /// The steps and the handlers in the state unknown.
+    pub unknown: u64,
+}
+
+impl Left {
+    /// Adds the end of a step. A group and a module invocation are planned
+    /// by the steps inside them, which have events of their own.
+    pub fn add(&mut self, step: &StepInfo<'_>, result: &Value, dry: &DryEnd<'_>) {
+        match dry.state.or(dry.failed_after) {
+            None => {}
+            Some(StepState::Planned) if step.group || step.module.is_some() => {}
+            Some(StepState::Planned) => {
+                self.planned += 1;
+                let changed = result.as_record().and_then(|r| r.field("changed"));
+                self.changed += u64::from(changed == Some(&Value::TRUE));
+            }
+            Some(StepState::Unknown) => self.unknown += 1,
+        }
+    }
+
+    /// Whether work is left (dry-run.md, section 4).
+    pub fn any(&self) -> bool {
+        self.planned + self.unknown > 0
+    }
+}
+
+/// The fields of an [`Event::End`] that waits.
+struct HeldEnd {
+    time: Timestamp,
+    status: RunStatus,
+    duration: i64,
+    error: Option<RunError>,
+    left: Option<Left>,
+}
+
 /// A sink that passes every event on and holds back the end of the run, so
 /// that the program can write its output before it.
 pub(crate) struct Held<'a> {
     sink: &'a mut dyn Sink,
-    end: Option<(Timestamp, RunStatus, i64, Option<RunError>)>,
+    end: Option<HeldEnd>,
 }
 
 impl<'a> Held<'a> {
@@ -514,17 +561,19 @@ impl<'a> Held<'a> {
     /// Passes the end of the run on, after the failure `unwritten` to write
     /// the output.
     pub(crate) fn release(self, unwritten: Option<&Shown>) {
-        let Some((time, status, duration, error)) = self.end else {
+        let Some(end) = self.end else {
             return;
         };
+        let time = end.time;
         if let Some(message) = unwritten {
             self.sink.event(&Event::Unwritten { time, message });
         }
         self.sink.event(&Event::End {
             time,
-            status,
-            duration,
-            error: error.as_ref(),
+            status: end.status,
+            duration: end.duration,
+            error: end.error.as_ref(),
+            left: end.left,
         });
     }
 }
@@ -537,7 +586,16 @@ impl Sink for Held<'_> {
                 status,
                 duration,
                 error,
-            } => self.end = Some((time, status, duration, error.cloned())),
+                left,
+            } => {
+                self.end = Some(HeldEnd {
+                    time,
+                    status,
+                    duration,
+                    error: error.cloned(),
+                    left,
+                });
+            }
             _ => self.sink.event(event),
         }
     }

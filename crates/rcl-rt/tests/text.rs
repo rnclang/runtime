@@ -348,6 +348,7 @@ fn a_skipped_step_with_a_title() {
         status: RunStatus::Success,
         duration: 1_000_000,
         error: None,
+        left: None,
     });
     let got = String::from_utf8(sink.into_inner()).unwrap();
     assert_eq!(

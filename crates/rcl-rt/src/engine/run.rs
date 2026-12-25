@@ -15,7 +15,7 @@ use crate::engine::{
     STEP_SLOTS, Sequence, Step, Stop, sequence_result,
 };
 use crate::event::{
-    DryEnd, Event, FailedProcess, Position, RunError, RunStatus, Sink, StepInfo, StepState,
+    DryEnd, Event, FailedProcess, Left, Position, RunError, RunStatus, Sink, StepInfo, StepState,
 };
 use crate::host::Machine;
 use crate::message::{Message, Shown};
@@ -145,9 +145,8 @@ pub struct RunResult {
     pub output: Option<Value>,
     /// The duration of the run, in nanoseconds.
     pub duration: i64,
-    /// Whether a dry run left work: a step is in the state planned or
-    /// unknown (dry-run.md, section 4). False after a run.
-    pub work_left: bool,
+    /// What a dry run left (dry-run.md, section 4). `None` after a run.
+    pub left: Option<Left>,
 }
 
 /// Runs the entry scenario of `program`.
@@ -171,7 +170,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         settings: env.settings,
         terminal: env.terminal,
         run: env.run.value(),
-        sink: Mutex::new(&mut *env.sink),
+        sink: Mutex::new((&mut *env.sink, Left::default())),
         unknown_position: Position::new("", 0, 0),
     };
     let mut engine = Engine::new(&shared);
@@ -182,7 +181,6 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         "a run needs one argument for each parameter"
     );
     let mut frame = Frame::root(scenario.seq.slots);
-    let mut work_left = false;
     // The target of the entry scenario is a session of the type `local`,
     // which no table names (design/runtime.md, section 13.17).
     let control = Control::default().with_target(Session::program("local"));
@@ -190,7 +188,11 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         Err(e) => Err(engine.fault(e, Progress::NotStarted).into_run_error()),
         Ok(()) => {
             let end = engine.sequence(&scenario.seq, &mut frame, None, &control);
-            work_left = end.tally.left_out;
+            debug_assert!(
+                end.result.is_err()
+                    || end.tally.left_out == engine.env.left().is_some_and(|left| left.any()),
+                "the events of a dry run count the work that its steps left"
+            );
             end.result
                 .map(|output| scenario.seq.output.as_ref().map(|_| output))
                 .map_err(Fault::into_run_error)
@@ -201,19 +203,21 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         Ok(output) => (RunStatus::Success, None, output),
         Err(error) => (RunStatus::Failed, Some(error), None),
     };
+    let left = engine.env.left();
     let time = engine.env.clock.now();
     engine.env.event(&Event::End {
         time,
         status,
         duration,
         error: error.as_ref(),
+        left,
     });
     RunResult {
         status,
         error,
         output,
         duration,
-        work_left,
+        left,
     }
 }
 
@@ -229,7 +233,8 @@ pub(super) struct Shared<'r> {
     pub terminal: &'r dyn Terminal,
     /// The record `run`, which expressions read.
     pub run: Value,
-    sink: Mutex<&'r mut dyn Sink>,
+    /// The sink, and what a dry run left up to now.
+    sink: Mutex<(&'r mut dyn Sink, Left)>,
     pub unknown_position: Position,
 }
 
@@ -237,10 +242,20 @@ impl<'r> Shared<'r> {
     /// Passes an event to the sink. The lock keeps the events of each
     /// frame in their order (events.md).
     pub fn event(&self, event: &Event<'_>) {
-        self.sink
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .event(event);
+        let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Event::Finished {
+            step, result, dry, ..
+        } = event
+        {
+            sink.1.add(step, result, dry);
+        }
+        sink.0.event(event);
+    }
+
+    /// What the dry run left up to now. `None` in a run.
+    fn left(&self) -> Option<Left> {
+        let sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        self.mode.dry_run().then_some(sink.1)
     }
 
     /// The sink as a sink of its own, which takes the lock for each event.
@@ -250,13 +265,14 @@ impl<'r> Shared<'r> {
 }
 
 /// The sink of a run behind its lock.
-pub(super) struct Locked<'s, 'r>(&'s Mutex<&'r mut dyn Sink>);
+pub(super) struct Locked<'s, 'r>(&'s Mutex<(&'r mut dyn Sink, Left)>);
 
 impl Sink for Locked<'_, '_> {
     fn event(&mut self, event: &Event<'_>) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .0
             .event(event);
     }
 
@@ -264,6 +280,7 @@ impl Sink for Locked<'_, '_> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .0
             .wants_output()
     }
 }

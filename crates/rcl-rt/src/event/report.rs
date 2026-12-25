@@ -28,7 +28,7 @@ use std::fmt::Write;
 
 use sha2::{Digest, Sha256};
 
-use super::{DryEnd, Event, Sink, StepInfo, StepState, unified};
+use super::{DryEnd, Event, Left, Sink, StepInfo, StepState, unified};
 use crate::engine::Diff;
 use crate::engine::tags::TagOptions;
 use crate::message::REDACTED;
@@ -49,8 +49,7 @@ const WIDTH: usize = 80;
 #[derive(Debug, Default)]
 pub struct Report {
     text: String,
-    planned: u64,
-    unknown: u64,
+    left: Left,
     /// Long lists are shown whole.
     verbose: bool,
 }
@@ -85,19 +84,13 @@ impl Report {
         let _ = writeln!(
             self.text,
             "Dry run: {} planned, {} unknown",
-            count(self.planned, "operation"),
-            count(self.unknown, "step")
+            count(self.left.planned, "operation"),
+            count(self.left.unknown, "step")
         );
         self.text
     }
 
     fn step(&mut self, state: StepState, step: &StepInfo<'_>, result: &Value, dry: &DryEnd<'_>) {
-        match state {
-            // A group and a module invocation are planned by their steps.
-            StepState::Planned if step.group || step.module.is_some() => {}
-            StepState::Planned => self.planned += 1,
-            StepState::Unknown => self.unknown += 1,
-        }
         let out = &mut self.text;
         let _ = write!(out, "{:<8}{} ", state.as_str(), step.at);
         if let Some(name) = dry.handler {
@@ -151,10 +144,12 @@ impl Sink for Report {
         if let Event::Finished {
             step, result, dry, ..
         } = event
-            && let Some(state) = dry.state
             && !step.wrapper
         {
-            self.step(state, step, result, dry);
+            self.left.add(step, result, dry);
+            if let Some(state) = dry.state {
+                self.step(state, step, result, dry);
+            }
         }
     }
 }

@@ -389,6 +389,7 @@ impl<'a> Hosts<'a> {
             status,
             duration,
             error,
+            left,
         } = *event
         else {
             return;
@@ -415,6 +416,7 @@ impl<'a> Hosts<'a> {
             status,
             duration,
             error: error.as_ref(),
+            left,
         });
     }
 }
@@ -539,6 +541,7 @@ mod tests {
             status: RunStatus::Failed,
             duration: 0,
             error: Some(error),
+            left: None,
         });
         let text = String::from_utf8(json.into_inner()).unwrap();
         let start = r#"{"version":1,"event":""#;
