@@ -20,23 +20,32 @@ because a pack records the pinned commit of the specification.
 |---|---|
 | `x86_64-unknown-linux-musl` | `linux-amd64` |
 | `aarch64-unknown-linux-musl` | `linux-arm64` |
+| `x86_64-unknown-linux-gnu` | `linux-amd64-gnu` |
+| `aarch64-unknown-linux-gnu` | `linux-arm64-gnu` |
 | `aarch64-apple-darwin` | `darwin-arm64` |
 | `x86_64-apple-darwin` | `darwin-amd64` |
 
+A pack for musl links programs, which need nothing of their machine, and
+libraries for hosts with musl. A pack with `-gnu` links only libraries, for
+hosts with glibc 2.34 or newer. One process holds one C library, so a host
+with glibc cannot load a library of the other kind.
+
 ## Files
 
-| File | Linux | macOS | What it is |
-|---|---|---|---|
-| `rt.bc` | Yes | Yes | The bitcode of `rcl-rt-pack` as a static library, built with the profile `pack` (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`). It holds the runtime, its crates and the parts of the Rust standard library that they reach |
-| `rt.a` | Yes | Yes | The same runtime from the same compilation as a static library of native objects, for the link mode `objects`. It also holds the objects of `compiler_builtins`, but not those of `rt-native.a` |
-| `rt-native.a` | Yes | Yes | The objects that the build scripts of crates compile from C and assembly, such as the cryptography of `ring`, and the symbol of the layout, see below. `rt.bc` refers to them, and both link modes name the file |
-| `libcompiler_builtins.a` | Yes | Yes | Native code of the Rust release, which Rust keeps out of link-time optimization |
-| `crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libunwind.a` | Yes | | musl 1.2.5 and the unwinder, from `self-contained` of the Rust release |
-| `libSystem.tbd` | | Yes | A stub of the system library in the TBD format, version 4 |
-| `abi.ll` | Yes | Yes | A declaration of every function and every data symbol of the runtime, and a reference to the symbol of the layout, for the start of a generated module |
-| `abi.json` | Yes | Yes | The interface as data, see below |
-| `pack.json` | Yes | Yes | See below |
-| `licenses/` | Yes | Yes | See below |
+| File | musl | glibc | macOS | What it is |
+|---|---|---|---|---|
+| `rt.bc` | Yes | Yes | Yes | The bitcode of `rcl-rt-pack` as a static library, built with the profile `pack` (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`). It holds the runtime, its crates and the parts of the Rust standard library that they reach |
+| `rt.a` | Yes | | Yes | The same runtime from the same compilation as a static library of native objects, for the link mode `objects`. It also holds the objects of `compiler_builtins`, but not those of `rt-native.a` |
+| `rt-native.a` | Yes | Yes | Yes | The objects that the build scripts of crates compile from C and assembly, such as the cryptography of `ring`, and the symbol of the layout, see below. `rt.bc` refers to them, and both link modes name the file |
+| `libcompiler_builtins.a` | Yes | Yes | Yes | Native code of the Rust release, which Rust keeps out of link-time optimization |
+| `crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libunwind.a` | Yes | | | musl 1.2.5 and the unwinder, from `self-contained` of the Rust release |
+| `library.map` | Yes | Yes | | The version script of a shared library: it exports the functions `<name>_library` and nothing of the runtime |
+| `libc.so.6`, `libgcc_s.so.1`, `ld-linux-x86-64.so.2` or `ld-linux-aarch64.so.1` | | Yes | | Stubs of the libraries of the system, see below |
+| `libSystem.tbd` | | | Yes | A stub of the system library in the TBD format, version 4 |
+| `abi.ll` | Yes | Yes | Yes | A declaration of every function and every data symbol of the runtime, and a reference to the symbol of the layout, for the start of a generated module |
+| `abi.json` | Yes | Yes | Yes | The interface as data, see below |
+| `pack.json` | Yes | Yes | Yes | See below |
+| `licenses/` | Yes | Yes | Yes | See below |
 
 The functions of `abi.ll` and `abi.json` are read from `rt.bc`: every
 defined function with external linkage whose name starts with `rcl_`. A
@@ -74,6 +83,23 @@ task makes the list at every build, and it is never a file in git: the
 standard library of one Rust release imports other names than the one of
 the release before.
 
+The stubs of a pack for glibc do the same for Linux. A shared library names
+the files that it needs, and a version for each symbol, such as
+`dlsym@GLIBC_2.34` of `libc.so.6`. The linker takes both from a stub, a shared
+library without code. The task reads the versions from the libraries of the
+machine that builds the pack, so it runs on Linux with glibc and the same
+processor, and takes the newest version up to 2.34. A newer glibc keeps the old
+versions, so the machine does not change the pack. 2.34 is the first release
+with threads and `dlsym` in `libc.so.6`, and the one of RHEL 9; Debian 12 and
+Ubuntu 22.04 have a newer one. If the runtime uses a function that 2.34 lacks,
+the build fails and names it. The standard library refers to some newer
+functions with weak symbols and does without them. The workflow `Packs` loads
+the two libraries of `cargo xtask abi-test` in a container of AlmaLinux 9 too. The unwinder is that of the
+machine, `libgcc_s.so.1`, so a process has one.
+
+A library for musl leaves the symbols of the C library undefined and names no
+file that it needs: a program with musl holds them already.
+
 ## pack.json
 
 | Key | Value |
@@ -88,15 +114,16 @@ the release before.
 | `link.flavor` | The flavor of `rust-lld`: `gnu` or `darwin` |
 | `link.merged` | The arguments of `rust-lld -flavor <flavor>` for the link mode `merged`, which names `rt.bc` and `rt-native.a` |
 | `link.objects` | The arguments for the link mode `objects`, which names `rt.a` in the place of `rt.bc` |
-| `link.library` | The arguments for a shared library of a scenario (docs/abi.md, section "Functions of the module"), with `rt.bc`. Only in a pack for macOS: a library for Linux needs a runtime for glibc, and the packs are built for musl |
+| `link.library` | The arguments for a shared library of a scenario (docs/abi.md, section "Functions of the module"), with `rt.bc`. A pack for glibc has only this one |
 | `files` | The SHA-256 of every other file of the pack, by its path |
 
 In the arguments, `{pack}` stands for the directory of the pack, `{input}`
 for the bitcode of the scenario, and `{output}` for the program. In
 `link.library`, `{output}` is the library, `{name}` its file name, and
-`{symbol}` the function that it exports, such as `site_library`. The name of
-the library for the loader is `@rpath/{name}`. `runcil` replaces them and
-passes each argument as it is, without a shell.
+`{symbol}` the function that it exports, such as `site_library`; for Linux
+`library.map` does that. The name of the library for the loader is `{name}`,
+and on macOS `@rpath/{name}`. `runcil` replaces them and passes each argument
+as it is, without a shell.
 
 The two link modes (design/architecture.md, section 4.3) differ in the
 runtime only. `merged`, the default of `runcil build`, takes the bitcode of
@@ -151,8 +178,9 @@ Each target needs a C compiler for it:
 | `aarch64-apple-darwin`, `x86_64-apple-darwin` | `cc` of Xcode or of its Command Line Tools, which builds for both processors |
 | `x86_64-unknown-linux-musl` | `musl-gcc` (the package `musl-tools` of Debian and Ubuntu) or `x86_64-linux-musl-gcc`; `cc` finds either in `PATH` |
 | `aarch64-unknown-linux-musl` | `musl-gcc` on an arm64 machine with `CC_aarch64_unknown_linux_musl=musl-gcc`, because `cc` looks for `aarch64-linux-musl-gcc` by default |
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | `cc` of a machine with that target |
 
-The workflow `Packs` installs `musl-tools` on the Linux runners and sets
+The workflow `Packs` installs `musl-tools` for the packs with musl and sets
 that variable for arm64.
 
 ## Paths of the build machine
@@ -252,13 +280,13 @@ every request, and the event `end`. Then it starts that program and the
 sample program with a value of `RUNCIL_WORLD` that names one descriptor, and
 expects the status 2 from both entries.
 
-The workflow `Packs` builds and tests the four packs on Linux runners for
+The workflow `Packs` builds and tests the six packs on Linux runners for
 Linux and on macOS runners for macOS, and writes the size of every file into
 the summary of the run. It also runs the test of the variant `test` for each
-target, without an archive. Then it writes `SHA256SUMS` of the four archives
-of the normal packs.
+target that has programs, without an archive. Then it writes `SHA256SUMS` of
+the six archives of the normal packs.
 
-A tag `v*` creates the release of the tag with these five files. The tag is
+A tag `v*` creates the release of the tag with these seven files. The tag is
 `v` and the `version` in `Cargo.toml`, which every program prints with
 `--version`, so a pull request sets the version before the tag. The workflow
 refuses another tag before it builds anything.

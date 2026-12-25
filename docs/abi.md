@@ -1197,16 +1197,16 @@ linked as runcil links a program, with `--strip-all` for ELF and `-S -x`
 for Mach-O (design/runtime.md, section 10). The task runs that program only
 with `--help`, which loads its tables. The module `library.ll` is one for a
 library, with a `main` that calls it as a host does, so every target runs it
-as a program. If the pack links shared libraries, the task links one of
-`library.ll` and one of `inventory.ll`. Each must export its one function, and
+as a program. The task also links shared libraries of `library.ll` and of
+`inventory.ll`, the only test of a pack for glibc. Each must export its one function, and
 the first may hold neither the reader of inventories nor the code with which a
 program forbids core dumps and waits for signals. Then `library.c`, compiled
 with the header of library.md, loads both and checks the events, the results,
 `cancel`, runs at the same time, and that its process stays as it was. No run
-may write a record. If the machine can run the programs,
+may write a record. For musl the host is compiled with `musl-gcc`. If the machine can run the programs,
 it runs the program of `net.ll` against a server that it starts on
 127.0.0.1, and each program of `abi.ll` with a list of command lines, compares
 the exit status and
 the output, and checks that the two modes print the same. Without
 `--target` the target is the one of the machine (musl on Linux). CI runs it
-for the four targets.
+for the six targets.

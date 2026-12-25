@@ -14,6 +14,9 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 extern char **environ;
 
@@ -146,6 +149,7 @@ typedef struct process {
     char directory[1024];
     mode_t umask;
     int descriptors;
+    int dumpable;
 } process;
 
 static void look(process *p) {
@@ -165,6 +169,9 @@ static void look(process *p) {
         struct stat s;
         p->descriptors += fstat(fd, &s) == 0;
     }
+#ifdef __linux__
+    p->dumpable = prctl(PR_GET_DUMPABLE);
+#endif
 }
 
 static void compare(const process *a, const process *b) {
@@ -178,6 +185,7 @@ static void compare(const process *a, const process *b) {
     check(strcmp(a->directory, b->directory) == 0, "the working directory");
     check(a->umask == b->umask, "the file mode mask");
     check(a->descriptors == b->descriptors, "the number of open files");
+    check(a->dumpable == b->dumpable, "the attribute dumpable");
 }
 
 static const runcil_library *load(const char *path, const char *name) {

@@ -1,6 +1,6 @@
 name: Packs
 
-# Builds the packs of the four targets and tests them. A tag v* attaches them
+# Builds the packs of the six targets and tests them. A tag v* attaches them
 # to its release. Every other run does the same work and publishes nothing,
 # so each pull request rehearses it.
 on:
@@ -31,6 +31,11 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
+          # The packs that link libraries for hosts with glibc.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
           - target: aarch64-apple-darwin
             os: macos-latest
           # The program runs on the arm64 runner with Rosetta.
@@ -54,7 +59,7 @@ jobs:
       # ring compiles C and assembly for the target (docs/pack.md, section
       # C and assembly). cc finds musl-gcc for x86_64 by itself.
       - name: Install a C compiler for musl
-        if: runner.os == 'Linux'
+        if: endsWith(matrix.target, '-musl')
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
@@ -89,7 +94,18 @@ jobs:
       - name: Check the ABI contract in the README and run the linked modules
         run: cargo xtask abi-test --target ${{ matrix.target }}
 
+      # RHEL 9 and AlmaLinux 9 have glibc 2.34, the oldest one that a library
+      # works with.
+      - name: Load the libraries with the oldest glibc
+        if: endsWith(matrix.target, '-gnu')
+        run: |
+          cd target/abi-test/linux-*-gnu
+          docker run --rm --volume "$PWD:/test:ro" --workdir /test almalinux:9 \
+            sh -c 'ldd --version | head -1 && ./library-host ./libsite.so ./libfleet.so fleet.yaml'
+
+      # The harness runs programs, and a pack for glibc links none.
       - name: Run the scripted host of the test pack
+        if: ${{ !endsWith(matrix.target, '-gnu') }}
         run: cargo xtask abi-test --target ${{ matrix.target }} --variant test
 
       - name: Upload the archive
@@ -112,12 +128,13 @@ jobs:
           path: packs
           merge-multiple: true
 
-      # The names are those that runcil looks for, one for each target.
+      # The names are those that runcil looks for, one for each target. The
+      # packs with -gnu link libraries for Linux.
       - name: Write the file of digests
         working-directory: packs
         run: |
-          sha256sum pack-{darwin,linux}-{amd64,arm64}.tar.zst | tee SHA256SUMS
-          test "$(find . -type f -name '*.tar.zst' | wc -l)" -eq 4
+          sha256sum pack-{darwin,linux}-{amd64,arm64}.tar.zst pack-linux-{amd64,arm64}-gnu.tar.zst | tee SHA256SUMS
+          test "$(find . -type f -name '*.tar.zst' | wc -l)" -eq 6
           { echo '```text'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the file of digests

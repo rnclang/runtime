@@ -127,12 +127,23 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         .join("target/abi-test")
         .join(pack::name(target, variant));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let library = assemble(&bin, &pack, &manifest, &dir, "library")?;
+    let inventory = assemble(&bin, &pack, &manifest, &dir, "inventory")?;
+    let libraries = check_library(&bin, &pack, &manifest, &library, &inventory, &dir)?;
+    let host = host_target()?;
+    let runs = target.runs_on(Target::find(&host)?);
+    if runs {
+        run_host(target, &libraries, &dir)?;
+    }
+    if manifest["link"]["merged"].is_null() {
+        println!("ok   the pack links libraries only");
+        return Ok(());
+    }
+
     let sample = assemble(&bin, &pack, &manifest, &dir, "abi")?;
     let lean = assemble(&bin, &pack, &manifest, &dir, "message")?;
     let suite = assemble(&bin, &pack, &manifest, &dir, "suite")?;
     let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
-    let inventory = assemble(&bin, &pack, &manifest, &dir, "inventory")?;
-    let library = assemble(&bin, &pack, &manifest, &dir, "library")?;
     let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
     let cases = assemble(&bin, &pack, &manifest, &dir, "cases")?;
     let net = assemble(&bin, &pack, &manifest, &dir, "net")?;
@@ -146,8 +157,6 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
     if variant == Variant::Normal {
         check_message(&bin, &pack, &manifest, &lean, &dir)?;
     }
-
-    let host_program = check_library(&bin, &pack, &manifest, &library, &inventory, &dir)?;
 
     let mut programs = Vec::new();
     for mode in MODES {
@@ -265,8 +274,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         ));
     }
 
-    let host = host_target()?;
-    if !target.runs_on(Target::find(&host)?) {
+    if !runs {
         println!("skip this machine ({host}) cannot run a program for {triple}");
         return Ok(());
     }
@@ -335,9 +343,6 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         return Err("the programs of the two link modes print differently".to_owned());
     }
     println!("ok   the programs of both link modes print the same");
-    if let Some(program) = host_program {
-        run_host(program, &dir)?;
-    }
     Ok(())
 }
 
@@ -478,15 +483,8 @@ fn run_library(mode: &str, program: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The shared libraries of `library.ll` and `inventory.ll`, and `library.c`
-/// as the program that loads them.
-struct HostProgram {
-    program: PathBuf,
-    libraries: [PathBuf; 2],
-}
-
-/// Links the two libraries if the pack can, checks what they hold, and
-/// compiles the host with the header of the specification.
+/// Links the shared libraries of `library.ll` and `inventory.ll`, and checks
+/// what they hold.
 fn check_library(
     bin: &Path,
     pack: &Path,
@@ -494,19 +492,19 @@ fn check_library(
     library: &Path,
     inventory: &Path,
     dir: &Path,
-) -> Result<Option<HostProgram>> {
-    if manifest["link"]["library"].is_null() {
-        println!("skip the pack links no shared library");
-        return Ok(None);
-    }
+) -> Result<[PathBuf; 2]> {
+    let (extension, table, prefix) = match manifest["link"]["flavor"].as_str() {
+        Some("darwin") => ("dylib", "--extern-only", "_"),
+        _ => ("so", "--dynamic", ""),
+    };
     let shared = |input: &Path, name: &str| -> Result<PathBuf> {
-        let output = dir.join(format!("lib{name}.dylib"));
+        let output = dir.join(format!("lib{name}.{extension}"));
         let symbol = format!("{name}_library");
         link_to(bin, pack, manifest, "library", input, &output, &symbol, &[])?;
         let exported = run(Command::new(bin.join("llvm-nm"))
-            .args(["--extern-only", "--defined-only", "--format=just-symbols"])
+            .args([table, "--defined-only", "--format=just-symbols"])
             .arg(&output))?;
-        if exported.trim() != format!("_{symbol}") {
+        if exported.trim() != format!("{prefix}{symbol}") {
             return Err(format!("{} exports {exported:?}", output.display()));
         }
         Ok(output)
@@ -537,7 +535,12 @@ fn check_library(
         ));
     }
     println!("ok   a library exports one function");
+    Ok(libraries)
+}
 
+/// Compiles `library.c` with the header of the specification and runs it with
+/// the two libraries.
+fn run_host(target: &Target, libraries: &[PathBuf; 2], dir: &Path) -> Result<()> {
     let source = text(&rcl_spec::dir().join("spec/library.md"))?;
     let header = source
         .split_once("```c\n")
@@ -547,32 +550,31 @@ fn check_library(
     let path = dir.join("library.h");
     fs::write(&path, header).map_err(|e| format!("{}: {e}", path.display()))?;
     let program = dir.join("library-host");
-    run(Command::new("cc")
-        .args(["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-arch"])
-        .arg(match manifest["target"].as_str() {
-            Some("x86_64-apple-darwin") => "x86_64",
-            _ => "arm64",
-        })
+    // The host has the C library of the target and loads it at its start.
+    let (compiler, args): (&str, &[&str]) = match target.triple {
+        "x86_64-apple-darwin" => ("cc", &["-arch", "x86_64"]),
+        "aarch64-apple-darwin" => ("cc", &["-arch", "arm64"]),
+        t if t.ends_with("-musl") => ("musl-gcc", &["-pthread"]),
+        _ => ("cc", &["-pthread"]),
+    };
+    run(Command::new(compiler)
+        .args(["-std=gnu11", "-Wall", "-Wextra", "-Werror"])
+        .args(args)
         .arg("-I")
         .arg(dir)
         .arg(root().join("crates/rcl-rt-pack/tests/library.c"))
         .arg("-o")
         .arg(&program))?;
-    Ok(Some(HostProgram { program, libraries }))
-}
-
-/// Runs `library.c`.
-fn run_host(host: HostProgram, dir: &Path) -> Result<()> {
     let inventory = dir.join("fleet.yaml");
     let hosts = "hosts:\n  db: {}\n  www: {groups: [web]}\n";
     fs::write(&inventory, hosts).map_err(|e| e.to_string())?;
     let history = dir.join("library-history");
-    let out = Command::new(&host.program)
+    let out = Command::new(&program)
         .env("RUNCIL_HISTORY", &history)
-        .args(&host.libraries)
+        .args(libraries)
         .arg(&inventory)
         .output()
-        .map_err(|e| format!("{}: {e}", host.program.display()))?;
+        .map_err(|e| format!("{}: {e}", program.display()))?;
     if !out.status.success() || !out.stdout.is_empty() || !out.stderr.is_empty() {
         return Err(format!("the host of two libraries: {out:?}"));
     }

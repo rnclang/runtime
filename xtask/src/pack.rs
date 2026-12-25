@@ -10,6 +10,8 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+mod glibc;
+
 use crate::{Result, describe, llvm_bin, root, run, rustc_value, sha256, sysroot};
 
 /// A target that has a pack, and the name of its pack.
@@ -18,28 +20,56 @@ pub struct Target {
     pub triple: &'static str,
     os: &'static str,
     arch: &'static str,
+    system: System,
 }
 
-const TARGETS: [Target; 4] = [
+/// The C library of a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum System {
+    /// The pack holds `libc.a`, and a program needs nothing of its machine.
+    Musl,
+    /// The pack links libraries for hosts that use the glibc of their machine,
+    /// and no programs.
+    Glibc,
+    Darwin,
+}
+
+const TARGETS: [Target; 6] = [
     Target {
         triple: "x86_64-unknown-linux-musl",
         os: "linux",
         arch: "amd64",
+        system: System::Musl,
     },
     Target {
         triple: "aarch64-unknown-linux-musl",
         os: "linux",
         arch: "arm64",
+        system: System::Musl,
+    },
+    Target {
+        triple: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "amd64",
+        system: System::Glibc,
+    },
+    Target {
+        triple: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "arm64",
+        system: System::Glibc,
     },
     Target {
         triple: "aarch64-apple-darwin",
         os: "darwin",
         arch: "arm64",
+        system: System::Darwin,
     },
     Target {
         triple: "x86_64-apple-darwin",
         os: "darwin",
         arch: "amd64",
+        system: System::Darwin,
     },
 ];
 
@@ -68,13 +98,17 @@ impl Target {
         })
     }
 
-    /// `<os>-<arch>`, such as `linux-amd64`.
+    /// `<os>-<arch>`, such as `linux-amd64`, with `-gnu` for glibc.
     pub fn name(&self) -> String {
-        format!("{}-{}", self.os, self.arch)
+        let suffix = match self.system {
+            System::Glibc => "-gnu",
+            System::Musl | System::Darwin => "",
+        };
+        format!("{}-{}{suffix}", self.os, self.arch)
     }
 
     fn darwin(&self) -> bool {
-        self.os == "darwin"
+        self.system == System::Darwin
     }
 
     /// Whether a program for this target may run on the machine of `host`:
@@ -185,7 +219,7 @@ pub fn build(target: &Target, variant: Variant) -> Result<PathBuf> {
         .join(target.triple)
         .join("lib");
     copy(&builtins(&lib)?, &dir.join("libcompiler_builtins.a"))?;
-    if !target.darwin() {
+    if target.system == System::Musl {
         for name in MUSL_FILES {
             copy(&lib.join("self-contained").join(name), &dir.join(name))?;
         }
@@ -214,6 +248,19 @@ pub fn build(target: &Target, variant: Variant) -> Result<PathBuf> {
             &tbd(&bin, &module, &dir, &work)?,
         )?;
     }
+    let mut stubs = Vec::new();
+    match target.system {
+        System::Glibc => {
+            stubs = glibc::stubs(&bin, target, &module, &dir, &rt.bitcode)?;
+            // The link mode `objects` is one of programs.
+            let objects = dir.join("rt.a");
+            fs::remove_file(&objects).map_err(|e| format!("{}: {e}", objects.display()))?;
+        }
+        System::Musl | System::Darwin => {}
+    }
+    if !target.darwin() {
+        write(&dir.join("library.map"), LIBRARY_MAP)?;
+    }
     licenses(target, &root, &dir)?;
 
     let mut pack = json!({
@@ -227,7 +274,7 @@ pub fn build(target: &Target, variant: Variant) -> Result<PathBuf> {
             "commit": lock.commit,
             "contracts": contracts(&spec)?,
         },
-        "link": link(target, &module)?,
+        "link": link(target, &module, &stubs)?,
         "files": digests(&dir)?,
     });
     if variant == Variant::Test {
@@ -1050,10 +1097,10 @@ fn tbd(bin: &Path, module: &Module, dir: &Path, work: &Path) -> Result<String> {
 /// the pack, `{input}` for the bitcode of the scenario and `{output}` for
 /// the program.
 ///
-/// `library` links a shared library with `rt.bc`, only for macOS: one for
-/// Linux needs a runtime for glibc. `{symbol}` is the function that it exports
-/// and `{name}` its file name.
-fn link(target: &Target, module: &Module) -> Result<Value> {
+/// `library` links a shared library with `rt.bc`. `{symbol}` is the function
+/// that it exports and `{name}` its file name. A pack for glibc has only this
+/// one, with the files `stubs` in the place of the libraries of the system.
+fn link(target: &Target, module: &Module, stubs: &[String]) -> Result<Value> {
     let darwin = if target.darwin() {
         Some(darwin(&module.triple)?)
     } else {
@@ -1100,26 +1147,73 @@ fn link(target: &Target, module: &Module) -> Result<Value> {
         };
         list.into_iter().map(str::to_owned).collect()
     };
+    let library = match target.system {
+        System::Darwin => {
+            let mut library = args("{pack}/rt.bc");
+            library.extend(
+                [
+                    "-dylib",
+                    "-install_name",
+                    "@rpath/{name}",
+                    "-exported_symbol",
+                    "_{symbol}",
+                ]
+                .map(str::to_owned),
+            );
+            library
+        }
+        System::Musl | System::Glibc => elf_library(target.system, stubs),
+    };
     let mut link = json!({
         "flavor": if darwin.is_some() { "darwin" } else { "gnu" },
-        "merged": args("{pack}/rt.bc"),
-        "objects": args("{pack}/rt.a"),
+        "library": library,
     });
-    if darwin.is_some() {
-        let mut library = args("{pack}/rt.bc");
-        library.extend(
-            [
-                "-dylib",
-                "-install_name",
-                "@rpath/{name}",
-                "-exported_symbol",
-                "_{symbol}",
-            ]
-            .map(str::to_owned),
-        );
-        link["library"] = library.into();
+    if target.system != System::Glibc {
+        link["merged"] = args("{pack}/rt.bc").into();
+        link["objects"] = args("{pack}/rt.a").into();
     }
     Ok(link)
+}
+
+/// The version script of a shared library for Linux: it exports the function
+/// `<name>_library` and nothing of the runtime.
+const LIBRARY_MAP: &str = "{ global: *_library; local: *; };\n";
+
+/// The arguments of `rust-lld` for a shared library for Linux.
+///
+/// With glibc, every symbol that is not weak comes from one of `stubs`. With
+/// musl the symbols of the C library stay undefined, and the library names no
+/// file that it needs: a program with musl has the one C library already, and
+/// its file has another name on each distribution.
+fn elf_library(system: System, stubs: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "-shared",
+        "--gc-sections",
+        "--eh-frame-hdr",
+        "-z",
+        "noexecstack",
+        "--lto-O1",
+        "-u",
+        "rust_eh_personality",
+        "-soname",
+        "{name}",
+        "--version-script",
+        "{pack}/library.map",
+        "{input}",
+        "{pack}/rt.bc",
+        "{pack}/rt-native.a",
+    ];
+    if system == System::Musl {
+        args.push("{pack}/libunwind.a");
+    }
+    args.push("{pack}/libcompiler_builtins.a");
+    if system == System::Glibc {
+        args.extend(["-z", "defs", "--as-needed"]);
+    }
+    let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+    args.extend(stubs.iter().map(|name| format!("{{pack}}/{name}")));
+    args.extend(["-o", "{output}"].map(str::to_owned));
+    args
 }
 
 /// The files of a directory with their sizes, by their paths from it.
@@ -1202,7 +1296,7 @@ fn licenses(target: &Target, root: &Path, dir: &Path) -> Result<()> {
             &out.join("rust/licenses").join(&name),
         )?;
     }
-    if !target.darwin() {
+    if target.system == System::Musl {
         copy(&root.join(MUSL_COPYRIGHT), &out.join("musl/COPYRIGHT"))?;
     }
     for (name, dir) in crates(target)? {
