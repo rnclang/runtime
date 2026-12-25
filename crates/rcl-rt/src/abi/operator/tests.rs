@@ -325,6 +325,25 @@ fn dynamic_reads_distinguish_absence_null_and_wrong_containers() {
 }
 
 #[test]
+fn a_line_of_a_template_takes_no_line_break() {
+    let mut ctx = Cx::new(false);
+    let mut out = Value::MISSING;
+    let line = |ctx: &mut Cx, text: &str, out: &mut Value| {
+        // SAFETY: the operand is a string and out is exclusive.
+        unsafe { rcl_one_line(ctx, 7, &Value::str(text), out) }
+    };
+    assert_eq!(line(&mut ctx, "a \u{2028}\tb", &mut out), 0);
+    assert_eq!(out.as_str(), Some("a \u{2028}\tb"));
+    for text in ["app\n", "a\rb", "\n"] {
+        assert_eq!(line(&mut ctx, text, &mut out), 1);
+        let error = ctx.take_error().unwrap();
+        assert_eq!((error.code, error.pos), (Code::LINE_BREAK_IN_VALUE, Pos(7)));
+        assert!(!error.message.contains("app"));
+        assert_eq!(out.as_str(), Some("a \u{2028}\tb"));
+    }
+}
+
+#[test]
 fn indexes_and_absence_distinguish_null_from_missing() {
     let items = || Value::list(vec![Value::int(9)]);
     checked(rcl_list_index, items(), 0, Ok(9));

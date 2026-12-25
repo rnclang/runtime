@@ -242,6 +242,7 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 | `void rcl_float_neg(ptr a, ptr out)` | Negate a finite binary64 number. |
 | `void rcl_str_concat(ptr a, ptr b, ptr out)` | Concatenate two strings. |
 | `i32 rcl_str_build(ptr ctx, i32 pos, ptr parts, i64 count, ptr out)` | Build a string from literal parts and the text forms of inserted values. |
+| `i32 rcl_one_line(ptr ctx, i32 pos, ptr text, ptr out)` | Copy a string that a template inserts beside other text of a line. Report `RCL4014` at the dollar sign if it has a line feed or a carriage return. |
 
 ### Standard functions and text
 

@@ -438,6 +438,27 @@ pub fn field(record: &Value, index: usize) -> Value {
         .clone()
 }
 
+/// A string that a template inserts beside other text of a line. A line feed or
+/// a carriage return in it is `RCL4014` at `pos`, the dollar sign. The message
+/// does not show the value, which can be a secret.
+///
+/// # Panics
+///
+/// If `x` is not a string.
+pub fn one_line(pos: Pos, x: &Value) -> Result<Value, EvalError> {
+    let text = x
+        .as_str()
+        .unwrap_or_else(|| panic!("a line of a template needs a string, got {:?}", x.kind()));
+    if text.contains(['\n', '\r']) {
+        return Err(EvalError::new(
+            Code::LINE_BREAK_IN_VALUE,
+            pos,
+            "the value has a line break, and its line in the template has other text",
+        ));
+    }
+    Ok(x.clone())
+}
+
 /// `x[i]` for a list: the element at the index. An index below 0, or not
 /// below the length, is `RCL4004` at `pos`, the opening bracket. `at(x, i)`
 /// gives Missing instead.

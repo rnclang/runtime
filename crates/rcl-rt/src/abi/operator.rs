@@ -146,6 +146,23 @@ pub unsafe extern "C" fn rcl_int_neg(
     unsafe { store(ctx, ops::int_neg(position(pos), &*a), out) }
 }
 
+/// Copy a string that a template inserts beside other text of a line. A line
+/// feed or a carriage return in it reports RCL4014.
+///
+/// # Safety
+///
+/// `ctx` is live, `a` points to a string and `out` is a distinct initialized slot.
+#[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn rcl_one_line(
+    ctx: *mut Cx,
+    pos: i32,
+    a: *const Value,
+    out: *mut Value,
+) -> i32 {
+    // SAFETY: the caller keeps the string and context live and the output exclusive.
+    unsafe { store(ctx, ops::one_line(position(pos), &*a), out) }
+}
+
 /// Negate a signed nanosecond interval. The minimum reports RCL4001.
 ///
 /// # Safety
