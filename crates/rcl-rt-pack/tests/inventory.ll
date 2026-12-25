@@ -10,7 +10,7 @@
 %member = type { ptr, i64, ptr, i64, ptr, ptr }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr, ptr, i64 }
 
 @inventory = private constant [9 x i8] c"inventory"
 @display = private constant [9 x i8] c"Inventory"
@@ -61,7 +61,8 @@
 @program = private constant %program {
   ptr null, i64 0, ptr @param, i64 1, i64 1, ptr null, i64 0, ptr @output, ptr null, i64 0,
   ptr null, i64 0, ptr null, i64 0, ptr null, i64 0,
-  ptr null, ptr null, i64 0, ptr null, ptr null
+  ptr null, ptr null, i64 0, ptr null, ptr null,
+  ptr null, i64 0
 }
 
 define i32 @main(i32 %argc, ptr %argv) {

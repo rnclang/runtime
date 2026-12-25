@@ -1001,7 +1001,7 @@ fn run_history(mode: &str, program: &Path, dir: &Path) -> Result<()> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let want = json!({"entry": "main.rcl", "files": {"main.rcl": digest}});
+    let want = json!({"entry": "main.rcl", "tool": "runcil 0.3.1", "files": {"main.rcl": digest}});
     if !status.success() || start["program"] != want || start["args"] != json!({"name": "Ann"}) {
         return Err(format!("{mode}: {status}, the record {text}"));
     }

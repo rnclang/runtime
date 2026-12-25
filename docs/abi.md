@@ -770,6 +770,8 @@ The entry scenario stays in the program table. The loader reads it like an
 | 18 | `tag_count` | yes | Their number; 0 for a program without tags |
 | 19 | `select` | yes | The `rcl_module` where the selection starts, in the wrapper of a run over an inventory; null for the program itself. It has no effect without `tags` |
 | 20 | `selection` | yes | The symbol `rcl_selection` for a program with `tags`, null for any other |
+| 21 | `tool` | yes | The name and the version of the tool that built the program, as in `runcil 0.3.1`, for the record of a run and for `--describe` |
+| 22 | `tool_len` | yes | Its length in bytes |
 
 The generator writes `sel`, `tags` and `selection`, and `sel` of an
 `rcl_seq`, only for a program with a tag. The steps of a wrapper outside of

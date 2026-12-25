@@ -26,7 +26,7 @@
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, i64 }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.url = private unnamed_addr constant [3 x i8] c"url"
@@ -85,7 +85,8 @@
   ptr @output,
   ptr null, i64 0,
   ptr null, i64 0, ptr null, i64 0, ptr null, i64 0,
-  ptr null, ptr null, i64 0, ptr null, ptr null
+  ptr null, ptr null, i64 0, ptr null, ptr null,
+  ptr null, i64 0
 }
 
 define i32 @main(i32 %argc, ptr %argv) {

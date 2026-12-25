@@ -28,13 +28,15 @@ const VERSION: u32 = 1;
 
 const EXTENSION: &str = ".jsonl";
 
-/// The files of the project that a program was built from. The generator
-/// writes them into the table of the program.
+/// The files of the project that a program was built from, and the tool that
+/// built it. The generator writes them into the table of the program.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sources {
     /// The path of the entry file from the root of the project. Empty for
     /// a program whose generator does not give it.
     pub entry: String,
+    /// The name and the version of the tool. Empty as `entry`.
+    pub tool: String,
     /// The path of each file with the SHA-256 of its bytes.
     pub files: Vec<(String, [u8; 32])>,
 }
@@ -45,6 +47,9 @@ impl Sources {
         let mut program = Object::new();
         if !self.entry.is_empty() {
             program.str("entry", &self.entry);
+        }
+        if !self.tool.is_empty() {
+            program.str("tool", &self.tool);
         }
         let mut files = Object::new();
         for (path, digest) in &self.files {

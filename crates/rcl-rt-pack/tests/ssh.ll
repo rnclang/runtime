@@ -17,7 +17,7 @@
 %prop = type { i64, i64, ptr, ptr, i64, ptr }
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, i64 }
 %session = type { i64, ptr, i64, ptr, ptr, ptr, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"main.rcl"
 @s.web = private unnamed_addr constant [3 x i8] c"web"
@@ -78,7 +78,8 @@
   ptr null,
   ptr null, i64 0,
   ptr @sessions, i64 2, ptr null, i64 0, ptr null, i64 0,
-  ptr null, ptr null, i64 0, ptr null, ptr null
+  ptr null, ptr null, i64 0, ptr null, ptr null,
+  ptr null, i64 0
 }
 
 define i32 @main(i32 %argc, ptr %argv) {

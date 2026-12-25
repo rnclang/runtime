@@ -99,6 +99,7 @@ fn scenario() -> (Sources, Program, Vec<Parameter>) {
     parameter.default = Some("\"exit 0\"".to_owned());
     let sources = Sources {
         entry: "main.rcl".to_owned(),
+        tool: String::new(),
         files: vec![("main.rcl".to_owned(), [0xab; 32])],
     };
     let params = vec![parameter, Parameter::secret("token", Type::String)];

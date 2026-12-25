@@ -229,6 +229,8 @@ fn program(steps: Vec<RclStep>, handlers: Vec<RclHandler>) -> &'static RclProgra
         tag_count: 0,
         select: null(),
         selection: null(),
+        tool: null(),
+        tool_len: 0,
     }))
 }
 
@@ -1076,16 +1078,20 @@ fn the_sources_of_a_program_are_its_files_with_their_digests() {
             sha256: &digests[1],
         },
     ]);
+    const TOOL: &str = "runcil 0.3.1";
     let without = program(vec![], vec![]);
     let with = Box::leak(Box::new(RclProgram {
         entry: FILE.as_ptr(),
         entry_len: FILE.len(),
         sources: sources.as_ptr(),
         source_count: sources.len(),
+        tool: TOOL.as_ptr(),
+        tool_len: TOOL.len(),
         ..*program(vec![], vec![])
     }));
     let want = Sources {
         entry: FILE.to_owned(),
+        tool: TOOL.to_owned(),
         files: vec![(FILE.to_owned(), [1; 32]), (name.to_owned(), [2; 32])],
     };
     // SAFETY: the tables are built in this file and leaked.
