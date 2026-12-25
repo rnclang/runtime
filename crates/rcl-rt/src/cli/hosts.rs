@@ -381,6 +381,8 @@ impl<'a> Hosts<'a> {
     }
 
     /// The end of the run. Its error is that of the first host that failed.
+    /// A host that asks for a restart of the machine of the program comes
+    /// after every other one (execution.md, section 8.1).
     /// If the run was canceled and no host failed, its place is the step of
     /// the entry scenario, or a host (inventory.md, section 7.2).
     fn end(&mut self, event: &Event<'_>) {
@@ -400,7 +402,11 @@ impl<'a> Hosts<'a> {
             }
         }
         self.list();
-        let first = self.hosts.iter().find_map(|h| h.error.clone());
+        let failed = || self.hosts.iter().filter_map(|h| h.error.as_ref());
+        let first = failed()
+            .find(|e| e.code != Code::RESTART_NEEDED)
+            .or_else(|| failed().next())
+            .cloned();
         let error = first.or_else(|| {
             let mut error = error?.clone();
             error.frames.retain(|at| !self.inside(at));

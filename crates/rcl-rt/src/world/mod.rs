@@ -65,7 +65,7 @@ pub const ENV: &str = "RUNCIL_WORLD";
 /// `RCL5006`, `unknown`.
 pub fn progress(code: Code) -> Progress {
     match code.0 {
-        5009 | 5102 | 5103 | 5301..=5303 | 5305..=5307 | 5501 | 5502 => Progress::NotStarted,
+        5009 | 5010 | 5102 | 5103 | 5301..=5303 | 5305..=5307 | 5501 | 5502 => Progress::NotStarted,
         5001 | 5005 | 5007 | 5008 | 5101 | 5104 | 5201..=5206 | 5503 | 5506 => Progress::Completed,
         _ => Progress::Unknown,
     }

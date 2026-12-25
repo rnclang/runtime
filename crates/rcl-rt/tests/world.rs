@@ -2417,11 +2417,11 @@ fn a_reboot_waits_for_another_boot_id() {
     }
 }
 
-/// `reboot` refuses the machine of the program, also through a `sudo`,
-/// before a session opens. A dry run leaves it out: it reads no boot id and
+/// `reboot` asks for a restart of the machine of the program, also through a
+/// `sudo`, and opens no session. A dry run leaves it out: it reads no boot id and
 /// opens no session (operations.md, section 5.3).
 #[test]
-fn a_reboot_of_the_machine_of_the_program_is_refused() {
+fn a_reboot_of_the_machine_of_the_program_is_a_request() {
     let sudo = || SessionRow::new(SessionKind::Undeclared, "sudo", Some(&SUDO));
     let rows: [(Vec<SessionRow>, &str); 2] = [(vec![], "local"), (vec![sudo()], "-")];
     for (sessions, machine) in rows {
@@ -2436,11 +2436,7 @@ fn a_reboot_of_the_machine_of_the_program_is_refused() {
         let result = run_into(&p, &world, &Run, &mut sink);
         drop(world);
         let t = harness.join().unwrap();
-        assert_eq!(
-            error_code(&result),
-            Some(Code::OPERATION_FAILED),
-            "{machine}"
-        );
+        assert_eq!(error_code(&result), Some(Code::RESTART_NEEDED), "{machine}");
         assert_eq!(t.requests, [""; 0], "{machine}");
         assert_eq!(
             sink.0,

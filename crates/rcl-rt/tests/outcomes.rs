@@ -49,6 +49,7 @@ impl Operation for End {
         let (code, progress) = match args.get(0).as_str() {
             Some("completed") => (Code::UNACCEPTED_EXIT_CODE, Progress::Completed),
             Some("notStarted") => (Code::PROGRAM_NOT_FOUND, Progress::NotStarted),
+            Some("restart") => (Code::RESTART_NEEDED, Progress::NotStarted),
             _ => (Code::CONNECTION_LOST, Progress::Unknown),
         };
         Outcome::failure(Failure::new(code, progress, "scripted"), Some(false))
@@ -160,5 +161,58 @@ fn a_sequence_remembers_a_failure_with_an_unknown_outcome() {
         assert_eq!(outcome(&result), want, "an operation: {name}");
         let attempts = if want == "\"unknown\"" { "1" } else { "3" };
         assert_eq!(text(get(&result, "attempts")), attempts, "{name}");
+    }
+}
+
+/// After a request for a restart no further iteration or step starts, and
+/// every other failure comes before it (execution.md, section 8.1).
+#[test]
+fn a_request_for_a_restart_ends_the_run_and_yields_to_a_failure() {
+    let batch = |outcomes: [&str; 2]| {
+        let steps = vec![end(5, outcomes[0]), end(6, outcomes[1])];
+        Invocation::group(Arc::new(seq(0, steps)), at(3)).concurrency(lit(at(4), Value::int(2)))
+    };
+    // The step, the error of the run, and how many steps `end` started.
+    let rows: [(Invocation, Code, usize); 8] = [
+        (end(5, "restart"), Code::RESTART_NEEDED, 1),
+        (
+            ends(&["restart", "completed"], 1, 3),
+            Code::RESTART_NEEDED,
+            1,
+        ),
+        (
+            ends(&["completed", "restart", "completed"], 1, 3),
+            Code::UNACCEPTED_EXIT_CODE,
+            2,
+        ),
+        (
+            ends(&["restart", "completed"], 2, 3),
+            Code::UNACCEPTED_EXIT_CODE,
+            2,
+        ),
+        (ends(&["restart", "restart"], 2, 3), Code::RESTART_NEEDED, 2),
+        (batch(["restart", "restart"]), Code::RESTART_NEEDED, 2),
+        (
+            batch(["restart", "completed"]),
+            Code::UNACCEPTED_EXIT_CODE,
+            2,
+        ),
+        (
+            batch(["completed", "restart"]),
+            Code::UNACCEPTED_EXIT_CODE,
+            2,
+        ),
+    ];
+    for (i, (step, code, count)) in rows.into_iter().enumerate() {
+        // Only a request for a restart passes a policy `allowFail`.
+        let tolerated = code == Code::RESTART_NEEDED;
+        let step = step.policy(
+            Policy::AllowFail,
+            lit(at(29), if tolerated { Value::TRUE } else { Value::FALSE }),
+        );
+        let (result, events) = execute(&program(seq(0, vec![step, end(20, "completed")])));
+        assert_eq!(result.error.map(|e| e.code), Some(code), "row {i}");
+        let started = events.iter().filter(|e| e.contains(" started end"));
+        assert_eq!(started.count(), count, "row {i}: {events:#?}");
     }
 }

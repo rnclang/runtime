@@ -343,6 +343,36 @@ fn an_output_that_is_lost_is_in_the_exit_status() {
     }
 }
 
+/// A run that asks for a restart of the machine of the program has an exit
+/// status of its own (tool.md, section "Exit status").
+#[test]
+fn a_request_for_a_restart_is_in_the_exit_status() {
+    for (code, exit) in [(Code::RESTART_NEEDED, 6), (Code::OPERATION_FAILED, 1)] {
+        let dir = Dir::new(&format!("exit-{exit}"));
+        recorded(&dir.0, 90, &|sink| {
+            let error = RunError {
+                code,
+                message: "a message".into(),
+                at: Some(Position::new("main.rcl", 1, 1)),
+                frames: Vec::new(),
+                inside: None,
+                process: None,
+            };
+            sink.event(&Event::End {
+                time: moment("2026-12-22T10:02:41Z"),
+                status: RunStatus::Failed,
+                duration: 0,
+                error: Some(&error),
+                left: None,
+            });
+        });
+        let record = fs::read_to_string(dir.0.join(FILE)).unwrap();
+        let end = record.lines().last().unwrap();
+        let want = format!(r#""status":"failed","exitStatus":{exit},"#);
+        assert!(end.contains(&want), "{end}");
+    }
+}
+
 fn golden(name: &str, got: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")

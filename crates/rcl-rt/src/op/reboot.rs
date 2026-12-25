@@ -41,9 +41,10 @@ impl Operation for Reboot {
         let Some(session) = cx.session else {
             return Outcome::failure(
                 Failure::new(
-                    Code::OPERATION_FAILED,
+                    Code::RESTART_NEEDED,
                     Progress::NotStarted,
-                    "reboot cannot restart the machine that runs the program",
+                    "the machine that runs the program has to be restarted: restart it and run \
+                     the program again",
                 ),
                 Some(false),
             );

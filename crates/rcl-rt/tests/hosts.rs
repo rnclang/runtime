@@ -23,6 +23,7 @@ use rcl_rt::event::record::Sources;
 use rcl_rt::event::text::Style;
 use rcl_rt::host::scripted::Scripted;
 use rcl_rt::op::fail::FAIL;
+use rcl_rt::op::reboot::REBOOT;
 use rcl_rt::value::{Field, Kind, RecordType, Type, Value};
 use rcl_rt::{Code, EvalError, Pos};
 
@@ -32,6 +33,7 @@ const RUN: Pos = Pos(2);
 const ENTRY: Pos = Pos(3);
 const END: Pos = Pos(4);
 const STEP: Pos = Pos(5);
+const RESTART: Pos = Pos(6);
 
 /// The slots of the frame of the wrapper.
 const HOSTS: usize = 0;
@@ -142,11 +144,13 @@ fn site() -> Module {
     step = step.arg("fail", says("fail")).unwrap();
     step = step.arg("changed", says("change")).unwrap();
     step.title = Some(Expr::new(STEP, |_, _| Ok(Value::str("Ping"))));
+    let mut reboot = Invocation::new(&REBOOT, RESTART);
+    reboot.guard = Some(says("restart"));
     Module {
         name: "entry".to_owned(),
         file: "site.rcl".to_owned(),
         params: vec![param("host", 0, None)],
-        seq: Arc::new(seq(1, vec![step])),
+        seq: Arc::new(seq(1, vec![step, reboot])),
         operation: false,
         timeout: None,
         once: false,
@@ -239,7 +243,11 @@ fn wrapper() -> Program {
         Ok(f.get(0, GIVEN).clone())
     });
     Program {
-        positions: [&positions[..], &[Position::new("site.rcl", 2, 1)]].concat(),
+        positions: [
+            &positions[..],
+            &[2, 4].map(|line| Position::new("site.rcl", line, 1)),
+        ]
+        .concat(),
         scenario: Scenario {
             params: vec![
                 param("inventory", HOSTS, None),
@@ -350,6 +358,33 @@ Run again on the rest: --limit=c,d,e,f
     assert_eq!(status, exit::SUCCESS, "{stderr}");
     let want = "Hosts:\n  changed      a\n  unchanged    b\n";
     assert_eq!(list(&stderr), want, "{stderr}");
+}
+
+/// A host that asks for a restart of the machine of the program ends the
+/// run with a status of its own, unless another host failed (inventory.md,
+/// section 7.2).
+#[test]
+fn a_host_can_ask_for_a_restart_of_the_machine_of_the_program() {
+    let argv = ["--max-failures=3", "--forks=1"];
+    let file = format!(
+        "hosts:
+  a: {{vars: {{{OK}, run: restart}}}}
+  b: {{vars: {{{OK}}}}}
+"
+    );
+    let (status, _, stderr) = run(&file, &argv);
+    assert_eq!(status, exit::RESTART, "{stderr}");
+    let want = "Hosts:
+  failed       a (RCL5010)
+  not started  b
+Run again on the rest: --limit=a,b
+";
+    assert_eq!(list(&stderr), want, "{stderr}");
+    let file = format!("{file}  c: {{vars: {{{OK}, check: 5301}}}}\n");
+    let (status, _, stderr) = run(&file, &[&argv[..], &["--events=json"]].concat());
+    assert_eq!(status, exit::FAILED, "{stderr}");
+    let last = stderr.lines().last().unwrap();
+    assert!(last.contains(r#""error":{"code":"RCL5301""#), "{last}");
 }
 
 /// Every selected host has one event with its outcome (events.md, section

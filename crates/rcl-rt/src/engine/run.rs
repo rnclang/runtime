@@ -369,6 +369,14 @@ pub(super) struct Fault {
     pub binding: bool,
 }
 
+impl Fault {
+    /// Whether this is no failure of the work, but the request of `reboot`
+    /// to restart the machine of the program (execution.md, section 8.1).
+    pub fn asks_restart(&self) -> bool {
+        self.code == Code::RESTART_NEEDED
+    }
+}
+
 /// An error of evaluation whose message can be shown. The engine makes one
 /// where it knows the level of the expression.
 #[derive(Clone, Debug)]
