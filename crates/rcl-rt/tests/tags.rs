@@ -172,6 +172,7 @@ fn module(seq: Sequence) -> Arc<Module> {
         operation: false,
         timeout: None,
         once: false,
+        manages: None,
     })
 }
 

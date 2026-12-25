@@ -892,6 +892,23 @@ aliases of one module are two tables with the same `params` and `seq`.
 | 7 | `operation` | yes | 1 for an operation that is a module, 0 otherwise |
 | 8 | `timeout` | yes | A function that gives the default deadline of such an operation, a duration; null for 10 minutes |
 | 9 | `once` | yes | 1 for `once: session`: the connection of the session of an invocation keeps its output and `changed`, and a later invocation on the same connection gives them without running the sequence. Only an operation without parameters has it |
+| 10 | `manages` | yes | The `rcl_manages` of such an operation, for the field `manages` of the event `started`; null for none |
+
+### `rcl_manages`
+
+Name the thing that an operation manages, the key `manages` of a manifest.
+
+The runtime has this key for the operations of its contracts itself, so
+only an operation that is a module has a table. The event shows the values
+of the parameters as its field `args` does.
+
+| Word | Field | Optional | Meaning |
+|---|---|---|---|
+| 0 | `kind` | | The kind, with the name of the package before a kind of a package |
+| 1 | `kind_len` | | The kind length in bytes |
+| 2 | `key` | yes | The parameters that name the thing: words, each the index of a parameter of the module, in the order of the key |
+| 3 | `key_count` | yes | Their number; 0 for a thing that a machine has once |
+| 4 | `part` | yes | 1 if other steps can manage the rest of the thing, 0 otherwise |
 
 ### `rcl_test`
 

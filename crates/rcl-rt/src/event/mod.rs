@@ -294,6 +294,18 @@ impl fmt::Display for RunError {
     }
 }
 
+/// A thing on a machine that a step manages: an object of the field `manages`
+/// of the event `started` (events.md, section 3).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Managed<'a> {
+    /// The kind of the thing, such as `file` or `std/cron/job`.
+    pub kind: &'a str,
+    /// The values that name the thing, as the event shows them.
+    pub key: Vec<Value>,
+    /// Whether other steps can manage the rest of the thing.
+    pub part: bool,
+}
+
 /// An event of a run.
 ///
 /// Later versions add events, so a sink outside this crate handles the
@@ -312,6 +324,8 @@ pub enum Event<'a> {
         /// The arguments that the step gives, by name, in the order of the
         /// source. For `message`, the argument `text` is the text to show.
         args: &'a [(&'a str, Value)],
+        /// What the operation manages on the machine of the step.
+        manages: &'a [Managed<'a>],
     },
     /// A piece of an output of a process, while it runs. Only a sink that
     /// asks for them gets these events ([`Sink::wants_output`]).

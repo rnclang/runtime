@@ -13,7 +13,9 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::json::Json;
 use rcl_rt::event::text::{Style, Text};
-use rcl_rt::event::{Around, DryEnd, Event, Position, RunError, RunStatus, Sink, StepInfo};
+use rcl_rt::event::{
+    Around, DryEnd, Event, Managed, Position, RunError, RunStatus, Sink, StepInfo,
+};
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::op::{EXEC, MESSAGE};
 use rcl_rt::value::Value;
@@ -180,6 +182,7 @@ fn the_event_of_an_operation_has_the_process_that_failed_inside() {
             operation: true,
             timeout: None,
             once: false,
+            manages: None,
         };
         let program = Program {
             positions: vec![
@@ -287,6 +290,18 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         ("env", Value::NOT_KEPT),
     ];
     let module_args = [("name", Value::str("app"))];
+    let manages = [
+        Managed {
+            kind: "service",
+            key: vec![Value::str("app"), Value::NULL],
+            part: false,
+        },
+        Managed {
+            kind: "file",
+            key: vec![Value::NOT_KEPT],
+            part: true,
+        },
+    ];
     let skipped = Value::NULL;
     let events = [
         Event::Started {
@@ -294,18 +309,21 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
             step: group,
             attempt: 1,
             args: &[],
+            manages: &[],
         },
         Event::Started {
             time: EPOCH,
             step: iteration,
             attempt: 1,
             args: &args,
+            manages: &[],
         },
         Event::Started {
             time: EPOCH,
             step: module,
             attempt: 1,
             args: &module_args,
+            manages: &manages,
         },
         Event::Waiting {
             time: EPOCH,
@@ -457,6 +475,7 @@ fn minutes(style: Style, seconds: i64, wait: Waits) -> String {
         step,
         attempt: 1,
         args: &[],
+        manages: &[],
     });
     let beats = |sink: &mut Text<Vec<u8>>, n: i64| {
         for _ in 0..n {

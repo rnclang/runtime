@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use rcl_rt::abi::tables::{
     self, KIND_GROUP, KIND_INVOCATION, KIND_SESSION, KIND_VALUE, PROPERTIES, RclArg, RclHandler,
-    RclModule, RclPosition, RclProgram, RclProp, RclRead, RclSel, RclSelStep, RclSeq, RclSession,
-    RclSource, RclStep, RclTag, SESSION_MANAGED, SESSION_REQUIRED, SESSION_UNDECLARED, Thunk,
+    RclManages, RclModule, RclPosition, RclProgram, RclProp, RclRead, RclSel, RclSelStep, RclSeq,
+    RclSession, RclSource, RclStep, RclTag, SESSION_MANAGED, SESSION_REQUIRED, SESSION_UNDECLARED,
+    Thunk,
 };
 use rcl_rt::abi::*;
 use rcl_rt::clock::{ManualClock, Timestamp};
@@ -345,6 +346,7 @@ fn a_table_named_twice_is_loaded_once() {
         operation: 0,
         timeout: None,
         once: 0,
+        manages: null(),
     }));
     let invoke = |line: usize| RclStep {
         kind: KIND_INVOCATION,
@@ -401,6 +403,7 @@ fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
             operation: 0,
             timeout: None,
             once: 0,
+            manages: null(),
         }))
     };
     let rows: Vec<(&str, Build)> = vec![
@@ -647,6 +650,23 @@ fn module_of(seq: *const RclSeq, operation: usize, once: usize) -> &'static RclM
         operation,
         timeout: None,
         once,
+        manages: null(),
+    }))
+}
+
+/// A module without parameters that manages a thing with the key `key`.
+fn managing(operation: usize, key: &'static [usize]) -> &'static RclModule {
+    let kind = "std/system/hostName";
+    let manages = Box::leak(Box::new(RclManages {
+        kind: kind.as_ptr(),
+        kind_len: kind.len(),
+        key: key.as_ptr(),
+        key_count: key.len(),
+        part: 0,
+    }));
+    Box::leak(Box::new(RclModule {
+        manages,
+        ..*module_of(sequence(vec![], vec![]), operation, 0)
     }))
 }
 
@@ -1045,6 +1065,14 @@ fn the_loader_refuses_a_table_of_sessions_that_the_generator_does_not_write() {
             }),
         ),
         (
+            "a thing of a module that is no operation",
+            Box::new(|| program(vec![invoke(managing(0, &[]), 1, vec![])], vec![])),
+        ),
+        (
+            "a thing named by a parameter that the module does not have",
+            Box::new(|| program(vec![invoke(managing(1, &[0]), 1, vec![])], vec![])),
+        ),
+        (
             "a session on a key without one",
             Box::new(move || {
                 let main = one(SESSION_UNDECLARED);
@@ -1057,9 +1085,10 @@ fn the_loader_refuses_a_table_of_sessions_that_the_generator_does_not_write() {
     for (name, table) in &rows_list {
         assert!(refused(table()), "{name}");
     }
-    // An operation that is a module may have once.
-    let lib = module_of(sequence(vec![], vec![]), 1, 1);
-    assert!(!refused(program(vec![invoke(lib, 1, vec![])], vec![])));
+    // An operation that is a module may have once, and manage a thing.
+    for lib in [module_of(sequence(vec![], vec![]), 1, 1), managing(1, &[])] {
+        assert!(!refused(program(vec![invoke(lib, 1, vec![])], vec![])));
+    }
 }
 
 #[test]

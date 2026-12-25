@@ -1160,6 +1160,7 @@ fn keep_line(content: Expr) -> Arc<Module> {
         operation: true,
         timeout: None,
         once: false,
+        manages: None,
     })
 }
 
@@ -1442,6 +1443,7 @@ fn changing(name: &str, output: Expr) -> Module {
         operation: true,
         timeout: None,
         once: false,
+        manages: None,
     }
 }
 

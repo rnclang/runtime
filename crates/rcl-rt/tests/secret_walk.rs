@@ -759,6 +759,7 @@ fn no_output_shows_what_a_machine_quotes_in_a_sensitive_operation() {
                 operation: true,
                 timeout: None,
                 once: false,
+                manages: None,
             };
             Invocation::module(Arc::new(module), Pos(8)).sensitive(vec!["output".to_owned()])
         };
@@ -896,6 +897,7 @@ fn no_output_shows_a_secret_that_a_step_gives() {
             operation,
             timeout: None,
             once: false,
+            manages: None,
         };
         Invocation::module(Arc::new(module), Pos(4))
     };

@@ -355,6 +355,7 @@ impl Sink for Export<'_> {
                 step,
                 attempt,
                 args,
+                ..
             } => self.started(*time, step, *attempt, args),
             Event::Output {
                 time,

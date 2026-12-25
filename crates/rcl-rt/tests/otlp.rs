@@ -196,6 +196,7 @@ fn started(sink: &mut dyn Sink, secs: i64, step: StepInfo<'_>, attempt: u32) {
         step,
         attempt,
         args: &[],
+        manages: &[],
     });
 }
 
@@ -375,6 +376,7 @@ fn a_run_is_a_tree_of_spans() {
                 step,
                 attempt: 1,
                 args: &[("text", text)],
+                manages: &[],
             });
             finished(sink, 21, step, 1, &success(false));
         }

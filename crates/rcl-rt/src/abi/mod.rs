@@ -51,8 +51,8 @@ pub use operator::{
 pub use render::{RclBinding, RclTemplate, rcl_render};
 pub use selection::rcl_match;
 pub use tables::{
-    RclArg, RclHandler, RclModule, RclParam, RclPosition, RclProgram, RclProp, RclRead, RclSel,
-    RclSelStep, RclSeq, RclSource, RclStep, RclTag, RclTest, Thunk,
+    RclArg, RclHandler, RclManages, RclModule, RclParam, RclPosition, RclProgram, RclProp, RclRead,
+    RclSel, RclSelStep, RclSeq, RclSource, RclStep, RclTag, RclTest, Thunk,
 };
 pub use types::{RclMember, RclType, TYPE_KINDS};
 

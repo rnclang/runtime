@@ -13,8 +13,8 @@
 use std::io::{self, Write};
 
 use super::{
-    Around, DryEnd, Event, FailedProcess, Outcome, Position, RunError, Sink, StepInfo, inside,
-    process,
+    Around, DryEnd, Event, FailedProcess, Managed, Outcome, Position, RunError, Sink, StepInfo,
+    inside, process,
 };
 use crate::clock::Timestamp;
 use crate::engine::Diff;
@@ -346,6 +346,25 @@ pub(super) fn error(e: &RunError) -> String {
     o.end()
 }
 
+/// One object of the field `manages`.
+fn managed(thing: &Managed<'_>) -> String {
+    let mut o = Object::new();
+    o.str("kind", thing.kind);
+    let out = o.key("key");
+    out.push('[');
+    for (i, value) in thing.key.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        notation::write_to(out, value);
+    }
+    out.push(']');
+    if thing.part {
+        o.raw("part", "true");
+    }
+    o.end()
+}
+
 /// The line of one event, without its line feed.
 fn line(event: &Event<'_>, tags: &TagOptions) -> String {
     match event {
@@ -354,6 +373,7 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
             step: s,
             attempt,
             args,
+            manages,
         } => {
             let mut o = of_step("started", *time, s, *attempt);
             // A group has no arguments.
@@ -363,6 +383,14 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
                     notation::write_to(map.key(name), value);
                 }
                 o.raw("args", &map.end());
+            }
+            if !manages.is_empty() {
+                let out = o.key("manages");
+                for (i, thing) in manages.iter().enumerate() {
+                    out.push(if i == 0 { '[' } else { ',' });
+                    out.push_str(&managed(thing));
+                }
+                out.push(']');
             }
             o.end()
         }

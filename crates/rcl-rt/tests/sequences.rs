@@ -46,6 +46,7 @@ static NOTE_INFO: OpInfo = OpInfo {
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: false,
     form_of: None,
+    manages: None,
 };
 
 impl Operation for Note {
@@ -80,6 +81,7 @@ static BREAK_INFO: OpInfo = OpInfo {
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: false,
     form_of: None,
+    manages: None,
 };
 
 impl Operation for Break {
@@ -121,6 +123,7 @@ static HOLD_INFO: OpInfo = OpInfo {
     timeout: None,
     reconciliation: true,
     form_of: None,
+    manages: None,
 };
 
 impl Operation for Hold {
@@ -845,6 +848,7 @@ fn module_with(breaks: usize, operation: bool, who: Expr) -> Arc<Module> {
         operation,
         timeout: None,
         once: false,
+        manages: None,
     })
 }
 

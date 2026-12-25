@@ -1,13 +1,14 @@
 //! The interface of an operation, and the result record that the engine
 //! builds around what an operation does (operations.md, section 1).
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use super::stream::Streams;
 use super::{Arg, Level, Part};
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
-use crate::event::report;
+use crate::event::{Managed, report};
 use crate::host::{ExecResult, Kept, Machine, Stream};
 pub use crate::host::{Failure, Progress};
 use crate::message::{Message, Quote, Shown};
@@ -65,6 +66,57 @@ pub struct OpInfo {
     /// `formOf`: `exec` for `probe`. Events name that operation, as the
     /// calls of a conformance case do (conformance/README.md).
     pub form_of: Option<&'static str>,
+    /// The thing that the operation manages, the contract key `manages`.
+    pub manages: Option<Manages>,
+}
+
+/// What an operation manages, the key `manages` of its contract or of the
+/// manifest of its package (contracts/README.md, section "The thing that an
+/// operation manages").
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Manages {
+    /// The kind of the thing, such as `file` or `std/cron/job`.
+    pub kind: Cow<'static, str>,
+    /// The arguments that name the thing, as indexes into the arguments of
+    /// the operation or into the parameters of the module.
+    pub key: Cow<'static, [usize]>,
+    /// Whether other steps can manage the rest of the thing.
+    pub part: bool,
+}
+
+impl Manages {
+    /// The things of one invocation, whose event shows `shown(i)` for the
+    /// argument with the index `i`, and nothing for one without a value.
+    pub(super) fn things(&self, shown: impl Fn(usize) -> Option<Value>) -> Vec<Managed<'_>> {
+        let key: Vec<Value> = self
+            .key
+            .iter()
+            .map(|&i| shown(i).filter(|v| !v.is_missing()).unwrap_or(Value::NULL))
+            .collect();
+        let thing = |key: Vec<Value>| {
+            // An empty key names a thing that a machine has once.
+            let named = key.is_empty() || key.iter().any(|v| !v.is_null());
+            named.then_some(Managed {
+                kind: &self.kind,
+                key,
+                part: self.part,
+            })
+        };
+        // At most one argument is a list.
+        let list = key
+            .iter()
+            .enumerate()
+            .find_map(|(at, v)| Some((at, v.as_list()?)));
+        let Some((at, list)) = list else {
+            return thing(key).into_iter().collect();
+        };
+        let one = |item: &Value| {
+            let mut key = key.clone();
+            key[at] = item.clone();
+            thing(key)
+        };
+        list.iter().filter_map(one).collect()
+    }
 }
 
 /// How an argument treats a sensitive value, the key `sensitive` of a
@@ -591,5 +643,46 @@ impl Diff {
             None => None,
         };
         Some((before, std::str::from_utf8(&self.after).ok()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_names_many_things_and_null_alone_names_none() {
+        let s = Value::str;
+        let list = |items: &[&str]| Value::list(items.iter().map(|i| Value::str(i)).collect());
+        // The values of the arguments, and the key of each thing.
+        for (args, want) in [
+            (vec![s("root"), s("a")], vec![vec![s("root"), s("a")]]),
+            (
+                vec![Value::MISSING, s("a")],
+                vec![vec![Value::NULL, s("a")]],
+            ),
+            (vec![Value::NULL, Value::NULL], vec![]),
+            (
+                vec![s("root"), list(&["a", "b"])],
+                vec![vec![s("root"), s("a")], vec![s("root"), s("b")]],
+            ),
+            (vec![s("root"), list(&[])], vec![]),
+            // The event does not show the elements of the list.
+            (
+                vec![Value::NULL, Value::NOT_KEPT],
+                vec![vec![Value::NULL, Value::NOT_KEPT]],
+            ),
+            (vec![], vec![vec![]]),
+        ] {
+            let manages = Manages {
+                kind: "job".into(),
+                key: (0..args.len()).collect::<Vec<_>>().into(),
+                part: true,
+            };
+            let things = manages.things(|i| Some(args[i].clone()));
+            assert!(things.iter().all(|t| t.kind == "job" && t.part));
+            let keys: Vec<Vec<Value>> = things.into_iter().map(|t| t.key).collect();
+            assert_eq!(keys, want, "{args:?}");
+        }
     }
 }

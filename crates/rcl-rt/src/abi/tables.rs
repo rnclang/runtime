@@ -21,8 +21,8 @@ use std::sync::Arc;
 use crate::cli::{Origin, Parameter};
 use crate::engine::tags::{self, ProgramTags, Read, Sel, SelStep};
 use crate::engine::{
-    self, Binding, Body, Cx, Expr, Frame, Invocation, Level, Match, Module, Notify, Part, Policy,
-    Program, Scenario, Sequence, SessionAddr, SessionKind, SessionRow, Step, Stop,
+    self, Binding, Body, Cx, Expr, Frame, Invocation, Level, Manages, Match, Module, Notify, Part,
+    Policy, Program, Scenario, Sequence, SessionAddr, SessionKind, SessionRow, Step, Stop,
 };
 use crate::event::Position;
 use crate::event::record::Sources;
@@ -584,6 +584,25 @@ crate::table! {
         /// the connection of its session. Only an operation without
         /// parameters has it.
         optional once: usize,
+        /// The thing that such an operation manages, or null.
+        optional manages: *const RclManages,
+    }
+}
+
+crate::table! {
+    /// The thing that an operation manages, the key `manages` of a manifest.
+    pub struct RclManages as rcl_manages {
+        /// The bytes of the kind.
+        pub kind: *const u8,
+        /// The length of the kind.
+        pub kind_len: usize,
+        /// The parameters that name the thing, as indexes into the
+        /// parameters of the module.
+        optional key: *const usize,
+        /// The number of indexes.
+        optional key_count: usize,
+        /// 1 if other steps can manage the rest of the thing, 0 otherwise.
+        optional part: usize,
     }
 }
 
@@ -1147,6 +1166,20 @@ impl Loader {
                 operation: m.operation != 0,
                 timeout: m.timeout.map(|f| wrap(0, f)),
                 once: m.once != 0,
+                manages: m.manages.as_ref().map(|thing| {
+                    let key = items(thing.key, thing.key_count);
+                    assert!(
+                        m.operation != 0 && key.iter().all(|&i| i < m.param_count),
+                        "only an operation manages a thing, and its parameters name it"
+                    );
+                    Manages {
+                        kind: text(thing.kind, thing.kind_len)
+                            .expect("a thing has a kind")
+                            .into(),
+                        key: key.into(),
+                        part: thing.part != 0,
+                    }
+                }),
             })
         };
         self.modules.insert(ptr as usize, Arc::clone(&module));
@@ -1594,7 +1627,7 @@ pub(super) const SELECTION: Selection = Selection {
 };
 
 /// The tables, in the order of docs/abi.md.
-pub const TABLES: [Table; 24] = [
+pub const TABLES: [Table; 25] = [
     RclPosition::TABLE,
     RclArg::TABLE,
     RclPart::TABLE,
@@ -1607,6 +1640,7 @@ pub const TABLES: [Table; 24] = [
     RclSession::TABLE,
     RclHandler::TABLE,
     RclModule::TABLE,
+    RclManages::TABLE,
     RclTest::TABLE,
     RclTag::TABLE,
     RclSel::TABLE,
@@ -1683,6 +1717,11 @@ pub fn layouts() -> Vec<(&'static str, usize, Vec<&'static str>)> {
             RclModule::TABLE.name,
             RclModule::WORDS,
             RclModule::fields_not_words(),
+        ),
+        (
+            RclManages::TABLE.name,
+            RclManages::WORDS,
+            RclManages::fields_not_words(),
         ),
         (
             RclTest::TABLE.name,

@@ -155,6 +155,7 @@ fn a_cancellation_with_nested_hooks() {
         operation: false,
         timeout: None,
         once: false,
+        manages: None,
     });
     let invoke =
         Invocation::module(module, at(5)).on_failure(hook(vec![message(at(7), "invocation")]));
@@ -499,6 +500,7 @@ static SLOW_CHECK_INFO: rcl_rt::engine::OpInfo = rcl_rt::engine::OpInfo {
     cancellation: false,
     diff: false,
     form_of: None,
+    manages: None,
 };
 
 impl rcl_rt::engine::Operation for SlowCheck {

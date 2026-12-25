@@ -154,6 +154,7 @@ fn site() -> Module {
         operation: false,
         timeout: None,
         once: false,
+        manages: None,
     }
 }
 

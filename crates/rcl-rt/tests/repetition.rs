@@ -203,6 +203,7 @@ fn the_path_of_a_step() {
         operation: false,
         timeout: None,
         once: false,
+        manages: None,
     });
     let hook = ping(at(7), copy(7, 2), 1, false);
     let deploy = Invocation::module(module, at(5))
