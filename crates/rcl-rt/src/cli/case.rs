@@ -31,9 +31,9 @@ use std::io::{Read, Write};
 
 use super::history::{Choice, History, Surroundings};
 use super::{
-    ArgError, Bound, Input, Options, Output, Parameter, Written, bind, bind_over, descriptors,
-    exit, export, over_hosts, read_input, run_bound, scrub_environment, secrets, settle, signals,
-    tag_names, with_inventory, with_secrets,
+    About, ArgError, Bound, Input, Options, Output, Parameter, Written, bind, bind_over,
+    descriptors, exit, export, over_hosts, read_input, run_bound, scrub_environment, secrets,
+    settle, signals, tag_names, with_inventory, with_secrets,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::engine::{Program, notified, tags};
@@ -342,7 +342,13 @@ fn run_on(
         file => read_input(file),
     };
     if let Ok(bound @ (Bound::Help | Bound::Version)) = bind(&[], argv, &read) {
-        let printed = settle(program_name, &[], &[], Ok(bound), out.stdout, out.stderr);
+        let about = About {
+            program: program_name,
+            params: &[],
+            tags: &[],
+            sources: &Sources::default(),
+        };
+        let printed = settle(&about, Ok(bound), out.stdout, out.stderr);
         return printed.err().unwrap_or(exit::SUCCESS);
     }
     let usage = |stderr: &mut (dyn Write + Send), errors: &[ArgError]| {
@@ -376,8 +382,13 @@ fn run_on(
         Err(errors) => return usage(out.stderr, &errors),
     };
     let run = bind_over(shown, given, argv, &read);
-    let names = tag_names(&program);
-    let run = settle(program_name, shown, names, run, out.stdout, out.stderr);
+    let about = About {
+        program: program_name,
+        params: shown,
+        tags: tag_names(&program),
+        sources: &sources,
+    };
+    let run = settle(&about, run, out.stdout, out.stderr);
     let (args, options) = match run {
         Ok(bound) => bound,
         Err(status) => return status,

@@ -39,6 +39,23 @@ pub struct Sources {
     pub files: Vec<(String, [u8; 32])>,
 }
 
+impl Sources {
+    /// The object `program` of a record and of a description.
+    pub(crate) fn object(&self) -> String {
+        let mut program = Object::new();
+        if !self.entry.is_empty() {
+            program.str("entry", &self.entry);
+        }
+        let mut files = Object::new();
+        for (path, digest) in &self.files {
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            files.str(path, &hex);
+        }
+        program.raw("files", &files.end());
+        program.end()
+    }
+}
+
 /// What the first line of a record says.
 #[derive(Clone, Copy, Debug)]
 pub struct Start<'a> {
@@ -66,17 +83,7 @@ impl Start<'_> {
         o.raw("version", &VERSION.to_string());
         o.str("id", &self.run.id);
         o.str("started", &time(self.run.started));
-        let mut program = Object::new();
-        if !self.sources.entry.is_empty() {
-            program.str("entry", &self.sources.entry);
-        }
-        let mut files = Object::new();
-        for (path, digest) in &self.sources.files {
-            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            files.str(path, &hex);
-        }
-        program.raw("files", &files.end());
-        o.raw("program", &program.end());
+        o.raw("program", &self.sources.object());
         let mut args = Object::new();
         for (name, value) in self.args {
             notation::write_to(args.key(name), value);

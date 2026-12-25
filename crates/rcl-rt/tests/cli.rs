@@ -4,11 +4,15 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::sync::LazyLock;
 
-use rcl_rt::cli::{self, ArgError, Bound, Events, Input, Parameter, bind, exit, option_name};
+use rcl_rt::cli::{
+    self, About, ArgError, Bound, Events, Input, Parameter, bind, exit, option_name,
+};
 use rcl_rt::engine::notified::Wanted;
 use rcl_rt::engine::{Expr, Invocation, Program, Scenario, Sequence, Step};
 use rcl_rt::event::Position;
+use rcl_rt::event::record::Sources;
 use rcl_rt::event::text::Style;
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::op::EXEC;
@@ -56,6 +60,20 @@ fn params() -> Vec<Parameter> {
         param("configDir", "string", Some("\"/etc/app\"")),
         param("ports", "list[list[int]]", Some("[]")),
     ]
+}
+
+/// What a program with these parameters and tags knows about itself.
+fn about<'a>(params: &'a [Parameter], tags: &'a [String]) -> About<'a> {
+    static SOURCES: LazyLock<Sources> = LazyLock::new(|| Sources {
+        entry: "a/deploy.rcl".to_owned(),
+        files: vec![("a/deploy.rcl".to_owned(), [0xab; 32])],
+    });
+    About {
+        program: "deploy",
+        params,
+        tags,
+        sources: &SOURCES,
+    }
 }
 
 fn files() -> HashMap<&'static str, &'static str> {
@@ -110,6 +128,7 @@ fn bound(argv: &[&str]) -> String {
         Ok(Bound::Help) => "help".into(),
         Ok(Bound::Version) => "version".into(),
         Ok(Bound::Tags) => "tags".into(),
+        Ok(Bound::Description) => "description".into(),
         Err(errors) => errors
             .iter()
             .map(|e| format!("error: {e}"))
@@ -834,6 +853,8 @@ Parameters:
 
 Options:
   --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json
+  --describe          Print the parameters, the secrets, the tags and the options
+                      as JSON and run nothing
   --dry-run           Go through the scenario and change nothing
   --events <format>   Report the run as text, or as JSON lines with json
   --exit-code         With --dry-run: end with 4 for a difference, 5 for other work left
@@ -907,7 +928,7 @@ fn version_needs_no_parameters_or_argument_file() {
         let argv = argv.iter().map(OsString::from).collect::<Vec<_>>();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let result = cli::arguments("deploy", &params(), &[], &argv, &mut stdout, &mut stderr);
+        let result = cli::arguments(&about(&params(), &[]), &argv, &mut stdout, &mut stderr);
         assert_eq!(result, Err(exit::SUCCESS));
         assert_eq!(
             String::from_utf8(stdout).unwrap(),
@@ -1212,10 +1233,89 @@ fn the_options_of_tags() {
     }
 }
 
-/// `--list-tags` binds no argument, so it needs no required parameter and
-/// reads no file.
+/// `--describe` says as JSON what `--help` says, and shows no argument.
 #[test]
-fn list_tags_binds_no_argument() {
+fn describe_prints_what_a_program_takes() {
+    let mut all = params();
+    all.push(Parameter {
+        secret: true,
+        doc: Some("The token of the \"registry\".".into()),
+        ..param("token", "string", None)
+    });
+    let tags = ["config".to_owned(), "patch".to_owned()];
+    let print = |params: &[Parameter], argv: &[&str]| {
+        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let result = cli::arguments(&about(params, &tags), &argv, &mut stdout, &mut stderr);
+        assert_eq!(result, Err(exit::SUCCESS), "{argv:?}");
+        assert!(stderr.is_empty(), "{argv:?}");
+        String::from_utf8(stdout).unwrap()
+    };
+    let text = print(&all, &["--describe", "--keep=7", "--list-tags"]);
+    let (facts, options) = text.split_once(r#","options":["#).expect("the options");
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    let files = format!(r#"{{"a/deploy.rcl":"{}"}}"#, "ab".repeat(32));
+    let want = [
+        format!(r#"{{"version":1,"program":{{"entry":"a/deploy.rcl","files":{files}}},"#),
+        format!(r#""language":1,"target":"{os}/{arch}","params":["#),
+        r#"{"name":"release","option":"--release","positional":true,"type":"string","#.into(),
+        r#""required":true,"doc":"The release to deploy.\nA tag of the repository."},"#.into(),
+        r#"{"name":"keep","option":"--keep","positional":false,"type":"int","#.into(),
+        r#""required":false,"defaultSource":"5","doc":"How many releases to keep."},"#.into(),
+        r#"{"name":"force","option":"--force","positional":false,"type":"bool","#.into(),
+        r#""required":false,"defaultSource":"false"},"#.into(),
+        r#"{"name":"servers","option":"--servers","positional":false,"type":"list[string]","#
+            .into(),
+        r#""required":false,"defaultSource":"[]"},"#.into(),
+        r#"{"name":"timeout","option":"--timeout","positional":false,"type":"duration","#.into(),
+        r#""required":false,"defaultSource":"30s"},"#.into(),
+        r#"{"name":"proxy","option":"--proxy","positional":false,"type":"string?","#.into(),
+        r#""required":false,"defaultSource":"null"},"#.into(),
+        r#"{"name":"configDir","option":"--config-dir","positional":false,"type":"string","#.into(),
+        r#""required":false,"defaultSource":"\"/etc/app\""},"#.into(),
+        r#"{"name":"ports","positional":false,"type":"list[list[int]]","#.into(),
+        r#""required":false,"defaultSource":"[]"}],"#.into(),
+        r#""secrets":[{"name":"token","type":"string","doc":"The token of the \"registry\"."}],"#
+            .into(),
+        r#""tags":["config","patch"]"#.into(),
+    ];
+    assert_eq!(facts, want.concat());
+
+    // The options are those that the help lists.
+    assert!(options.ends_with("]}\n"));
+    for (params, some) in [(&all[..], "--secrets-fd"), (&all[..8], "--tags")] {
+        let text = print(params, &["--describe"]);
+        let (_, options) = text.split_once(r#","options":["#).expect("the options");
+        let options: Vec<&str> = options.split('"').filter(|o| o.starts_with("--")).collect();
+        assert!(
+            options.is_sorted() && options.contains(&some),
+            "{options:?}"
+        );
+        let help = print(params, &["--help"]);
+        let (_, help) = help.split_once("\nOptions:\n").expect("the options");
+        let mut listed: Vec<&str> = help
+            .lines()
+            .filter(|line| line.starts_with("  -"))
+            .filter_map(|line| line.split(' ').find(|word| word.starts_with("--")))
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(options, listed);
+    }
+}
+
+/// Both options bind no argument, so they need no required parameter and read
+/// no file.
+#[test]
+fn list_tags_and_describe_bind_no_argument() {
     let rows: &[(&[&str], &str)] = &[
         (&["--list-tags"], "tags"),
         (&["--list-tags", "--args-file=missing.yaml"], "tags"),
@@ -1230,6 +1330,17 @@ fn list_tags_binds_no_argument() {
             &["r", "--list-tags", "--list-tags"],
             "error: the option --list-tags is given twice",
         ),
+        (&["--describe", "--args-file=missing.yaml"], "description"),
+        (&["--list-tags", "--describe"], "description"),
+        (&["--describe", "--help"], "help"),
+        (
+            &["--describe=true"],
+            "error: the option --describe takes no value",
+        ),
+        (
+            &["--describe", "--describe"],
+            "error: the option --describe is given twice",
+        ),
     ];
     for (argv, want) in rows {
         assert!(bound(argv).starts_with(want), "{argv:?}: {}", bound(argv));
@@ -1238,7 +1349,7 @@ fn list_tags_binds_no_argument() {
     let argv = [OsString::from("--list-tags")];
     for (tags, want) in [(&tags[..], "always\npatch\n"), (&[], "")] {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let result = cli::arguments("deploy", &params(), tags, &argv, &mut stdout, &mut stderr);
+        let result = cli::arguments(&about(&params(), tags), &argv, &mut stdout, &mut stderr);
         assert_eq!(result, Err(exit::SUCCESS));
         assert_eq!((&*stdout, &*stderr), (want.as_bytes(), &b""[..]));
     }

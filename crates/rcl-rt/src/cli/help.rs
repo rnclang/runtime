@@ -86,6 +86,10 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
 
     out.push_str("\nOptions:\n");
     out.push_str("  --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json\n");
+    out.push_str(
+        "  --describe          Print the parameters, the secrets, the tags and the options\n",
+    );
+    out.push_str("                      as JSON and run nothing\n");
     out.push_str("  --dry-run           Go through the scenario and change nothing\n");
     out.push_str("  --events <format>   Report the run as text, or as JSON lines with json\n");
     out.push_str(
