@@ -164,6 +164,23 @@ fn a_sequence_remembers_a_failure_with_an_unknown_outcome() {
     }
 }
 
+/// The error of a run is the first of its requests for a restart, also when
+/// both hooks of a step ask, or a step and its `always` hook.
+#[test]
+fn the_first_request_for_a_restart_stays() {
+    let hook = |line| Arc::new(seq(0, vec![end(line, "restart")]));
+    for (outcome, want) in [("completed", 10), ("restart", 5)] {
+        let step = end(5, outcome)
+            .on_failure(hook(10))
+            .always(hook(11))
+            .policy(Policy::AllowFail, lit(at(29), Value::TRUE));
+        let (result, events) = execute(&program(seq(0, vec![step])));
+        let error = result.error.expect("a request");
+        assert_eq!(error.code, Code::RESTART_NEEDED, "{events:#?}");
+        assert_eq!(error.at.expect("a place").line, want, "{events:#?}");
+    }
+}
+
 /// After a request for a restart no further iteration or step starts, and
 /// every other failure comes before it (execution.md, section 8.1).
 #[test]

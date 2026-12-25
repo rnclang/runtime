@@ -382,9 +382,9 @@ impl<'a> Hosts<'a> {
 
     /// The end of the run. Its error is that of the first host that failed.
     /// A host that asks for a restart of the machine of the program comes
-    /// after every other one (execution.md, section 8.1).
-    /// If the run was canceled and no host failed, its place is the step of
-    /// the entry scenario, or a host (inventory.md, section 7.2).
+    /// after every other one, and after a cancellation (execution.md, section
+    /// 8.1). If the run was canceled and no other host failed, its place is
+    /// the step of the entry scenario, or a host (inventory.md, section 7.2).
     fn end(&mut self, event: &Event<'_>) {
         let Event::End {
             time,
@@ -403,9 +403,10 @@ impl<'a> Hosts<'a> {
         }
         self.list();
         let failed = || self.hosts.iter().filter_map(|h| h.error.as_ref());
+        let asks = |e: &RunError| e.code == Code::RESTART_NEEDED;
         let first = failed()
-            .find(|e| e.code != Code::RESTART_NEEDED)
-            .or_else(|| failed().next())
+            .find(|e| !asks(e))
+            .or_else(|| failed().next().filter(|_| error.is_none_or(asks)))
             .cloned();
         let error = first.or_else(|| {
             let mut error = error?.clone();
@@ -584,6 +585,10 @@ mod tests {
         let in_check = canceled(&check, &[]);
         let in_site = canceled(&site, &[&run]);
         let in_run = canceled(&run, &[]);
+        let restart = RunError {
+            code: Code::RESTART_NEEDED,
+            ..canceled(&site, &[&run])
+        };
         let end = |at: &str| {
             format!(
                 r#"end "status":"failed","duration":"0s","error":{{"code":"RCL5004","message":"the run was canceled","at":"{at}"}}}}"#
@@ -656,6 +661,25 @@ mod tests {
                 &in_run,
                 [
                     r#"host "name":"web1","outcome":"changed"}"#.to_owned(),
+                    r#"host "name":"web2","outcome":"notStarted"}"#.to_owned(),
+                    end("hosts.yaml:5:3"),
+                ],
+            ),
+            (
+                "between two hosts, after a request for a restart",
+                vec![
+                    passed(0),
+                    passed(1),
+                    End {
+                        at: &run,
+                        error: Some(&restart),
+                        ..passed(0)
+                    },
+                ],
+                &in_run,
+                [
+                    r#"host "name":"web1","outcome":"failed","error":{"code":"RCL5010"}}"#
+                        .to_owned(),
                     r#"host "name":"web2","outcome":"notStarted"}"#.to_owned(),
                     end("hosts.yaml:5:3"),
                 ],
