@@ -151,6 +151,7 @@ fn a_failure_inside_an_operation_has_its_place() {
             status: RunStatus::Failed,
             duration: 0,
             error: Some(&error),
+            left: None,
         });
     });
     let record = fs::read_to_string(dir.0.join(FILE)).unwrap();
@@ -173,6 +174,7 @@ fn end(sink: &mut dyn Sink) {
         status: RunStatus::Success,
         duration: 0,
         error: None,
+        left: None,
     });
 }
 
@@ -256,6 +258,7 @@ fn the_record_of_the_example_of_the_specification() {
                 inside: None,
                 process: None,
             }),
+            left: None,
         });
     });
     assert_eq!(fs::read_to_string(dir.0.join(FILE)).unwrap(), want);
@@ -329,6 +332,7 @@ fn an_output_that_is_lost_is_in_the_exit_status() {
                 status: RunStatus::Success,
                 duration: 0,
                 error: None,
+                left: None,
             });
         });
         let record = fs::read_to_string(dir.0.join(FILE)).unwrap();

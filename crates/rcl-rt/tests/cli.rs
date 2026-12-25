@@ -730,9 +730,9 @@ fn an_output_that_cannot_be_written_is_a_failure_of_the_program() {
             let err = String::from_utf8(err).unwrap();
             let lines: Vec<&str> = err.lines().filter(|l| l.contains(message)).collect();
             if kind == BrokenPipe {
-                let work_left = argv.contains(&"--exit-code");
-                let want = if work_left {
-                    exit::WORK_LEFT
+                let left = argv.contains(&"--exit-code");
+                let want = if left {
+                    exit::CANNOT_SAY
                 } else {
                     exit::SUCCESS
                 };
@@ -820,7 +820,7 @@ Options:
   --args-file <path>  Read arguments from a YAML file, or JSON if the name ends in .json
   --dry-run           Go through the scenario and change nothing
   --events <format>   Report the run as text, or as JSON lines with json
-  --exit-code         With --dry-run: end with 4 if work is left
+  --exit-code         With --dry-run: end with 4 if a machine differs, 5 if unknown
   -h, --help          Print this help
   --history <path>    Write the record of the run into this directory
   --list-tags         Print the tags of the scenario and run nothing

@@ -74,8 +74,13 @@ pub mod exit {
     /// The scenario has errors of syntax or of the check. Nothing ran. A
     /// built program never ends with it.
     pub const CHECK: i32 = 3;
-    /// A dry run with `--exit-code` came to its end, and work is left.
-    pub const WORK_LEFT: i32 = 4;
+    /// A dry run with `--exit-code` came to its end and found a difference:
+    /// a planned operation has `changed: true`.
+    pub const DIFFERENT: i32 = 4;
+    /// A dry run with `--exit-code` came to its end and cannot say if a
+    /// machine differs: work is left, and no planned operation has
+    /// `changed: true`.
+    pub const CANNOT_SAY: i32 = 5;
 }
 
 /// The options of a tool after the path of the scenario. A parameter whose
@@ -352,7 +357,7 @@ pub struct Options {
     /// `--dry-run`: make a dry run (dry-run.md).
     pub dry_run: bool,
     /// `--exit-code`: a dry run that leaves work ends with
-    /// [`exit::WORK_LEFT`].
+    /// [`exit::DIFFERENT`] or [`exit::CANNOT_SAY`].
     pub exit_code: bool,
     /// `--events`: what the run reports on standard error.
     pub events: Events,
@@ -1754,13 +1759,11 @@ fn run_bound(
     held.release(lost.as_ref());
     match result.status {
         _ if lost.is_some() => exit::FAILED,
-        RunStatus::Success => {
-            if options.exit_code && result.work_left {
-                exit::WORK_LEFT
-            } else {
-                exit::SUCCESS
-            }
-        }
+        RunStatus::Success => match result.left {
+            Some(left) if options.exit_code && left.changed > 0 => exit::DIFFERENT,
+            Some(left) if options.exit_code && left.any() => exit::CANNOT_SAY,
+            _ => exit::SUCCESS,
+        },
         RunStatus::Failed => exit::FAILED,
     }
 }

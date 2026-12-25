@@ -356,6 +356,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
             status: RunStatus::Failed,
             duration: 7_000_000,
             error: Some(&error),
+            left: None,
         },
     ];
     let got: String = events.iter().map(|e| line(e) + "\n").collect();
@@ -391,6 +392,7 @@ fn only_the_end_of_a_run_has_the_frames_of_a_failure() {
             status: RunStatus::Failed,
             duration: 0,
             error: Some(error),
+            left: None,
         })
     };
     let fields = r#"{"code":"RCL5001","message":"stop","at":"lib/b.rcl:4:1""#;

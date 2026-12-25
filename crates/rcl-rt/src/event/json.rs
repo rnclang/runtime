@@ -468,12 +468,20 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
             status,
             duration,
             error: e,
+            left,
         } => {
             let mut o = head("end", *time, None);
             o.str("status", status.as_str());
             o.str("duration", &format_duration(*duration));
             if let Some(e) = e {
                 o.raw("error", &error(e));
+            }
+            if let Some(left) = left {
+                let mut counts = Object::new();
+                counts.raw("planned", &left.planned.to_string());
+                counts.raw("changed", &left.changed.to_string());
+                counts.raw("unknown", &left.unknown.to_string());
+                o.raw("left", &counts.end());
             }
             o.tags(tags);
             o.end()

@@ -184,6 +184,7 @@ fn end(sink: &mut dyn Sink, secs: i64) {
         status: RunStatus::Success,
         duration: 1,
         error: None,
+        left: None,
     });
 }
 
@@ -398,6 +399,7 @@ fn a_run_is_a_tree_of_spans() {
                 inside: None,
                 process: None,
             }),
+            left: None,
         });
     });
     // Nothing was lost, and the stream has what it had without the export.

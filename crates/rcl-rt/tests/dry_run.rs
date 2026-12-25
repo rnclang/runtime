@@ -867,7 +867,7 @@ fn the_command_line_makes_a_dry_run_that_writes_no_output() {
                   Dry run: 1 operation planned, 0 steps unknown\n";
     for (argv, status, stdout) in [
         (&["--dry-run"][..], 0, report),
-        (&["--dry-run", "--exit-code"][..], 4, report),
+        (&["--dry-run", "--exit-code"][..], 5, report),
         (&["--dry-run", "--events=json"][..], 0, report),
         (&[][..], 0, "\"done\"\n"),
         (&["--dry-run=yes"][..], 2, ""),
@@ -959,7 +959,7 @@ fn a_case_of_a_dry_run_writes_its_unknown_output() {
 }
 
 #[test]
-fn the_exit_status_says_if_work_is_left() {
+fn the_exit_status_says_what_a_dry_run_found() {
     use rcl_rt::cli::{self, secrets};
     use rcl_rt::event::text::Style;
 
@@ -984,9 +984,21 @@ fn the_exit_status_says_if_work_is_left() {
         ),
         (
             "an unknown step",
-            vec![unknown],
-            4,
+            vec![unknown.clone()],
+            5,
             "Dry run: 0 operations planned, 1 step unknown",
+        ),
+        (
+            "a process that is left out",
+            vec![exec(1, &["make", "install"])],
+            5,
+            "Dry run: 1 operation planned, 0 steps unknown",
+        ),
+        (
+            "a difference beside an unknown step",
+            vec![file(1, "/etc/app.conf", "b\n"), unknown],
+            4,
+            "Dry run: 1 operation planned, 1 step unknown",
         ),
         (
             "a dry run that failed",
@@ -1026,6 +1038,68 @@ fn the_exit_status_says_if_work_is_left() {
         let out = String::from_utf8(out).unwrap();
         assert_eq!(out.lines().last(), Some(last), "{name}: {out}");
     }
+}
+
+/// The event `end` of a dry run counts the planned operations, those with
+/// `changed: true`, and the unknown steps. A group is not counted, and the
+/// end of a run has no counts (events.md, section 6).
+#[test]
+fn the_end_of_a_dry_run_counts_the_work_that_is_left() {
+    use rcl_rt::cli::{self, secrets};
+    use rcl_rt::event::text::Style;
+
+    let inside = Sequence::new(
+        0,
+        vec![
+            Step::Invoke(file(2, "/etc/app.conf", "b\n")),
+            Step::Invoke(exec(3, &["make"])),
+        ],
+    );
+    let p = program(Sequence::new(
+        0,
+        vec![
+            Step::Invoke(Invocation::group(Arc::new(inside), at(1))),
+            Step::Invoke(exec(4, &["notify"]).guard(lit(4, Value::UNKNOWN))),
+        ],
+    ));
+    let end = |argv: &[&str], p: &Program| {
+        let world = World::new(vec![]).file("/etc/app.conf", Ok((0o644, "a\n")));
+        let argv: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        cli::run_with(
+            "deploy",
+            p,
+            &[],
+            &argv,
+            &world,
+            &secrets::System::default(),
+            &mut out,
+            &mut err,
+            Style::default(),
+        );
+        let err = String::from_utf8(err).unwrap();
+        err.lines().last().unwrap().to_owned()
+    };
+    let line = end(&["--dry-run", "--events=json"], &p);
+    assert!(
+        line.contains(r#""event":"end""#)
+            && line.contains(r#""left":{"planned":2,"changed":1,"unknown":1}"#),
+        "{line}"
+    );
+    let same = program(Sequence::new(
+        0,
+        vec![Step::Invoke(file(1, "/etc/app.conf", "a\n"))],
+    ));
+    let line = end(&["--dry-run", "--events=json"], &same);
+    assert!(
+        line.contains(r#""left":{"planned":0,"changed":0,"unknown":0}"#),
+        "{line}"
+    );
+    let line = end(&["--events=json"], &same);
+    assert!(
+        line.contains(r#""event":"end""#) && !line.contains("left"),
+        "{line}"
+    );
 }
 
 /// An operation that is a module with one parameter `path`, whose steps
