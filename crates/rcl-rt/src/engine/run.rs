@@ -246,9 +246,8 @@ impl<'r> Shared<'r> {
         if let Event::Finished {
             step, result, dry, ..
         } = event
-            && let Some(state) = dry.state
         {
-            sink.1.add(step, state, result);
+            sink.1.add(step, result, dry);
         }
         sink.0.event(event);
     }

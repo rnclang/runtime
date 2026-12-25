@@ -89,7 +89,7 @@ pub fn help(program: &str, params: &[Parameter]) -> String {
     out.push_str("  --dry-run           Go through the scenario and change nothing\n");
     out.push_str("  --events <format>   Report the run as text, or as JSON lines with json\n");
     out.push_str(
-        "  --exit-code         With --dry-run: end with 4 if a machine differs, 5 if unknown\n",
+        "  --exit-code         With --dry-run: end with 4 for a difference, 5 for other work left\n",
     );
     if limits {
         out.push_str("  --forks <n>         How many hosts work at the same time\n");

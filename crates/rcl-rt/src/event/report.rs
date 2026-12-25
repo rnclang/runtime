@@ -91,7 +91,6 @@ impl Report {
     }
 
     fn step(&mut self, state: StepState, step: &StepInfo<'_>, result: &Value, dry: &DryEnd<'_>) {
-        self.left.add(step, state, result);
         let out = &mut self.text;
         let _ = write!(out, "{:<8}{} ", state.as_str(), step.at);
         if let Some(name) = dry.handler {
@@ -145,10 +144,12 @@ impl Sink for Report {
         if let Event::Finished {
             step, result, dry, ..
         } = event
-            && let Some(state) = dry.state
             && !step.wrapper
         {
-            self.step(state, step, result, dry);
+            self.left.add(step, result, dry);
+            if let Some(state) = dry.state {
+                self.step(state, step, result, dry);
+            }
         }
     }
 }

@@ -1095,6 +1095,25 @@ fn the_end_of_a_dry_run_counts_the_work_that_is_left() {
         line.contains(r#""left":{"planned":0,"changed":0,"unknown":0}"#),
         "{line}"
     );
+    // The output of the step fails after the dry run left its work out. The
+    // step has failed, and its work is left.
+    let output = Expr::new(at(1), |_, _| {
+        Err(rcl_rt::EvalError::new(Code::OPERATION_FAILED, at(1), "no").into())
+    });
+    let tolerated = program(Sequence::new(
+        0,
+        vec![Step::Invoke(
+            exec(1, &["make"])
+                .output(output)
+                .policy(Policy::AllowFail, lit(1, Value::TRUE)),
+        )],
+    ));
+    let line = end(&["--dry-run", "--events=json"], &tolerated);
+    assert!(
+        line.contains(r#""status":"success""#)
+            && line.contains(r#""left":{"planned":1,"changed":0,"unknown":0}"#),
+        "{line}"
+    );
     let line = end(&["--events=json"], &same);
     assert!(
         line.contains(r#""event":"end""#) && !line.contains("left"),

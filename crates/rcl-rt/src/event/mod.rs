@@ -158,6 +158,9 @@ impl StepState {
 pub struct DryEnd<'a> {
     /// `planned` or `unknown`; `None` for a step in another state.
     pub state: Option<StepState>,
+    /// The state that a failed step had before its output failed: its work
+    /// is left all the same. No event has a field for it.
+    pub failed_after: Option<StepState>,
     /// For `file`: the old and the new content. An event has the field
     /// `diff` only if both are text ([`Diff::texts`]).
     pub diff: Option<&'a Diff>,
@@ -512,18 +515,18 @@ pub struct Left {
 }
 
 impl Left {
-    /// Adds a step that ended in the state `state` with `result`. A group
-    /// and a module invocation are planned by the steps inside them, which
-    /// have events of their own.
-    pub fn add(&mut self, step: &StepInfo<'_>, state: StepState, result: &Value) {
-        match state {
-            StepState::Planned if step.group || step.module.is_some() => {}
-            StepState::Planned => {
+    /// Adds the end of a step. A group and a module invocation are planned
+    /// by the steps inside them, which have events of their own.
+    pub fn add(&mut self, step: &StepInfo<'_>, result: &Value, dry: &DryEnd<'_>) {
+        match dry.state.or(dry.failed_after) {
+            None => {}
+            Some(StepState::Planned) if step.group || step.module.is_some() => {}
+            Some(StepState::Planned) => {
                 self.planned += 1;
                 let changed = result.as_record().and_then(|r| r.field("changed"));
                 self.changed += u64::from(changed == Some(&Value::TRUE));
             }
-            StepState::Unknown => self.unknown += 1,
+            Some(StepState::Unknown) => self.unknown += 1,
         }
     }
 
