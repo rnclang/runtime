@@ -32,7 +32,8 @@ use crate::engine::{
     sequence_result,
 };
 use crate::event::{
-    Around, DryEnd, Event, FailedProcess, Position, RunError, Sink, StepInfo, StepState, Stream,
+    Around, DryEnd, Event, FailedProcess, Managed, Position, RunError, Sink, StepInfo, StepState,
+    Stream,
 };
 use crate::host::{Machine, OpScope};
 use crate::message::{Shown, public};
@@ -1719,11 +1720,13 @@ impl Engine<'_, '_> {
         let info = step_info(shape, &at, control, machine, title);
         if !control.quiet {
             let time = self.env.clock.now();
+            let manages = managed(inv, named);
             self.env.event(&Event::Started {
                 time,
                 step: info,
                 attempt,
                 args: named,
+                manages: &manages,
             });
         }
         match (&inv.body, bind) {
@@ -2228,6 +2231,25 @@ fn step_info<'a>(
         key: shape.key,
         ..StepInfo::new(at, shape.operation, control.path())
     }
+}
+
+/// What the invocation manages, with the values that its event shows.
+fn managed<'a>(inv: &'a Invocation, named: &[(&str, Value)]) -> Vec<Managed<'a>> {
+    let value = |name: &str| named.iter().find(|(n, _)| *n == name);
+    let shown = |name: &str| value(name).map(|(_, v)| v.clone());
+    match &inv.body {
+        Body::Op(op) => {
+            let info = op.info();
+            let manages = info.manages.as_ref();
+            manages.map(|m| m.things(|i| shown(info.args[i])))
+        }
+        Body::Module(module) => {
+            let manages = module.manages.as_ref();
+            manages.map(|m| m.things(|i| shown(&module.params[i].name)))
+        }
+        _ => None,
+    }
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

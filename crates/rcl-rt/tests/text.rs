@@ -37,6 +37,7 @@ static WORK_INFO: OpInfo = OpInfo {
     timeout: Some(DEFAULT_TIMEOUT),
     reconciliation: false,
     form_of: None,
+    manages: None,
 };
 
 /// Takes a while, and changes something if its argument says so.
@@ -391,6 +392,7 @@ fn a_module_with_the_alias_message_is_no_message() {
             step,
             attempt: 1,
             args: &[(arg, Value::from_static("deploy done"))],
+            manages: &[],
         });
         if let Some(result) = end {
             sink.event(&Event::Finished {
@@ -438,6 +440,7 @@ fn a_failure_has_the_command_of_its_own_try() {
             step,
             attempt: 1,
             args: &[("cmd", cmd)],
+            manages: &[],
         });
     };
     let finished = || {
@@ -582,6 +585,7 @@ fn a_failure_has_no_command_of_another_step() {
                         step,
                         attempt: 1,
                         args: if word.is_empty() { &[] } else { &cmd },
+                        manages: &[],
                     });
                 }
                 Waits => sink.event(&Event::Waiting {

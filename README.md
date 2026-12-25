@@ -69,7 +69,7 @@ contract against each target's `abi.json`.
 
 ## ABI 1
 
-132 functions, 26 operation symbols, 3 session type symbols and 24 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
+132 functions, 26 operation symbols, 3 session type symbols and 25 tables. All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. See the [calling convention](docs/abi.md#rules) for ownership and error handling.
 
 ### Program entry
 
@@ -357,7 +357,8 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 | `rcl_seq` | Hold the steps, handlers, output and sessions of a module, a group, a hook, a case or a handler. | `slots`, `steps?`, `step_count?`, `handlers?`, `handler_count?`, `output?`, `output_level?`, `sessions?`, `session_count?`, `sel?` |
 | `rcl_session` | Declare a session of a sequence: managed, required or undeclared. | `kind`, `name`, `name_len`, `type?`, `via?`, `profile?`, `profile_len?`, `kernel?`, `kernel_len?` |
 | `rcl_handler` | Name a handler of a sequence and its steps. | `name`, `name_len`, `pos`, `seq` |
-| `rcl_module` | Name a module or an operation that is a module, with its parameters and its sequence. | `name`, `name_len`, `file`, `file_len`, `params?`, `param_count?`, `seq`, `operation?`, `timeout?`, `once?` |
+| `rcl_module` | Name a module or an operation that is a module, with its parameters and its sequence. | `name`, `name_len`, `file`, `file_len`, `params?`, `param_count?`, `seq`, `operation?`, `timeout?`, `once?`, `manages?` |
+| `rcl_manages` | Name the thing that an operation manages, the key `manages` of a manifest. | `kind`, `kind_len`, `key?`, `key_count?`, `part?` |
 | `rcl_test` | Run one check of a test program. | `pos`, `name`, `name_len`, `check` |
 | `rcl_tag` | Name a tag of a program with a UTF-8 constant. | `name`, `name_len` |
 | `rcl_sel` | Hold the tags and the reads of one sequence, for `--tags` and `--skip-tags`. | `steps?`, `unit_tags?`, `unit_tag_count?`, `output_reads?`, `output_read_count?` |

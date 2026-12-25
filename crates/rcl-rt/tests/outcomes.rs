@@ -37,6 +37,7 @@ static END_INFO: OpInfo = OpInfo {
     timeout: None,
     reconciliation: false,
     form_of: None,
+    manages: None,
 };
 
 impl Operation for End {
@@ -150,6 +151,7 @@ fn a_sequence_remembers_a_failure_with_an_unknown_outcome() {
                     operation,
                     timeout: None,
                     once: false,
+                    manages: None,
                 }),
                 at(1),
             )

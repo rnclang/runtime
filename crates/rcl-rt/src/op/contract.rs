@@ -10,7 +10,9 @@
 //! contract has a [`SessionInfo`], such as [`SESSION_SUDO`], and a module of
 //! setting indexes, such as [`session_sudo::USER`].
 
-use crate::engine::op::{Changed, DEFAULT_TIMEOUT, OpInfo, Planning, Sensitive};
+use std::borrow::Cow;
+
+use crate::engine::op::{Changed, DEFAULT_TIMEOUT, Manages, OpInfo, Planning, Sensitive};
 use crate::session::{Constant, Profile, SessionInfo, Setting, SettingType};
 use crate::value::{RecordType, StrRef};
 

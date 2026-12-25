@@ -429,6 +429,7 @@ fn deploy() -> (Program, Scripted) {
         operation: false,
         timeout: None,
         once: false,
+        manages: None,
     });
     let steps = vec![
         Invocation::new(&MESSAGE, at(3))

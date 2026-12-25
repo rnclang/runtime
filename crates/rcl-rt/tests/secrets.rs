@@ -336,6 +336,7 @@ fn the_output_in_an_event_has_the_level_of_its_expression() {
             operation,
             timeout: None,
             once: false,
+            manages: None,
         })
     };
     let names = || constant(4, Value::list(vec![Value::str("a"), Value::str("b")]));
@@ -408,6 +409,7 @@ fn an_argument_of_a_module_has_the_level_of_its_expression() {
             operation: false,
             timeout: None,
             once: false,
+            manages: None,
         });
         let step = Invocation::module(module, Pos(0))
             .arg("given", secret(1, 0, level))
@@ -462,6 +464,7 @@ impl Mark {
                     operation: true,
                     timeout: None,
                     once: false,
+                    manages: None,
                 };
                 Step::Invoke(
                     Invocation::module(Arc::new(module), Pos(6))
@@ -699,6 +702,7 @@ fn a_private_module_hides_the_steps_inside_it() {
         operation: false,
         timeout: None,
         once: false,
+        manages: None,
     };
     let hook = Invocation::new(&EXEC, Pos(2))
         .arg(
@@ -799,6 +803,7 @@ fn a_secret_of_a_module_is_redacted_in_its_invocation() {
         operation: false,
         timeout: None,
         once: false,
+        manages: None,
     });
     let step = Step::Invoke(
         Invocation::module(module, Pos(0))

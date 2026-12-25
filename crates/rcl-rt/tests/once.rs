@@ -41,6 +41,7 @@ const fn info(name: &'static str) -> OpInfo {
         timeout: None,
         reconciliation: false,
         form_of: None,
+        manages: None,
     }
 }
 
@@ -53,6 +54,7 @@ fn module(name: &str, seq: Sequence) -> Arc<Module> {
         operation: true,
         timeout: None,
         once: true,
+        manages: None,
     })
 }
 

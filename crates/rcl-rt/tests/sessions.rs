@@ -275,6 +275,7 @@ static WHERE_INFO: OpInfo = OpInfo {
     timeout: None,
     reconciliation: false,
     form_of: None,
+    manages: None,
 };
 
 impl Operation for Where {
@@ -312,6 +313,7 @@ static LOOK_INFO: OpInfo = OpInfo {
     planning: Planning::Yes,
     name: "look",
     args: &[],
+    manages: None,
     ..WHERE_INFO
 };
 
@@ -666,6 +668,7 @@ fn the_messages_of_a_session_inside_a_private_module_quote_nothing() {
             operation: false,
             timeout: None,
             once: false,
+            manages: None,
         };
         let mut step = Invocation::module(Arc::new(module), at(3));
         if private {
@@ -1429,6 +1432,7 @@ fn a_module_runs_on_its_target_and_borrows_its_required_sessions() {
         operation: false,
         timeout: None,
         once: false,
+        manages: None,
     });
     let p = program(steps(
         vec![remote("web"), remote("store")],
@@ -1479,6 +1483,7 @@ fn once_keeps_the_result_with_the_connection() {
         operation: true,
         timeout: None,
         once: true,
+        manages: None,
     });
     let p = program(steps(
         vec![remote("web")],
@@ -1532,6 +1537,7 @@ fn a_session_that_opens_inside_an_operation_names_the_operation() {
         operation: true,
         timeout: None,
         once: false,
+        manages: None,
     };
     let mut invoke = Invocation::module(Arc::new(install), at(3))
         .target(outer(0))
@@ -1742,6 +1748,7 @@ fn the_session_rows_of_a_module_belong_to_the_binding_of_its_invocation() {
             operation: false,
             timeout: None,
             once: false,
+            manages: None,
         })
     };
     let p = program(Sequence::new(

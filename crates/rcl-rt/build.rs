@@ -274,6 +274,30 @@ fn session(out: &mut String, contract: &str, name: &str, ty: &Node) {
     let _ = writeln!(out, "}}\n");
 }
 
+/// The key `manages` of the operation `name`: its arguments become indexes.
+fn managed(name: &str, thing: &Node, args: &[(Text, Node)]) -> String {
+    let kind = scalar(get(thing, "kind"))
+        .unwrap_or_else(|| panic!("the contract: {name} manages a thing without a kind"));
+    let Some(Node::Array(key)) = get(thing, "key") else {
+        panic!("the contract: {name} manages a thing without a key");
+    };
+    let key: Vec<String> = key
+        .iter()
+        .map(|arg| {
+            let arg = scalar(Some(arg));
+            let index = args.iter().position(|(k, _)| Some(k.as_str()) == arg);
+            index
+                .unwrap_or_else(|| panic!("the contract: {name} has no argument {arg:?}"))
+                .to_string()
+        })
+        .collect();
+    format!(
+        "Some(Manages {{ kind: Cow::Borrowed({kind:?}), key: Cow::Borrowed(&[{}]), part: {} }})",
+        key.join(", "),
+        flag(thing, "part")
+    )
+}
+
 fn operation(out: &mut String, contract: &str, name: &str, op: &Node, host: bool) {
     let id = constant(name);
     let args = members(get(op, "arguments"));
@@ -306,6 +330,10 @@ fn operation(out: &mut String, contract: &str, name: &str, op: &Node, host: bool
     let form_of = match scalar(get(op, "formOf")) {
         None => "None".to_owned(),
         Some(of) => format!("Some({of:?})"),
+    };
+    let manages = match get(op, "manages") {
+        None => "None".to_owned(),
+        Some(thing) => managed(name, thing, args),
     };
     let names: Vec<String> = args.iter().map(|(k, _)| format!("{k:?}")).collect();
     let sensitive: Vec<&str> = args
@@ -345,6 +373,7 @@ fn operation(out: &mut String, contract: &str, name: &str, op: &Node, host: bool
     let _ = writeln!(out, "    cancellation: {},", flag(caps, "cancellation"));
     let _ = writeln!(out, "    diff: {},", flag(caps, "diff"));
     let _ = writeln!(out, "    form_of: {form_of},");
+    let _ = writeln!(out, "    manages: {manages},");
     let _ = writeln!(out, "}};\n");
 
     let _ = writeln!(

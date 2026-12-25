@@ -193,6 +193,7 @@ static PING_INFO: OpInfo = OpInfo {
     timeout: None,
     reconciliation: false,
     form_of: None,
+    manages: None,
 };
 
 /// The pings that run now, and the most that ran at the same time.

@@ -633,6 +633,7 @@ impl<W: Write + Send> Text<W> {
                 step,
                 attempt,
                 args,
+                ..
             } => self.started(*time, step, *attempt, args),
             Event::Finished {
                 step,

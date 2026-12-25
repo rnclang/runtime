@@ -45,8 +45,8 @@ use std::sync::Arc;
 pub use frame::Frame;
 pub use mode::Mode;
 pub use op::{
-    Args, Changed, DEFAULT_TIMEOUT, Diff, Failure, OpCx, OpInfo, Operation, Outcome, Planning,
-    Progress, Sensitive, SystemSession,
+    Args, Changed, DEFAULT_TIMEOUT, Diff, Failure, Manages, OpCx, OpInfo, Operation, Outcome,
+    Planning, Progress, Sensitive, SystemSession,
 };
 pub use run::{CLEANUP_LIMIT, Env, RunInfo, RunResult, Settings, run};
 pub use stream::Streams;
@@ -421,6 +421,9 @@ pub struct Module {
     /// `once: session`: the result of an invocation is kept for the time of
     /// the connection of its session (language.md, section 13.16).
     pub once: bool,
+    /// The thing that such an operation manages: the key `manages` of the
+    /// manifest.
+    pub manages: Option<Manages>,
 }
 
 impl Module {
