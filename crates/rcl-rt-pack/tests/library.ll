@@ -22,7 +22,7 @@
 %step = type { i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, i64 }
 %type = type { i64, ptr, ptr, ptr }
 %param = type { ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64, i64, ptr, i64 }
-%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, ptr, ptr, i64 }
+%program = type { ptr, i64, ptr, i64, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, ptr, i64, ptr, i64, ptr, ptr, i64 }
 
 @s.file = private unnamed_addr constant [8 x i8] c"site.rcl"
 @s.cmd = private unnamed_addr constant [3 x i8] c"cmd"
@@ -57,7 +57,7 @@
 @program = private constant %program {
   ptr @positions, i64 1, ptr @params, i64 2, i64 3, ptr @steps, i64 1, ptr @output, ptr null, i64 0,
   ptr null, i64 0, ptr @s.file, i64 8, ptr null, i64 0,
-  ptr null, ptr null, i64 0, ptr null, ptr null,
+  ptr null, ptr null, i64 0, ptr null, i64 0, ptr null,
   ptr null, i64 0
 }
 

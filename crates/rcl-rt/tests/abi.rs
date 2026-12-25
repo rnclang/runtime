@@ -56,6 +56,40 @@ fn every_field_of_a_table_is_a_word() {
     assert_eq!(size_of::<Value>(), 16);
 }
 
+/// The modules of `cargo xtask abi-test` write the layouts by hand. A field
+/// that one of them lacks shows there only after a pack is built.
+#[test]
+fn the_modules_of_the_abi_test_have_the_layouts() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../rcl-rt-pack/tests");
+    let layouts = tables::layouts();
+    let mut programs = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "ll") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for line in text.lines() {
+            let Some((name, fields)) = line
+                .strip_prefix('%')
+                .and_then(|l| l.split_once(" = type {"))
+            else {
+                continue;
+            };
+            let table = match name {
+                "pos" => "rcl_position".to_owned(),
+                name => format!("rcl_{}", name.replace('.', "_")),
+            };
+            if let Some((_, words, _)) = layouts.iter().find(|(n, ..)| *n == table) {
+                let count = fields.split(',').count();
+                assert_eq!(count, *words, "%{name} in {}", path.display());
+                programs += usize::from(table == "rcl_program");
+            }
+        }
+    }
+    assert!(programs > 0, "no module has a program");
+}
+
 const FILE: &str = "main.rcl";
 const N: &str = "n";
 const INT: &str = "int";
