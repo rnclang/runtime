@@ -104,6 +104,11 @@ fn arg(name: &'static str, thunk: Thunk) -> RclArg {
 /// `param script: string`, `param n: int = 41`, `secret token: string`, one
 /// step `exec`, and the output `n`.
 fn table() -> &'static RclProgram {
+    table_with(0)
+}
+
+/// The table with the origin `origin` of the secret `token`.
+fn table_with(origin: usize) -> &'static RclProgram {
     let positions = leak(vec![RclPosition {
         file: FILE.as_ptr(),
         file_len: FILE.len(),
@@ -113,7 +118,10 @@ fn table() -> &'static RclProgram {
     let params = leak(vec![
         param("script", 7, 0, None),
         param("n", 3, 1, Some(default_n)),
-        param("token", 7, 2, None),
+        RclParam {
+            origin,
+            ..param("token", 7, 2, None)
+        },
     ]);
     let args = leak(vec![arg("cmd", arg_cmd), arg("stdin", arg_stdin)]);
     let steps = leak(vec![RclStep {
@@ -351,8 +359,30 @@ fn a_wrong_request_is_refused_before_the_first_event() {
     );
     // A secret stands in no argument, and a message does not repeat it.
     let wrong = refused(r#"{"script": "true", "token": "abc123"}"#, &TOKEN, &[]);
-    assert!(!wrong.concat().contains("abc123"), "{wrong:?}");
+    assert_eq!(
+        wrong,
+        ["the arguments: /token: token is a secret: give it in the secrets of the request"]
+    );
     assert!(!refused("{", &TOKEN, &[]).is_empty());
+}
+
+#[test]
+fn a_secret_with_a_question_is_one_that_the_host_gives() {
+    let request = RclRequest {
+        arguments: text(r#"{"script": "true"}"#),
+        secrets: null(),
+        secret_count: 0,
+        options: null(),
+        option_count: 0,
+        event: None,
+        context: null_mut(),
+    };
+    // 6 is `prompt` in the table of the origins (docs/abi.md).
+    // SAFETY: the table and the request are valid.
+    let run = Created(unsafe { rcl_library_create(table_with(6), None, &request) });
+    let (status, result) = run.perform();
+    assert_eq!(status, 2);
+    assert_eq!(result["messages"], json!(["the secret token is required"]));
 }
 
 #[test]

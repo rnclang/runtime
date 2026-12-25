@@ -581,12 +581,16 @@ fn wrong(errors: &mut Vec<ArgError>, name: &str, what: &str) {
 }
 
 /// Adds the error for the secret `name` that something at `at` tries to give.
-fn no_secret(errors: &mut Vec<ArgError>, at: &str, name: &str) {
+/// `host` says that it stands in the arguments of a host.
+fn no_secret(errors: &mut Vec<ArgError>, at: &str, name: &str, host: bool) {
+    let how = if host {
+        "in the secrets of the request"
+    } else {
+        "with --secret-env, --secret-file or --secret-fd"
+    };
     report(
         errors,
-        format_args!(
-            "{at}: {name} is a secret: give it with --secret-env, --secret-file or --secret-fd"
-        ),
+        format_args!("{at}: {name} is a secret: give it {how}"),
     );
 }
 
@@ -623,7 +627,7 @@ impl Unknown {
             .iter()
             .find(|p| p.secret && p.named() && spells(name, &p.name));
         if let Some(p) = secret {
-            no_secret(errors, name, &p.name);
+            no_secret(errors, name, &p.name, false);
             return usize::from(alone);
         }
         if hidden {
@@ -1101,7 +1105,7 @@ fn bind_over(
     let mut in_file = vec![false; params.len()];
     let document = match (&args_file, given_text) {
         (Some(path), _) => Some(read_args_file(params, path, read)),
-        (None, Some(text)) => Some(args_document(params, "the arguments", true, text)),
+        (None, Some(text)) => Some(args_document(params, None, text)),
         (None, None) => None,
     };
     if let Some(document) = document {
@@ -1301,23 +1305,25 @@ fn read_args_file(
 ) -> Result<(FileArgs, Vec<ArgError>), ArgError> {
     let text = read(Input::File(path))
         .map_err(|e| ArgError::new(format!("the argument file {path} cannot be read: {e}")))?;
-    let what = format!("the argument file {path}");
-    args_document(params, &what, path.ends_with(".json"), &text)
+    args_document(params, Some(path), &text)
 }
 
-/// The arguments in the text of an argument file, JSON or YAML. `what` names
-/// it in an error.
+/// The arguments in the text of the argument file at the path `file`, or in
+/// that of a host, which is JSON.
 fn args_document(
     params: &[Parameter],
-    what: &str,
-    is_json: bool,
+    file: Option<&str>,
     text: &str,
 ) -> Result<(FileArgs, Vec<ArgError>), ArgError> {
+    let what = match file {
+        Some(path) => format!("the argument file {path}"),
+        None => "the arguments".to_owned(),
+    };
     let fail = |e: DecodeError| ArgError::new(format!("{what}: {} {e}", e.code));
     if text.trim().is_empty() {
         return Ok(Default::default());
     }
-    let doc = if is_json {
+    let doc = if file.is_none_or(|path| path.ends_with(".json")) {
         json::parse(text)
     } else {
         yaml::parse(text)
@@ -1347,7 +1353,7 @@ fn args_document(
         };
         if params[index].secret {
             let at = format!("{what}: {at}");
-            no_secret(&mut errors, &at, key);
+            no_secret(&mut errors, &at, key, file.is_none());
             continue;
         }
         if inventory::binds(&params[index].ty) {

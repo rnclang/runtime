@@ -272,6 +272,12 @@ fn checked(option: &[u8]) -> Result<&str, ArgError> {
     }
 }
 
+/// Whether `p` is a secret that a host gives. One with a question, which a
+/// program asks on its terminal, is among them.
+fn given_by_host(p: &Parameter) -> bool {
+    p.secret && (p.named() || matches!(p.origin, Origin::Prompt))
+}
+
 /// The secrets of the host, which are the only source.
 struct Given {
     secrets: Vec<(String, Wiped)>,
@@ -286,10 +292,7 @@ impl Given {
     /// What is wrong with the names, whatever the values are.
     fn errors(&self, params: &[Parameter]) -> Vec<ArgError> {
         let mut errors = Vec::new();
-        let declared = |name: &str| {
-            let mut secrets = params.iter().filter(|p| p.secret);
-            secrets.any(|p| (p.named() || matches!(p.origin, Origin::Prompt)) && p.name == name)
-        };
+        let declared = |name: &str| params.iter().any(|p| given_by_host(p) && p.name == name);
         for (at, (name, _)) in self.secrets.iter().enumerate() {
             if !declared(name) {
                 errors.push(ArgError::new(format!(
@@ -299,8 +302,8 @@ impl Given {
                 errors.push(ArgError::new(format!("the secret {name} is given twice")));
             }
         }
-        for p in params.iter().filter(|p| p.secret && p.named()) {
-            if !matches!(p.origin, Origin::Prompt) && self.find(&p.name).is_none() {
+        for p in params.iter().filter(|p| given_by_host(p)) {
+            if self.find(&p.name).is_none() {
                 errors.push(ArgError::new(format!("the secret {} is required", p.name)));
             }
         }
