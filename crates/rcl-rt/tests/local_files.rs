@@ -143,6 +143,8 @@ struct Recorder {
     fail: Option<(Step, i32)>,
     /// Whether the copy for `backup` cannot get its owner and its group.
     copy_without_owner: bool,
+    /// Whether the copy for `backup` cannot get its ACL.
+    copy_without_acl: bool,
     selinux: bool,
     label: Option<Vec<u8>>,
     /// Whether a new file has this label from the start.
@@ -172,6 +174,9 @@ impl System for Recorder {
         match self.fail {
             Some((at, errno)) if at == step => Err(io::Error::from_raw_os_error(errno)),
             _ if copying && self.copy_without_owner && step == Step::Owner => {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }
+            _ if copying && self.copy_without_acl && step == Step::Attributes => {
                 Err(io::Error::from_raw_os_error(libc::EPERM))
             }
             _ => Ok(()),
@@ -223,6 +228,7 @@ fn a_failed_step_leaves_the_target_and_no_new_file() {
     let rows = [
         (Step::Create, libc::ENOSPC, Code::FILE_ERROR),
         (Step::Content, libc::ENOSPC, Code::FILE_ERROR),
+        (Step::Attributes, libc::ENOSPC, Code::PERMISSION_DENIED),
         (Step::Owner, libc::EPERM, Code::PERMISSION_DENIED),
         (Step::Mode, libc::EPERM, Code::PERMISSION_DENIED),
         (Step::FlushFile, libc::EIO, Code::FILE_ERROR),
@@ -287,6 +293,7 @@ fn the_steps_of_a_write_in_their_order() {
         strs(&[
             "Create",
             "Content",
+            "Attributes",
             "Owner",
             "Mode",
             "Validate",
@@ -295,6 +302,187 @@ fn the_steps_of_a_write_in_their_order() {
             "FlushDirectory"
         ])
     );
+}
+
+/// ACLs and extended attributes as the system has them, without a program
+/// that a machine may not have.
+#[cfg(target_os = "linux")]
+mod extended {
+    use std::ffi::{CStr, CString};
+
+    /// Entries with a tag, rights and an id. The user 1 may read, the group
+    /// may not, and the mask is `r`.
+    const ENTRIES: [(u16, u16, u32); 5] = [
+        (0x01, 6, u32::MAX),
+        (0x02, 4, 1),
+        (0x04, 0, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ];
+
+    fn set(path: &str, name: &CStr, value: &[u8]) {
+        let path = CString::new(path).unwrap();
+        // SAFETY: the names are C strings, and the value has its length.
+        let rc = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    fn get(path: &str, name: &CStr) -> Option<Vec<u8>> {
+        let path = CString::new(path).unwrap();
+        let mut value = vec![0; 1024];
+        // SAFETY: as in `set`.
+        let len = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        value.truncate(usize::try_from(len).ok()?);
+        Some(value)
+    }
+
+    fn acl() -> Vec<u8> {
+        let mut value = 2u32.to_le_bytes().to_vec();
+        for (tag, rights, id) in ENTRIES {
+            value.extend(tag.to_le_bytes());
+            value.extend(rights.to_le_bytes());
+            value.extend(id.to_le_bytes());
+        }
+        value
+    }
+
+    pub fn give_acl(path: &str) {
+        set(path, c"system.posix_acl_access", &acl());
+    }
+
+    pub fn give_default_acl(dir: &str) {
+        set(dir, c"system.posix_acl_default", &acl());
+    }
+
+    /// Whether the ACL names the user 1.
+    pub fn has_acl(path: &str) -> bool {
+        let entry = [2, 0, 4, 0, 1, 0, 0, 0];
+        get(path, c"system.posix_acl_access").is_some_and(|acl| acl.windows(8).any(|w| w == entry))
+    }
+
+    pub fn give_attribute(path: &str, value: &str) {
+        set(path, c"user.origin", value.as_bytes());
+    }
+
+    pub fn attribute(path: &str) -> Option<String> {
+        get(path, c"user.origin").map(|v| String::from_utf8(v).unwrap())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod extended {
+    use std::process::Command;
+
+    fn run(program: &str, args: &[&str]) -> Option<String> {
+        let done = Command::new(program).args(args).output().unwrap();
+        let text = String::from_utf8(done.stdout).unwrap();
+        done.status.success().then(|| text.trim_end().to_owned())
+    }
+
+    pub fn give_acl(path: &str) {
+        run("chmod", &["+a", "daemon allow read", path]).unwrap();
+    }
+
+    pub fn give_default_acl(dir: &str) {
+        run("chmod", &["+a", "daemon allow read,file_inherit", dir]).unwrap();
+    }
+
+    pub fn has_acl(path: &str) -> bool {
+        run("ls", &["-le", path]).unwrap().contains("user:daemon ")
+    }
+
+    pub fn give_attribute(path: &str, value: &str) {
+        run("xattr", &["-w", "user.origin", value, path]).unwrap();
+    }
+
+    pub fn attribute(path: &str) -> Option<String> {
+        run("xattr", &["-p", "user.origin", path])
+    }
+}
+
+#[test]
+fn a_new_file_has_the_acl_and_the_attributes_of_the_old_one() {
+    use extended::{attribute, give_acl, give_attribute, has_acl};
+
+    let s = Scratch::new("acl");
+    for (name, bits, want) in [
+        ("as it was", None, 0o640),
+        ("with another mode", Some(0o600), 0o600),
+    ] {
+        let file = s.put(name, "old", 0o640);
+        give_acl(&file);
+        give_attribute(&file, name);
+        let backup = s.path("backup");
+        let recorder = Arc::new(Recorder::default());
+        let request = WriteRequest {
+            mode: bits,
+            backup: Some(backup.clone()),
+            ..content(&file, "new")
+        };
+        write_on(&Traced(recorder.clone()), &request).unwrap();
+        for (path, text, want) in [(&file, "new", want), (&backup, "old", 0o640)] {
+            assert_eq!(fs::read_to_string(path).unwrap(), text, "{name}");
+            assert!(has_acl(path), "{name}: the ACL of {path}");
+            assert_eq!(attribute(path).as_deref(), Some(name), "{path}");
+            assert_eq!(mode(path), want, "{name}: the mode of {path}");
+        }
+        // Nobody else can read a new file before it has its mode.
+        let seen = recorder.seen.lock().unwrap();
+        for (step, bits, _) in seen.iter().filter(|(step, ..)| *step == Step::Mode) {
+            assert_eq!(*bits, 0o600, "{name}: at {step:?}");
+        }
+    }
+}
+
+#[test]
+fn a_directory_gives_its_acl_only_to_a_file_that_replaces_nothing() {
+    use extended::{give_default_acl, has_acl};
+
+    let s = Scratch::new("default-acl");
+    let old = s.put("old", "old", 0o644);
+    give_default_acl(&s.path(""));
+    let new = s.path("new");
+    write(&content(&old, "new")).unwrap();
+    write(&content(&new, "new")).unwrap();
+    assert!(!has_acl(&old), "a file that replaces one without an ACL");
+    assert_eq!(mode(&old), 0o644);
+    assert!(has_acl(&new), "a new file");
+    assert_eq!(mode(&new), 0o644);
+}
+
+#[test]
+fn a_copy_that_cannot_have_the_acl_is_private() {
+    let s = Scratch::new("private-copy");
+    let file = s.put("file", "old", 0o644);
+    extended::give_acl(&file);
+    let backup = s.path("backup");
+    let recorder = Arc::new(Recorder {
+        copy_without_acl: true,
+        ..Recorder::default()
+    });
+    let request = WriteRequest {
+        backup: Some(backup.clone()),
+        ..content(&file, "new")
+    };
+    write_on(&Traced(recorder), &request).unwrap();
+    assert!(extended::has_acl(&file));
+    assert!(!extended::has_acl(&backup));
+    assert_eq!(mode(&backup), 0o600);
 }
 
 #[test]
@@ -314,6 +502,7 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
             vec![
                 "Create",
                 "Content",
+                "Attributes",
                 "Owner",
                 "Mode",
                 "Label",
@@ -339,6 +528,7 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
             vec![
                 "Create",
                 "Content",
+                "Attributes",
                 "Owner",
                 "Mode",
                 "Label",
@@ -403,6 +593,7 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
             vec![
                 "Create",
                 "Content",
+                "Attributes",
                 "Owner",
                 "Mode",
                 "Label",
@@ -422,6 +613,7 @@ fn the_label_of_the_old_file_goes_to_the_new_one() {
             vec![
                 "Create",
                 "Content",
+                "Attributes",
                 "Owner",
                 "Mode",
                 "FlushFile",

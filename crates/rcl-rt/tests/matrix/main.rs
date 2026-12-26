@@ -100,6 +100,9 @@ rules! {
         s4_2_5_a_new_file_gets_its_group_and_mode
         s4_2_5_a_replaced_file_keeps_its_owner_and_mode
         s4_2_5_an_owner_that_cannot_be_kept
+        s4_2_a_replaced_file_keeps_its_acl
+        s4_2_a_replaced_file_keeps_its_attributes
+        s4_2_a_new_file_gets_the_acl_of_its_directory
         s4_2_6_a_file_that_does_not_differ_stays
         s4_2_7_only_the_owner_and_the_mode_are_set_in_place
         s4_2_8_a_new_file_takes_the_place_of_the_target

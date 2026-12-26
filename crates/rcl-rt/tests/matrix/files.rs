@@ -782,6 +782,145 @@ pub fn s4_2_5_an_owner_that_cannot_be_kept(on: &On) {
     on.keeps("the same content", &FILE, &args(vec![content("old\n")]));
 }
 
+/// How a test gives a file an ACL on this machine, and shows its entries for
+/// other users.
+struct Acls {
+    give: &'static str,
+    give_default: &'static str,
+    show: &'static str,
+}
+
+impl Acls {
+    /// `None` on a machine without the programs or on a file system without
+    /// ACLs. Where `RCL_TEST_ACL` is not empty, both must be there.
+    fn new(on: &On) -> Option<Acls> {
+        let kind = on.sh(
+            "if [ \"$(uname)\" = Darwin ]; then echo macos
+             elif : >probe && setfacl -m u:1:r probe 2>/dev/null; then echo posix
+             else echo none; fi; rm -f probe",
+            &[],
+        );
+        match kind.trim_end() {
+            "macos" => Some(Acls {
+                give: "chmod +a 'daemon allow read' \"$1\"",
+                give_default: "chmod +a 'daemon allow read,file_inherit' \"$1\"",
+                show: "ls -le \"$1\" | sed -n 's/^ [0-9]*: //p'",
+            }),
+            "posix" => Some(Acls {
+                give: "setfacl -m u:1:r \"$1\"",
+                give_default: "setfacl -d -m u:1:r \"$1\"",
+                show: "getfacl -cpEn \"$1\" | sed -n '/^user:[0-9]/p'",
+            }),
+            _ => {
+                let required = std::env::var("RCL_TEST_ACL").unwrap_or_default();
+                assert!(required.is_empty(), "the machine has no ACLs");
+                eprintln!("skipped: the machine has no ACLs");
+                None
+            }
+        }
+    }
+
+    fn of(&self, on: &On, name: &str) -> String {
+        on.sh(self.show, &[name]).trim_end().to_owned()
+    }
+}
+
+/// The new file and the copy have the entries of the old file. Its mode is
+/// the one of the arguments, or that of the old file: without the entries,
+/// the bits of the group would give the group a right that it did not have.
+pub fn s4_2_a_replaced_file_keeps_its_acl(on: &On) {
+    let Some(acls) = Acls::new(on) else { return };
+    for (row, given, want) in [
+        ("the mode stays", None, 0o640),
+        ("another mode", Some(0o600), 0o600),
+    ] {
+        on.put("file", "old", 0o600);
+        on.sh(acls.give, &["file"]);
+        on.sh("rm -f copy; chmod 640 file", &[]);
+        let entries = acls.of(on, "file");
+        assert_ne!(entries, "", "{row}: the test gives an ACL");
+        let mut args = vec![
+            ("path", on.at("file")),
+            content("new"),
+            ("backup", on.at("copy")),
+        ];
+        args.extend(given.map(mode));
+        on.changes(row, &FILE, &args);
+        for (name, text, bits) in [("file", "new", want), ("copy", "old", 0o640)] {
+            let found = on.get(name);
+            assert_eq!((found.text(), found.mode), (text, bits), "{row}: {name}");
+            assert_eq!(acls.of(on, name), entries, "{row}: {name}");
+        }
+    }
+    // The copy of a file behind a link is for the user of the session.
+    on.sh("rm -f copy; ln -s file link", &[]);
+    let args = [
+        ("path", on.at("link")),
+        content("newer"),
+        ("backup", on.at("copy")),
+    ];
+    on.changes("through a link", &FILE, &args);
+    assert_ne!(acls.of(on, "file"), "", "through a link");
+    assert_eq!(acls.of(on, "copy"), "", "through a link");
+    assert_eq!(on.get("copy").mode, 0o600, "through a link");
+}
+
+/// A directory gives its default ACL only to a file that replaces nothing.
+pub fn s4_2_a_new_file_gets_the_acl_of_its_directory(on: &On) {
+    let Some(acls) = Acls::new(on) else { return };
+    on.sh(
+        "mkdir shared && echo old >shared/old && chmod 640 shared/old",
+        &[],
+    );
+    on.sh(acls.give_default, &["shared"]);
+    for (name, inherits) in [("shared/old", false), ("shared/new", true)] {
+        let args = [("path", on.at(name)), content("text"), mode(0o640)];
+        on.changes(name, &FILE, &args);
+        assert_eq!(!acls.of(on, name).is_empty(), inherits, "{name}");
+        assert_eq!(on.get(name).mode, 0o640, "{name}");
+    }
+}
+
+/// Behind a shell, the `cp` of the machine has to know how to copy them.
+pub fn s4_2_a_replaced_file_keeps_its_attributes(on: &On) {
+    let kind = on.sh(
+        "echo old >file
+         if [ \"$(uname)\" = Darwin ]; then xattr -w user.origin test file && echo macos
+         elif setfattr -n user.origin -v test file 2>/dev/null; then echo linux
+         else echo none; fi",
+        &[],
+    );
+    let show = match kind.trim_end() {
+        "macos" => "xattr -p user.origin \"$1\" 2>/dev/null || :",
+        "linux" => "getfattr --only-values -n user.origin \"$1\" 2>/dev/null || :",
+        _ => {
+            let required = std::env::var("RCL_TEST_ACL").unwrap_or_default();
+            assert!(required.is_empty(), "the machine has no attributes");
+            eprintln!("skipped: the machine has no extended attributes");
+            return;
+        }
+    };
+    let copies = on.sh(
+        ": >to; cp --attributes-only --preserve=xattr file to 2>/dev/null && echo yes || echo no",
+        &[],
+    );
+    let args = [
+        ("path", on.at("file")),
+        content("new"),
+        ("backup", on.at("copy")),
+    ];
+    on.changes("another content", &FILE, &args);
+    let want = if on.local || copies.trim_end() == "yes" {
+        "test"
+    } else {
+        ""
+    };
+    for (name, text) in [("file", "new"), ("copy", "old\n")] {
+        assert_eq!(on.get(name).text(), text, "{name}");
+        assert_eq!(on.sh(show, &[name]).trim_end(), want, "{name}");
+    }
+}
+
 pub fn s4_2_6_a_file_that_does_not_differ_stays(on: &On) {
     on.put("file", "text", 0o640);
     let before = on.get("file");

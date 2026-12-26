@@ -45,6 +45,7 @@ mod connect;
 mod files;
 mod helper;
 mod ids;
+mod kept;
 mod line;
 pub(crate) use ids::user_name;
 pub mod spawn;

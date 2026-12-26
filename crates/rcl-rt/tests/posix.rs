@@ -846,7 +846,8 @@ fn a_backup_is_as_private_as_the_old_file() {
         let dir = scratch(&format!("backup-{}", shell.name));
         let group = second_group(&dir);
         let p = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-        // Shows the entry that gets a mode, as it is before.
+        // Shows the entry that gets a mode, as it is before. Calls that take
+        // an ACL away come first, so the last one gives the final mode.
         let log = p("chmod.log");
         let real = which("chmod").unwrap();
         stub(
@@ -924,14 +925,13 @@ fn a_backup_is_as_private_as_the_old_file() {
                 .lines()
                 .map(|l| l.split_whitespace().collect())
                 .collect();
-            assert_eq!(lines.len(), 2, "{row}: {log}");
-            assert!(lines[1][0].starts_with("-rw-------"), "{row}: {log}");
+            assert!(lines.len() >= 2, "{row}: {log}");
+            let private = |l: &Vec<&str>| l[0].starts_with("-rw-------");
+            assert!(lines.iter().all(private), "{row}: {log}");
+            let last = lines.last().expect("a line");
+            assert!(last[8].contains("/.tool.bak."), "{row}: {log}");
             if !refused {
-                assert_eq!(
-                    lines[1][2..4],
-                    [user.to_string(), group.to_string()],
-                    "{row}"
-                );
+                assert_eq!(last[2..4], [user.to_string(), group.to_string()], "{row}");
             }
         }
         let _ = fs::remove_dir_all(&dir);
@@ -1020,6 +1020,62 @@ fn a_machine_without_cmp_compares_all_the_same() {
             assert_eq!(written, changed, "{}: {row}", shell.name);
             assert!(fs::read(&to).unwrap() == *bytes, "{}: {row}", shell.name);
         }
+        assert_eq!(leftovers(&dir), Vec::<String>::new(), "{}", shell.name);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// `ls` says that the old file has an ACL, and nothing can give it to the new
+/// one: the old file stays.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_acl_that_no_program_can_copy_is_not_lost() {
+    // The user 1 may read: a version, and entries of a tag, rights and an id.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, rights, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 4, 1),
+        (0x04, 0, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(rights.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    // The ls of BusyBox shows no ACL.
+    for shell in shells("no-acl").iter().filter(|s| s.name != "busybox") {
+        for tool in [
+            "cat", "chmod", "chown", "cp", "ls", "mv", "readlink", "rm", "stat", "sync",
+        ] {
+            symlink(which(tool).unwrap(), shell.dir.join(tool)).unwrap();
+        }
+        let transport = Spawn::new().env("PATH", shell.dir.to_str().unwrap());
+        let machine = Posix::new(shell.name, Arc::new(transport));
+        let dir = scratch("no-acl-dir");
+        let to = dir.join("to");
+        fs::write(&to, "old").unwrap();
+        let path = std::ffi::CString::new(to.to_str().unwrap()).unwrap();
+        // SAFETY: the names are C strings, and the value has its length.
+        let rc = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        let clock = SystemClock::new();
+        let request = WriteRequest {
+            path: to.to_str().unwrap().to_owned(),
+            content: Some(b"new".to_vec()),
+            ..WriteRequest::default()
+        };
+        let failure = machine.write(&request, &watch(&clock, None)).unwrap_err();
+        assert_eq!(failure.code, Code::PERMISSION_DENIED, "{failure}");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old", "{}", shell.name);
         assert_eq!(leftovers(&dir), Vec::<String>::new(), "{}", shell.name);
         let _ = fs::remove_dir_all(&dir);
     }

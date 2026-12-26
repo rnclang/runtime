@@ -100,10 +100,13 @@ On macOS, run the tests in a Linux container to cover BusyBox and
 `setsid`:
 
 ```sh
-apt-get install -y busybox
-RCL_TEST_SHELLS=all RCL_TEST_MACHINES="local dash bash busybox" \
+apt-get install -y acl attr busybox
+RCL_TEST_SHELLS=all RCL_TEST_ACL=1 RCL_TEST_MACHINES="local dash bash busybox" \
   cargo test -p rcl-rt --test posix --test matrix
 ```
+
+The rules about ACLs and extended attributes are skipped on a machine that
+lacks `setfacl` or `setfattr`. With `RCL_TEST_ACL=1` they fail there.
 
 In a container whose first process does not wait for orphans, the processes
 that a test ends stay as zombies; the test counts them as ended.

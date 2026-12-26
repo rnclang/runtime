@@ -63,12 +63,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y busybox
+          sudo apt-get install -y acl attr busybox
 
       - name: Test
         env:
           RCL_TEST_SHELLS: ${{ runner.os == 'Linux' && 'all' || '' }}
           RCL_TEST_MACHINES: ${{ runner.os == 'Linux' && 'local dash bash busybox' || 'local' }}
+          RCL_TEST_ACL: '1'
           # Mounts a file system that never answers. See docs/testing.md.
           RCL_TEST_HANGING_FS: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test --workspace --all-features
@@ -126,14 +127,15 @@ jobs:
             echo "::group::$1 with $2"
             docker run --rm -v "$PWD/sudo-test:/opt/rcl:ro" "$1" sh -euc "
               apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $2 >/dev/null
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq acl attr $2 >/dev/null
               update-alternatives --set sudo $3 >/dev/null 2>&1
               sudo --version | head -n 1
               sh /opt/rcl/setup.sh '$password'
               cd /tmp
               runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD='$password' /opt/rcl/rcl-sudo-test
               runuser -u rcl -- env RCL_TEST_SUDO_PASSWORD='$password' \\
-                RCL_TEST_MACHINES='local sudo' /opt/rcl/rcl-matrix-test local:: sudo::
+                RCL_TEST_MACHINES='local sudo' RCL_TEST_ACL=1 \\
+                /opt/rcl/rcl-matrix-test local:: sudo::
             "
             echo "::endgroup::"
           done
@@ -182,6 +184,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           RCL_TEST_MACHINES: ssh ssh_sudo alpine alpine_sudo
+          RCL_TEST_ACL: '1'
         # The tests wait for the servers most of the time, so more of them
         # than the runner has cores run at once.
         run: |
