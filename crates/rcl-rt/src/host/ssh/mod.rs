@@ -208,6 +208,16 @@ impl Background {
     }
 }
 
+impl Background {
+    /// Whether this is the thread of the connections, which cannot wait for
+    /// itself.
+    fn is_current(&self) -> bool {
+        let thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = thread.as_ref().map(|thread| thread.thread().id());
+        id == Some(thread::current().id())
+    }
+}
+
 impl Drop for Background {
     fn drop(&mut self) {
         if let Some(stop) = self
@@ -346,6 +356,7 @@ impl Driver {
         };
         Ok(Connection {
             open: Arc::new(Open {
+                leaving: Arc::default(),
                 background: Arc::clone(background),
                 handle: Some(handle),
                 label: target.label(),
@@ -375,6 +386,7 @@ impl std::fmt::Debug for Connection {
 
 struct Open {
     background: Arc<Background>,
+    leaving: Arc<Leaving>,
     /// Taken when the connection closes.
     handle: Option<client::Handle<login::Client>>,
     /// The machine for messages: the host, and the port if it is not 22.
@@ -413,17 +425,61 @@ impl Open {
     }
 }
 
+/// How long a connection that closes waits for its last commands.
+const LEAVE: Duration = Duration::from_secs(2);
+
+/// The channels of a connection whose commands are about to end.
+#[derive(Default)]
+struct Leaving(Mutex<Vec<channel::Closed>>);
+
+impl Leaving {
+    fn add(&self, closed: channel::Closed) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|closed| !*closed.borrow());
+        all.push(closed);
+    }
+
+    /// Waits until the commands have ended, [`LEAVE`] at most.
+    fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
+        let all = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        async move {
+            let ends = async {
+                for mut closed in all {
+                    let _ = closed.wait_for(|closed| *closed).await;
+                }
+            };
+            let _ = tokio::time::timeout(LEAVE, ends).await;
+        }
+    }
+}
+
 impl Drop for Open {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            // The task ends the connection politely; if the runtime stops
-            // first, the socket closes anyway.
-            self.background.handle.spawn(async move {
-                let _ = handle
-                    .disconnect(russh::Disconnect::ByApplication, "", "en")
-                    .await;
-            });
-        }
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        // A command that has just got its last word loses it if the
+        // connection closes at once: the server drops what it has not given
+        // on. The program can end right after this, and it does not wait for
+        // the task below, so this thread waits.
+        let wait = self.leaving.wait();
+        let wait = match self.background.is_current() {
+            true => Some(wait),
+            false => {
+                self.background.handle.block_on(wait);
+                None
+            }
+        };
+        // The task ends the connection politely; if the runtime stops
+        // first, the socket closes anyway.
+        self.background.handle.spawn(async move {
+            if let Some(wait) = wait {
+                wait.await;
+            }
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        });
     }
 }
 

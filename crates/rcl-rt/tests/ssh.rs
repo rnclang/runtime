@@ -1053,6 +1053,43 @@ fn real_a_process_outlives_its_connection() {
     }
 }
 
+/// A program that ends right after a command does not take the connection
+/// from the shell that removes the directory of the command
+/// (rnclang/runtime#370).
+#[test]
+fn real_the_directory_of_the_last_command_does_not_stay() {
+    let server = server_or_skip!();
+    let dir = Dir::new("last");
+    let settings = server.settings(server.port, &dir.join("known_hosts"));
+    let clock = SystemClock::new();
+    let watch = Watch {
+        clock: &clock,
+        deadline: Some(clock.elapsed() + 60 * SECOND),
+    };
+    let word = format!("last-{}", std::process::id());
+    let request = ExecRequest {
+        cmd: vec!["echo".to_owned(), word.clone()],
+        keep: Some(Keep {
+            hold: HANG,
+            private: false,
+        }),
+        ..ExecRequest::default()
+    };
+    for round in 0..10 {
+        let connection = open(&settings).unwrap();
+        let first = machine(&connection);
+        let result = first.exec(&request, &watch, &mut |_, _| {}).unwrap();
+        assert_eq!(result.exit, Exit::Code(0), "{result:?}");
+        drop(first);
+        drop(connection);
+        let second = machine(&open(&settings).unwrap());
+        // The files of the outputs have the word, and no other test has it.
+        let script = "grep -l \"$1\" /tmp/rcl-*/1 2>/dev/null; true";
+        let left = output(&second, &["sh", "-c", script, "sh", &word]);
+        assert_eq!(left, "", "round {round}");
+    }
+}
+
 /// The network holds the call back, and the machine gets it after another
 /// connection has asked for the process. The program does not start then.
 #[test]

@@ -267,6 +267,9 @@ pub struct ExecRequest {
     /// that cannot do it, runs the process as every other one. The process
     /// has no input then.
     pub keep: Option<Keep>,
+    /// The variables of the environment of the program that the process does
+    /// not get on the machine of the program.
+    pub without: &'static [&'static str],
 }
 
 /// How a process outlives the connection to its machine.
@@ -306,6 +309,9 @@ pub struct Kept {
     pub(crate) stdout: Vec<u8>,
     /// The standard error that arrived.
     pub(crate) stderr: Vec<u8>,
+    /// Until when the machine has to answer for the process, as a value of
+    /// [`Clock::elapsed`](crate::clock::Clock::elapsed). `None` once it has.
+    pub(crate) until: Option<i64>,
 }
 
 impl Kept {
@@ -516,6 +522,9 @@ pub struct WriteRequest {
     /// Only compare: say whether a write would change the file, and change
     /// nothing.
     pub compare: bool,
+    /// The variables that the command of `validate` does not get, as
+    /// [`ExecRequest::without`].
+    pub without: &'static [&'static str],
 }
 
 impl WriteRequest {

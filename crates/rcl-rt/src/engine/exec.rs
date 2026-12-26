@@ -44,7 +44,7 @@ use crate::value::{Kind, RecordType, Value};
 
 /// How many further tries an execution gets because an `ssh` session lost its
 /// connection (execution.md, section 3.2).
-const LOSSES: u32 = 3;
+pub(super) const LOSSES: u32 = 3;
 
 /// The common fields of a result (operations.md, section 1.1).
 struct Common {
@@ -1817,6 +1817,7 @@ impl Engine<'_, '_> {
                     streams: &streams,
                     sensitive: !inv.sensitive.is_empty() || self.hidden(),
                     session: session.as_ref().map(|s| s as &dyn SystemSession),
+                    without: self.env.settings.without,
                 };
                 let (mut outcome, diff) = match action {
                     Action::Compare => op.compare(&mut cx, args),

@@ -127,6 +127,9 @@ rcl_kept() {
 	(rcl_go)
 	trap - PIPE
 	exec 5>&1 6>&2
+	# A program can send a signal to its own group, as kill 0 in a script does.
+	# This shell is in the group too, and has to tell how the program ended.
+	trap '' HUP INT TERM
 	# What the shell says about the end of the program, and the exit code:
 	# a file could not take them from a full disk.
 	rcl_e=$(
@@ -137,6 +140,7 @@ rcl_kept() {
 					# when it runs under the name sh, in its POSIX mode.
 					[ -z "$BASH_VERSION" ] || set +o posix
 					(
+						trap - HUP INT TERM
 						[ "$rcl_haspath" != 1 ] || PATH=$rcl_path
 						rcl_run "$@"
 					) </dev/null 2>&3 3>&- 4>&- 5>&- 6>&-

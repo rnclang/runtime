@@ -225,6 +225,14 @@ impl Keeping {
         tail.take(&self.start, bytes)
     }
 
+    /// What was held back of an output that ended without the line.
+    pub(super) fn rest(&mut self, stream: Stream) -> Vec<u8> {
+        match stream {
+            Stream::Stdout => std::mem::take(&mut self.out.held),
+            Stream::Stderr => std::mem::take(&mut self.err.held),
+        }
+    }
+
     /// How the program ended, once both outputs are complete.
     pub(super) fn told(&self) -> Option<Told> {
         self.out.told.and(self.err.told)

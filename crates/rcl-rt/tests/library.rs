@@ -412,8 +412,8 @@ fn only_the_options_of_a_library_are_known() {
             "the option --secret-env is none of a library",
             "the option --script is none of a library",
             "the option --runcil:check is none of a library",
-            "the option -v is none of a library",
-            "the option word is none of a library",
+            "option 6 does not start with --",
+            "option 7 does not start with --",
             "the option --tags needs its value in the same text, after =",
             "the option --dry-run takes no value",
             "the option --inventory needs a file: a library has no input",
@@ -445,7 +445,7 @@ fn a_text_that_is_not_utf_8_is_refused() {
         result["messages"],
         json!([
             "the arguments are not valid UTF-8",
-            "an option is not valid UTF-8"
+            "option 1 is not valid UTF-8"
         ])
     );
 }
@@ -543,4 +543,31 @@ fn the_description_has_the_options_of_a_library() {
     // SAFETY: as above.
     unsafe { rcl_library_describe(table(), None, &kept, &mut again) };
     assert_eq!(again.bytes, out.bytes, "the text is made once");
+}
+
+/// The headers for the collector often hold a token. The run reads them, and
+/// no process of it gets them, while the environment of the host stays.
+#[test]
+fn no_process_gets_the_headers_for_the_collector() {
+    const NAME: &str = "no_process_gets_the_headers_for_the_collector";
+    if std::env::var_os("RCL_TEST_CHILD").is_none() {
+        // A test cannot change the environment of a process with threads.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("RCL_TEST_CHILD", "1")
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+            .env("OTEL_EXPORTER_OTLP_TIMEOUT", "100")
+            .env("OTEL_EXPORTER_OTLP_HEADERS", "authorization=s3cr3t")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let shows = "test \"$OTEL_EXPORTER_OTLP_HEADERS\" = authorization=s3cr3t";
+    let (status, result, _) = perform(&format!("! {shows}"), &["--otlp"]);
+    assert_eq!(status, 0, "{result}");
+    // Without the option the variable is one as every other.
+    let (status, result, _) = perform(shows, &[]);
+    assert_eq!(status, 0, "{result}");
+    assert!(std::env::var_os("OTEL_EXPORTER_OTLP_HEADERS").is_some());
 }

@@ -589,12 +589,14 @@ impl host::Machine for Scoped<'_> {
     /// takes no time any more has ended.
     fn resume(
         &self,
-        kept: Kept,
+        mut kept: Kept,
         watch: &Watch<'_>,
         late: &Watch<'_>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
         let reply = self.machine.call("exec.resume", self.args())?;
+        // The harness always answers.
+        kept.until = None;
         let fate = match reply.state.as_deref() {
             None => None,
             Some("absent") => return Err(kept.not_started()),

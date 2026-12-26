@@ -301,8 +301,10 @@ impl<'a> Export<'a> {
         }
         self.finish(root);
         let until = Instant::now() + self.wait;
-        let before = self.clock.cancellation();
-        let stop = || self.clock.cancellation() != before;
+        // A signal that came before does not end this wait, and any that
+        // comes now does.
+        let before = self.clock.requests();
+        let stop = || self.clock.requests() != before;
         // Both lanes send at the same time.
         if let Some(lane) = &self.spans {
             lane.close(until);

@@ -364,9 +364,16 @@ pub trait SessionType: Send + Sync {
 #[derive(Default)]
 pub struct Means {
     parts: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
+    without: &'static [&'static str],
 }
 
 impl Means {
+    /// The variables of the environment of the program that the processes of
+    /// a session on its machine do not get.
+    pub fn without(&self) -> &'static [&'static str] {
+        self.without
+    }
+
     /// The part of the type `T`, made by `make` at the first call.
     pub fn part<T: Any + Send + Sync>(&self, make: impl FnOnce() -> T) -> Arc<T> {
         let mut parts = self.parts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -409,6 +416,19 @@ pub trait Provider: Sync {
 #[derive(Debug, Default)]
 pub struct Direct {
     means: Means,
+}
+
+impl Direct {
+    /// A provider whose sessions on the machine of the program start their
+    /// processes without the variables `names` of its environment.
+    pub fn without(names: &'static [&'static str]) -> Direct {
+        Direct {
+            means: Means {
+                without: names,
+                ..Means::default()
+            },
+        }
+    }
 }
 
 impl Provider for Direct {

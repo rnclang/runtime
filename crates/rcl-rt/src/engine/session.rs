@@ -56,6 +56,13 @@ const WAITS: [i64; 2] = [1_000_000_000, 3_000_000_000];
 /// The wait before every later try, after a connection was lost.
 const LATER: i64 = 10_000_000_000;
 
+/// How long an opening waits before the try `attempt`, whose number is above
+/// 1, in nanoseconds.
+pub(super) fn wait_before(attempt: u32) -> i64 {
+    let index = attempt as usize - 2;
+    WAITS.get(index).copied().unwrap_or(LATER)
+}
+
 /// How often a thread that waits for another one, for an opening or for a
 /// [`Turn`], looks at its limits.
 const POLL: Duration = Duration::from_millis(10);
@@ -488,7 +495,7 @@ impl<'a> Need<'a> {
     }
 
     /// Does `work`, an opening after a loss, and stops the limits for it.
-    fn standing<T>(&self, lost: bool, work: impl FnOnce() -> T) -> T {
+    pub(super) fn standing<T>(&self, lost: bool, work: impl FnOnce() -> T) -> T {
         if !(lost && self.still) {
             return work();
         }
@@ -775,6 +782,31 @@ impl Engine<'_, '_> {
         Failure::new(code, Progress::NotStarted, message)
     }
 
+    /// Waits before the try `attempt` of an opening, whose number is above 1.
+    /// `left` is what is left of the time after a loss.
+    pub(super) fn wait_again(
+        &self,
+        session: &Session,
+        need: &Need<'_>,
+        attempt: u32,
+        left: i64,
+        lost: bool,
+    ) -> Result<(), Failure> {
+        let wait = wait_before(attempt);
+        self.env.event(&Event::Waiting {
+            time: self.env.clock.now(),
+            step: need.step,
+            attempt: attempt - 1,
+            wait,
+            session: Some(&session.name),
+            remaining: Some(left).filter(|left| *left > 0),
+        });
+        match need.limits(lost).wait(wait) {
+            Waited::Done => Ok(()),
+            _ => Err(self.stopped(session, need)),
+        }
+    }
+
     /// The tries of one opening, at most `tries`, and after a loss more, until
     /// the time of the session is over. Gives the connection, or the failure
     /// and whether it is one of this operation only.
@@ -810,25 +842,11 @@ impl Engine<'_, '_> {
             }
             false => 0,
         };
-        let wait_before = |attempt: u32| {
-            let index = attempt as usize - 2;
-            WAITS.get(index).copied().unwrap_or(LATER)
-        };
         left();
         for attempt in 1.. {
             if attempt > 1 {
-                let wait = wait_before(attempt);
-                self.env.event(&Event::Waiting {
-                    time: self.env.clock.now(),
-                    step: need.step,
-                    attempt: attempt - 1,
-                    wait,
-                    session: Some(&session.name),
-                    remaining: Some(left()).filter(|left| *left > 0),
-                });
-                if limits.wait(wait) != Waited::Done {
-                    return Err((self.stopped(session, need), true));
-                }
+                self.wait_again(session, need, attempt, left(), lost)
+                    .map_err(|failure| (failure, true))?;
             }
             // No try starts under a control that is stopped.
             if stop(self) {

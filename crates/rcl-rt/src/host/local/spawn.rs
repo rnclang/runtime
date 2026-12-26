@@ -30,6 +30,7 @@ const ROOM: usize = 16;
 pub struct Spawn {
     leader: bool,
     env: Vec<(String, String)>,
+    without: &'static [&'static str],
 }
 
 impl Default for Spawn {
@@ -45,6 +46,7 @@ impl Spawn {
         Spawn {
             leader: true,
             env: Vec::new(),
+            without: &[],
         }
     }
 
@@ -53,6 +55,14 @@ impl Spawn {
     #[must_use]
     pub fn leader(mut self, leader: bool) -> Spawn {
         self.leader = leader;
+        self
+    }
+
+    /// The same transport; its processes do not get the variables `names` of
+    /// the environment of the program.
+    #[must_use]
+    pub fn without(mut self, names: &'static [&'static str]) -> Spawn {
+        self.without = names;
         self
     }
 
@@ -81,7 +91,7 @@ impl Transport for Spawn {
             ));
         };
         let mut cmd = Command::new(program);
-        super::without_secrets(&mut cmd);
+        super::own_environment(&mut cmd, self.without);
         cmd.args(&command[1..])
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
@@ -90,7 +100,7 @@ impl Transport for Spawn {
         if self.leader {
             super::own_session(&mut cmd);
         }
-        super::empty_signal_mask(&mut cmd);
+        super::own_signals(&mut cmd);
         // A machine without the program of the transport, such as `sh` or
         // `sudo`, lacks a tool that it must have (sessions.md, section 5.3).
         let mut child = cmd.spawn().map_err(|e| {

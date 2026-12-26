@@ -511,6 +511,12 @@ impl Channel for Watched {
             inner.detach();
         }
     }
+
+    fn leave(mut self: Box<Self>) {
+        if let Some(inner) = self.inner.take() {
+            inner.leave();
+        }
+    }
 }
 
 impl Drop for Watched {

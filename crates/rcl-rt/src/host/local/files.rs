@@ -1019,6 +1019,7 @@ pub(super) fn validate(
     let request = ExecRequest {
         cmd: argv,
         name: request.validator.clone(),
+        without: request.without,
         ..ExecRequest::default()
     };
     let result = Local

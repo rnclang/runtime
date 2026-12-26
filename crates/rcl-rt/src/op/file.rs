@@ -204,6 +204,7 @@ impl Operation for File {
             ),
             backup: backup.map(str::to_owned),
             compare: false,
+            without: cx.without,
         };
         let written = match args.get(file::CONTENT).as_stream() {
             None => cx.machine.write(&request, &cx.watch()),

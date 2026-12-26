@@ -453,6 +453,9 @@ pub struct OpCx<'a> {
     pub sensitive: bool,
     /// The session of the try, or `None` on the machine of the program.
     pub session: Option<&'a dyn SystemSession>,
+    /// The variables of the environment of the program that no process of the
+    /// scenario gets.
+    pub without: &'static [&'static str],
 }
 
 impl<'a> OpCx<'a> {
@@ -484,6 +487,11 @@ pub trait SystemSession {
         deadline: Option<i64>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure>;
+
+    /// The try started a process that its machine kept, and nobody saw its
+    /// end. It can still run or have done its work, so a loss of the
+    /// connection is no reason to start it again.
+    fn unseen(&self);
 
     /// Reads the boot id of the system through the connection that the
     /// session has now. A connection that is lost during the call is lost

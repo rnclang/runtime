@@ -1188,6 +1188,7 @@ fn compare(rows: Vec<CompareRow>) {
             streams: &NoStreams,
             sensitive: false,
             session: None,
+            without: &[],
         };
         let (outcome, diff) = row.op.compare(&mut cx, &args);
         let calls: Vec<String> = row.script.iter().map(|(c, _)| (*c).to_owned()).collect();

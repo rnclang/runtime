@@ -220,6 +220,21 @@ fn small(sink: &mut dyn Sink) {
     end(sink, 3);
 }
 
+/// The steps of a loop, without the end of the run.
+fn many(sink: &mut dyn Sink, count: usize) {
+    let place = Position::new("deploy/site.rcl", 1, 1);
+    for number in 0..count {
+        let index = [Around {
+            at: place.clone(),
+            index: Some(number),
+            key: None,
+        }];
+        let step = StepInfo::new(&place, "exec", &index);
+        started(sink, 1, step, 1);
+        finished(sink, 2, step, 1, &success(true));
+    }
+}
+
 fn get<'a>(doc: &'a Doc, path: &str) -> &'a Doc {
     path.split('.').fold(doc, |doc, name| match doc {
         Doc::Object(members) => {
@@ -694,17 +709,7 @@ fn a_pause_that_is_longer_than_the_time_of_a_batch_holds() {
     let collector = Collector::new(vec![busy; 1000]);
     let config = collector.config(&[("OTEL_LOGS_EXPORTER", "none")]);
     let stream = export(config, &|sink| {
-        let place = Position::new("deploy/site.rcl", 1, 1);
-        for number in 0..600 {
-            let index = [Around {
-                at: place.clone(),
-                index: Some(number),
-                key: None,
-            }];
-            let step = StepInfo::new(&place, "exec", &index);
-            started(sink, 1, step, 1);
-            finished(sink, 2, step, 1, &success(true));
-        }
+        many(sink, 600);
         std::thread::sleep(Duration::from_millis(1500));
         // The end of the run asks once more, for the first batch.
         assert_eq!(collector.requests("/v1/traces").len(), 1);
@@ -714,8 +719,40 @@ fn a_pause_that_is_longer_than_the_time_of_a_batch_holds() {
     assert!(stream.contains("did not get 601 spans"), "{stream}");
 }
 
+/// The end of the run ends a pause, and the batch is sent once more
+/// (rnclang/runtime#372).
+#[test]
+fn a_pause_ends_with_the_run() {
+    let busy = Some((503, "Retry-After: 30\r\n", ""));
+    let collector = Collector::new(vec![busy; 1000]);
+    let config = collector.config(&[
+        ("OTEL_LOGS_EXPORTER", "none"),
+        ("OTEL_EXPORTER_OTLP_TIMEOUT", "50000"),
+    ]);
+    let begin = Instant::now();
+    let stream = export(config, &|sink| {
+        many(sink, 600);
+        let start = Instant::now();
+        while collector.requests("/v1/traces").is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20), "no request");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The answer is on its way.
+        std::thread::sleep(Duration::from_millis(300));
+        end(sink, 3);
+    });
+    assert!(
+        begin.elapsed() < Duration::from_secs(25),
+        "{:?}",
+        begin.elapsed()
+    );
+    assert_eq!(collector.requests("/v1/traces").len(), 2);
+    assert!(stream.contains("did not get 601 spans"), "{stream}");
+}
+
 #[test]
 fn what_is_lost_is_one_warning() {
+    let more = "{\"partialSuccess\":{\"rejectedSpans\":\"18446744073709551615\"}}";
     let refused = "{\"partialSuccess\":{\"rejectedSpans\":\"1\",\"errorMessage\":\"too\\nold\"}}";
     for (reply, warning) in [
         (
@@ -725,6 +762,11 @@ fn what_is_lost_is_one_warning() {
         (
             Some((200, "", refused)),
             "did not get 1 span: the collector refused them: tooold",
+        ),
+        // No collector refuses more than it got.
+        (
+            Some((200, "", more)),
+            "did not get 2 spans: the collector refused them",
         ),
     ] {
         let collector = Collector::new(vec![reply]);
@@ -758,17 +800,23 @@ fn a_collector_that_is_away_does_not_hold_the_run() {
     assert!(begin.elapsed() < Duration::from_secs(5));
     assert!(stream.contains("did not get 2 spans"), "{stream}");
 
-    let clock = SystemClock::new();
-    let canceler = clock.canceler();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        canceler.request();
-    });
-    let begin = Instant::now();
-    let stream = export_on(&clock, config(&vars("60000")).unwrap(), &small);
-    assert!(begin.elapsed() < Duration::from_secs(20));
-    assert!(stream.contains("did not get 2 spans"), "{stream}");
-    assert!(stream.contains("\"event\":\"end\""), "{stream}");
+    // Also if the run and its cleanup were canceled before.
+    for before in [0, 1, 2, 3] {
+        let clock = SystemClock::new();
+        let canceler = clock.canceler();
+        (0..before).for_each(|_| canceler.request());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            canceler.request();
+        });
+        let begin = Instant::now();
+        let stream = export_on(&clock, config(&vars("60000")).unwrap(), &small);
+        let took = begin.elapsed();
+        assert!(took >= Duration::from_millis(250), "{before}: {took:?}");
+        assert!(took < Duration::from_secs(20), "{before}: {took:?}");
+        assert!(stream.contains("did not get 2 spans"), "{stream}");
+        assert!(stream.contains("\"event\":\"end\""), "{stream}");
+    }
 
     drop(silent);
     let stream = export(config(&vars("300")).unwrap(), &small);

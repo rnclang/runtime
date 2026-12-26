@@ -15,11 +15,18 @@ use crate::engine::Level;
 use crate::host::local::Local;
 use crate::net::{Answer, Client, Content, Request};
 use crate::value::json::{self, Json};
+use crate::value::parse_datetime;
 
 /// How many items a lane keeps. New ones are lost while it is full.
 const KEPT: usize = 8192;
+/// How many bytes the texts of the items have that a lane keeps. An item that
+/// has more alone finds room in an empty lane.
+const KEPT_BYTES: usize = 32 * 1024 * 1024;
 /// The most items of a batch.
 const BATCH: usize = 512;
+/// How many bytes the texts of a batch have at most, unless it is one item. A
+/// collector refuses a request that is too large.
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// How long an item waits for others.
 const PAUSE: Duration = Duration::from_secs(5);
 /// The longest pause between two tries, whatever the collector asks for.
@@ -41,12 +48,15 @@ struct Shared<T> {
 
 struct State<T> {
     items: VecDeque<T>,
+    /// The bytes of the items.
+    bytes: usize,
     /// When everything must be sent, once the run has ended.
     until: Option<Instant>,
     /// Whether the thread has ended.
     ended: bool,
-    /// How many items are on their way.
+    /// How many items are on their way, and their bytes.
     flying: u64,
+    flying_bytes: usize,
     lost: u64,
     /// Why the last batch was not taken.
     reason: Option<String>,
@@ -56,6 +66,40 @@ struct State<T> {
 pub(super) struct Lost {
     pub(super) count: u64,
     pub(super) reason: Option<String>,
+}
+
+impl<T: Signal> State<T> {
+    /// Whether there is room for an item of `size` bytes.
+    fn room(&self, size: usize) -> bool {
+        let bytes = self.bytes + self.flying_bytes;
+        let fits = bytes == 0 || bytes.saturating_add(size) <= KEPT_BYTES;
+        fits && self.items.len() < KEPT
+    }
+
+    /// Whether the items are enough for a batch.
+    fn full(&self) -> bool {
+        self.items.len() >= BATCH || self.bytes >= BATCH_BYTES
+    }
+
+    /// Takes the next batch, which is then on its way.
+    fn batch(&mut self) -> Vec<T> {
+        let mut bytes = 0;
+        let fits = |item: &&T| {
+            let first = bytes == 0;
+            bytes += item.size();
+            first || bytes <= BATCH_BYTES
+        };
+        let count = self.items.iter().take(BATCH).take_while(fits).count();
+        let batch: Vec<T> = self.items.drain(..count.max(1)).collect();
+        self.flying = batch.len() as u64;
+        self.flying_bytes = batch.iter().map(Signal::size).sum();
+        self.bytes -= self.flying_bytes;
+        batch
+    }
+
+    fn lose(&mut self, count: u64) {
+        self.lost = self.lost.saturating_add(count);
+    }
 }
 
 impl<T> Shared<T> {
@@ -81,9 +125,11 @@ impl<T: Signal> Lane<T> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 items: VecDeque::new(),
+                bytes: 0,
                 until: None,
                 ended: false,
                 flying: 0,
+                flying_bytes: 0,
                 lost: 0,
                 reason: None,
             }),
@@ -103,15 +149,17 @@ impl<T: Signal> Lane<T> {
     /// Puts an item into the queue.
     pub(super) fn put(&self, item: T) {
         let mut state = self.shared.lock();
-        if state.items.len() >= KEPT {
-            state.lost += 1;
+        let size = item.size();
+        if !state.room(size) {
+            state.lose(1);
             let full = "too many of them were waiting";
             state.reason.get_or_insert_with(|| full.to_owned());
             return;
         }
+        state.bytes += size;
         state.items.push_back(item);
         // The thread waits for the first item and for a whole batch.
-        if state.items.len() == 1 || state.items.len() >= BATCH {
+        if state.items.len() == 1 || state.full() {
             self.shared.changed.notify_all();
         }
     }
@@ -131,8 +179,11 @@ impl<T: Signal> Lane<T> {
             state = self.shared.wait(state, Duration::from_millis(50));
         }
         self.shared.clock.canceler().request();
+        // The thread can stand in a pause.
+        self.shared.changed.notify_all();
+        let left = state.flying + state.items.len() as u64;
         Lost {
-            count: state.lost + state.flying + state.items.len() as u64,
+            count: state.lost.saturating_add(left),
             reason: state.reason.clone(),
         }
     }
@@ -141,7 +192,8 @@ impl<T: Signal> Lane<T> {
 /// Sends the items of a lane until the run has ended and nothing is left.
 fn serve<T: Signal>(shared: &Shared<T>, target: &Target, common: &Common) {
     let mut since = None;
-    // Until when a collector that is busy gets nothing, while the run goes on.
+    // Until when a collector that did not take the last batch gets nothing,
+    // while the run goes on.
     let mut rest: Option<Instant> = None;
     let mut state = shared.lock();
     loop {
@@ -157,30 +209,36 @@ fn serve<T: Signal>(shared: &Shared<T>, target: &Target, common: &Common) {
         let resting = rest.map_or(Duration::ZERO, |rest| {
             rest.saturating_duration_since(Instant::now())
         });
-        let wait = match state.items.len() < BATCH {
-            true => resting.max(PAUSE.saturating_sub(first.elapsed())),
-            false => resting,
+        let wait = match state.full() {
+            true => resting,
+            false => resting.max(PAUSE.saturating_sub(first.elapsed())),
         };
         if state.until.is_none() && !wait.is_zero() {
             state = shared.wait(state, wait);
             continue;
         }
         since = None;
-        let count = state.items.len().min(BATCH);
-        let batch: Vec<T> = state.items.drain(..count).collect();
+        let batch = state.batch();
         let closing = state.until;
-        state.flying = batch.len() as u64;
         drop(state);
         let limit = Instant::now() + target.timeout;
         let limit = closing.map_or(limit, |until| until.min(limit));
-        let sent = send(shared, target, common, &batch, limit);
+        let tries = match (closing, rest) {
+            (None, _) => Tries::WhileOpen,
+            (Some(_), None) => Tries::All,
+            // The collector had its pauses.
+            (Some(_), Some(_)) => Tries::Last,
+        };
+        let sent = send(shared, target, common, &batch, limit, tries);
         state = shared.lock();
         state.flying = 0;
+        state.flying_bytes = 0;
+        rest = None;
         match sent {
             Ok(None) => {}
             // The collector took the batch without some items.
             Ok(Some((count, reason))) => {
-                state.lost += count;
+                state.lose(count.min(batch.len() as u64));
                 state.reason = Some(reason);
             }
             Err(Refused { again, reason }) => {
@@ -191,18 +249,21 @@ fn serve<T: Signal>(shared: &Shared<T>, target: &Target, common: &Common) {
                     // The batch goes with the next one, and what has no room
                     // is lost.
                     for item in batch.into_iter().rev() {
-                        if state.items.len() < KEPT {
+                        let size = item.size();
+                        if state.room(size) {
+                            state.bytes += size;
                             state.items.push_front(item);
                         } else {
-                            state.lost += 1;
+                            state.lose(1);
                         }
                     }
                     since = Some(Instant::now());
                 } else {
-                    state.lost += batch.len() as u64;
+                    state.lose(batch.len() as u64);
                 }
                 if again && closing.is_some() {
-                    state.lost += state.items.len() as u64;
+                    let left = state.items.len() as u64;
+                    state.lose(left);
                     state.items.clear();
                 }
             }
@@ -221,6 +282,17 @@ struct Refused {
 /// reason.
 type Rejected = Option<(u64, String)>;
 
+/// How often a batch is sent whose failure can pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tries {
+    /// Until the time is over, or the run ends in a pause.
+    WhileOpen,
+    /// Until the time is over.
+    All,
+    /// Once.
+    Last,
+}
+
 /// Sends a batch until `limit`, with new tries for a failure that can pass.
 fn send<T: Signal>(
     shared: &Shared<T>,
@@ -228,6 +300,7 @@ fn send<T: Signal>(
     common: &Common,
     batch: &[T],
     limit: Instant,
+    tries: Tries,
 ) -> Result<Rejected, Refused> {
     let body = if target.json {
         T::request_json(common, batch)
@@ -254,25 +327,60 @@ fn send<T: Signal>(
                     .headers
                     .iter()
                     .find(|(name, _)| name == "retry-after");
-                let after = after.and_then(|(_, value)| value.trim().parse().ok());
-                (reason, after.map(Duration::from_secs))
+                let now = shared.clock.now().secs;
+                (reason, after.and_then(|(_, value)| retry_after(value, now)))
             }
             Err(reason) => (reason, None),
         };
         // A collector can ask for more patience, and not for less.
         let wait = wait.unwrap_or_default().clamp(pause, PATIENCE);
         pause = (pause * 2).min(PATIENCE);
-        let left = limit.saturating_duration_since(Instant::now());
-        if wait >= left || shared.clock.canceled() {
-            return Err(Refused {
-                again: Some(wait),
-                reason,
-            });
+        let end = Instant::now() + wait;
+        let closed = |state: &State<T>| tries == Tries::WhileOpen && state.until.is_some();
+        let mut state = shared.lock();
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if tries == Tries::Last || end >= limit || closed(&state) || shared.clock.canceled() {
+                return Err(Refused {
+                    again: Some(left),
+                    reason,
+                });
+            }
+            if left.is_zero() {
+                break;
+            }
+            state = shared.wait(state, left);
         }
-        shared
-            .clock
-            .sleep(i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX));
     }
+}
+
+/// The pause that the header `Retry-After` asks for: a number of seconds, or
+/// a date (RFC 9110, section 10.2.3). `now` is the time of this computer.
+fn retry_after(value: &str, now: i64) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let until = http_date(value)?;
+    Some(Duration::from_secs(
+        u64::try_from(until.saturating_sub(now)).unwrap_or(0),
+    ))
+}
+
+/// The seconds since 1970 of a date in the form that every sender uses:
+/// `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date(text: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, date) = text.split_once(", ")?;
+    let parts: Vec<&str> = date.split(' ').collect();
+    let [day, month, year, time, "GMT"] = parts[..] else {
+        return None;
+    };
+    let month = MONTHS.iter().position(|name| *name == month)? + 1;
+    let (secs, _) = parse_datetime(&format!("{year}-{month:02}-{day}T{time}Z"))?;
+    Some(secs)
 }
 
 /// Makes one request.
@@ -423,5 +531,84 @@ impl<'a> Fields<'a> {
             _ => return None,
         };
         Some((tag >> 3, part))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::encode::{Record, Severity};
+    use super::{BATCH, BATCH_BYTES, Duration, KEPT_BYTES, Signal, State, VecDeque, retry_after};
+
+    /// RFC 9110, sections 5.6.7 and 10.2.3.
+    #[test]
+    fn a_collector_asks_for_seconds_or_for_a_date() {
+        // 1994-11-06T08:49:37Z
+        let now = 784_111_777;
+        for (value, now, seconds) in [
+            ("120", now, Some(120)),
+            (" 0 ", now, Some(0)),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", now - 8, Some(8)),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", now + 8, Some(0)),
+            ("Sun, 06 Nov 1994 08:49:37 CET", now, None),
+            ("Sun, 31 Feb 1994 08:49:37 GMT", now, None),
+            ("soon", now, None),
+            ("-1", now, None),
+            ("", now, None),
+        ] {
+            let want = seconds.map(Duration::from_secs);
+            assert_eq!(retry_after(value, now), want, "{value:?}");
+        }
+    }
+
+    fn record(size: usize) -> Record {
+        Record {
+            time: 0,
+            severity: Severity::Info,
+            body: "x".repeat(size),
+            attrs: Vec::new(),
+            span: [0; 8],
+        }
+    }
+
+    /// Large outputs of processes do not fill the memory, and a batch of them
+    /// is not too large for a collector.
+    #[test]
+    fn what_waits_is_limited_in_bytes_too() {
+        let mut state = State {
+            items: VecDeque::new(),
+            bytes: 0,
+            until: None,
+            ended: false,
+            flying: 0,
+            flying_bytes: 0,
+            lost: 0,
+            reason: None,
+        };
+        let mib = 1024 * 1024;
+        // One that is larger than everything has room in an empty lane.
+        assert!(state.room(2 * KEPT_BYTES));
+        for _ in 0..KEPT_BYTES / mib {
+            assert!(state.room(mib));
+            state.items.push_back(record(mib));
+            state.bytes += mib;
+        }
+        assert!(!state.room(1) && state.full());
+        let batch = state.batch();
+        assert_eq!(batch.len(), BATCH_BYTES / mib);
+        assert_eq!(state.flying, 4);
+        // What is on its way needs its memory.
+        assert!(!state.room(1));
+        state.flying_bytes = 0;
+        assert!(state.room(mib));
+
+        let sizes = |state: &mut State<Record>, items: &[usize]| {
+            state.items = items.iter().map(|size| record(*size)).collect();
+            state.bytes = state.items.iter().map(Signal::size).sum();
+            state.batch().len()
+        };
+        assert_eq!(sizes(&mut state, &[BATCH_BYTES + 1, 1]), 1);
+        assert_eq!(sizes(&mut state, &[1, BATCH_BYTES, 1]), 1);
+        assert_eq!(sizes(&mut state, &[0; 2 * BATCH]), BATCH);
+        assert_eq!(state.items.len(), BATCH);
     }
 }
