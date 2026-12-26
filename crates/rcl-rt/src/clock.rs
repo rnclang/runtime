@@ -84,6 +84,16 @@ pub trait Clock: Send + Sync {
         }
     }
 
+    /// How many requests to cancel the run came. Those after the second
+    /// change nothing in [`Clock::cancellation`].
+    fn requests(&self) -> u64 {
+        match self.cancellation() {
+            Cancellation::Running => 0,
+            Cancellation::Canceled(_) => 1,
+            Cancellation::Aborted(_) => 2,
+        }
+    }
+
     /// Waits as [`Clock::sleep`] does, for a step of the cleanup that the
     /// cancellation started: only an abort ends the wait early, and the
     /// result is false then.
@@ -135,12 +145,13 @@ pub struct Canceler {
     enders: Mutex<Vec<JoinHandle<()>>>,
 }
 
-/// The moments of the two requests to cancel, since the start of the
-/// clock.
+/// The moments of the first two requests to cancel, since the start of the
+/// clock, and the number of all.
 #[derive(Clone, Copy, Debug, Default)]
 struct Requests {
     cancel: Option<i64>,
     abort: Option<i64>,
+    count: u64,
 }
 
 impl Canceler {
@@ -153,6 +164,7 @@ impl Canceler {
     pub fn request(&self) {
         let mut state = self.lock();
         let now = elapsed_since(self.start);
+        state.count += 1;
         if state.cancel.is_none() {
             state.cancel = Some(now);
         } else if state.abort.is_none() {
@@ -280,6 +292,10 @@ impl Clock for SystemClock {
         self.canceler.state()
     }
 
+    fn requests(&self) -> u64 {
+        self.canceler.lock().count
+    }
+
     fn sleep_in_cleanup(&self, nanos: i64) -> bool {
         self.canceler.wait(nanos, |requests| requests.abort)
     }
@@ -403,6 +419,10 @@ impl Clock for InCleanup<'_> {
             Cancellation::Aborted(at) => Cancellation::Aborted(at),
             _ => Cancellation::Running,
         }
+    }
+
+    fn requests(&self) -> u64 {
+        self.0.requests()
     }
 
     fn sleep_in_cleanup(&self, nanos: i64) -> bool {

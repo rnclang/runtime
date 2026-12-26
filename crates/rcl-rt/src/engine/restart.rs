@@ -7,9 +7,10 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::exec::LOSSES;
 use super::op::SystemSession;
 use super::run::Engine;
-use super::session::{Need, Ready, Session, TRIES, lock};
+use super::session::{Need, Ready, Session, TRIES, lock, wait_before};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{ExecResult, Failure, Fate, Kept, OpScope, Progress, Stream};
@@ -28,9 +29,14 @@ pub(super) struct Target<'a, 'e, 'r> {
     /// The sessions that worked through the connection when the restart
     /// began.
     through: Mutex<Vec<Arc<Session>>>,
-    /// If the try waited for a process that its machine kept: for how long
-    /// the machine was away, in nanoseconds.
+    /// If the try waited for a process that its machine kept, or nobody saw
+    /// the end of such a process: for how long the machine was away, in
+    /// nanoseconds.
     waited: Cell<Option<i64>>,
+    /// Since when the machine of a kept process has not answered for it, as
+    /// a value of [`Clock::elapsed`](crate::clock::Clock::elapsed), and how
+    /// often it was asked in that time.
+    silent: Cell<Option<(i64, u32)>>,
 }
 
 impl<'a, 'e, 'r> Target<'a, 'e, 'r> {
@@ -52,11 +58,13 @@ impl<'a, 'e, 'r> Target<'a, 'e, 'r> {
             ready: Mutex::new(ready.or_else(|| session.current())),
             through: Mutex::new(Vec::new()),
             waited: Cell::new(None),
+            silent: Cell::new(None),
         }
     }
 
-    /// If the try waited for a process that its machine kept: for how long
-    /// the machine was away, in nanoseconds.
+    /// If the try waited for a process that its machine kept, or nobody saw
+    /// the end of such a process: for how long the machine was away, in
+    /// nanoseconds.
     pub fn waited(&self) -> Option<i64> {
         self.waited.get()
     }
@@ -93,7 +101,7 @@ impl SystemSession for Target<'_, '_, '_> {
 
     fn resume(
         &self,
-        kept: Kept,
+        mut kept: Kept,
         deadline: Option<i64>,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> Result<ExecResult, Failure> {
@@ -101,6 +109,14 @@ impl SystemSession for Target<'_, '_, '_> {
         // The process goes on while its machine is away, so its own
         // deadline does not end the wait.
         let clock = self.need.watch.clock;
+        // The time of the session counts until the machine has answered for
+        // the process. A machine that only accepts the login does not start
+        // it again.
+        let (since, asked) = self.silent.get().unwrap_or((clock.elapsed(), 0));
+        self.silent.set(Some((since, asked + 1)));
+        let patience = self.engine.patience(self.session);
+        let until = since.saturating_add(patience);
+        kept.until = Some(until);
         let need = Need {
             watch: Watch {
                 clock,
@@ -109,10 +125,46 @@ impl SystemSession for Target<'_, '_, '_> {
             control: self.need.control,
             step: self.need.step,
             still: true,
-            since: Cell::new(None),
+            since: Cell::new(Some(since)),
             stood: Cell::new(0),
         };
-        let ready = self.engine.ready(self.session, &need);
+        if asked > 0 {
+            let left = until.saturating_sub(clock.elapsed());
+            if left < wait_before(asked + 1) {
+                let time = Duration::from_nanos(u64::try_from(patience).unwrap_or(0));
+                let why = say!(
+                    "it accepts the login, but did not answer within {}s",
+                    public(time.as_secs_f64())
+                );
+                let fate = Fate::Away(why);
+                return Ok(ExecResult::lost(kept, Code::CONNECTION_LOST, fate));
+            }
+            let wait = || {
+                let attempt = asked + 1;
+                self.engine
+                    .wait_again(self.session, &need, attempt, left, true)
+            };
+            if let Err(failure) = need.standing(true, wait) {
+                let fate = Fate::Away(failure.message);
+                return Ok(ExecResult::lost(kept, failure.code, fate));
+            }
+        }
+        let mut losses = 0;
+        let ready = loop {
+            let ready = self.engine.ready(self.session, &need);
+            // The session below can have lost its connection too and show it
+            // only now. The next opening starts with that one.
+            match &ready {
+                Err(failure)
+                    if failure.code == Code::CONNECTION_LOST
+                        && losses < LOSSES
+                        && clock.elapsed() < until =>
+                {
+                    losses += 1;
+                }
+                _ => break ready,
+            }
+        };
         let before = self.waited.get().unwrap_or(0);
         self.waited
             .set(Some(before.saturating_add(need.stood.get())));
@@ -143,10 +195,20 @@ impl SystemSession for Target<'_, '_, '_> {
             )
         };
         *lock(&self.ready) = Some(ready);
-        if matches!(&result, Ok(result) if matches!(result.fate, Fate::Kept(_))) {
-            self.lose();
+        match &result {
+            Ok(result) if let Fate::Kept(kept) = &result.fate => {
+                if kept.until.is_none() {
+                    self.silent.set(None);
+                }
+                self.lose();
+            }
+            _ => self.silent.set(None),
         }
         result
+    }
+
+    fn unseen(&self) {
+        self.waited.set(self.waited.get().or(Some(0)));
     }
 
     fn boot_id(&self) -> Result<String, Failure> {

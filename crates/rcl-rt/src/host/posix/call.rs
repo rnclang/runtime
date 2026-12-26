@@ -130,6 +130,9 @@ pub(super) struct Call {
     keeping: Option<Keeping>,
 }
 
+/// The start that all marks have.
+pub(super) const MARK: &str = "rclmark-";
+
 /// A mark that is new for each call.
 pub(in crate::host) fn mark() -> String {
     let nanos = SystemTime::now()
@@ -138,7 +141,7 @@ pub(in crate::host) fn mark() -> String {
     // Each `RandomState` has keys of its own, which the system seeds.
     let a = RandomState::new().hash_one(nanos);
     let b = RandomState::new().hash_one((nanos, a));
-    format!("rclmark-{a:016x}{b:016x}")
+    format!("{MARK}{a:016x}{b:016x}")
 }
 
 /// The position of the first `needle` in `haystack`.
@@ -577,6 +580,10 @@ impl Call {
         let kept = |call: &Call| call.keeping.as_ref().map(|k| k.kept.clone());
         let resumed = kept(&self).is_some_and(|k| k.mark != self.mark);
         let begun = Instant::now();
+        let answer = Watch {
+            clock: late.clock,
+            deadline: self.keeping.as_ref().and_then(|k| k.kept.until),
+        };
         let mut state = None;
         while self.end.is_none() {
             if resumed && state.is_none() {
@@ -595,9 +602,12 @@ impl Call {
                 None if !resumed => watch.stop(),
                 None => late.stop().or_else(|| {
                     let over = begun.elapsed() > ASKED && watch.passed();
-                    over.then_some(Code::TIMEOUT)
+                    (over || answer.passed()).then_some(Code::TIMEOUT)
                 }),
             };
+            if state.is_some() {
+                self.answered();
+            }
             if let Some(code) = stop {
                 if let Some(State::Runs(pid)) = state {
                     self.report = Some((pid, true));
@@ -615,17 +625,20 @@ impl Call {
                 let ended = matches!(state, Some(State::Ended));
                 let reached = (!resumed || state.is_some()) && self.kill(transport, output).1;
                 return Ok(Some(match (reached, code) {
-                    (true, _) => self.lost(code, Fate::Ended),
+                    (true, _) => self.lost(code, Fate::Ended, output),
                     // Nobody answers, although no one said that the
                     // connection is gone.
                     (false, Code::TIMEOUT) if !resumed || !ended => self.lost_connection(),
-                    (false, _) => self.lost(code, Fate::Away(why(code).into())),
+                    (false, _) => self.lost(code, Fate::Away(why(code).into()), output),
                 }));
             }
             self.step(Some(poll(limit)), output);
         }
         if resumed && state.is_none() {
             state = State::parse(&self.out.body, &self.mark);
+        }
+        if state.is_some() {
+            self.answered();
         }
         if self.record().is_some() {
             let name = kept(&self).map(|k| k.name).unwrap_or_default();
@@ -638,7 +651,7 @@ impl Call {
                 let told = *told;
                 self.release();
                 let Told::Exit(exit) = told else {
-                    return Ok(Some(self.lost(Code::CONNECTION_LOST, told.fate())));
+                    return Ok(Some(self.lost(Code::CONNECTION_LOST, told.fate(), output)));
                 };
                 Ok(Some(ExecResult {
                     exit,
@@ -655,15 +668,15 @@ impl Call {
                 if never_started(&kept, &system) {
                     return Err(kept.not_started());
                 }
-                Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone)))
+                Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone, output)))
             }
             (Some(End::Lost(_)), _) => Ok(Some(self.lost_connection())),
             (_, Some(State::Lost)) => {
                 self.let_go();
-                Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone)))
+                Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone, output)))
             }
             // The shell of the call itself was ended.
-            _ if self.out.go => Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone))),
+            _ if self.out.go => Ok(Some(self.lost(Code::CONNECTION_LOST, Fate::Gone, output))),
             _ if find(&self.out.body, format!("{} unkept\n", self.mark).as_bytes()).is_some() => {
                 Ok(None)
             }
@@ -674,9 +687,34 @@ impl Call {
         }
     }
 
+    /// The machine said what it has of the kept program.
+    fn answered(&mut self) {
+        if let Some(keeping) = &mut self.keeping {
+            keeping.kept.until = None;
+        }
+    }
+
     /// The result of a kept program that the engine does not see any
-    /// longer.
-    fn lost(&mut self, code: Code, fate: Fate) -> ExecResult {
+    /// longer. No more output comes, so the bytes that could have been the
+    /// start of a line of the shell are from the program.
+    fn lost(
+        &mut self,
+        code: Code,
+        fate: Fate,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> ExecResult {
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            let rest = self.keeping.as_mut().map(|k| k.rest(stream));
+            let Some(rest) = rest.filter(|rest| !rest.is_empty()) else {
+                continue;
+            };
+            let side = match stream {
+                Stream::Stdout => &mut self.out,
+                Stream::Stderr => &mut self.err,
+            };
+            side.program.extend_from_slice(&rest);
+            output(stream, &rest);
+        }
         ExecResult {
             exit: Exit::Unknown,
             stdout: std::mem::take(&mut self.out.program),
@@ -711,7 +749,9 @@ impl Call {
         if let Some(keeping) = &self.keeping {
             keeping.release();
         }
-        self.let_go();
+        if let Some(channel) = self.channel.take() {
+            channel.leave();
+        }
     }
 
     /// Leaves the shell of the call alone.

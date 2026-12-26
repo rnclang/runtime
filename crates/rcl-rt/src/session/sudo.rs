@@ -47,12 +47,18 @@ impl SessionType for SudoType {
         &super::SESSION_SUDO
     }
 
-    fn open(&self, settings: &Settings, below: Below<'_>, watch: &Watch<'_>, _: &Means) -> Opened {
+    fn open(
+        &self,
+        settings: &Settings,
+        below: Below<'_>,
+        watch: &Watch<'_>,
+        means: &Means,
+    ) -> Opened {
         let user = settings.text(session_sudo::USER).unwrap_or("root");
         let below_name = below.machine_name().unwrap_or("local");
         let machine = format!("{user}@{below_name}");
         let via: Arc<dyn Transport> = match below {
-            Below::Program(_) => Arc::new(Spawn::new()),
+            Below::Program(_) => Arc::new(Spawn::new().without(means.without())),
             Below::Open(connection) => match connection.transport() {
                 Some(transport) => transport,
                 None => return Opened::failed(&machine, unusable("sudo", below_name)),

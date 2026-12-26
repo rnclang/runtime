@@ -43,6 +43,10 @@ pub struct Settings {
     /// The time limit of a cleanup in nanoseconds: how long hooks may run
     /// after a deadline around them has passed.
     pub cleanup: i64,
+    /// The variables of the environment of the program that no process of the
+    /// scenario gets. A program removes them from its environment, which a
+    /// host of a library keeps.
+    pub without: &'static [&'static str],
 }
 
 impl Default for Settings {
@@ -51,6 +55,7 @@ impl Default for Settings {
             run_handlers: Notified::Nothing,
             reconnect: None,
             cleanup: CLEANUP_LIMIT,
+            without: &[],
         }
     }
 }

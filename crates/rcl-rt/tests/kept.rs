@@ -6,6 +6,8 @@
 //! With `RCL_TEST_SHELLS=all`, as in CI on Linux, a missing shell fails the
 //! tests instead of skipping them.
 
+mod common;
+
 use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -14,12 +16,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rcl_rt::Code;
+use common::{SECOND, at, lit, program, strs};
 use rcl_rt::clock::{Clock, SystemClock, Watch};
+use rcl_rt::engine::mode::Run;
+use rcl_rt::engine::{
+    Binding, Env, Invocation, Policy, RunResult, Sequence, SessionAddr, SessionKind, SessionRow,
+    Settings, Step,
+};
+use rcl_rt::event::{Event as Told, Sink};
 use rcl_rt::host::Stream;
+use rcl_rt::host::local::Local;
 use rcl_rt::host::local::spawn::Spawn;
 use rcl_rt::host::posix::{Channel, Event, Input, Posix, Stop, Transport};
 use rcl_rt::host::{ExecRequest, ExecResult, Exit, Failure, Fate, Keep, Kept, Machine, Progress};
+use rcl_rt::op::EXEC;
+use rcl_rt::session::{
+    Below, Connection, Means, Opened, Profile, Provider, SessionInfo, SessionType,
+    Settings as Bound,
+};
+use rcl_rt::value::Value;
+use rcl_rt::{Code, engine};
 
 /// Longer than anything here takes on a slow machine: only a hang reaches
 /// it.
@@ -265,7 +281,6 @@ fn exec(machine: &Posix, request: &ExecRequest) -> Result<ExecResult, Failure> {
     machine.exec(request, &within(&clock, None), &mut |_, _| {})
 }
 
-/// The process that `result` lost.
 /// Calls `attempt` with a deadline of so many seconds. A busy machine can
 /// need all of it to start a shell, so after an answer of false there is more
 /// time.
@@ -290,6 +305,7 @@ fn after(seconds: i64) -> Duration {
     Duration::from_millis(seconds as u64 * 1000 + 100)
 }
 
+/// The process that `result` lost.
 fn kept(result: ExecResult) -> Kept {
     assert_eq!(result.stopped, Some(Code::CONNECTION_LOST), "{result:?}");
     match result.fate {
@@ -974,5 +990,284 @@ fn the_program_sees_nothing_of_it() {
         let plain = exec(&machine, &request).unwrap();
         assert_eq!(result, plain, "{}", shell.name);
         assert_eq!(result.exit, Exit::Code(0), "{}: {result:?}", shell.name);
+    }
+}
+
+/// A signal of the program to its own group, as `kill 0` in a script, does
+/// not reach the shell that has to tell how the program ended.
+#[test]
+fn a_signal_to_the_own_group_is_an_end_as_every_other() {
+    for shell in shells("group") {
+        // Some shells tell the end by TERM only with an exit code
+        // (sessions.md, section 5.4).
+        let rows = [
+            ("TERM", vec![Exit::Signal(15), Exit::Code(143)]),
+            ("HUP", vec![Exit::Signal(1)]),
+        ];
+        for (signal, ends) in rows {
+            for cuts in [vec![], vec![Plan::Pass, Plan::Cut("ready\n".into())]] {
+                let name = format!("{} {signal} {cuts:?}", shell.name);
+                let (machine, _) = shell.machine(&cuts);
+                let script = format!("echo ready; sleep 0.2; kill -{signal} 0; sleep 60");
+                let mut result = exec(&machine, &request(&script)).unwrap();
+                if !cuts.is_empty() {
+                    result = resume(&machine, kept(result)).unwrap();
+                }
+                assert!(ends.contains(&result.exit), "{name}: {result:?}");
+                assert_eq!(result.stopped, None, "{name}");
+                assert_eq!(result.stdout, b"ready\n", "{name}");
+            }
+        }
+    }
+}
+
+/// An output that ends with what can be the start of the line of the shell
+/// is complete, also if the line never comes.
+#[test]
+fn no_byte_is_held_back_at_the_end() {
+    for shell in shells("held") {
+        let name = shell.name;
+        let ready = shell.file("ready");
+        let script = format!(
+            "printf 'waiting for the server'; : >'{}'; sleep 60",
+            ready.display()
+        );
+        with_deadline(2, |seconds| {
+            let _ = fs::remove_file(&ready);
+            let (machine, _) = shell.machine(&[]);
+            let clock = SystemClock::new();
+            let mut seen = Vec::new();
+            let result = machine.exec(
+                &request(&script),
+                &within(&clock, Some(seconds)),
+                &mut |_, bytes| seen.extend_from_slice(bytes),
+            );
+            let Some(result) = started(result).filter(|_| ready.exists()) else {
+                return false;
+            };
+            assert_eq!(result.stopped, Some(Code::TIMEOUT), "{name}: {result:?}");
+            assert_eq!(result.stdout, b"waiting for the server", "{name}");
+            assert_eq!(seen, result.stdout, "{name}: the events");
+            true
+        });
+
+        // The shell ends with the program, and so does what passes the
+        // output on. The pause gives it the time to do that.
+        with_deadline(1, |seconds| {
+            let (machine, _) = shell.machine(&[]);
+            let script = format!("printf 'waiting for the server'; sleep {seconds}; kill -KILL 0");
+            let result = exec(&machine, &request(&script)).unwrap();
+            assert_eq!(result.fate, Fate::Gone, "{name}: {result:?}");
+            if result.stdout.is_empty() {
+                return false;
+            }
+            assert_eq!(result.stdout, b"waiting for the server", "{name}");
+            true
+        });
+    }
+}
+
+/// The type of the sessions below: a machine that waits as long as its second
+/// part says.
+struct Road(&'static SessionInfo, i64);
+
+static ROAD_INFO: SessionInfo = SessionInfo {
+    contract: "test",
+    name: "road",
+    settings: &[],
+    via: None,
+    profile: Profile::Argument(0),
+    reconnect: true,
+    concurrent: true,
+};
+static ROAD: Road = Road(&ROAD_INFO, 60 * SECOND);
+static SHORT_ROAD: Road = Road(&ROAD_INFO, 5 * SECOND);
+
+impl SessionType for Road {
+    fn info(&self) -> &'static SessionInfo {
+        self.0
+    }
+
+    fn open(&self, _: &Bound, _: Below<'_>, _: &Watch<'_>, _: &Means) -> Opened {
+        unreachable!("the provider of the test opens every session")
+    }
+
+    fn reconnect_timeout(&self, _: &Bound) -> Option<i64> {
+        Some(self.1)
+    }
+}
+
+/// Opens every session to the machine of one line.
+struct Roads {
+    path: String,
+    line: Arc<Line>,
+    /// The failures of the next openings.
+    failures: Mutex<VecDeque<Option<Code>>>,
+}
+
+struct Way(Posix);
+
+impl Connection for Way {
+    fn machine(&self) -> &dyn Machine {
+        &self.0
+    }
+
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl Provider for Roads {
+    fn open(&self, _: &'static dyn SessionType, _: &Bound, _: Below<'_>, _: &Watch<'_>) -> Opened {
+        let failure = self.failures.lock().unwrap().pop_front().flatten();
+        let transport = Arc::clone(&self.line) as Arc<dyn Transport>;
+        let connection = match failure {
+            Some(code) => Err(Failure::new(
+                code,
+                Progress::NotStarted,
+                "the test fails it",
+            )),
+            None => Ok(Arc::new(Way(Posix::new(&self.path, transport))) as Arc<dyn Connection>),
+        };
+        Opened {
+            machine: self.path.clone(),
+            connection,
+        }
+    }
+}
+
+/// The openings and the waits of a run.
+#[derive(Default)]
+struct Lines(Vec<String>);
+
+impl Sink for Lines {
+    fn event(&mut self, event: &Told<'_>) {
+        match event {
+            Told::Opening { .. } => self.0.push("opening".to_owned()),
+            Told::Waiting { wait, .. } => self.0.push(format!("waiting {}s", wait / SECOND)),
+            _ => {}
+        }
+    }
+}
+
+impl Shell {
+    /// Runs `script` with one try over a session of the type `ty`.
+    fn run(
+        &self,
+        ty: &'static Road,
+        script: &str,
+        plans: &[Plan],
+        failures: &[Option<Code>],
+    ) -> (RunResult, Vec<String>) {
+        let (_, line) = self.machine(plans);
+        let roads = Roads {
+            path: self.name.to_owned(),
+            line,
+            failures: Mutex::new(failures.iter().copied().collect()),
+        };
+        let step = Invocation::new(&EXEC, at(2))
+            .arg("cmd", lit(at(2), strs(&["sh", "-c", script])))
+            .unwrap()
+            .policy(Policy::Attempts, lit(at(2), Value::int(1)))
+            .target(SessionAddr::Row {
+                outward: 0,
+                index: 0,
+            });
+        let bind = Binding {
+            row: 0,
+            pos: at(1),
+            args: Vec::new(),
+        };
+        let mut seq = Sequence::new(0, vec![Step::Session(bind), Step::Invoke(step)]);
+        seq.sessions = vec![SessionRow::new(SessionKind::Managed, "web", Some(ty))];
+        let clock = SystemClock::new();
+        let mut sink = Lines::default();
+        let mut env = Env {
+            clock: &clock,
+            sink: &mut sink,
+            mode: &Run,
+            target: &Local,
+            provider: &roads,
+            settings: Settings::default(),
+            terminal: &rcl_rt::terminal::NoTerminal,
+            run: engine::RunInfo::default(),
+        };
+        let result = engine::run(&program(seq), &mut env, Vec::new());
+        (result, sink.0)
+    }
+}
+
+fn failed(result: &RunResult) -> (Code, String) {
+    let error = result.error.as_ref().expect("the run failed");
+    (error.code, error.message.to_string())
+}
+
+/// Nobody knows how far a program came whose shell was ended with it, so
+/// nothing starts it again.
+#[test]
+fn a_program_that_is_gone_does_not_start_again() {
+    for shell in shells("again") {
+        let runs = shell.file("runs");
+        let script = format!("echo run >>'{}'; sleep 0.3; kill -KILL 0", runs.display());
+        let (result, lines) = shell.run(&ROAD, &script, &[], &[]);
+        let (code, message) = failed(&result);
+        assert_eq!(code, Code::CONNECTION_LOST, "{}: {message}", shell.name);
+        assert!(message.contains("is not there any longer"), "{message}");
+        assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n", "{lines:?}");
+    }
+}
+
+/// A machine that accepts each login and then says nothing about the program
+/// has the time of the session, once.
+#[test]
+fn a_machine_that_only_accepts_the_login_ends_the_wait() {
+    for shell in shells("silent") {
+        let runs = shell.file("runs");
+        let script = format!("echo run >>'{}'; echo ready; sleep 2", runs.display());
+        let mut plans = vec![Plan::Pass, Plan::Cut("ready\n".into())];
+        plans.extend(vec![Plan::Never; 1000]);
+        let start = Instant::now();
+        let (result, lines) = shell.run(&SHORT_ROAD, &script, &plans, &[]);
+        assert!(start.elapsed() < HANG, "{:?}", start.elapsed());
+        let (code, message) = failed(&result);
+        assert_eq!(code, Code::CONNECTION_LOST, "{}: {message}", shell.name);
+        let why = "it accepts the login, but did not answer within 5s";
+        assert!(message.contains(why), "{message}");
+        // After the third question the next pause would be too long.
+        let want = [
+            "opening",
+            "opening",
+            "waiting 1s",
+            "opening",
+            "waiting 3s",
+            "opening",
+        ];
+        assert_eq!(lines, want, "{}", shell.name);
+        assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n");
+    }
+}
+
+/// The session below the one of the program was lost too, which only the
+/// opening shows. That is no reason to give the program up.
+#[test]
+fn a_loss_while_the_session_opens_again_is_one_more_try() {
+    for shell in shells("below") {
+        let script = "echo ready; sleep 0.5; echo done; exit 3";
+        let plans = [Plan::Pass, Plan::Cut("ready\n".into())];
+        let lost = Some(Code::CONNECTION_LOST);
+        let (result, _) = shell.run(&ROAD, script, &plans, &[None, lost, None]);
+        let (code, message) = failed(&result);
+        assert_eq!(
+            code,
+            Code::UNACCEPTED_EXIT_CODE,
+            "{}: {message}",
+            shell.name
+        );
+
+        // It ends when the sessions do not come back.
+        let (result, lines) = shell.run(&ROAD, script, &plans, &[&[None][..], &[lost; 9]].concat());
+        let (code, message) = failed(&result);
+        assert_eq!(code, Code::CONNECTION_LOST, "{}: {message}", shell.name);
+        assert_eq!(lines.len(), 5, "{lines:?}");
     }
 }

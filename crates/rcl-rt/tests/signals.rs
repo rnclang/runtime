@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -54,6 +55,22 @@ fn main() {
     println!("test a_signal_ends_a_program_that_waits_for_its_arguments ... ok");
     a_program_ends_although_a_call_on_a_file_never_returns();
     println!("test a_program_ends_although_a_call_on_a_file_never_returns ... ok");
+    the_record_does_not_wait_for_the_collector();
+    println!("test the_record_does_not_wait_for_the_collector ... ok");
+}
+
+/// Lets the program of `command` start as a shell without job control starts
+/// one behind `&`: with `SIGINT` and `SIGQUIT` ignored.
+fn behind(command: &mut Command) -> &mut Command {
+    // SAFETY: the function runs in the child between fork and exec, and calls
+    // only signal(2), which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+            Ok(())
+        })
+    }
 }
 
 /// Runs `sh -c 'echo $$ > pidfile; exec sleep 300'` as the one step of a
@@ -75,7 +92,7 @@ fn program(pidfile: &Path, argv: &[OsString]) -> i32 {
 }
 
 /// Runs a scenario with an output whose hook `always` writes to the file
-/// `mark` how `SIGPIPE` ended a process.
+/// `mark` how `SIGPIPE`, `SIGINT` and `SIGQUIT` ended a process.
 fn piped(mark: &OsString, argv: &[OsString]) -> i32 {
     // SAFETY: SIG_DFL is the handler of the system, and the program has one
     // thread. The start code of Rust ignores the signal; the `main` of a
@@ -88,7 +105,10 @@ fn piped(mark: &OsString, argv: &[OsString]) -> i32 {
             .unwrap();
         Arc::new(Sequence::new(0, vec![Step::Invoke(exec)]))
     };
-    let killed = format!("sh -c 'kill -PIPE $$'; echo $? > '{}'", mark.display());
+    let killed = format!(
+        "for s in PIPE INT QUIT; do sh -c \"kill -$s \\$\\$; echo lives\"; echo $?; done > '{}'",
+        mark.display()
+    );
     let group = Invocation::group(exec("exit 0"), Pos(0)).always(exec(&killed));
     let program = Program {
         positions: vec![Position::new("main.rcl", 1, 1)],
@@ -204,7 +224,8 @@ fn a_program_ends_although_a_call_on_a_file_never_returns() {
 
 /// A pipe without a reader is no signal to cancel, so the run goes on
 /// without the output, and its hooks run (execution.md, section 4). The
-/// processes of the run have the default action for `SIGPIPE`.
+/// processes of the run have the default action for `SIGPIPE`, and for the
+/// signals that the program was started to ignore.
 fn a_run_goes_on_when_nobody_reads_its_outputs() {
     let mark = std::env::temp_dir().join(format!("rcl-signals-pipe-{}", std::process::id()));
     let closed = || Stdio::from(std::io::pipe().unwrap().1);
@@ -216,7 +237,7 @@ fn a_run_goes_on_when_nobody_reads_its_outputs() {
     ];
     for (argv, runs) in rows {
         let _ = std::fs::remove_file(&mark);
-        let status = Command::new(std::env::current_exe().unwrap())
+        let status = behind(&mut Command::new(std::env::current_exe().unwrap()))
             .env("RUNCIL_HISTORY", "off")
             .arg("--pipes")
             .arg(&mark)
@@ -227,8 +248,9 @@ fn a_run_goes_on_when_nobody_reads_its_outputs() {
             .unwrap();
         assert_eq!(status.code(), Some(0), "{argv:?}: {status:?}");
         let ended = std::fs::read_to_string(&mark).ok();
-        let sigpipe = format!("{}\n", 128 + libc::SIGPIPE);
-        assert_eq!(ended, runs.then_some(sigpipe), "{argv:?}: the hook");
+        let signals = [libc::SIGPIPE, libc::SIGINT, libc::SIGQUIT];
+        let codes = signals.map(|signal| format!("{}\n", 128 + signal)).concat();
+        assert_eq!(ended, runs.then_some(codes), "{argv:?}: the hook");
     }
     let _ = std::fs::remove_file(&mark);
 }
@@ -238,10 +260,68 @@ fn alive(pid: libc::pid_t) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// The record has the end of the run while the program still waits for a
+/// collector that does not answer (rnclang/runtime#374). A signal ends that
+/// wait.
+fn the_record_does_not_wait_for_the_collector() {
+    let dir = std::env::temp_dir().join(format!("rcl-signals-record-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mark = std::env::temp_dir().join(format!("rcl-signals-mark-{}", std::process::id()));
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let mut history = OsString::from("--history=");
+    history.push(&dir);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .env(
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .env("OTEL_EXPORTER_OTLP_TIMEOUT", "300000")
+        .arg("--pipes")
+        .arg(&mark)
+        .arg("--otlp")
+        .arg(history)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ended = || {
+        let files = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        let texts = files.filter_map(|file| std::fs::read_to_string(file.path()).ok());
+        texts
+            .into_iter()
+            .any(|text| text.contains(r#""record":"end""#))
+    };
+    let start = Instant::now();
+    while !ended() {
+        assert!(start.elapsed() < HANG, "the record has no end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(child.try_wait().unwrap().is_none(), "nothing waited");
+    let program = libc::pid_t::try_from(child.id()).unwrap();
+    // SAFETY: kill(2) takes plain integers.
+    assert_eq!(unsafe { libc::kill(program, libc::SIGTERM) }, 0);
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > HANG {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the signal did not end the wait");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    let progress = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{progress}");
+    assert!(progress.contains("did not get"), "{progress}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&mark);
+}
+
 fn a_signal_cancels_the_run_and_ends_its_processes() {
     let pidfile = std::env::temp_dir().join(format!("rcl-signals-{}", std::process::id()));
     let _ = std::fs::remove_file(&pidfile);
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = behind(&mut Command::new(std::env::current_exe().unwrap()))
         .env("RUNCIL_HISTORY", "off")
         .arg("--program")
         .arg(&pidfile)

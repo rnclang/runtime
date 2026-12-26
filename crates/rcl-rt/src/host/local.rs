@@ -707,6 +707,7 @@ impl Local {
             stdin: Vec::new(),
             name: request.name.clone(),
             keep: None,
+            without: request.without,
         };
         let what = || match &request.workdir {
             Some(dir) => say!("the start of {} in {}", called, public(dir)),
@@ -835,7 +836,7 @@ impl Local {
             ))
         };
         let mut command = Command::new(&program);
-        without_secrets(&mut command);
+        own_environment(&mut command, request.without);
         command
             .args(&request.cmd[1..])
             .envs(request.env.iter().map(|(k, v)| (k, v)))
@@ -844,7 +845,7 @@ impl Local {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         own_session(&mut command);
-        empty_signal_mask(&mut command);
+        own_signals(&mut command);
         without_shell(&mut command, name)
             .map_err(|e| start_failed(say!("{} cannot be started: {}", called, e)))?;
         caller.check()?;
@@ -882,11 +883,11 @@ impl Network for Local {
     }
 }
 
-/// Leaves the variables `RUNCIL_SECRET_…` out of the environment that a
-/// process inherits (operations.md, section 3.2). A built program removes
-/// them from its own environment as well; this keeps them from a process
-/// of a host that embeds a program.
-pub(crate) fn without_secrets(command: &mut Command) {
+/// Leaves the variables `RUNCIL_SECRET_…` and those of `without` out of the
+/// environment that a process inherits (operations.md, section 3.2). A built
+/// program removes them from its own environment as well; this keeps them
+/// from a process of a host that embeds a program.
+pub(crate) fn own_environment(command: &mut Command, without: &[&str]) {
     for (key, _) in std::env::vars_os() {
         if key
             .as_encoded_bytes()
@@ -895,17 +896,28 @@ pub(crate) fn without_secrets(command: &mut Command) {
             command.env_remove(key);
         }
     }
+    for key in without {
+        command.env_remove(key);
+    }
 }
 
-/// Gives the process of `command` an empty signal mask. The signal thread
+/// Gives the process of `command` an empty signal mask, and the default
+/// action of the signals that a person ends a program with. The signal thread
 /// of a program blocks the signals that cancel a run, and a child inherits
-/// the mask, so without this SIGTERM would not end it.
-pub(crate) fn empty_signal_mask(command: &mut Command) {
+/// the mask, so without this SIGTERM would not end it. A shell without job
+/// control starts a program behind `&` with SIGINT and SIGQUIT ignored, and a
+/// child inherits that too. SIGHUP stays as it is, for nohup.
+pub(crate) fn own_signals(command: &mut Command) {
     // SAFETY: the function runs in the child between fork and exec, and
-    // calls only sigemptyset(3) and sigprocmask(2), which are
+    // calls only signal(2), sigemptyset(3) and sigprocmask(2), which are
     // async-signal-safe.
     unsafe {
         command.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             let mut empty: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&raw mut empty);
             if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) != 0 {

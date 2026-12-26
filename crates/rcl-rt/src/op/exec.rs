@@ -196,6 +196,7 @@ pub(crate) fn process(
         workdir: args.get(WORKDIR).as_str().map(str::to_owned),
         stdin: as_bytes(args.get(STDIN)).unwrap_or_default().to_vec(),
         name: Some(name.clone()),
+        without: cx.without,
         // A process that only reads runs again after a loss, and a part of
         // an input would look like all of it (sessions.md, section 5.4).
         keep: cx
@@ -226,6 +227,11 @@ pub(crate) fn process(
     {
         let kept = std::mem::take(&mut **kept);
         result = session.resume(kept, cx.deadline, cx.output);
+    }
+    if let (Ok(result), Some(session)) = (&result, cx.session)
+        && matches!(result.fate, Fate::Away(_) | Fate::Gone | Fate::Short)
+    {
+        session.unseen();
     }
     let result = match result {
         Ok(result) => result,

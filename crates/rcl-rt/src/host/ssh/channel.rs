@@ -22,7 +22,6 @@ use std::future::{Future, poll_fn};
 use std::io::Read;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,7 +31,7 @@ use russh::{ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf, S
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use super::{Background, Connection, stream};
+use super::{Background, Connection, Leaving, stream};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::posix::{Channel, Event, Input, POLL, Stop, Transport, not_started};
@@ -306,6 +305,7 @@ impl Transport for Connection {
             done: false,
             stop: Some(stop),
             kernel: open.kernel.clone(),
+            leaving: Arc::clone(&open.leaving),
         }))
     }
 
@@ -330,6 +330,9 @@ fn size(msg: &ChannelMsg) -> u32 {
     u32::try_from(n.min(HELD_MAX)).unwrap_or(u32::MAX)
 }
 
+/// Whether the machine closed a channel, or its connection ended.
+pub(super) type Closed = tokio::sync::watch::Receiver<bool>;
+
 /// Moves the messages of a channel into its queue as the connection gives
 /// them. When the reader is gone, `room` is closed, and the task drops what
 /// comes until the channel ends. Sets `closed` at the end.
@@ -337,7 +340,7 @@ async fn drain(
     mut read: ChannelReadHalf,
     held: mpsc::UnboundedSender<ChannelMsg>,
     room: Arc<Semaphore>,
-    closed: Arc<AtomicBool>,
+    closed: tokio::sync::watch::Sender<bool>,
 ) {
     while let Some(msg) = read.wait().await {
         let n = size(&msg);
@@ -352,10 +355,10 @@ async fn drain(
             room.close();
         }
         if last {
-            closed.store(true, Ordering::Release);
+            closed.send_replace(true);
         }
     }
-    closed.store(true, Ordering::Release);
+    closed.send_replace(true);
 }
 
 /// The queue of a channel, which its task fills.
@@ -368,15 +371,15 @@ pub(super) struct Held {
     /// The output that the queue may still take.
     room: Arc<Semaphore>,
     /// Whether the machine closed the channel.
-    closed: Arc<AtomicBool>,
+    closed: Closed,
 }
 
 impl Held {
     pub(super) fn new(background: &Arc<Background>, read: ChannelReadHalf) -> Held {
         let room = Arc::new(Semaphore::new(HELD_MAX));
-        let closed = Arc::new(AtomicBool::new(false));
+        let (close, closed) = tokio::sync::watch::channel(false);
         let (sender, messages) = mpsc::unbounded_channel();
-        let task = drain(read, sender, Arc::clone(&room), Arc::clone(&closed));
+        let task = drain(read, sender, Arc::clone(&room), close);
         background.handle.spawn(task);
         Held {
             background: Arc::clone(background),
@@ -410,7 +413,7 @@ impl Held {
     /// queue can still hold what came before. A write has to ask this: it
     /// waits for new window, and none comes after the end.
     pub(super) fn closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        *self.closed.borrow()
     }
 
     /// Takes no more output. The task drops what the machine still sends.
@@ -475,6 +478,8 @@ struct SshChannel {
     stop: Option<tokio::sync::watch::Sender<()>>,
     /// The kernel of the machine, for the numbers of signals.
     kernel: String,
+    /// The channels that the connection waits for.
+    leaving: Arc<Leaving>,
 }
 
 impl SshChannel {
@@ -531,6 +536,11 @@ impl Channel for SshChannel {
         self.done = true;
         self.stop = None;
         self.held.close();
+    }
+
+    fn leave(self: Box<Self>) {
+        self.leaving.add(self.held.closed.clone());
+        self.detach();
     }
 }
 

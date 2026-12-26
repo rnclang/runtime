@@ -44,6 +44,13 @@ pub(super) fn watch(canceler: Arc<Canceler>) {
         // The signals keep their default action.
         return;
     }
+    // A shell without job control starts a program behind `&` with SIGINT
+    // ignored. macOS drops such a signal, also for a thread that waits for it.
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: SIG_DFL is the action of the system, and the signal is
+        // blocked, so it ends nothing.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
     std::thread::spawn(move || {
         loop {
             let mut signal = 0;

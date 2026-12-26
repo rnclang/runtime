@@ -1572,8 +1572,7 @@ fn scrub_environment(options: &Options) {
 /// writes no record of the run.
 ///
 /// It does not change the environment of the process, which belongs to the
-/// host. So a host that passes `--otlp` keeps the variables of
-/// [`otlp::PRIVATE`] from the processes of the scenario itself.
+/// host.
 #[allow(clippy::too_many_arguments)] // One parameter for each thing a host replaces.
 pub fn run_with(
     program_name: &str,
@@ -1587,6 +1586,9 @@ pub fn run_with(
     style: Style,
 ) -> i32 {
     let clock = SystemClock::new();
+    // An argument can have this text as its value. Then only sudo misses the
+    // variables, without a need.
+    let without = private(argv.iter().any(|arg| arg == "--otlp"));
     let status = run_on(
         &clock,
         &Tty::controlling(),
@@ -1596,7 +1598,7 @@ pub fn run_with(
         params,
         argv,
         target,
-        &Direct::default(),
+        &Direct::without(without),
         outside,
         program_name,
         None,
@@ -1825,6 +1827,22 @@ fn run_bound(
     // the scenario there, for the case to compare.
     let mut report = (options.dry_run && written == Written::Json)
         .then(|| Report::new(&options.tags).verbose(options.verbose));
+    let without = private(otlp.is_some());
+    // The record is outside of the export: it has the end of the run at once,
+    // and not after the last wait for the collector, and the collector gets
+    // what goes wrong with the record.
+    let mut exported;
+    if let Some(config) = otlp {
+        let root = Root {
+            run: &run,
+            entry: &entry,
+            dry_run: options.dry_run,
+            tags: &options.tags,
+            labels: &options.labels,
+        };
+        exported = Export::start(sink, clock, config, &root);
+        sink = &mut exported;
+    }
     let mut recorded;
     let mut warnings = Vec::new();
     if let Some(history) = history.filter(|_| !options.dry_run)
@@ -1843,18 +1861,6 @@ fn run_bound(
         recorded = Recorded::start(sink, &dir, days, &start, &mut warnings);
         sink = &mut recorded;
     }
-    let mut exported;
-    if let Some(config) = otlp {
-        let root = Root {
-            run: &run,
-            entry: &entry,
-            dry_run: options.dry_run,
-            tags: &options.tags,
-            labels: &options.labels,
-        };
-        exported = Export::start(sink, clock, config, &root);
-        sink = &mut exported;
-    }
     let time = run.started;
     let selection = selected.and_then(|s| s.warning.as_ref());
     for message in warnings.iter().chain(selection) {
@@ -1864,6 +1870,7 @@ fn run_bound(
     let settings = Settings {
         run_handlers,
         reconnect: options.reconnect,
+        without,
         ..Settings::default()
     };
     let mode: &dyn Mode = if options.dry_run { &DryRun } else { &Run };
@@ -1918,6 +1925,12 @@ fn run_bound(
         },
         RunStatus::Failed => failed,
     }
+}
+
+/// The variables with the headers for the collector, which no process of a
+/// run with `--otlp` gets (otlp.md, section 1).
+fn private(otlp: bool) -> &'static [&'static str] {
+    if otlp { &otlp::PRIVATE } else { &[] }
 }
 
 /// The code of a run over hosts, if the program holds it.

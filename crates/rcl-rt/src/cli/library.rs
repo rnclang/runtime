@@ -14,7 +14,8 @@ use std::panic::resume_unwind;
 use super::secrets::{self, Kind, Outside};
 use super::{
     About, ArgError, Bound, Chosen, Events, Input, Options, Origin, Output, Parameter, Written,
-    bind_over, choose, describe, exit, over_hosts, run_bound, signals, tag_names, with_secrets,
+    bind_over, choose, describe, exit, over_hosts, private, run_bound, signals, tag_names,
+    with_secrets,
 };
 use crate::clock::SystemClock;
 use crate::engine::{Program, RunInfo};
@@ -164,7 +165,7 @@ pub fn perform(
         Output {
             program_name: "",
             target: machine,
-            provider: &Direct::default(),
+            provider: &Direct::without(private(chosen.otlp.is_some())),
             terminal: &NoTerminal,
             stdout: &mut output,
             stderr: &mut events,
@@ -210,8 +211,8 @@ fn prepare(
         ""
     });
     let mut argv = Vec::new();
-    for option in &request.options {
-        match checked(option) {
+    for (at, option) in request.options.iter().enumerate() {
+        match checked(at + 1, option) {
             Ok(option) => argv.push(OsString::from(option)),
             Err(e) => errors.push(e),
         }
@@ -249,10 +250,11 @@ fn prepare(
     })
 }
 
-/// The text of an option that a library takes.
-fn checked(option: &[u8]) -> Result<&str, ArgError> {
+/// The text of an option that a library takes, the one with the number
+/// `place`.
+fn checked(place: usize, option: &[u8]) -> Result<&str, ArgError> {
     let Ok(text) = std::str::from_utf8(option) else {
-        return Err(ArgError::new("an option is not valid UTF-8"));
+        return Err(ArgError::new(format!("option {place} is not valid UTF-8")));
     };
     let (name, value) = match text.split_once('=') {
         Some((name, value)) => (name, Some(value)),
@@ -261,7 +263,12 @@ fn checked(option: &[u8]) -> Result<&str, ArgError> {
     let known = OPTIONS
         .iter()
         .find(|(known, _)| name.strip_prefix("--") == Some(known));
-    // The value of an unknown option can be a secret, so no message has it.
+    // A value can be a secret, so no message has it, also if it is a text of
+    // its own.
+    if !name.starts_with("--") {
+        let what = format!("option {place} does not start with --");
+        return Err(ArgError::new(what));
+    }
     let wrong = |what: &str| Err(ArgError::new(format!("the option {name} {what}")));
     match (known, value) {
         (None, _) => wrong("is none of a library"),

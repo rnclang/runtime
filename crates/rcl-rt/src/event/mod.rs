@@ -496,6 +496,10 @@ pub trait Sink: Send {
     fn beat(&mut self, now: Timestamp) {
         let _ = now;
     }
+
+    /// The run is over. A sink that does something before it passes
+    /// [`Event::End`] on calls this first.
+    fn over(&mut self) {}
 }
 
 /// Two sinks that both receive every event, the first one first. The output

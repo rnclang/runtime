@@ -157,6 +157,12 @@ pub trait Channel: Send {
 
     /// Lets the command run to its end, without a reader.
     fn detach(self: Box<Self>) {}
+
+    /// The same for a command that is about to end: the connection stays open
+    /// for it for a short time.
+    fn leave(self: Box<Self>) {
+        self.detach();
+    }
 }
 
 /// Whether a start must end now: the code of the reason, or `None` to go on.

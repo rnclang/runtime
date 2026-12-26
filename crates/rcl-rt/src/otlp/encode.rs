@@ -92,6 +92,9 @@ pub(super) trait Signal: Send + 'static {
     /// The noun of messages, for a number of them.
     fn noun(n: u64) -> &'static str;
 
+    /// The bytes of its texts: about what it needs in memory.
+    fn size(&self) -> usize;
+
     /// The field `resourceSpans` or `resourceLogs` with `batch`.
     fn request(common: &Common, batch: &[Self]) -> Vec<u8>
     where
@@ -103,9 +106,28 @@ pub(super) trait Signal: Send + 'static {
         Self: Sized;
 }
 
+/// The bytes of the texts of `attrs`.
+fn size(attrs: &Attrs) -> usize {
+    let one = |attr: &Attr| match attr {
+        Attr::Str(text) => text.len(),
+        Attr::List(texts) => texts.iter().map(String::len).sum(),
+        Attr::Int(_) | Attr::Bool(_) => 0,
+    };
+    attrs
+        .iter()
+        .map(|(name, attr)| name.len() + one(attr))
+        .sum()
+}
+
 impl Signal for Span {
     fn noun(n: u64) -> &'static str {
         if n == 1 { "span" } else { "spans" }
+    }
+
+    fn size(&self) -> usize {
+        let events: usize = self.events.iter().map(|e| size(&e.attrs)).sum();
+        let error = self.error.as_ref().map_or(0, String::len);
+        self.state.len() + self.name.len() + size(&self.attrs) + events + error
     }
 
     fn request(common: &Common, batch: &[Span]) -> Vec<u8> {
@@ -120,6 +142,10 @@ impl Signal for Span {
 impl Signal for Record {
     fn noun(n: u64) -> &'static str {
         if n == 1 { "log record" } else { "log records" }
+    }
+
+    fn size(&self) -> usize {
+        self.body.len() + size(&self.attrs)
     }
 
     fn request(common: &Common, batch: &[Record]) -> Vec<u8> {
