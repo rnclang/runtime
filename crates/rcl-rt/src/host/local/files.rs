@@ -3,7 +3,8 @@
 //!
 //! `write` replaces a file by its steps, in this order: compare; a new file
 //! next to the target that only the user of the session can read; the
-//! content; the owner and the group; the final mode; the SELinux label;
+//! content; the ACL and the extended attributes of the old file (`kept`);
+//! the owner and the group; the final mode; the SELinux label;
 //! the command of `validate`; a flush of the new file; the copy for
 //! `backup`; the rename over the target. Content from a reader is compared
 //! after it was written to the new file. The rename is the point of
@@ -29,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::aside::{Caller, PIECE};
-use super::{Local, ids};
+use super::{Local, ids, kept};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{
@@ -52,6 +53,9 @@ pub enum Step {
     Create,
     /// It gets the content.
     Content,
+    /// It gets the ACL and the extended attributes of the file that it
+    /// replaces.
+    Attributes,
     /// It gets the owner and the group.
     Owner,
     /// It gets the final mode.
@@ -595,6 +599,7 @@ pub(super) fn write(
         let new = New {
             target: &target,
             old: None,
+            attributes: Attributes::Directory,
             uid: wanted.uid,
             gid: wanted.gid,
             mode: wanted
@@ -631,6 +636,7 @@ pub(super) fn write(
     let new = New {
         target: &target,
         old: Some(&old),
+        attributes: Attributes::Of(&target),
         uid: wanted.uid.or(Some(old.uid())),
         gid: wanted.gid.or(Some(old.gid())),
         mode: wanted.mode.unwrap_or(old.mode() & 0o7777),
@@ -759,10 +765,22 @@ struct Backup<'a> {
     private: bool,
 }
 
+/// Where the ACL and the extended attributes of a new file come from.
+#[derive(Clone, Copy)]
+enum Attributes<'a> {
+    /// The directory: its default ACL, if it has one.
+    Directory,
+    /// Nowhere: the file has none.
+    None,
+    /// The file with this path.
+    Of(&'a Path),
+}
+
 /// A file that takes the place of `target`.
 struct New<'a> {
     target: &'a Path,
     old: Option<&'a Metadata>,
+    attributes: Attributes<'a>,
     uid: Option<u32>,
     gid: Option<u32>,
     mode: u32,
@@ -770,8 +788,8 @@ struct New<'a> {
     /// with that of the target yet.
     unseen: bool,
     /// Whether this is the copy for `backup`. Its mode was chosen for its
-    /// owner and its group, so a copy that cannot get them stays for the
-    /// user of the session alone.
+    /// ACL, its owner and its group, so a copy that cannot get them stays for
+    /// the user of the session alone.
     copy: bool,
 }
 
@@ -820,6 +838,33 @@ impl New<'_> {
             return Ok(Written::default());
         }
 
+        let kept = match self.attributes {
+            Attributes::Directory => Ok(()),
+            Attributes::None => step(Step::Attributes, temp).and_then(|()| kept::clear(&temp.file)),
+            Attributes::Of(path) => {
+                step(Step::Attributes, temp).and_then(|()| kept::keep(path, &temp.file))
+            }
+        };
+        let private = match kept {
+            Ok(()) => false,
+            Err(_) if self.copy => {
+                // The mode `0o600` takes every right of what is left of it.
+                let _ = kept::clear(&temp.file);
+                true
+            }
+            Err(e) => {
+                return Err(system_with(
+                    Code::PERMISSION_DENIED,
+                    &e,
+                    say!(
+                        "give the ACL and the extended attributes of {} to",
+                        public(target.display())
+                    ),
+                    &temp.path,
+                ));
+            }
+        };
+
         let owned = step(Step::Owner, temp).and_then(|()| {
             let now = temp.file.metadata()?;
             let uid = self.uid.filter(|u| *u != now.uid());
@@ -830,7 +875,8 @@ impl New<'_> {
             Ok(())
         });
         let mode = match owned {
-            Ok(()) => self.mode,
+            Ok(()) if !private => self.mode,
+            Ok(()) => 0o600,
             Err(_) if self.copy => 0o600,
             Err(e) => {
                 return Err(system(
@@ -923,8 +969,10 @@ fn before(sys: &dyn System, step: Step, path: &Path, caller: &Caller) -> io::Res
 /// Copies the old content of `target` to `backup.path`, as a write of its
 /// own: a new file next to it, flushed, then renamed. A path that is a
 /// link or another kind of entry is not written through. The copy gets the
-/// owner, the group and the mode of the old file, and none of a copy that is
-/// there already, so nobody can read it who could not read the old file. It
+/// ACL, the owner, the group and the mode of the old file, and none of a copy
+/// that is there already, so nobody can read it who could not read the old
+/// file. Without the ACL its mode would say something else: the bits of the
+/// group are then the mask of the ACL. It
 /// never gets a bit above `0o777`: a set-user-ID program that its user wrote
 /// would run with the rights of whoever the copy belongs to.
 fn copy(
@@ -981,6 +1029,11 @@ fn copy(
     let new = New {
         target: path,
         old: old.as_ref(),
+        attributes: if backup.private {
+            Attributes::None
+        } else {
+            Attributes::Of(target)
+        },
         uid: (!backup.private).then(|| copied.uid()),
         gid: (!backup.private).then(|| copied.gid()),
         mode: if backup.private {

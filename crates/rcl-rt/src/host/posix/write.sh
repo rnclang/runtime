@@ -2,11 +2,11 @@
 # input, rcl_size bytes, through a new file next to it. With rcl_new, the
 # script receive.sh made that file already, and the input is empty. rcl_old is
 # 1 if a file is replaced. The steps: the new file, which only the user of the
-# session can read; its content; the owner rcl_user and the group rcl_group,
-# if any; the mode rcl_mode; the SELinux label of the old file; the command of
-# validate in "$@", if rcl_val is 1; a flush; the copy of the old file to
-# rcl_bk, if set, with the owner and group rcl_bkown, if any, and the mode
-# rcl_bkmode; mv. Nothing after mv fails: the label of a new path and the
+# session can read; its content; the ACL and the extended attributes of the old
+# file; the owner rcl_user and the group rcl_group, if any; the mode rcl_mode;
+# the SELinux label of the old file; the command of validate in "$@", if
+# rcl_val is 1; a flush; the copy of the old file to rcl_bk, if set, with its
+# ACL and the owner and group rcl_bkown, if any, and the mode rcl_bkmode; mv. Nothing after mv fails: the label of a new path and the
 # flush of the directory give warnings.
 rcl_nt= rcl_bt=
 trap rcl_drop EXIT
@@ -20,6 +20,9 @@ if [ -z "$rcl_nt" ]; then
 	rcl_temp "$rcl_p" "$rcl_dd"
 	rcl_nt=$rcl_t rcl_t=
 	cat >"$rcl_nt" || rcl_fail 5204 'cannot get its content in a new file'
+fi
+if [ "$rcl_old" = 1 ]; then
+	rcl_keep "$rcl_p" "$rcl_nt" || rcl_fail 5202 'cannot give its ACL to a new file'
 fi
 rcl_info "$rcl_nt" || rcl_fail 5204 'cannot be examined'
 [ "$rcl_z" = "$rcl_size" ] || rcl_fail 5204 'did not get its whole content: the input ended early'
@@ -63,8 +66,12 @@ if [ -n "$rcl_bk" ]; then
 	cat "$rcl_p" >"$rcl_bt" || rcl_fail 5204 'cannot be copied to backup'
 	rcl_info "$rcl_bt" || rcl_fail 5204 'cannot be copied to backup'
 	[ "$rcl_z" = "$rcl_osize" ] || rcl_fail 5204 'changed while it was copied to backup'
-	# The mode is for this owner and this group. A copy that cannot get them
-	# stays for the user of the session alone.
+	# The mode is for this ACL, this owner and this group. A copy that cannot
+	# get them stays for the user of the session alone.
+	if [ -z "$rcl_bkown" ] || ! rcl_keep "$rcl_p" "$rcl_bt" 2>/dev/null; then
+		rcl_clear "$rcl_bt" 2>/dev/null
+		rcl_bkmode=0600
+	fi
 	if [ -n "$rcl_bkown" ] && [ "$rcl_ug" != "$rcl_bkown" ]; then
 		rcl_user=${rcl_bkown%:*} rcl_group=${rcl_bkown#*:}
 		rcl_chown "$rcl_bt" 2>/dev/null || rcl_bkmode=0600
