@@ -203,6 +203,68 @@ rcl_chown() {
 	esac
 	chown "$rcl_user${rcl_group:+:}$rcl_group" "$1"
 }
+# rcl_acl PATH: whether the file at PATH has an ACL. On Linux without getfacl, ls
+# says it, but not the one of BusyBox.
+rcl_acl() {
+	rcl_variant
+	if [ "$rcl_v" = b ]; then
+		[ -n "$(ls -lde "$1" | rcl_entries)" ]
+		return
+	fi
+	if command -v getfacl >/dev/null 2>&1; then
+		[ -n "$(getfacl -cps "$1" 2>/dev/null)" ]
+		return
+	fi
+	case $(ls -ld "$1" 2>/dev/null) in
+	??????????+*) return 0 ;;
+	esac
+	return 1
+}
+# rcl_clear PATH: takes away the ACL that PATH has from its directory. A file
+# system without ACLs can refuse that, so it is done only if there is one.
+rcl_clear() {
+	rcl_acl "$1" || return 0
+	if [ "$rcl_v" = b ]; then chmod -N "$1"; else setfacl -b "$1"; fi
+}
+# rcl_entries: the entries of an ACL of macOS, from the output of ls -lde. A
+# line of an entry is " 0: user:daemon allow read".
+rcl_entries() {
+	while IFS= read -r rcl_l; do
+		case $rcl_l in ' '*[0-9]': '*) printf '%s\n' "${rcl_l#*: }" ;; esac
+	done
+}
+# rcl_keep FROM TO: gives the new file TO the extended attributes and the ACL
+# of FROM. The ACL of Linux gives no user a right until chmod sets its mask
+# and the rights of the others, and a file on macOS has the same ACL at the
+# end. It comes before chown, which takes the capabilities of a program away
+# that cp can have copied. The cp of BusyBox copies no attributes.
+rcl_keep() {
+	rcl_variant
+	if [ "$rcl_v" = b ]; then
+		rcl_a=$(ls -lde "$1" | rcl_entries)
+		if [ -n "$rcl_a" ]; then
+			printf '%s\n' "$rcl_a" | chmod -E "$2"
+		else
+			rcl_clear "$2"
+		fi
+		return
+	fi
+	if cp --attributes-only --preserve=xattr "$1" "$2" 2>/dev/null; then
+		# Without its file xattr.conf, cp can copy the ACL as an attribute.
+		chmod 0600 "$2" || return
+	fi
+	rcl_acl "$1" || {
+		rcl_clear "$2"
+		return
+	}
+	rcl_a=$(getfacl -cpE "$1") || return
+	printf '%s\n' "$rcl_a" | while IFS= read -r rcl_l; do
+		case $rcl_l in
+		mask::* | other::*) printf '%s::---\n' "${rcl_l%%:*}" ;;
+		*) printf '%s\n' "$rcl_l" ;;
+		esac
+	done | setfacl --set-file=- "$2"
+}
 # rcl_blind MODE: whether the owner of a file with MODE, four digits, may not
 # read it. sync has to open a file, so for such a mode it comes before chmod.
 rcl_blind() {

@@ -10,13 +10,14 @@
 # every command, and only root can read the certificate store.
 set -eu
 if command -v apk >/dev/null; then
-    apk add -q openssh-server sudo
+    apk add -q acl attr openssh-server sudo
     adduser -D rcl
     ssh-keygen -A >/dev/null
 else
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq --no-install-recommends openssh-server sudo >/dev/null
+    apt-get install -y -qq --no-install-recommends \
+        acl attr openssh-server sudo >/dev/null
     useradd -m -s /bin/bash rcl
     # bash reads this file also for a command that sshd starts.
     printf '%s\n' 'echo Welcome to the machine' 'echo mind the disk >&2' \
