@@ -203,9 +203,14 @@ rcl_chown() {
 	esac
 	chown "$rcl_user${rcl_group:+:}$rcl_group" "$1"
 }
-# rcl_acl PATH: whether the file at PATH on Linux has an ACL. Without getfacl,
-# ls says it, but not the one of BusyBox.
+# rcl_acl PATH: whether the file at PATH has an ACL. On Linux without getfacl, ls
+# says it, but not the one of BusyBox.
 rcl_acl() {
+	rcl_variant
+	if [ "$rcl_v" = b ]; then
+		[ -n "$(ls -lde "$1" | rcl_entries)" ]
+		return
+	fi
 	if command -v getfacl >/dev/null 2>&1; then
 		[ -n "$(getfacl -cps "$1" 2>/dev/null)" ]
 		return
@@ -215,14 +220,11 @@ rcl_acl() {
 	esac
 	return 1
 }
-# rcl_clear PATH: takes away the ACL that PATH has from its directory.
+# rcl_clear PATH: takes away the ACL that PATH has from its directory. A file
+# system without ACLs can refuse that, so it is done only if there is one.
 rcl_clear() {
-	rcl_variant
-	if [ "$rcl_v" = b ]; then
-		chmod -N "$1"
-	elif rcl_acl "$1"; then
-		setfacl -b "$1"
-	fi
+	rcl_acl "$1" || return 0
+	if [ "$rcl_v" = b ]; then chmod -N "$1"; else setfacl -b "$1"; fi
 }
 # rcl_entries: the entries of an ACL of macOS, from the output of ls -lde. A
 # line of an entry is " 0: user:daemon allow read".
@@ -243,7 +245,7 @@ rcl_keep() {
 		if [ -n "$rcl_a" ]; then
 			printf '%s\n' "$rcl_a" | chmod -E "$2"
 		else
-			chmod -N "$2"
+			rcl_clear "$2"
 		fi
 		return
 	fi

@@ -18,7 +18,9 @@ pub(super) fn keep(from: &Path, to: &File) -> io::Result<()> {
     system::acl(&from, to)
 }
 
-/// Takes away the ACL that `to` has from its directory.
+/// Takes away the ACL that `to` has from its directory. Most files have none,
+/// and a file system without ACLs can refuse the call, so it is made only for
+/// one that is there.
 pub(super) fn clear(to: &File) -> io::Result<()> {
     system::clear(to)
 }
@@ -155,9 +157,15 @@ mod system {
     }
 
     pub(super) fn clear(to: &File) -> io::Result<()> {
+        let fd = to.as_raw_fd();
+        // SAFETY: the name is a C string, and the call with the length 0
+        // writes nothing.
+        let len = unsafe { libc::fgetxattr(fd, ACL.as_ptr(), std::ptr::null_mut(), 0) };
+        if len < 0 {
+            return Ok(());
+        }
         // SAFETY: the name is a C string.
-        let rc = unsafe { libc::fremovexattr(to.as_raw_fd(), ACL.as_ptr()) };
-        if_any(done(rc)).map(|_| ())
+        done(unsafe { libc::fremovexattr(fd, ACL.as_ptr()) })
     }
 
     #[cfg(test)]
@@ -210,6 +218,7 @@ mod system {
     unsafe extern "C" {
         fn acl_init(count: libc::c_int) -> Acl;
         fn acl_get_file(path: *const libc::c_char, kind: libc::c_int) -> Acl;
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> Acl;
         fn acl_set_fd_np(fd: libc::c_int, acl: Acl, kind: libc::c_int) -> libc::c_int;
         fn acl_free(acl: Acl) -> libc::c_int;
         fn xattr_preserve_for_intent(
@@ -295,15 +304,20 @@ mod system {
     }
 
     pub(super) fn clear(to: &File) -> io::Result<()> {
+        // SAFETY: the descriptor is open, and the ACL is freed once.
+        unsafe {
+            let there = acl_get_fd_np(to.as_raw_fd(), EXTENDED);
+            if there.is_null() {
+                return Ok(());
+            }
+            acl_free(there);
+        }
         // SAFETY: the call takes any number.
         let empty = unsafe { acl_init(0) };
         if empty.is_null() {
             return Err(io::Error::last_os_error());
         }
-        match give(to, empty) {
-            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(()),
-            given => given,
-        }
+        give(to, empty)
     }
 
     /// Sets the ACL and frees it.
