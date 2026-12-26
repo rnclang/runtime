@@ -1586,6 +1586,9 @@ pub fn run_with(
     style: Style,
 ) -> i32 {
     let clock = SystemClock::new();
+    // An argument can have this text as its value. Then only sudo misses the
+    // variables, without a need.
+    let without = private(argv.iter().any(|arg| arg == "--otlp"));
     let status = run_on(
         &clock,
         &Tty::controlling(),
@@ -1595,7 +1598,7 @@ pub fn run_with(
         params,
         argv,
         target,
-        &Direct::default(),
+        &Direct::without(without),
         outside,
         program_name,
         None,

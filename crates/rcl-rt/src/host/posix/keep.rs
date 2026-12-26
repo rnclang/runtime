@@ -190,6 +190,17 @@ impl Tail {
         }
         all
     }
+
+    /// What was held back of an output that ended without the line. The
+    /// program printed it, unless a part of the mark is there that no program
+    /// knows.
+    fn rest(&mut self) -> Vec<u8> {
+        let mut held = std::mem::take(&mut self.held);
+        if held.len() > super::call::MARK.len() {
+            held.clear();
+        }
+        held
+    }
 }
 
 /// What a call knows about its kept program.
@@ -225,11 +236,11 @@ impl Keeping {
         tail.take(&self.start, bytes)
     }
 
-    /// What was held back of an output that ended without the line.
+    /// See [`Tail::rest`].
     pub(super) fn rest(&mut self, stream: Stream) -> Vec<u8> {
         match stream {
-            Stream::Stdout => std::mem::take(&mut self.out.held),
-            Stream::Stderr => std::mem::take(&mut self.err.held),
+            Stream::Stdout => self.out.rest(),
+            Stream::Stderr => self.err.rest(),
         }
     }
 
@@ -344,6 +355,21 @@ mod tests {
             out.extend(tail.take(START, piece));
         }
         (out, tail.told)
+    }
+
+    #[test]
+    fn the_start_of_the_line_is_no_output_either() {
+        let rows: [(&[u8], &[u8]); 4] = [
+            (b"for the server", b"r"),
+            (b"rclmark-", b"rclmark-"),
+            (b"ok\nrclmark-0", b""),
+            (b"ok\nrclmark-0123 end", b""),
+        ];
+        for (text, rest) in rows {
+            let mut tail = Tail::default();
+            tail.take(START, text);
+            assert_eq!(tail.rest(), rest, "{}", text.escape_ascii());
+        }
     }
 
     #[test]

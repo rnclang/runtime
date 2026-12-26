@@ -87,7 +87,11 @@ pub trait Clock: Send + Sync {
     /// How many requests to cancel the run came. Those after the second
     /// change nothing in [`Clock::cancellation`].
     fn requests(&self) -> u64 {
-        0
+        match self.cancellation() {
+            Cancellation::Running => 0,
+            Cancellation::Canceled(_) => 1,
+            Cancellation::Aborted(_) => 2,
+        }
     }
 
     /// Waits as [`Clock::sleep`] does, for a step of the cleanup that the

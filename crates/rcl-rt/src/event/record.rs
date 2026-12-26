@@ -450,6 +450,9 @@ impl Sink for Recorded<'_> {
     /// event `end`, which stays the last one (events.md, section 7).
     fn event(&mut self, event: &Event<'_>) {
         self.unwritten |= matches!(event, Event::Unwritten { .. });
+        if let Event::End { .. } = event {
+            self.sink.over();
+        }
         self.write(event);
         self.sink.event(event);
     }

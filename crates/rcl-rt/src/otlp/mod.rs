@@ -57,6 +57,8 @@ pub struct Export<'a> {
     root: Span,
     /// The steps that have started and not ended.
     open: HashMap<Key, Span>,
+    /// The requests to cancel the run that came before it was over.
+    requests: Option<u64>,
 }
 
 impl<'a> Export<'a> {
@@ -121,6 +123,7 @@ impl<'a> Export<'a> {
             logs: config.logs.map(|t| Lane::start(t, common)),
             ids,
             open: HashMap::new(),
+            requests: None,
         }
     }
 
@@ -301,9 +304,9 @@ impl<'a> Export<'a> {
         }
         self.finish(root);
         let until = Instant::now() + self.wait;
-        // A signal that came before does not end this wait, and any that
-        // comes now does.
-        let before = self.clock.requests();
+        // A signal that came during the run does not end this wait, and any
+        // that came later does.
+        let before = self.requests.unwrap_or_else(|| self.clock.requests());
         let stop = || self.clock.requests() != before;
         // Both lanes send at the same time.
         if let Some(lane) = &self.spans {
@@ -441,6 +444,10 @@ impl Sink for Export<'_> {
 
     fn beat(&mut self, now: Timestamp) {
         self.sink.beat(now);
+    }
+
+    fn over(&mut self) {
+        self.requests = Some(self.clock.requests());
     }
 }
 

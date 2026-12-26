@@ -130,6 +130,9 @@ pub(super) struct Call {
     keeping: Option<Keeping>,
 }
 
+/// The start that all marks have.
+pub(super) const MARK: &str = "rclmark-";
+
 /// A mark that is new for each call.
 pub(in crate::host) fn mark() -> String {
     let nanos = SystemTime::now()
@@ -138,7 +141,7 @@ pub(in crate::host) fn mark() -> String {
     // Each `RandomState` has keys of its own, which the system seeds.
     let a = RandomState::new().hash_one(nanos);
     let b = RandomState::new().hash_one((nanos, a));
-    format!("rclmark-{a:016x}{b:016x}")
+    format!("{MARK}{a:016x}{b:016x}")
 }
 
 /// The position of the first `needle` in `haystack`.

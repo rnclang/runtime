@@ -61,7 +61,7 @@ impl Sudo {
         if let Some(password) = password
             && (password.contains(&b'\n')
                 || password.contains(&b'\r')
-                || password.starts_with(b"rclmark-"))
+                || password.starts_with(MARK))
         {
             return Err(Failure::new(
                 Code::ELEVATION_FAILED,

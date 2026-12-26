@@ -301,6 +301,15 @@ fn the_record_does_not_wait_for_the_collector() {
     let program = libc::pid_t::try_from(child.id()).unwrap();
     // SAFETY: kill(2) takes plain integers.
     assert_eq!(unsafe { libc::kill(program, libc::SIGTERM) }, 0);
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > HANG {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the signal did not end the wait");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let output = child.wait_with_output().unwrap();
     let progress = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{progress}");
