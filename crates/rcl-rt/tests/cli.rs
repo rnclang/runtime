@@ -16,7 +16,7 @@ use rcl_rt::event::record::Sources;
 use rcl_rt::event::text::Style;
 use rcl_rt::host::scripted::{ExecEntry, Scripted};
 use rcl_rt::op::EXEC;
-use rcl_rt::value::{Type, notation};
+use rcl_rt::value::{Type, Value, notation};
 use rcl_rt::{Code, EvalError, Pos};
 
 fn ty(text: &str) -> Type {
@@ -1007,6 +1007,12 @@ fn exit_statuses() {
 /// `--progress` takes the place of what standard error is.
 #[test]
 fn the_progress_can_be_for_a_terminal_that_is_somewhere_else() {
+    // A terminal rewrites a titled step even when NO_COLOR disables colors.
+    let mut titled = program();
+    let Step::Invoke(step) = &mut titled.scenario.seq.steps[0] else {
+        unreachable!()
+    };
+    step.title = Some(Expr::new(Pos(0), |_, _| Ok(Value::str("Deploy"))));
     let terminal = Style::detect(true, None);
     let rows: [(&[&str], Style, bool); 6] = [
         (&[], Style::default(), false),
@@ -1016,7 +1022,7 @@ fn the_progress_can_be_for_a_terminal_that_is_somewhere_else() {
         (&["--progress", "lines"], terminal, false),
         (&["--progress=terminal", "--events=json"], terminal, false),
     ];
-    for (options, style, escapes) in rows {
+    for (options, style, rewrites) in rows {
         let words = [options, &["--", "deploy"]].concat();
         let argv: Vec<OsString> = words.iter().map(OsString::from).collect();
         let params = [Parameter {
@@ -1027,7 +1033,7 @@ fn the_progress_can_be_for_a_terminal_that_is_somewhere_else() {
         let mut err = Vec::new();
         let status = cli::run_with(
             "app",
-            &program(),
+            &titled,
             &params,
             &argv,
             &machine,
@@ -1037,7 +1043,17 @@ fn the_progress_can_be_for_a_terminal_that_is_somewhere_else() {
             style,
         );
         assert_eq!(status, exit::SUCCESS, "{options:?}");
-        assert_eq!(err.contains(&0x1b), escapes, "{options:?} {style:?}");
+        let progress = String::from_utf8(err).unwrap();
+        assert_eq!(
+            progress.contains("\r\x1b[2K"),
+            rewrites,
+            "{options:?} {style:?}"
+        );
+        assert_eq!(
+            progress.contains("running"),
+            rewrites,
+            "{options:?} {style:?}"
+        );
     }
 }
 
