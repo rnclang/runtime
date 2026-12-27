@@ -81,6 +81,17 @@ impl Deferred {
         self.scopes.len() == 1 && self.frames.is_empty()
     }
 
+    /// Whether it is a handler of the scope of `new`, or one that this scope
+    /// got, and stands before `new`, or else after it. The scope has those
+    /// that it got first, and then its own ones as it declares them.
+    pub fn beside(&self, new: &Deferred, before: bool) -> bool {
+        let scope = &new.scopes[0];
+        if Arc::ptr_eq(&self.scopes[0], scope) {
+            return (self.index < new.index) == before;
+        }
+        before && self.scopes.iter().any(|s| Arc::ptr_eq(s, scope))
+    }
+
     /// Whether both are the same handler of the same execution of its scope.
     pub fn same(&self, other: &Deferred) -> bool {
         self.index == other.index && Arc::ptr_eq(&self.scopes[0], &other.scopes[0])
