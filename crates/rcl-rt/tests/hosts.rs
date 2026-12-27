@@ -552,7 +552,7 @@ fn the_error_of_the_run_is_that_of_the_first_host() {
         // the wrapper is no frame.
         (
             format!("  a: {{vars: {{{OK}, run: fail}}}}\n  b: {{vars: {{{OK}, check: 5301}}}}\n"),
-            r#""error":{"code":"RCL5101","message":"exit code 1","at":"site.rcl:2:1"}"#,
+            r#""error":{"code":"RCL5101","message":"no answer from a","at":"site.rcl:2:1"}"#,
         ),
     ];
     for (hosts, want) in rows {
