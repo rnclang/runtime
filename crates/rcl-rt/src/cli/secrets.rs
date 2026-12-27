@@ -18,7 +18,7 @@
 //! and all that cannot be obtained are reported together.
 
 use std::cell::Cell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 
 use super::descriptors::{self, Closed};
@@ -35,6 +35,13 @@ use crate::value::{Type, Value, notation};
 /// the scenario does not get them, and neither does it get a variable that
 /// `--secret-env` names (operations.md, section 3.2).
 pub const ENV_PREFIX: &str = "RUNCIL_SECRET_";
+
+/// Variables a local command never inherits, even in a run without secrets.
+pub(crate) fn private_variable(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(ENV_PREFIX.as_bytes())
+        || name == "VAULT_TOKEN"
+        || name == "VAULT_SECRET_ID"
+}
 
 /// A source that an option of the command line gives a secret.
 #[derive(Clone, Debug, PartialEq, Eq)]

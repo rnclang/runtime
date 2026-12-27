@@ -210,6 +210,12 @@ fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
     let read_fd = read.as_raw_fd();
     let mut command = command(&dir);
     command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUNCIL_HISTORY", "off")
+        .env("VAULT_TOKEN", "test-token")
+        .env("VAULT_SECRET_ID", "test-id")
+        .env("VAULT_NAMESPACE", "test-space")
         .args(["--secret-fd", "token=3"])
         .env("RUNCIL_SECRET_token", "the-variable-loses")
         .env("RUNCIL_SECRET_other", "never-passed-on");
@@ -234,6 +240,9 @@ fn a_secret_from_a_descriptor_reaches_the_process_and_no_variable_does() {
     let env = read("env");
     assert!(env.contains("TOKEN=from-the-descriptor"), "{env}");
     assert!(!env.contains("RUNCIL_SECRET_"), "{env}");
+    assert!(!env.contains("VAULT_TOKEN="));
+    assert!(!env.contains("VAULT_SECRET_ID="));
+    assert!(env.contains("VAULT_NAMESPACE=test-space"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -545,6 +545,31 @@ fn the_description_has_the_options_of_a_library() {
     assert_eq!(again.bytes, out.bytes, "the text is made once");
 }
 
+/// A library filters commands without changing the environment of the host.
+#[test]
+fn vault_login_stays_with_the_library_host() {
+    const NAME: &str = "vault_login_stays_with_the_library_host";
+    if std::env::var_os("RCL_VAULT_TEST_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("RCL_VAULT_TEST_CHILD", "1")
+            .env("VAULT_TOKEN", "test-token")
+            .env("VAULT_SECRET_ID", "test-id")
+            .env("VAULT_NAMESPACE", "test-space")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (status, result, _) = perform(
+        r#"test -z "${VAULT_TOKEN+x}${VAULT_SECRET_ID+x}" && test "$VAULT_NAMESPACE" = test-space"#,
+        &[],
+    );
+    assert_eq!(status, 0, "{result}");
+    assert_eq!(std::env::var("VAULT_TOKEN").as_deref(), Ok("test-token"));
+    assert_eq!(std::env::var("VAULT_SECRET_ID").as_deref(), Ok("test-id"));
+}
+
 /// The headers for the collector often hold a token. The run reads them, and
 /// no process of it gets them, while the environment of the host stays.
 #[test]
