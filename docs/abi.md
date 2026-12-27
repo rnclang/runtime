@@ -632,7 +632,7 @@ at all: the generator writes it for `true` only.
 | `notify` | | The table of the handler | After the step succeeded with `changed` true. One row for each handler that the step names |
 | `each` | The collection, a list or a map | | First, with the frame of the step whose three slots are Missing. The step is repeated for every element |
 | `concurrency` | `int` of at least 1 | | After `each`. Of the iterations; for a group without `each`, of its steps, after its policies |
-| `maxFailures` | `int` of at least 1 | | With `concurrency`. After so many failures no further iteration or step starts |
+| `maxFailures` | `int` of at least 1 | | With `concurrency`. After so many failures no further iteration or step starts. With `each`, an iteration whose failure `policy.allowFail` tolerates counts too |
 | `on` | | | A group. The target of its steps, its handlers and its hooks: a row around the group, or a managed row of the `steps` of the group itself. At most once |
 | `target` | | | An invocation. The session before the head: an operation works on it, and a module has it as the target of its sequence. At most once |
 | `using` | | | A module invocation. One row for each required row of the module, in the order of those rows. A null `session` is the target of the step |

@@ -467,6 +467,8 @@ pub(super) struct Tally {
     /// the collection.
     pub collects: bool,
     pub given: Given,
+    /// The failure of the last execution, if `allowFail` covered it.
+    pub tolerated: Option<Fault>,
 }
 
 /// What a dry run found in the steps inside an operation that is a module,
@@ -500,6 +502,7 @@ impl Tally {
             inside: Inside::default(),
             collects: false,
             given: Given::default(),
+            tolerated: None,
         }
     }
 

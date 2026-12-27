@@ -137,6 +137,8 @@ struct Host {
     /// The plays that have the host and did not end there yet, by their
     /// indexes.
     plays: Vec<usize>,
+    /// The play in which the host failed. The later plays leave it out.
+    failed: Option<usize>,
     /// Whether one that ended changed the host.
     changed: bool,
     outcome: Option<Outcome>,
@@ -185,6 +187,7 @@ impl<'a> Hosts<'a> {
         };
         let hosts = selection.hosts.into_iter().map(|row| Host {
             plays: of(&row.name),
+            failed: None,
             changed: false,
             row,
             passed: false,
@@ -213,10 +216,14 @@ impl<'a> Hosts<'a> {
         if *step.at == self.check {
             return Some(index);
         }
-        self.runs.iter().position(|at| at == step.at)?;
-        // Every other group has the hosts that passed, in their order.
-        let mut passed = (0..self.hosts.len()).filter(|&i| self.hosts[i].passed);
-        passed.nth(index)
+        let play = self.runs.iter().position(|at| at == step.at)?;
+        // Every other group has the hosts that passed and did not fail in an
+        // earlier play, in their order.
+        let mut left = (0..self.hosts.len()).filter(|&i| {
+            let host = &self.hosts[i];
+            host.passed && host.failed.is_none_or(|failed| failed >= play)
+        });
+        left.nth(index)
     }
 
     /// Passes the event of a step on, with the step as the other sinks see
@@ -292,6 +299,7 @@ impl<'a> Hosts<'a> {
             }
             _ => Outcome::Failed,
         };
+        self.hosts[host].failed = play;
         let error = self.placed(host, error.clone());
         self.known(time, host, outcome, Some(error));
     }
@@ -852,6 +860,24 @@ mod tests {
             let got = lines(&plays, &ends, error);
             assert_eq!(got, want.join("\n") + "\n", "{name}");
         }
+        // With a higher limit the second play goes on without web1. Its first
+        // iteration is web2.
+        let plays = [play(&["web1", "web2"]), play(&["web1", "web2"])];
+        let ends = [
+            End {
+                error: Some(&error),
+                ..end(&first, 0, "completed")
+            },
+            end(&first, 1, "unchanged"),
+            end(&second, 0, "completed"),
+        ];
+        let ends: Vec<_> = passed().into_iter().chain(ends).collect();
+        let want = [
+            r#"host "name":"web1","outcome":"failed","error":{"code":"RCL5101"}}"#,
+            r#"host "name":"web2","outcome":"changed"}"#,
+            r#"end "status":"failed","duration":"0s","error":{"code":"RCL5101","message":"the command failed","at":"site.yml:3:1"}}"#,
+        ];
+        assert_eq!(lines(&plays, &ends, Some(&error)), want.join("\n") + "\n");
     }
 
     /// A host needs the parameters of its own plays only.

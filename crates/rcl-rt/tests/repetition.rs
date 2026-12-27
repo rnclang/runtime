@@ -334,6 +334,46 @@ fn two_failures_allowed_before_the_end() {
     assert_eq!(calls(&events), ["ping a", "ping b", "ping c"]);
 }
 
+/// With a limit, `allowFail` tolerates fewer failures than the limit. When as
+/// many iterations have failed, no further one starts, and the step fails with
+/// the first of them. Other failures count with the tolerated ones.
+#[test]
+fn a_limit_for_tolerated_failures() {
+    // exec ["ping", s] as probes, for a, b, c and d, where a and c fail:
+    //     maxFailures: limit
+    //     policy.allowFail: true, or s == "c"
+    let all = ["ping a", "ping b", "ping c", "ping d"];
+    let step = |limit: Option<i64>, only_c: bool| {
+        let covered = Expr::new(at(7), move |_, f| {
+            let name = f.get(0, ELEMENT_SLOT).as_str().unwrap_or_default();
+            Ok(Value::bool(!only_c || name == "c"))
+        });
+        let step = ping_each(at(4), 0, |_| 0, |s| s == "a" || s == "c")
+            .each(lit(at(5), strs(&["a", "b", "c", "d"])))
+            .policy(Policy::AllowFail, covered);
+        match limit {
+            Some(n) => step.max_failures(lit(at(6), Value::int(n))),
+            None => step,
+        }
+    };
+    for (limit, only_c, ran, status) in [
+        (None, false, 4, RunStatus::Success),
+        (Some(3), false, 4, RunStatus::Success),
+        (Some(2), false, 3, RunStatus::Failed),
+        (Some(1), false, 1, RunStatus::Failed),
+        // The failure of a is not tolerated, so the step fails anyway.
+        (Some(3), true, 4, RunStatus::Failed),
+        (Some(2), true, 3, RunStatus::Failed),
+    ] {
+        let (result, events) = execute(&program(seq(0, vec![step(limit, only_c)])));
+        assert_eq!(result.status, status, "{limit:?} {only_c}");
+        assert_eq!(calls(&events), all[..ran], "{limit:?} {only_c}");
+        if status == RunStatus::Failed {
+            assert_eq!(error(&result), "RCL5101 main.rcl:4:1");
+        }
+    }
+}
+
 #[test]
 fn a_limit_outside_its_range() {
     // concurrency: n with n = 0, maxFailures: 0, and a concurrency of -1
