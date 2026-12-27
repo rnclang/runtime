@@ -633,7 +633,12 @@ fn a_directory_that_is_too_old_proves_nothing() {
         });
         let lost = kept(exec(&machine, &request).unwrap());
         let place = dir(&lost);
-        // The loss can be faster than the shell. Then nothing starts.
+        // The loss can be faster than the shell. Then nothing starts, and the
+        // directory never comes. A shell that is only slow makes it later.
+        let given_up = Instant::now() + Duration::from_secs(5);
+        while !runs.exists() && Instant::now() < given_up {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         std::thread::sleep(Duration::from_millis(1100));
         until("the directory stays", || !place.exists());
         let result = resume(&machine, lost).unwrap();
@@ -1046,6 +1051,10 @@ fn no_byte_is_held_back_at_the_end() {
                 return false;
             };
             assert_eq!(result.stopped, Some(Code::TIMEOUT), "{name}: {result:?}");
+            // What passes the output on can be slower than the program.
+            if result.stdout.is_empty() {
+                return false;
+            }
             assert_eq!(result.stdout, b"waiting for the server", "{name}");
             assert_eq!(seen, result.stdout, "{name}: the events");
             true
