@@ -704,3 +704,70 @@ fn a_worker_that_panics() {
         "the run did not end with the panic of its worker"
     );
 }
+
+/// Iterations at the same time give their deferred handlers in the order of
+/// the collection, whichever of them ends first. Steps of a group at the same
+/// time give them in the order of the source.
+#[test]
+fn deferred_handlers_come_in_the_order_of_the_collection() {
+    let module = |concurrency: Option<i64>| {
+        // param name
+        // handler restart: ping name
+        // ping name (a takes 3 s, b 2 s, c 1 s): notify: restart
+        let name = |depth| var(at(20), depth, 0);
+        let slow = Expr::new(at(21), |_, f| {
+            let secs = match f.get(1, 0).as_str() {
+                Some("a") => 3,
+                Some("b") => 2,
+                _ => 1,
+            };
+            Ok(Value::duration(secs * SECOND))
+        });
+        let write = Invocation::new(&PING, at(21))
+            .arg("name", name(1))
+            .and_then(|i| i.arg("time", slow))
+            .and_then(|i| i.arg("changed", lit(at(21), Value::TRUE)))
+            .unwrap()
+            .notify(0, 0);
+        let restart = ping(at(23), name(2), 0, false);
+        let body = seq(1, vec![write]).handler("restart", at(22), Arc::new(seq(0, vec![restart])));
+        let module = Module {
+            name: "web".into(),
+            file: "web.rcl".into(),
+            params: vec![Param::new("name", 0)],
+            seq: Arc::new(body),
+            operation: false,
+            timeout: None,
+            once: false,
+            manages: None,
+        };
+        let of = Invocation::module(Arc::new(module), at(1)).defer_handlers();
+        match concurrency {
+            Some(n) => of.concurrency(lit(at(2), Value::int(n))),
+            None => of,
+        }
+    };
+    let all = strs(&["a", "b", "c"]);
+    let each = |n| {
+        let step = module(Some(n)).arg("name", element(at(3))).unwrap();
+        vec![step.each(lit(at(4), all.clone()))]
+    };
+    let steps = ["a", "b", "c"]
+        .map(|name| {
+            module(None)
+                .arg("name", lit(at(3), Value::str(name)))
+                .unwrap()
+        })
+        .to_vec();
+    let group = Invocation::group(Arc::new(seq(0, steps)), at(5))
+        .concurrency(lit(at(6), Value::int(3)))
+        .defer_handlers();
+    for steps in [each(1), each(3), vec![group]] {
+        let (result, events) = execute(&program(seq(0, steps)));
+        assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+        let mut pings = calls(&events);
+        pings.retain(|call| call.starts_with("ping"));
+        assert_eq!(pings.len(), 6, "{pings:#?}");
+        assert_eq!(pings[3..], ["ping a", "ping b", "ping c"]);
+    }
+}

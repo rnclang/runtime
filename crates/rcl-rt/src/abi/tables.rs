@@ -105,7 +105,7 @@ pub const SESSION_UNDECLARED: usize = 2;
 /// The keys of [`RclProp::key`] by name: the optional parts of a step, as
 /// the source spells them, and the sequences that a step holds
 /// (design/runtime.md, section 13.2).
-pub const PROPERTIES: [(&str, usize); 22] = [
+pub const PROPERTIES: [(&str, usize); 23] = [
     ("when", PROP_WHEN),
     ("title", PROP_TITLE),
     ("output", PROP_OUTPUT),
@@ -128,6 +128,7 @@ pub const PROPERTIES: [(&str, usize); 22] = [
     ("on", PROP_ON),
     ("target", PROP_TARGET),
     ("using", PROP_USING),
+    ("deferHandlers", PROP_DEFER_HANDLERS),
 ];
 
 const PROP_WHEN: usize = 0;
@@ -152,6 +153,7 @@ const PROP_MAX_FAILURES: usize = 18;
 const PROP_ON: usize = 19;
 const PROP_TARGET: usize = 20;
 const PROP_USING: usize = 21;
+const PROP_DEFER_HANDLERS: usize = 22;
 
 /// The keys that a step of each kind can have.
 fn allowed(kind: usize) -> &'static [usize] {
@@ -174,6 +176,7 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_MAX_FAILURES,
             PROP_TARGET,
             PROP_USING,
+            PROP_DEFER_HANDLERS,
         ],
         KIND_GROUP => &[
             PROP_WHEN,
@@ -187,6 +190,7 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_CONCURRENCY,
             PROP_MAX_FAILURES,
             PROP_ON,
+            PROP_DEFER_HANDLERS,
         ],
         KIND_MATCH => &[PROP_SUBJECT, PROP_CASE, PROP_ELSE],
         KIND_SESSION => &[],
@@ -1247,7 +1251,12 @@ impl Loader {
             let function = !session
                 && !matches!(
                     p.key,
-                    PROP_STEPS | PROP_ON_FAILURE | PROP_ALWAYS | PROP_ELSE | PROP_NOTIFY
+                    PROP_STEPS
+                        | PROP_ON_FAILURE
+                        | PROP_ALWAYS
+                        | PROP_ELSE
+                        | PROP_NOTIFY
+                        | PROP_DEFER_HANDLERS
                 );
             assert_eq!(
                 p.seq.is_null(),
@@ -1348,8 +1357,10 @@ impl Loader {
             );
             let inv = if s.module.is_null() {
                 assert!(
-                    props.iter().all(|p| p.key != PROP_USING),
-                    "an operation has no using"
+                    props
+                        .iter()
+                        .all(|p| !matches!(p.key, PROP_USING | PROP_DEFER_HANDLERS)),
+                    "an operation has no using and no handlers"
                 );
                 // SAFETY: by the contract of the function.
                 let op = unsafe { *s.op };
@@ -1358,6 +1369,10 @@ impl Loader {
             } else {
                 // SAFETY: by the contract of the function.
                 let module = unsafe { self.module(s.module) };
+                assert!(
+                    !module.operation || props.iter().all(|p| p.key != PROP_DEFER_HANDLERS),
+                    "an operation that is a module keeps its handlers"
+                );
                 if !module.operation {
                     assert!(
                         props.iter().all(|p| !matches!(
@@ -1445,6 +1460,7 @@ impl Loader {
                 }
                 PROP_TARGET => inv.target(address(around, p.session)),
                 PROP_USING => inv.using(address(around, p.session)),
+                PROP_DEFER_HANDLERS => inv.defer_handlers(),
                 _ => inv,
             };
         }

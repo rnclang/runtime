@@ -219,6 +219,7 @@ impl Engine<'_, '_> {
                 return (r, Err(fault));
             }
         };
+        let collects = tally.collects || limits.concurrency > 1;
         let (mut done, stop) = self.work(
             elements.len(),
             limits,
@@ -233,13 +234,15 @@ impl Engine<'_, '_> {
                     index: Some(i),
                     key: e.key.as_ref(),
                 };
-                let mut tally = Tally::new();
+                let mut tally = Tally::collecting(collects);
                 let (result, end) = engine.once(inv, step, place, scope, control, &mut tally);
                 Done { result, end, tally }
             },
         );
         for d in &mut done {
-            tally.merge(std::mem::replace(&mut d.tally, Tally::new()));
+            let mut own = std::mem::replace(&mut d.tally, Tally::new());
+            tally.give(std::mem::take(&mut own.given), scope);
+            tally.merge(own);
         }
         let fault = ending(
             done.iter().filter_map(|d| d.end.as_ref().err()),
@@ -370,7 +373,7 @@ impl Engine<'_, '_> {
             Step::Value { .. } | Step::Session(_) => unreachable!("a batch holds no value rows"),
         };
         let (done, stop) = self.work(steps.len(), limits, pos, control, |engine, i| {
-            let mut tally = Tally::new();
+            let mut tally = Tally::collecting(true);
             let (result, end) = match &steps[i] {
                 Step::Invoke(inv) => engine.execute(inv, shared, scope, control, &mut tally),
                 Step::Match(m) => engine.select(m, shared, scope, control, &mut tally),
@@ -381,7 +384,7 @@ impl Engine<'_, '_> {
             Done { result, end, tally }
         });
         let mut faults = Vec::new();
-        for (step, d) in steps.iter().zip(done) {
+        for (step, mut d) in steps.iter().zip(done) {
             let slot = match step {
                 Step::Invoke(inv) => inv.slot,
                 Step::Match(m) => m.slot,
@@ -390,6 +393,7 @@ impl Engine<'_, '_> {
             if let Some(slot) = slot {
                 frame.set(slot, d.result);
             }
+            tally.give(std::mem::take(&mut d.tally.given), scope);
             tally.merge(d.tally);
             faults.extend(d.end.err());
         }

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::clock::{Cancellation, Clock, InCleanup, Waited, Watch};
 use crate::diag::Code;
 use crate::engine::control::{Composed, Control};
+use crate::engine::deferred::Given;
 use crate::engine::mode::Action;
 use crate::engine::op::SystemSession;
 use crate::engine::op::{
@@ -24,7 +25,9 @@ use crate::engine::op::{
 use crate::engine::output::Pieces;
 use crate::engine::repeat::{Limits, Place};
 use crate::engine::restart::Target;
-use crate::engine::run::{Change, Engine, Fault, Inside, Refused, Scope, SeqEnd, Tally, aggregate};
+use crate::engine::run::{
+    AtEnd, Change, Engine, Fault, Handlers, Inside, Refused, Scope, SeqEnd, Tally, aggregate,
+};
 use crate::engine::session::{Kept, Need, Ready, Session, Steps, Which};
 use crate::engine::stream::TryStreams;
 use crate::engine::{
@@ -265,6 +268,9 @@ struct TryEnd {
     /// If the try waited for a process that its machine kept (sessions.md,
     /// section 5.4): for how long the machine was away, in nanoseconds.
     waited: Option<i64>,
+    /// The handlers that the sequence of the body gives to the scope of the
+    /// step.
+    given: Given,
 }
 
 impl TryEnd {
@@ -301,6 +307,7 @@ impl TryEnd {
             inside: Inside::default(),
             stream_lost: false,
             waited: None,
+            given: Given::default(),
         }
     }
 
@@ -326,6 +333,7 @@ impl TryEnd {
         TryEnd {
             state,
             inside: end.tally.inside,
+            given: end.given,
             ..t
         }
     }
@@ -1144,6 +1152,22 @@ impl Engine<'_, '_> {
             }
         }
 
+        // The handlers of a module or a group with `deferHandlers`.
+        let mut given = std::mem::take(&mut last.given);
+        if fault.is_some() {
+            self.keep_own(&mut given);
+        }
+        let mut held = Vec::new();
+        let waits = !given.is_empty();
+        if waits {
+            if let Body::Module(_) = &inv.body {
+                given.leave(self.position(inv.pos));
+            }
+            tally.give(given, scope);
+        } else {
+            held = given.held;
+        }
+
         // 7 and 8. The hooks. A cleanup that ran inside the execution
         // bounds them, and the failure carries the end of their cleanup
         // outward. The steps of the hooks of a planned execution follow
@@ -1174,8 +1198,11 @@ impl Engine<'_, '_> {
             f.binding = false;
         }
         // The managed sessions of the steps of a group are closed after its
-        // hooks (sessions.md, section 2.4).
-        self.close_group(inv, &places);
+        // hooks (sessions.md, section 2.4), unless a handler of it waits.
+        self.close_held(&held);
+        if !waits {
+            self.close_group(inv, &places);
+        }
 
         // 9. The publication.
         let dry = DryEnd {
@@ -1946,7 +1973,10 @@ impl Engine<'_, '_> {
                     &inner,
                     Limits::ONE,
                     sessions,
-                    Which::All,
+                    AtEnd {
+                        close: Which::All,
+                        handlers: Handlers::of(inv, &m.seq),
+                    },
                 );
                 self.around = around;
                 // A run that left work out in a dry run keeps nothing.
@@ -1985,7 +2015,10 @@ impl Engine<'_, '_> {
                     &inner,
                     *limits,
                     places.group.clone(),
-                    Which::Undeclared,
+                    AtEnd {
+                        close: Which::Undeclared,
+                        handlers: Handlers::of(inv, seq),
+                    },
                 );
                 self.ended(end, bound.deadline)
             }
@@ -2049,10 +2082,13 @@ impl Engine<'_, '_> {
             } else {
                 Progress::NotStarted
             };
-            return TryEnd::failed(
-                stated(Code::TIMEOUT, progress, "the deadline passed"),
-                end.tally.changed,
-            );
+            return TryEnd {
+                given: end.given,
+                ..TryEnd::failed(
+                    stated(Code::TIMEOUT, progress, "the deadline passed"),
+                    end.tally.changed,
+                )
+            };
         }
         TryEnd::ended(end)
     }
