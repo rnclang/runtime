@@ -392,6 +392,7 @@ fn a_table_named_twice_is_loaded_once() {
 fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
     let restart = || sequence(vec![exec(cmd_restart, 9, vec![])], vec![]);
     let hook = |props| sequence(vec![exec(cmd_hook, 6, props)], vec![]);
+    let notifies = |r| sequence(vec![exec(cmd_hook, 6, vec![names("notify", r)])], vec![]);
     let module = |seq| -> &'static RclModule {
         Box::leak(Box::new(RclModule {
             name: "lib".as_ptr(),
@@ -514,6 +515,24 @@ fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
                 program(vec![step], vec![handler("r", 8, r)])
             }),
         ),
+        (
+            "a handler that notifies one before it",
+            Box::new(move || {
+                let r = restart();
+                program(
+                    vec![],
+                    vec![handler("r", 8, r), handler("b", 9, notifies(r))],
+                )
+            }),
+        ),
+        (
+            "a group in a handler that notifies one before it",
+            Box::new(move || {
+                let r = restart();
+                let nested = sequence(vec![group(3, vec![names("steps", notifies(r))])], vec![]);
+                program(vec![], vec![handler("r", 8, r), handler("b", 9, nested)])
+            }),
+        ),
     ];
     for (name, table) in &rows {
         assert!(refused(table()), "{name}");
@@ -527,6 +546,12 @@ fn the_loader_refuses_a_table_that_the_generator_does_not_write() {
     assert!(!refused(program(
         vec![group(2, vec![names("steps", body)])],
         vec![]
+    )));
+    // A handler notifies one behind it.
+    let r = restart();
+    assert!(!refused(program(
+        vec![],
+        vec![handler("b", 8, notifies(r)), handler("r", 9, r)]
     )));
 }
 

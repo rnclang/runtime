@@ -631,6 +631,13 @@ enum Entry {
     Deferred(Deferred),
 }
 
+/// A place of a list.
+struct Row {
+    entry: Entry,
+    /// It ran or runs.
+    ran: bool,
+}
+
 impl Entry {
     fn same(&self, other: &Entry) -> bool {
         match (self, other) {
@@ -641,26 +648,50 @@ impl Entry {
     }
 }
 
+/// Where `new`, which is not in the list, stands in it.
+fn place(list: &[Row], new: &Entry) -> usize {
+    let own = |after: usize| {
+        let mut rows = list.iter();
+        let at = rows.position(|row| matches!(row.entry, Entry::Own(i) if i >= after));
+        at.unwrap_or(list.len())
+    };
+    let new = match new {
+        Entry::Own(index) => return own(*index),
+        Entry::Deferred(new) => new,
+    };
+    // A handler that ran can notify another one of its scope or of a scope
+    // around it that ended too. It stands with those of that scope.
+    let near = |row: &Row, before: bool| match &row.entry {
+        Entry::Own(_) => false,
+        Entry::Deferred(other) => other.beside(new, before),
+    };
+    if let Some(at) = list.iter().rposition(|row| near(row, true)) {
+        return at + 1;
+    }
+    let after = list.iter().position(|row| near(row, false));
+    after.unwrap_or_else(|| own(0))
+}
+
 /// What a scope that is made again for a handler knows of the run of it.
 struct Again<'p> {
     /// The scope that ended, and the ended scopes around it.
     scopes: &'p [Arc<Ended>],
-    /// [`Deferred::frames`] of the handler.
+    /// [`Deferred::frames`] and [`Deferred::passed`] of the handler.
     frames: &'p [Position],
+    passed: &'p [Arc<Ended>],
     /// The scope that runs the handler.
     runner: &'p Scope<'p>,
 }
 
 /// A run of a sequence: its sessions, one for each row of its table, and
-/// the handlers that were notified, in the order of their first
-/// notification. Steps on several threads can notify, so the list has a
-/// lock.
+/// the handlers that were notified, in the order of the text. Steps on
+/// several threads can notify, so the list has a lock.
 pub(super) struct Scope<'p> {
     handlers: &'p [Handler],
-    notified: Mutex<Vec<Entry>>,
-    /// The handlers that may run in a dry run, in the order in which they
-    /// became possible (dry-run.md, section 7).
-    possible: Mutex<Vec<Entry>>,
+    notified: Mutex<Vec<Row>>,
+    /// The handlers that may run in a dry run, in the same order (dry-run.md,
+    /// section 7).
+    possible: Mutex<Vec<Row>>,
     parent: Option<&'p Scope<'p>>,
     pub sessions: Vec<Arc<Session>>,
     /// The number of frames around the frame of the sequence.
@@ -686,7 +717,10 @@ impl<'p> Scope<'p> {
         let handlers = seq.handlers.iter().enumerate();
         let notified = handlers
             .filter(|(_, handler)| run_handlers.has(handler))
-            .map(|(index, _)| Entry::Own(index))
+            .map(|(index, _)| Row {
+                entry: Entry::Own(index),
+                ran: false,
+            })
             .collect();
         Scope {
             handlers: &seq.handlers,
@@ -715,6 +749,7 @@ impl<'p> Scope<'p> {
         let again = Again {
             scopes,
             frames: &deferred.frames,
+            passed: &deferred.passed,
             runner,
         };
         Scope {
@@ -782,7 +817,7 @@ impl<'p> Scope<'p> {
         scope
     }
 
-    fn list(&self, possible: bool) -> MutexGuard<'_, Vec<Entry>> {
+    fn list(&self, possible: bool) -> MutexGuard<'_, Vec<Row>> {
         let list = if possible {
             &self.possible
         } else {
@@ -808,17 +843,24 @@ impl<'p> Scope<'p> {
                 scopes: again.scopes.to_vec(),
                 index,
                 frames: again.frames.to_vec(),
+                passed: again.passed.to_vec(),
             };
             again.runner.push(Entry::Deferred(deferred), possible);
         }
     }
 
-    /// Adds an entry to the end of a list, unless it is there.
+    /// Adds an entry to a list, unless it is there. The order of a list does
+    /// not depend on what notified first (language.md, section 27.2): the
+    /// handlers that the scope got stand in the order of the steps that gave
+    /// them, and its own ones after them, in the order of their declarations.
+    /// The same holds in each scope that ended.
     fn push(&self, entry: Entry, possible: bool) {
         let mut list = self.list(possible);
-        if !list.iter().any(|e| e.same(&entry)) {
-            list.push(entry);
+        if list.iter().any(|row| row.entry.same(&entry)) {
+            return;
         }
+        let at = place(&list, &entry);
+        list.insert(at, Row { entry, ran: false });
     }
 
     /// The scope around a step of this one that runs what the step gives: a
@@ -858,7 +900,7 @@ impl<'p> Scope<'p> {
 
     /// The indexes of its own handlers that were notified, or may run.
     pub fn own(&self, possible: bool) -> Vec<usize> {
-        let own = |e: &Entry| match e {
+        let own = |row: &Row| match &row.entry {
             Entry::Own(index) => Some(*index),
             Entry::Deferred(_) => None,
         };
@@ -868,17 +910,32 @@ impl<'p> Scope<'p> {
     /// The handlers that may run and were not notified, in their order.
     fn only_possible(&self) -> Vec<Entry> {
         let notified = self.list(false);
-        let there = |entry: &Entry| notified.iter().any(|n| n.same(entry));
+        let there = |row: &&Row| notified.iter().any(|n| n.entry.same(&row.entry));
         let possible = self.list(true);
-        possible.iter().filter(|e| !there(e)).cloned().collect()
+        let only = possible.iter().filter(|row| !there(row));
+        only.map(|row| row.entry.clone()).collect()
     }
 
-    fn get(&self, at: usize) -> Option<Entry> {
-        self.list(false).get(at).cloned()
+    /// The first handler of the list that did not run.
+    fn next(&self) -> Option<Entry> {
+        let list = self.list(false);
+        let row = list.iter().find(|row| !row.ran);
+        row.map(|row| row.entry.clone())
     }
 
-    fn rest(&self, from: usize) -> Vec<Entry> {
-        self.list(false).get(from..).unwrap_or_default().to_vec()
+    /// Says that a handler runs.
+    fn runs(&self, entry: &Entry) {
+        let mut list = self.list(false);
+        if let Some(row) = list.iter_mut().find(|row| row.entry.same(entry)) {
+            row.ran = true;
+        }
+    }
+
+    /// The handlers of the list that did not run.
+    fn rest(&self) -> Vec<Entry> {
+        let list = self.list(false);
+        let rest = list.iter().filter(|row| !row.ran);
+        rest.map(|row| row.entry.clone()).collect()
     }
 }
 
@@ -1104,13 +1161,11 @@ impl Engine<'_, '_> {
         let mut tally = Tally::collecting(matches!(at_end.handlers, Handlers::Case(true)));
         let steps = &seq.steps[from..];
         let mut result = self.steps(steps, frame, &scope, control, &mut tally, limits);
-        // The number of handlers of the list that ran or run.
-        let mut next = 0;
         let defers = matches!(at_end.handlers, Handlers::Defer(_));
         if result.is_ok() && !defers {
             // The handlers stand after the steps of their scope.
             let mut control = control.clone();
-            while let Some(entry) = scope.get(next) {
+            while let Some(entry) = scope.next() {
                 let handler = match &entry {
                     Entry::Own(index) => &seq.handlers[*index],
                     Entry::Deferred(deferred) => deferred.handler(),
@@ -1131,7 +1186,7 @@ impl Engine<'_, '_> {
                     result = Err(stop);
                     break;
                 }
-                next += 1;
+                scope.runs(&entry);
                 if tally.left_out {
                     control.after_left_out = true;
                 }
@@ -1168,7 +1223,7 @@ impl Engine<'_, '_> {
             }
         }
         if result.is_err() && !defers {
-            self.pending(seq, scope.rest(next), control);
+            self.pending(seq, scope.rest(), control);
         }
         let result = result.and_then(|()| match &seq.output {
             None => Ok(Value::MISSING),
@@ -1205,7 +1260,7 @@ impl Engine<'_, '_> {
         scope: &Scope<'_>,
         control: &Control,
     ) -> Given {
-        let notified = scope.rest(0);
+        let notified = scope.rest();
         let possible = scope.only_possible();
         if notified.is_empty() && possible.is_empty() {
             return Given::default();
@@ -1237,12 +1292,15 @@ impl Engine<'_, '_> {
                 scopes: vec![Arc::clone(&ended)],
                 index,
                 frames: Vec::new(),
+                passed: Vec::new(),
             },
             Entry::Deferred(mut deferred) => {
                 // The handler of a module needs no frame around it.
-                if !deferred.rooted() {
-                    deferred.scopes.push(Arc::clone(&ended));
-                }
+                let list = match deferred.rooted() {
+                    true => &mut deferred.passed,
+                    false => &mut deferred.scopes,
+                };
+                list.push(Arc::clone(&ended));
                 deferred
             }
         };

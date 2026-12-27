@@ -643,7 +643,7 @@ fn notes(events: &[String]) -> Vec<String> {
 }
 
 #[test]
-fn handlers_run_once_after_the_steps_in_the_order_of_notification() {
+fn handlers_run_once_after_the_steps_in_the_order_of_their_declarations() {
     // A group step notifies a handler of the file, one frame outward. The
     // handler runs at the end of the scenario, not of the group.
     let group = Invocation::group(
@@ -667,14 +667,14 @@ fn handlers_run_once_after_the_steps_in_the_order_of_notification() {
             "again",
             "unchanged",
             "last",
-            "reload",
-            "restart"
+            "restart",
+            "reload"
         ]
     );
 }
 
 #[test]
-fn a_handler_that_notifies_another_adds_it_to_the_end() {
+fn a_handler_notifies_one_behind_it() {
     let s = seq(0, vec![changing(at(1), "step").notify(0, 0)])
         .handler(
             "first",
@@ -702,8 +702,8 @@ fn a_failure_leaves_the_notified_handlers_pending() {
     assert_eq!(
         &events[events.len() - 3..],
         [
-            "handler reload main.rcl:22:1 pending web",
             "handler restart main.rcl:20:1 pending web",
+            "handler reload main.rcl:22:1 pending web",
             "end failed RCL5101 main.rcl:2:1 []",
         ]
     );
@@ -1210,7 +1210,8 @@ fn the_caller_runs_the_handlers_that_a_module_defers() {
     assert_eq!(notes(&events), ["a", "a", "b", "b", "after"]);
 }
 
-/// A handler of the caller and one of a module are in one list.
+/// The handlers of a module run before those of the caller, whatever was
+/// notified first.
 #[test]
 fn deferred_handlers_stand_in_the_list_of_the_caller() {
     let s = with_handlers(vec![
@@ -1221,7 +1222,7 @@ fn deferred_handlers_stand_in_the_list_of_the_caller() {
     let (_, events) = execute(&program(vec![], s));
     assert_eq!(
         notes(&events),
-        ["first", "module", "last", "reload", "module", "restart"]
+        ["first", "module", "last", "module", "restart", "reload"]
     );
 }
 
@@ -1282,15 +1283,15 @@ fn groups_and_cases_give_the_handlers_on() {
     );
 }
 
-/// A deferred handler of a group notifies another one of its group and then one
-/// of the file. They run in this order, although two scopes declare them.
+/// A deferred handler of a group notifies one of the file and another one of its
+/// group. The one of the group runs first.
 #[test]
-fn the_first_notification_decides_over_the_scopes() {
+fn the_handlers_of_a_group_run_before_those_of_the_file() {
     let first = seq(
         0,
         vec![
-            changing(at(11), "first").notify(1, 1),
-            changing(at(12), "first again").notify(2, 0).notify(1, 1),
+            changing(at(11), "first").notify(2, 0),
+            changing(at(12), "first again").notify(1, 1),
         ],
     );
     let body = seq(0, vec![changing(at(10), "write").notify(0, 0)])
@@ -1308,6 +1309,33 @@ fn the_first_notification_decides_over_the_scopes() {
     assert_eq!(
         notes(&events),
         ["write", "first", "first again", "second", "restart"]
+    );
+}
+
+/// A group gives a handler of an inner group and then one of a module. The
+/// first one notifies the handler of the group itself, which runs after both.
+#[test]
+fn the_own_handler_of_an_ended_group_runs_after_those_that_it_got() {
+    let inner = seq(0, vec![changing(at(11), "inner").notify(0, 0)]).handler(
+        "first",
+        at(12),
+        Arc::new(seq(0, vec![changing(at(13), "first").notify(2, 0)])),
+    );
+    let body = seq(
+        0,
+        vec![
+            Invocation::group(Arc::new(inner), at(10)).defer_handlers(),
+            writer("module", vec![]).defer_handlers(),
+        ],
+    )
+    .handler("own", at(14), Arc::new(seq(0, vec![note(at(15), "own")])));
+    let group = Invocation::group(Arc::new(body), at(2)).defer_handlers();
+    let steps = seq(0, vec![group, note(at(5), "after")]);
+    let (result, events) = execute(&program(vec![], steps));
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        notes(&events),
+        ["inner", "module", "after", "first", "module", "own"]
     );
 }
 
@@ -1371,7 +1399,8 @@ fn a_failed_group_gives_the_handlers_of_its_modules() {
     assert_eq!(handlers, ["handler own main.rcl:26:1 pending web"]);
 }
 
-/// A handler that a deferred handler notifies runs after those that wait.
+/// A handler that a deferred handler notifies runs with those of its scope,
+/// before the handlers of the caller that wait.
 #[test]
 fn a_deferred_handler_can_notify_another_of_its_scope() {
     let handler = |line, text: &str| changing(at(line), text);
@@ -1384,7 +1413,7 @@ fn a_deferred_handler_can_notify_another_of_its_scope() {
         .handler(
             "second",
             at(52),
-            Arc::new(seq(0, vec![handler(54, "second").notify(1, 0)])),
+            Arc::new(seq(0, vec![handler(54, "second")])),
         );
     let module = Module {
         name: "chain".into(),
@@ -1399,6 +1428,6 @@ fn a_deferred_handler_can_notify_another_of_its_scope() {
     let (_, events) = execute(&program(vec![], s));
     assert_eq!(
         notes(&events),
-        ["write", "last", "first", "reload", "second"]
+        ["write", "last", "first", "second", "reload"]
     );
 }

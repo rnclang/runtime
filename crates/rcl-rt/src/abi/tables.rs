@@ -914,6 +914,9 @@ struct Outer {
     steps: &'static [RclStep],
     handlers: &'static [RclHandler],
     sessions: &'static [RclSession],
+    /// How many of the handlers run before what is loaded: those up to the
+    /// one that is loaded, and none for a step.
+    ran: usize,
 }
 
 /// The sequences around a step, from the outermost to the innermost, up to
@@ -970,11 +973,13 @@ impl Loader {
             steps: parts.steps,
             handlers: parts.handlers,
             sessions: parts.sessions,
+            ran: 0,
         });
         let mut seq = Sequence::new(parts.slots, Vec::new());
         // SAFETY: by the contract of the function.
         seq.sessions = unsafe { sessions(parts.sessions, role, around) };
-        for h in parts.handlers {
+        for (index, h) in parts.handlers.iter().enumerate() {
+            around.last_mut().expect("its own row").ran = index + 1;
             assert!(
                 self.handlers.insert(h.seq as usize),
                 "two handlers have one table"
@@ -988,6 +993,7 @@ impl Loader {
             };
             seq = seq.handler(name, pos_of(h.pos), inner);
         }
+        around.last_mut().expect("its own row").ran = 0;
         // The steps of the kind `session` bind the managed rows in their
         // order, among the first rows of values (section 13.15).
         let mut managed = (0..seq.sessions.len())
@@ -1486,6 +1492,10 @@ fn level(n: usize) -> Level {
 fn resolve(around: &Around, seq: *const RclSeq) -> Notify {
     for (outward, outer) in around.iter().rev().enumerate() {
         if let Some(index) = outer.handlers.iter().position(|h| h.seq == seq) {
+            assert!(
+                index >= outer.ran,
+                "a handler notifies itself or one that runs before it"
+            );
             return Notify { outward, index };
         }
     }

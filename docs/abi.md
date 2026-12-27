@@ -545,10 +545,11 @@ without `unnamed_addr`. The loader refuses a table that the generator does
 not write: a key that the kind of the step does not have or that stands
 twice, a group without `steps`, an invocation with both or neither of `op`
 and `module`, `concurrency` or `maxFailures` on an invocation without
-`each`, a `notify` that names no handler of a sequence around the step, two
-handlers with one table. It refuses the tables of sessions that the section
-`rcl_session` lists, and the tables of the selection that the section
-`rcl_sel` lists.
+`each`, a `notify` that names no handler of a sequence around the step, a
+`notify` in a handler that names this handler or one before it in its
+sequence, two handlers with one table. It refuses the tables of sessions
+that the section `rcl_session` lists, and the tables of the selection that
+the section `rcl_sel` lists.
 
 ### `rcl_position`
 
