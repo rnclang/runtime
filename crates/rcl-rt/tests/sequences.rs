@@ -1312,6 +1312,33 @@ fn the_handlers_of_a_group_run_before_those_of_the_file() {
     );
 }
 
+/// A group gives a handler of an inner group and then one of a module. The
+/// first one notifies the handler of the group itself, which runs after both.
+#[test]
+fn the_own_handler_of_an_ended_group_runs_after_those_that_it_got() {
+    let inner = seq(0, vec![changing(at(11), "inner").notify(0, 0)]).handler(
+        "first",
+        at(12),
+        Arc::new(seq(0, vec![changing(at(13), "first").notify(2, 0)])),
+    );
+    let body = seq(
+        0,
+        vec![
+            Invocation::group(Arc::new(inner), at(10)).defer_handlers(),
+            writer("module", vec![]).defer_handlers(),
+        ],
+    )
+    .handler("own", at(14), Arc::new(seq(0, vec![note(at(15), "own")])));
+    let group = Invocation::group(Arc::new(body), at(2)).defer_handlers();
+    let steps = seq(0, vec![group, note(at(5), "after")]);
+    let (result, events) = execute(&program(vec![], steps));
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        notes(&events),
+        ["inner", "module", "after", "first", "module", "own"]
+    );
+}
+
 /// A handler of a module that failed is pending, also if the failure is
 /// tolerated. One of a module that succeeded waits for its caller, and is
 /// pending if the caller fails.

@@ -59,6 +59,9 @@ pub(super) struct Deferred {
     pub index: usize,
     /// The invocations of the modules that the handler left.
     pub frames: Vec<Position>,
+    /// The ended scopes that gave on a handler of a module, which needs none
+    /// of them to run. They decide only about its place in the order.
+    pub passed: Vec<Arc<Ended>>,
 }
 
 impl Deferred {
@@ -89,7 +92,8 @@ impl Deferred {
         if Arc::ptr_eq(&self.scopes[0], scope) {
             return (self.index < new.index) == before;
         }
-        before && self.scopes.iter().any(|s| Arc::ptr_eq(s, scope))
+        let mut gave = self.scopes.iter().chain(&self.passed);
+        before && gave.any(|s| Arc::ptr_eq(s, scope))
     }
 
     /// Whether both are the same handler of the same execution of its scope.

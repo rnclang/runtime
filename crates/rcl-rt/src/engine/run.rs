@@ -676,8 +676,9 @@ fn place(list: &[Row], new: &Entry) -> usize {
 struct Again<'p> {
     /// The scope that ended, and the ended scopes around it.
     scopes: &'p [Arc<Ended>],
-    /// [`Deferred::frames`] of the handler.
+    /// [`Deferred::frames`] and [`Deferred::passed`] of the handler.
     frames: &'p [Position],
+    passed: &'p [Arc<Ended>],
     /// The scope that runs the handler.
     runner: &'p Scope<'p>,
 }
@@ -748,6 +749,7 @@ impl<'p> Scope<'p> {
         let again = Again {
             scopes,
             frames: &deferred.frames,
+            passed: &deferred.passed,
             runner,
         };
         Scope {
@@ -841,6 +843,7 @@ impl<'p> Scope<'p> {
                 scopes: again.scopes.to_vec(),
                 index,
                 frames: again.frames.to_vec(),
+                passed: again.passed.to_vec(),
             };
             again.runner.push(Entry::Deferred(deferred), possible);
         }
@@ -1289,12 +1292,15 @@ impl Engine<'_, '_> {
                 scopes: vec![Arc::clone(&ended)],
                 index,
                 frames: Vec::new(),
+                passed: Vec::new(),
             },
             Entry::Deferred(mut deferred) => {
                 // The handler of a module needs no frame around it.
-                if !deferred.rooted() {
-                    deferred.scopes.push(Arc::clone(&ended));
-                }
+                let list = match deferred.rooted() {
+                    true => &mut deferred.passed,
+                    false => &mut deferred.scopes,
+                };
+                list.push(Arc::clone(&ended));
                 deferred
             }
         };
