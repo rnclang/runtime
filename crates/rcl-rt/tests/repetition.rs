@@ -370,6 +370,12 @@ fn a_limit_for_tolerated_failures() {
         assert_eq!(calls(&events), all[..ran], "{limit:?} {only_c}");
         if status == RunStatus::Failed {
             assert_eq!(error(&result), "RCL5101 main.rcl:4:1");
+            let message = result.error.expect("an error").message;
+            assert_eq!(
+                message.to_string(),
+                "no answer from a",
+                "{limit:?} {only_c}"
+            );
         }
     }
 }

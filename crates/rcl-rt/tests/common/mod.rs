@@ -18,6 +18,7 @@ use rcl_rt::engine::{Changed, Planning};
 use rcl_rt::event::{Event, Position, Sink};
 use rcl_rt::host::Machine;
 use rcl_rt::host::scripted::Scripted;
+use rcl_rt::message::Quote;
 use rcl_rt::value::{Value, notation};
 use rcl_rt::{Code, EvalError, Pos};
 
@@ -223,11 +224,12 @@ impl Operation for Ping {
             );
         }
         if args.get(2).as_bool() == Some(true) {
+            let name = Quote::new(args.get(0).as_str().unwrap_or_default(), true);
             return Outcome::failure(
                 Failure::new(
                     Code::UNACCEPTED_EXIT_CODE,
                     Progress::Completed,
-                    "exit code 1",
+                    rcl_rt::say!("no answer from {}", name),
                 ),
                 changed,
             );
