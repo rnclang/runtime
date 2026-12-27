@@ -1538,7 +1538,7 @@ pub fn main(
     status
 }
 
-/// Removes the variables `RUNCIL_SECRET_…`, those that `--secret-env`
+/// Removes Vault login variables, `RUNCIL_SECRET_…`, those that `--secret-env`
 /// names, and with `--otlp` those with the headers for the collector from the
 /// environment of the program once they are read, so that no process inherits
 /// them (operations.md, section 3.2; otlp.md, section 1). The program has one
@@ -1552,11 +1552,7 @@ fn scrub_environment(options: &Options) {
         };
     let names: Vec<OsString> = std::env::vars_os()
         .map(|(name, _)| name)
-        .filter(|name| {
-            name.as_encoded_bytes()
-                .starts_with(secrets::ENV_PREFIX.as_bytes())
-                || gave(name)
-        })
+        .filter(|name| secrets::private_variable(name) || gave(name))
         .collect();
     for name in names {
         // SAFETY: `main` calls this before it starts the signal thread,

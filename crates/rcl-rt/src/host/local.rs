@@ -884,16 +884,13 @@ impl Network for Local {
     }
 }
 
-/// Leaves the variables `RUNCIL_SECRET_…` and those of `without` out of the
+/// Leaves Vault login variables, `RUNCIL_SECRET_…` and `without` out of the
 /// environment that a process inherits (operations.md, section 3.2). A built
 /// program removes them from its own environment as well; this keeps them
 /// from a process of a host that embeds a program.
 pub(crate) fn own_environment(command: &mut Command, without: &[&str]) {
     for (key, _) in std::env::vars_os() {
-        if key
-            .as_encoded_bytes()
-            .starts_with(crate::cli::secrets::ENV_PREFIX.as_bytes())
-        {
+        if crate::cli::secrets::private_variable(&key) {
             command.env_remove(key);
         }
     }

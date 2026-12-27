@@ -5,6 +5,14 @@ runtime. It belongs to this implementation; design/architecture.md, section
 5, of the specification repository gives its rules. The code is in
 `crates/rcl-rt/src/abi/`.
 
+The interface of a shared scenario library to its host is separate.
+That interface is experimental and has version 0. A local command
+started by the library does not inherit `VAULT_TOKEN`, `VAULT_SECRET_ID`
+or variables with the prefix `RUNCIL_SECRET_`. The library leaves
+the host environment unchanged. A runtime fault can end the host
+process. Run a standalone scenario in a separate process if the host
+needs isolation.
+
 ## Rules
 
 - Every function has C linkage and a name that starts with `rcl_`.
