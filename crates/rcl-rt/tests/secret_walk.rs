@@ -761,9 +761,11 @@ fn no_output_shows_what_a_machine_quotes_in_a_sensitive_operation() {
                 once: false,
                 manages: None,
             };
-            Invocation::module(Arc::new(module), Pos(8)).sensitive(vec!["output".to_owned()])
+            Invocation::module(Arc::new(module), Pos(8))
+                .sensitive(vec!["output".to_owned()])
+                .private()
         };
-        let own = || Step::Invoke(plain().sensitive(fields()));
+        let own = || Step::Invoke(plain().sensitive(fields()).private());
         let outer = || Step::Invoke(around(Step::Invoke(plain())));
         // The steps of a group run on threads of their own.
         let deeper = || {

@@ -8,6 +8,8 @@
 //!
 //! - **stated**: the literal text of [`say!`](crate::say), a number, and a value that
 //!   the author of the message judged, with [`Quote`] or [`public`];
+//! - **subjects**: paths and program names that are public arguments.
+//!   A private step hides these even when their own level is public.
 //! - **quoted**: everything else, such as a `String` from `format!`, what a
 //!   program printed, or the text of an error of the system.
 //!
@@ -52,13 +54,21 @@ impl Display for Shown {
     }
 }
 
+/// What a step must hide in a message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// A quote whose level is unknown.
+    Unknown,
+    /// A public argument covered by `sensitive: true` only.
+    Subject,
+}
+
 /// A text for people that can quote a value whose level is not known.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Message {
     text: String,
-    /// The start and the end of each part of the text whose level is not
-    /// known, in their order.
-    quotes: Vec<(usize, usize)>,
+    /// Byte ranges in order, including those in nested messages.
+    quotes: Vec<(usize, usize, Kind)>,
 }
 
 impl Message {
@@ -86,7 +96,7 @@ impl Message {
         let start = self.text.len();
         self.text.push_str(text);
         if !text.is_empty() {
-            self.quotes.push((start, self.text.len()));
+            self.quotes.push((start, self.text.len(), Kind::Unknown));
         }
     }
 
@@ -98,12 +108,21 @@ impl Message {
     /// The text for a step. `level` is the highest level of what the step
     /// gave: the quoted parts are shown only if it is public.
     pub fn shown(&self, level: Level) -> Shown {
-        if level.is_public() {
+        self.for_step(level, false)
+    }
+
+    /// The result fields alone can be sensitive without hiding public
+    /// subjects. A private step or enclosing module hides both.
+    pub(crate) fn for_step(&self, level: Level, private: bool) -> Shown {
+        if level.is_public() && !private {
             return Shown(self.text.clone());
         }
         let mut shown = String::new();
         let mut from = 0;
-        for (start, end) in &self.quotes {
+        for (start, end, kind) in &self.quotes {
+            if *kind == Kind::Subject && !private {
+                continue;
+            }
             shown.push_str(&self.text[from..*start]);
             shown.push_str(REDACTED);
             from = *end;
@@ -143,7 +162,7 @@ impl From<String> for Message {
         let quotes = if text.is_empty() {
             Vec::new()
         } else {
-            vec![(0, text.len())]
+            vec![(0, text.len(), Kind::Unknown)]
         };
         Message { text, quotes }
     }
@@ -195,7 +214,7 @@ impl Say for Message {
         let quotes = self.quotes.iter();
         message
             .quotes
-            .extend(quotes.map(|(start, end)| (before + start, before + end)));
+            .extend(quotes.map(|(start, end, kind)| (before + start, before + end, *kind)));
     }
 }
 
@@ -263,9 +282,20 @@ impl From<Quote> for Shown {
     }
 }
 
-/// Says that `text` is public whatever the step gives: a name from the
-/// program, or a value whose sink accepts only public ones, such as a path
-/// (secrets.md, section 4).
+/// A public argument such as a path. Only the engine knows whether a
+/// step or an enclosing module hides the subject (secrets.md, section 7.1).
+pub(crate) fn subject(text: impl Display) -> Message {
+    let text = text_of(&text);
+    let mut message = Message::default();
+    if !text.is_empty() {
+        message.quotes.push((0, text.len(), Kind::Subject));
+    }
+    message.text = text;
+    message
+}
+
+/// Says that `text` is public even in a private step, such as the name
+/// of the operation or the source position.
 pub fn public(text: impl Display) -> Quote {
     Quote::new(text, true)
 }
@@ -352,6 +382,31 @@ mod tests {
                 assert!(!shown.contains("s3cr3t"), "{name}: {shown}");
                 assert!(shown.contains(REDACTED), "{name}: {shown}");
             }
+        }
+    }
+
+    #[test]
+    fn nested_subjects_are_hidden_only_by_a_private_step() {
+        let cause = say!(
+            "cannot copy {} to {}: {}",
+            subject("é"),
+            subject("b"),
+            "detail"
+        );
+        let message = say!("{}: {}", public("file"), std::io::Error::other(cause));
+        assert_eq!(
+            &*message.shown(Level::Public),
+            "file: cannot copy é to b: detail"
+        );
+        assert_eq!(
+            &*message.shown(Level::Sensitive),
+            "file: cannot copy é to b: <redacted>"
+        );
+        for level in [Level::Public, Level::Marked, Level::Sensitive] {
+            assert_eq!(
+                &*message.for_step(level, true),
+                "file: cannot copy <redacted> to <redacted>: <redacted>"
+            );
         }
     }
 

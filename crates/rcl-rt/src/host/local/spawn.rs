@@ -19,7 +19,7 @@ use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::posix::{Channel, Event, Input, Stop, Transport};
 use crate::host::{Connection, Exit, Failure, Progress, Stream};
-use crate::message::{Message, public};
+use crate::message::{Message, subject};
 use crate::say;
 
 /// How many pieces of its outputs a process can be ahead of the reader.
@@ -107,7 +107,7 @@ impl Transport for Spawn {
             Failure::new(
                 Code::START_FAILED,
                 Progress::NotStarted,
-                say!("{} cannot be started: {}", public(program), e),
+                say!("{} cannot be started: {}", subject(program), e),
             )
         })?;
         // The end of the process does not wait for room: whoever drops the

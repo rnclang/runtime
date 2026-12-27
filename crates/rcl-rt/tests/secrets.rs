@@ -433,6 +433,8 @@ enum Mark {
     None,
     /// The level of the value.
     Value(Level),
+    /// Only the result fields are marked.
+    Fields,
     /// The step has `sensitive: true`.
     Step,
     /// The step is inside an operation that is a module, such as
@@ -454,7 +456,8 @@ impl Mark {
         let fields = || fields.iter().map(|f| (*f).to_owned()).collect();
         match self {
             Mark::None | Mark::Value(_) => Step::Invoke(inv),
-            Mark::Step => Step::Invoke(inv.sensitive(fields())),
+            Mark::Fields => Step::Invoke(inv.sensitive(fields())),
+            Mark::Step => Step::Invoke(inv.sensitive(fields()).private()),
             Mark::Around => {
                 let module = Module {
                     name: "file.line".to_owned(),
@@ -470,7 +473,8 @@ impl Mark {
                     Invocation::module(Arc::new(module), Pos(6))
                         .arg("token", secret(7, 0, Level::Public))
                         .unwrap()
-                        .sensitive(vec!["output".to_owned()]),
+                        .sensitive(vec!["output".to_owned()])
+                        .private(),
                 )
             }
         }
@@ -490,14 +494,16 @@ fn a_refused_file_quotes_standard_error_only_if_all_is_public() {
         |quote: &str| format!("sh refused the new file: it ended with the exit code 1: {quote}");
     let shown = refused(SECRET);
     let hidden = refused("<redacted>");
+    let private = hidden.replacen("sh refused", "the command of validate refused", 1);
     on_both(|name, machine| {
         for (content, validate, mark, text) in [
             (Level::Public, Level::Public, Mark::None, &shown),
             (Level::Marked, Level::Public, Mark::None, &hidden),
             (Level::Sensitive, Level::Public, Mark::None, &hidden),
             (Level::Public, Level::Sensitive, Mark::None, &hidden),
-            (Level::Public, Level::Public, Mark::Step, &hidden),
-            (Level::Public, Level::Public, Mark::Around, &hidden),
+            (Level::Public, Level::Public, Mark::Fields, &hidden),
+            (Level::Public, Level::Public, Mark::Step, &private),
+            (Level::Public, Level::Public, Mark::Around, &private),
         ] {
             let command = ["sh", "-c", "cat \"$1\" >&2; exit 1", "check"];
             let command = Value::list(command.map(Value::str).to_vec());
@@ -527,8 +533,7 @@ fn a_refused_file_quotes_standard_error_only_if_all_is_public() {
 }
 
 /// A message names a program only if its word is public. The word stays in
-/// the message when another argument of the step is not, and with
-/// `sensitive: true` (operations.md, section 4.2).
+/// the message when only another argument or the result is marked.
 #[test]
 fn a_message_names_a_program_only_if_its_word_is_public() {
     let output = ["stdout", "stderr", "text"];
@@ -538,8 +543,9 @@ fn a_message_names_a_program_only_if_its_word_is_public() {
             (Mark::Value(Level::Marked), vec![Part::Index(0)], false),
             (Mark::Value(Level::Marked), vec![Part::Index(1)], true),
             (Mark::Value(Level::Sensitive), vec![], false),
-            (Mark::Step, vec![], true),
-            (Mark::Around, vec![], true),
+            (Mark::Fields, vec![], true),
+            (Mark::Step, vec![], false),
+            (Mark::Around, vec![], false),
         ] {
             let cmd = Expr::new(Pos(1), |_, frame| {
                 Ok(Value::list(vec![frame.get(1, 0).clone(), Value::str("-v")]))
@@ -558,6 +564,29 @@ fn a_message_names_a_program_only_if_its_word_is_public() {
                 "\"message\":\"the program is not in PATH\"".to_owned()
             };
             assert!(events.contains(&message), "{what}: {events}");
+        }
+    });
+}
+
+#[test]
+fn the_reason_for_a_file_failure_survives_a_private_path() {
+    let dir = std::env::temp_dir().join(format!("rcl-missing-parent-{}", std::process::id()));
+    assert!(!dir.exists());
+    let path = dir.join("account-marker.conf");
+    on_both(|name, machine| {
+        for mark in [Mark::None, Mark::Fields, Mark::Step, Mark::Around] {
+            let inv = Invocation::new(&FILE, Pos(0))
+                .arg("path", constant(1, Value::str(path.to_str().unwrap())))
+                .unwrap()
+                .arg("content", constant(2, Value::str("text")))
+                .unwrap();
+            let step = mark.step(inv, &["output"]);
+            let (events, error) = events(&program(vec![step]), machine);
+            let visible = matches!(mark, Mark::None | Mark::Fields);
+            let what = format!("{name}, {mark:?}: {events}");
+            assert_eq!(error, Some(Code::FILE_NOT_FOUND), "{what}");
+            assert_eq!(events.contains("account-marker"), visible, "{what}");
+            assert!(events.contains("does not exist"), "{what}");
         }
     });
 }
@@ -585,7 +614,13 @@ fn a_message_names_an_interpreter_only_if_all_is_public() {
                 Some(Code::START_FAILED),
                 "{name}, {mark:?}: {events}"
             );
-            let text = format!("{path} cannot be started: its interpreter ");
+            assert_eq!(events.contains(path), mark == Mark::None, "{events}");
+            let called = if mark == Mark::None {
+                path
+            } else {
+                "the program"
+            };
+            let text = format!("{called} cannot be started: its interpreter ");
             assert!(events.contains(&text), "{name}, {mark:?}: {events}");
             // This machine does not say which interpreter it is.
             let shown = mark == Mark::None && name == "posix";

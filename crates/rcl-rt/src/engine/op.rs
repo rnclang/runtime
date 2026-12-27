@@ -369,15 +369,18 @@ impl Args {
 
     /// The element `item` of the list in the argument at `index`, for a
     /// message. A list that was written in place is judged element by
-    /// element, and every other one as a whole (secrets.md, section 7). A
-    /// message names the program of a step also with `sensitive: true`.
+    /// element, and every other one as a whole. A private step hides
+    /// even the program name (secrets.md, section 7.1).
     pub fn quote_item(&self, index: usize, item: usize) -> Quote {
         let public = match &self.hidden[index] {
             None => true,
             Some(parts) => !parts.is_empty() && !parts.contains(&Part::Index(item)),
         };
         let text = self.values[index].as_list().and_then(|l| l.get(item));
-        Quote::new(text.and_then(Value::as_str).unwrap_or_default(), public)
+        Quote::new(
+            text.and_then(Value::as_str).unwrap_or_default(),
+            public && !self.private,
+        )
     }
 
     /// The name `key` of the map in the argument at `index`, for a message.

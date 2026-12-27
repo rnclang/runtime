@@ -277,12 +277,12 @@ impl TryEnd {
     /// The end of a try of an operation, with the output of its contract.
     /// `level` is the highest level of what the message of its failure can
     /// quote ([`quotable`]).
-    fn of(outcome: Outcome, level: Level) -> TryEnd {
+    fn of(outcome: Outcome, level: Level, private: bool) -> TryEnd {
         TryEnd {
             output: outcome.output,
             fields: outcome.fields,
             ..TryEnd::new(
-                outcome.failure.map(|f| f.judged(level)),
+                outcome.failure.map(|f| f.for_step(level, private)),
                 Change::of(outcome.changed),
             )
         }
@@ -796,7 +796,7 @@ impl Engine<'_, '_> {
                         unreachable!("only an operation opens its session")
                     };
                     let end = TryEnd::failed(
-                        failure.judged(self.level(quotable(inv, args))),
+                        failure.for_step(self.level(quotable(inv, args)), self.hidden()),
                         Change::False,
                     );
                     self.let_pass(op.info(), *action, end, control)
@@ -867,7 +867,8 @@ impl Engine<'_, '_> {
                                 // the check itself got.
                                 let failure = failure.before_start();
                                 let end = TryEnd::failed(
-                                    failure.judged(self.level(quotable(inv, args))),
+                                    failure
+                                        .for_step(self.level(quotable(inv, args)), self.hidden()),
                                     Change::False,
                                 );
                                 last = Some(self.let_pass(op.info(), *action, end, control));
@@ -1521,7 +1522,8 @@ impl Engine<'_, '_> {
                     return Err(self.fault_at(
                         Code::INVALID_ARGUMENT,
                         pos,
-                        bad.message.shown(self.level(args.level())),
+                        bad.message
+                            .for_step(self.level(args.level()), self.hidden()),
                         Progress::NotStarted,
                     ));
                 }
@@ -1860,7 +1862,8 @@ impl Engine<'_, '_> {
                 // it too. Its text names the step (events.md, section 7).
                 let level = self.level(quotable(inv, args));
                 for warning in std::mem::take(&mut outcome.warnings) {
-                    let message = say!("{}: {}", public(&at), warning).shown(level);
+                    let message =
+                        say!("{}: {}", public(&at), warning).for_step(level, self.hidden());
                     sink.event(&Event::Warning {
                         time: clock.now(),
                         message: &message,
@@ -1874,7 +1877,7 @@ impl Engine<'_, '_> {
                 {
                     f.code = code;
                 }
-                let mut end = TryEnd::of(outcome, level);
+                let mut end = TryEnd::of(outcome, level, self.hidden());
                 end.stream_lost = streams.lost.load(Ordering::SeqCst);
                 end.waited = session.as_ref().and_then(Target::waited);
                 // A comparison that found a change, or cannot tell, leaves

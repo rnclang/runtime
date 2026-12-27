@@ -14,7 +14,7 @@ use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, FileKind, Progress, Removal, WriteRequest, Written};
-use crate::message::{Message, public};
+use crate::message::{Message, public, subject};
 use crate::op::contract::{self, file};
 use crate::op::fs::{as_bytes, check_enum, check_path, check_range, check_stream, failed, read};
 use crate::say;
@@ -136,7 +136,7 @@ fn backup<'a>(
             Progress::Completed,
             say!(
                 "backup {} is not a regular file; a copy is never written through it",
-                public(backup)
+                subject(backup)
             ),
         )),
         _ => Ok(Some(backup)),
@@ -252,7 +252,7 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
             Progress::Completed,
             say!(
                 "{} is neither a regular file nor a symbolic link",
-                public(path)
+                subject(path)
             ),
         ))
     };
@@ -275,7 +275,7 @@ fn compare(cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
                 failed(Failure::new(
                     Code::FILE_NOT_FOUND,
                     Progress::Completed,
-                    say!("nothing has the path {}", public(path)),
+                    say!("nothing has the path {}", subject(path)),
                 )),
                 None,
             ),

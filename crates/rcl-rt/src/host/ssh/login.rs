@@ -21,7 +21,7 @@ use super::{Open, Settings, Verify, label};
 use crate::diag::Code;
 use crate::host::posix::{find, mark};
 use crate::host::{Failure, Progress};
-use crate::message::{Message, Quote, public};
+use crate::message::{Message, Quote, public, subject};
 use crate::say;
 
 /// The most of the output of `uname -s` that a try keeps, after the mark.
@@ -200,7 +200,7 @@ fn no_known_type(target: &Target, name: &str, kinds: &[String], offered: &[Strin
         Check::Key(_) => say!("hostKey is {}", public(kinds)),
         Check::File { path, .. } => say!(
             "{} has {} for {}",
-            public(path.display()),
+            subject(path.display()),
             public(kinds),
             public(name)
         ),
@@ -281,7 +281,7 @@ impl client::Handler for Client {
             Ok((before.clone(), before == Verdict::Unknown))
         })
         .await;
-        let path = public(path.display());
+        let path = subject(path.display());
         let (verdict, added) = match found {
             Ok(Ok(found)) => found,
             Ok(Err(e)) => {
@@ -596,7 +596,7 @@ async fn agent(
     let mut agent = AgentClient::connect_uds(socket).await.map_err(|e| {
         Agent::Unusable(say!(
             "{} cannot be reached: {}",
-            public(socket.display()),
+            subject(socket.display()),
             e.to_string()
         ))
     })?;

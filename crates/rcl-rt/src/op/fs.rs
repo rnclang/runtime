@@ -14,7 +14,7 @@ use crate::diag::Code;
 use crate::engine::op::ArgError;
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{Failure, FileInfo, FileKind, Progress};
-use crate::message::public;
+use crate::message::{public, subject};
 use crate::op::contract::{self, FILE_INFO_TYPE, fs_bytes, fs_list};
 use crate::say;
 use crate::value::{Kind, Value};
@@ -182,7 +182,7 @@ impl Operation for FsRead {
             Err(_) => failed(Failure::new(
                 Code::NOT_TEXT,
                 Progress::Completed,
-                say!("{} holds bytes that are not valid UTF-8", public(path)),
+                say!("{} holds bytes that are not valid UTF-8", subject(path)),
             )),
         }
     }
@@ -217,7 +217,7 @@ impl Operation for FsBytes {
             Ok(content) if content.len() as u64 > limit => failed(Failure::new(
                 Code::DATA_TOO_LARGE,
                 Progress::Completed,
-                say!("{} holds more than {} bytes", public(path), limit),
+                say!("{} holds more than {} bytes", subject(path), limit),
             )),
             Ok(content) => Outcome::output(Value::bytes(content)),
             Err(f) => failed(f),

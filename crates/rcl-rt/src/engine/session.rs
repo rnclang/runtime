@@ -891,7 +891,10 @@ impl Engine<'_, '_> {
                     // settings, whose level the operation does not know. A
                     // private module can have given them a value too.
                     failure.progress = Progress::NotStarted;
-                    failure.message = failure.message.shown(self.level(session.level())).into();
+                    failure.message = failure
+                        .message
+                        .for_step(self.level(session.level()), self.hidden())
+                        .into();
                     return Err((failure, own));
                 }
             }

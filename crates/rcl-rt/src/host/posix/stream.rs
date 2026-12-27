@@ -19,7 +19,7 @@ use super::{Posix, Script, about, empty, no_nul, operand, text, unreadable};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{Failure, Machine, Progress, Removal, Source};
-use crate::message::public;
+use crate::message::{public, subject};
 use crate::say;
 
 const RECEIVE: &str = super::RECEIVE;
@@ -132,7 +132,7 @@ impl Posix {
                 Progress::Completed,
                 say!(
                     "{} did not get its whole content: {} of {} bytes arrived",
-                    public(target),
+                    subject(target),
                     new.size,
                     sent
                 ),

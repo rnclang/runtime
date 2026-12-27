@@ -65,7 +65,7 @@ const POLL: Duration = Duration::from_millis(20);
 const GRACE: Duration = Duration::from_secs(5);
 use crate::clock::{Clock, Watch};
 use crate::diag::Code;
-use crate::message::{Message, public};
+use crate::message::{Message, public, subject};
 use crate::say;
 
 /// The machine that runs the program.
@@ -711,7 +711,7 @@ impl Local {
             without: request.without,
         };
         let what = || match &request.workdir {
-            Some(dir) => say!("the start of {} in {}", called, public(dir)),
+            Some(dir) => say!("the start of {} in {}", called, subject(dir)),
             None => say!("the start of {}", called),
         };
         let mut started = call_with(&what, watch, &mut |_| {}, move |caller| {
@@ -815,7 +815,7 @@ impl Local {
         if !workdir.metadata().is_ok_and(|m| m.is_dir()) {
             return Err(start_failed(say!(
                 "the working directory {} does not exist or is not a directory",
-                public(workdir.display())
+                subject(workdir.display())
             )));
         }
         let path: Option<OsString> = match request.env.iter().rev().find(|(k, _)| k == "PATH") {

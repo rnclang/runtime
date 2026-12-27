@@ -25,7 +25,7 @@ use super::{POLL, files};
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::host::{Failure, Progress};
-use crate::message::{Message, public};
+use crate::message::{Message, public, subject};
 use crate::say;
 
 /// The size of the pieces in which content moves.
@@ -245,7 +245,7 @@ pub(super) fn call<T: Send + 'static>(
 
 /// The name of a call on the file at `path`.
 pub(super) fn on(path: &str) -> Message {
-    say!("the call on {}", public(path))
+    say!("the call on {}", subject(path))
 }
 
 /// Opens a regular file on a helper, which then reads it ahead, piece by
