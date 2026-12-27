@@ -62,6 +62,15 @@ pub(super) struct Done {
     pub result: Value,
     pub end: Result<(), Fault>,
     pub tally: Tally,
+    /// A failure that was tolerated and that counts for the limit.
+    pub tolerated: Option<Fault>,
+}
+
+impl Done {
+    /// The failure that counts for the limit.
+    fn failure(&self) -> Option<&Fault> {
+        self.end.as_ref().err().or(self.tolerated.as_ref())
+    }
 }
 
 /// Counts the end of a piece of work whose failure is `fault`. After a
@@ -220,6 +229,8 @@ impl Engine<'_, '_> {
             }
         };
         let collects = tally.collects || limits.concurrency > 1;
+        // A tolerated failure counts only if the step names a limit.
+        let limited = inv.max_failures.is_some();
         let (mut done, stop) = self.work(
             elements.len(),
             limits,
@@ -236,9 +247,23 @@ impl Engine<'_, '_> {
                 };
                 let mut tally = Tally::collecting(collects);
                 let (result, end) = engine.once(inv, step, place, scope, control, &mut tally);
-                Done { result, end, tally }
+                Done {
+                    result,
+                    end,
+                    tolerated: tally.tolerated.take().filter(|_| limited),
+                    tally,
+                }
             },
         );
+        // With as many failures as the limit says, none of them is tolerated.
+        if done.iter().filter(|d| d.failure().is_some()).count() >= limits.max_failures {
+            for d in &mut done {
+                if let Some(fault) = d.tolerated.take() {
+                    d.tally.fail(&d.result);
+                    d.end = Err(fault);
+                }
+            }
+        }
         for d in &mut done {
             let mut own = std::mem::replace(&mut d.tally, Tally::new());
             tally.give(std::mem::take(&mut own.given), scope);
@@ -286,7 +311,7 @@ impl Engine<'_, '_> {
                     return (done, Some(stop));
                 }
                 let d = piece(self, i);
-                if let Err(fault) = &d.end {
+                if let Some(fault) = d.failure() {
                     count_failure(&mut failures, fault);
                 }
                 done.push(d);
@@ -330,7 +355,7 @@ impl Engine<'_, '_> {
                             q.next - 1
                         };
                         let d = piece(&mut engine, i);
-                        if let Err(fault) = &d.end {
+                        if let Some(fault) = d.failure() {
                             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
                             count_failure(&mut q.failures, fault);
                         }
@@ -381,7 +406,12 @@ impl Engine<'_, '_> {
                     unreachable!("a batch holds no value rows")
                 }
             };
-            Done { result, end, tally }
+            Done {
+                result,
+                end,
+                tally,
+                tolerated: None,
+            }
         });
         let mut faults = Vec::new();
         for (step, mut d) in steps.iter().zip(done) {

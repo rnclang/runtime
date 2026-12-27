@@ -1248,7 +1248,10 @@ impl Engine<'_, '_> {
             {
                 Err(f)
             }
-            _ => hook.map_or(Ok(()), Err),
+            fault => {
+                tally.tolerated = fault;
+                hook.map_or(Ok(()), Err)
+            }
         }
         .map_err(|mut f| {
             f.cleanup = cleanup;
