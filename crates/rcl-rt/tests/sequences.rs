@@ -1282,6 +1282,35 @@ fn groups_and_cases_give_the_handlers_on() {
     );
 }
 
+/// A deferred handler of a group notifies another one of its group and then one
+/// of the file. They run in this order, although two scopes declare them.
+#[test]
+fn the_first_notification_decides_over_the_scopes() {
+    let first = seq(
+        0,
+        vec![
+            changing(at(11), "first").notify(1, 1),
+            changing(at(12), "first again").notify(2, 0).notify(1, 1),
+        ],
+    );
+    let body = seq(0, vec![changing(at(10), "write").notify(0, 0)])
+        .handler("first", at(13), Arc::new(first))
+        .handler(
+            "second",
+            at(14),
+            Arc::new(seq(0, vec![note(at(15), "second")])),
+        );
+    // The handler 0 of the file is restart, and the frame of the step stands
+    // between the group and the file.
+    let group = Invocation::group(Arc::new(body), at(1)).defer_handlers();
+    let (result, events) = execute(&program(vec![], with_handlers(vec![group])));
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        notes(&events),
+        ["write", "first", "first again", "second", "restart"]
+    );
+}
+
 /// A handler of a module that failed is pending, also if the failure is
 /// tolerated. One of a module that succeeded waits for its caller, and is
 /// pending if the caller fails.

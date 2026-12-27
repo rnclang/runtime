@@ -765,11 +765,9 @@ fn deferred_handlers_come_in_the_order_of_the_collection() {
     for steps in [each(1), each(3), vec![group]] {
         let (result, events) = execute(&program(seq(0, steps)));
         assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
-        let calls = calls(&events);
-        assert_eq!(
-            calls[calls.len() - 3..],
-            ["ping a", "ping b", "ping c"],
-            "{calls:#?}"
-        );
+        let mut pings = calls(&events);
+        pings.retain(|call| call.starts_with("ping"));
+        assert_eq!(pings.len(), 6, "{pings:#?}");
+        assert_eq!(pings[3..], ["ping a", "ping b", "ping c"]);
     }
 }

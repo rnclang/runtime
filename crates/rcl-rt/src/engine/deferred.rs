@@ -121,55 +121,45 @@ impl Given {
 }
 
 impl Engine<'_, '_> {
-    /// Runs a handler of a scope that ended, inside the scope `outer` with the
-    /// frame `frame`. Gives the end of its steps, and the handlers that it
-    /// notified in the scopes that ended.
+    /// Runs a handler of a scope that ended, inside the scope `runner` with the
+    /// frame `frame`.
     pub(super) fn deferred(
         &mut self,
         deferred: &Deferred,
         frame: &Frame<'_>,
-        outer: &Scope<'_>,
+        runner: &Scope<'_>,
         control: &Control,
-    ) -> (SeqEnd, Given) {
+    ) -> SeqEnd {
         let around = std::mem::replace(&mut self.around, deferred.scopes[0].around);
-        let mut given = Given::default();
-        let place = (!deferred.rooted()).then_some((frame, outer));
-        let end = self.again(deferred, &deferred.scopes, place, control, &mut given);
+        let place = (!deferred.rooted()).then_some((frame, runner));
+        let end = self.again(deferred, deferred.scopes.len(), runner, place, control);
         self.around = around;
-        (end, given)
+        end
     }
 
-    /// Makes the scopes `ended` again inside `place`, the last one first, and
-    /// runs the handler in the innermost one.
+    /// Makes the first `count` of the scopes of the handler again inside
+    /// `place`, the outermost one first, and runs the handler in the innermost
+    /// one.
     fn again(
         &mut self,
         deferred: &Deferred,
-        ended: &[Arc<Ended>],
+        count: usize,
+        runner: &Scope<'_>,
         place: Option<(&Frame<'_>, &Scope<'_>)>,
         control: &Control,
-        given: &mut Given,
     ) -> SeqEnd {
-        let Some((last, inner)) = ended.split_last() else {
+        let Some(at) = count.checked_sub(1) else {
             let (frame, outer) = place.expect("a handler belongs to a scope");
             let seq = &deferred.handler().seq;
             let mut frame = Frame::child(frame, seq.slots);
             return self.sequence(seq, &mut frame, Some(outer), control);
         };
+        let scopes = &deferred.scopes[at..];
         let (frame, outer) = place.unzip();
-        in_frames(&last.frames, frame, |frame| {
-            in_cases(last.cases, outer, |outer| {
-                let scope = Scope::again(last, outer, frame.depth());
-                let end = self.again(deferred, inner, Some((frame, &scope)), control, given);
-                // What the handler notified here joins the list of the scope
-                // that runs it.
-                let of = |index| Deferred {
-                    scopes: deferred.scopes[inner.len()..].to_vec(),
-                    index,
-                    frames: deferred.frames.clone(),
-                };
-                given.notified.extend(scope.own(false).into_iter().map(of));
-                given.possible.extend(scope.own(true).into_iter().map(of));
-                end
+        in_frames(&scopes[0].frames, frame, |frame| {
+            in_cases(scopes[0].cases, outer, |outer| {
+                let scope = Scope::again(deferred, scopes, runner, outer, frame.depth());
+                self.again(deferred, at, runner, Some((frame, &scope)), control)
             })
         })
     }
