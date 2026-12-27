@@ -38,6 +38,42 @@ impl<'p> Frame<'p> {
         }
     }
 
+    /// The number of frames around this one.
+    pub(super) fn depth(&self) -> usize {
+        self.parent.map_or(0, |parent| parent.depth() + 1)
+    }
+
+    /// A copy of the values of this frame, without the frames around it.
+    pub(super) fn values(&self) -> Frame<'static> {
+        Frame {
+            parent: None,
+            slots: self.slots.clone(),
+            defaulted: self.defaulted.clone(),
+        }
+    }
+
+    /// The values of this frame and of the `count` frames around it, the
+    /// outermost one first.
+    pub(super) fn layers(&self, count: usize) -> Vec<Frame<'static>> {
+        let mut out = Vec::with_capacity(count + 1);
+        let mut frame = Some(self);
+        while let Some(f) = frame.filter(|_| out.len() <= count) {
+            out.push(f.values());
+            frame = f.parent;
+        }
+        out.reverse();
+        out
+    }
+
+    /// This frame with its values inside `parent`.
+    pub(super) fn inside<'q>(&self, parent: Option<&'q Frame<'q>>) -> Frame<'q> {
+        Frame {
+            parent,
+            slots: self.slots.clone(),
+            defaulted: self.defaulted.clone(),
+        }
+    }
+
     fn outer(&self, depth: usize) -> &Frame<'_> {
         let mut frame = self;
         for _ in 0..depth {

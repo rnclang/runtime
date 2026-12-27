@@ -14,7 +14,7 @@ use common::*;
 use rcl_rt::clock::{Clock, Waited, Watch};
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{
-    Args, Binding, Changed, Env, Expr, Invocation, Module, OpCx, OpInfo, Operation, Outcome,
+    Args, Binding, Changed, Env, Expr, Invocation, Match, Module, OpCx, OpInfo, Operation, Outcome,
     Planning, Policy, Program, RunResult, Sensitive, Sequence, SessionAddr, SessionKind,
     SessionRow, Settings, Step, Stop,
 };
@@ -254,7 +254,8 @@ impl Connection for Lane {
 rcl_rt::result_type!(WHERE_RESULT, "where", []);
 
 /// An operation of `host`: its output is the name of its machine. It fails
-/// with the code of its argument `fail`, after `time`.
+/// with the code of its argument `fail`, after `time`, and says that it
+/// changed something if `changed` is true.
 struct Where;
 
 static WHERE: Where = Where;
@@ -268,7 +269,7 @@ static WHERE_INFO: OpInfo = OpInfo {
     diff: false,
     contract: "test",
     name: "where",
-    args: &["fail", "time"],
+    args: &["fail", "time", "changed"],
     host: true,
     machine: None,
     result: &WHERE_RESULT,
@@ -297,7 +298,8 @@ impl Operation for Where {
                 None,
             );
         }
-        let mut outcome = Outcome::success(Some(false), Vec::new());
+        let changed = args.get(2).as_bool().unwrap_or(false);
+        let mut outcome = Outcome::success(Some(changed), Vec::new());
         outcome.output = Value::str(cx.machine.name());
         outcome
     }
@@ -1787,4 +1789,115 @@ fn the_session_rows_of_a_module_belong_to_the_binding_of_its_invocation() {
         lines,
         ["0s finished migrate main.rcl:1:1 - \"failed\" \"notStarted\""]
     );
+}
+
+/// The scope that runs a deferred handler closes the sessions that the
+/// handler can use: those of its own scope, and the one that a group lent to a
+/// module as its target. A scope inside another is closed first. A scope that
+/// gives no handler closes its sessions at its end.
+#[test]
+fn the_sessions_of_deferred_handlers_stay_open_until_they_ran() {
+    for notifies in [true, false] {
+        let of = |line: u32| {
+            let step = here(line)
+                .arg("changed", lit(at(line), Value::bool(notifies)))
+                .unwrap();
+            step.notify(0, 0)
+        };
+        // A module: a step on its target notifies a handler on its target.
+        let module = Arc::new(Module {
+            name: "web".into(),
+            file: "web.rcl".into(),
+            params: vec![],
+            seq: Arc::new(steps(vec![], vec![Step::Invoke(of(20))]).handler(
+                "restart",
+                at(21),
+                Arc::new(steps(vec![], vec![Step::Invoke(here(22))])),
+            )),
+            operation: false,
+            timeout: None,
+            once: false,
+            manages: None,
+        });
+        // A group with a session of its own, in a case inside another such
+        // group. The module works on the session of the inner group, and a
+        // handler of that group on the session of the outer one.
+        let group = steps(
+            vec![remote("inner")],
+            vec![
+                bind(0, 10, "inner01"),
+                Step::Invoke(
+                    Invocation::module(module, at(11))
+                        .target(row(0))
+                        .defer_handlers(),
+                ),
+                Step::Invoke(of(12).target(SessionAddr::Row {
+                    outward: 2,
+                    index: 0,
+                })),
+            ],
+        )
+        .handler(
+            "reload",
+            at(13),
+            Arc::new(steps(
+                vec![],
+                vec![Step::Invoke(here(14).target(SessionAddr::Row {
+                    outward: 3,
+                    index: 0,
+                }))],
+            )),
+        );
+        let case = steps(
+            vec![],
+            vec![Step::Invoke(
+                Invocation::group(Arc::new(group), at(6)).defer_handlers(),
+            )],
+        );
+        let choice = Match {
+            pos: at(3),
+            subject: lit(at(3), Value::int(1)),
+            cases: vec![(lit(at(4), Value::int(1)), Arc::new(case))],
+            otherwise: None,
+            slot: None,
+        };
+        let outer = steps(
+            vec![remote("outer")],
+            vec![bind(0, 5, "outer01"), Step::Match(choice)],
+        );
+        let p = program(steps(
+            vec![],
+            vec![
+                Step::Invoke(Invocation::group(Arc::new(outer), at(1)).defer_handlers()),
+                Step::Invoke(here(7)),
+            ],
+        ));
+        let (result, lines) = go(&p, &Lab::default(), &Virtual::new());
+        assert_eq!(result.status, RunStatus::Success, "{lines:#?}");
+        let short: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.contains("started where") || l.contains("closed"))
+            .map(|l| l.trim_start_matches("0s "))
+            .collect();
+        let want: &[&str] = if notifies {
+            &[
+                "started where main.rcl:20:1 inner01",
+                "started where main.rcl:12:1 outer01",
+                "started where main.rcl:7:1 local",
+                "started where main.rcl:22:1 inner01",
+                "started where main.rcl:14:1 outer01",
+                "closed inner inner01",
+                "closed outer outer01",
+            ]
+        } else {
+            &[
+                "started where main.rcl:20:1 inner01",
+                "started where main.rcl:12:1 outer01",
+                "closed inner inner01",
+                "closed outer outer01",
+                "started where main.rcl:7:1 local",
+            ]
+        };
+        assert_eq!(short, want, "{notifies}");
+    }
 }

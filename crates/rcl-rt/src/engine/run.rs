@@ -1,11 +1,12 @@
 //! One run of a scenario: binding the parameters, the runs of sequences
 //! with their handlers and outputs, and `match` steps.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::clock::{Clock, Timestamp};
 use crate::diag::{Code, EvalError, Pos};
 use crate::engine::control::Control;
+use crate::engine::deferred::{Deferred, Ended, Given, Table, add_once};
 use crate::engine::mode::Mode;
 use crate::engine::notified::Notified;
 use crate::engine::op::{self, Diff, Progress};
@@ -449,7 +450,6 @@ impl Change {
 /// (language.md, section 13.14): the aggregate of `changed`, whether a
 /// step has another outcome than `notStarted`, and whether a step is in
 /// the state planned or unknown.
-#[derive(Clone, Debug)]
 pub(super) struct Tally {
     pub changed: Change,
     pub started: bool,
@@ -462,6 +462,11 @@ pub(super) struct Tally {
     /// What the steps inside an operation that is a module have for its
     /// event: they report none of their own.
     pub inside: Inside,
+    /// The step runs at the same time as others. What it gives stays in
+    /// `given`, so that the scope gets it in the order of the source or of
+    /// the collection.
+    pub collects: bool,
+    pub given: Given,
 }
 
 /// What a dry run found in the steps inside an operation that is a module,
@@ -493,6 +498,26 @@ impl Tally {
             left_out: false,
             unknown: false,
             inside: Inside::default(),
+            collects: false,
+            given: Given::default(),
+        }
+    }
+
+    /// A tally with these [`Tally::collects`].
+    pub fn collecting(collects: bool) -> Tally {
+        Tally {
+            collects,
+            ..Tally::new()
+        }
+    }
+
+    /// Gives the handlers of a step to `scope`, or keeps them for the steps
+    /// that run at the same time.
+    pub fn give(&mut self, given: Given, scope: &Scope<'_>) {
+        if self.collects {
+            self.given.merge(given);
+        } else {
+            scope.give(given);
         }
     }
 
@@ -550,6 +575,57 @@ impl Tally {
 pub(super) struct SeqEnd {
     pub tally: Tally,
     pub result: Result<Value, Fault>,
+    /// The handlers that it gives to the scope around it.
+    pub given: Given,
+}
+
+/// What a sequence does at its end.
+#[derive(Clone, Copy)]
+pub(super) struct AtEnd<'a> {
+    /// The sessions that it closes.
+    pub close: Which,
+    /// What it is for the handlers.
+    pub handlers: Handlers<'a>,
+}
+
+impl AtEnd<'_> {
+    pub const PLAIN: AtEnd<'static> = AtEnd {
+        close: Which::All,
+        handlers: Handlers::Run,
+    };
+}
+
+/// What a sequence is for the handlers of its list (language.md, section
+/// 27.8).
+#[derive(Clone, Copy)]
+pub(super) enum Handlers<'a> {
+    /// It runs them.
+    Run,
+    /// The scope around it, this one, runs them.
+    Defer(&'a Arc<Sequence>),
+    /// This is a case of a `match` step, and no scope for the handlers of the
+    /// modules and groups inside. It has [`Tally::collects`] of the step.
+    Case(bool),
+}
+
+impl<'a> Handlers<'a> {
+    /// What the step `inv` with the sequence `seq` makes of it.
+    pub fn of(inv: &Invocation, seq: &'a Arc<Sequence>) -> Handlers<'a> {
+        if inv.defer {
+            Handlers::Defer(seq)
+        } else {
+            Handlers::Run
+        }
+    }
+}
+
+/// An entry of the list of a scope.
+#[derive(Clone)]
+enum Entry {
+    /// A handler of the scope, by its index.
+    Own(usize),
+    /// A handler of a scope that ended.
+    Deferred(Deferred),
 }
 
 /// A run of a sequence: its sessions, one for each row of its table, and
@@ -558,12 +634,20 @@ pub(super) struct SeqEnd {
 /// lock.
 pub(super) struct Scope<'p> {
     handlers: &'p [Handler],
-    notified: Mutex<Vec<usize>>,
+    notified: Mutex<Vec<Entry>>,
     /// The handlers that may run in a dry run, in the order in which they
     /// became possible (dry-run.md, section 7).
-    possible: Mutex<Vec<usize>>,
+    possible: Mutex<Vec<Entry>>,
     parent: Option<&'p Scope<'p>>,
     pub sessions: Vec<Arc<Session>>,
+    /// The number of frames around the frame of the sequence.
+    depth: usize,
+    /// [`Handlers::Case`].
+    case: bool,
+    /// The scopes whose sessions are closed at the end of this one.
+    held: Mutex<Vec<Table>>,
+    /// The scope that ended, if this is one that a handler of it runs in.
+    ended: Option<&'p Ended>,
 }
 
 impl<'p> Scope<'p> {
@@ -572,11 +656,14 @@ impl<'p> Scope<'p> {
         parent: Option<&'p Scope<'p>>,
         run_handlers: &Notified,
         sessions: Vec<Arc<Session>>,
+        depth: usize,
+        handlers: Handlers<'p>,
     ) -> Scope<'p> {
+        let case = matches!(handlers, Handlers::Case(_));
         let handlers = seq.handlers.iter().enumerate();
         let notified = handlers
             .filter(|(_, handler)| run_handlers.has(handler))
-            .map(|(index, _)| index)
+            .map(|(index, _)| Entry::Own(index))
             .collect();
         Scope {
             handlers: &seq.handlers,
@@ -584,6 +671,42 @@ impl<'p> Scope<'p> {
             possible: Mutex::new(Vec::new()),
             parent,
             sessions,
+            depth,
+            case,
+            held: Mutex::new(Vec::new()),
+            ended: None,
+        }
+    }
+
+    /// The scope `ended`, made again for one of its handlers.
+    pub fn again(ended: &'p Ended, parent: Option<&'p Scope<'p>>, depth: usize) -> Scope<'p> {
+        let Table { seq, sessions } = &ended.table;
+        let sessions = sessions.clone();
+        Scope {
+            ended: Some(ended),
+            ..Scope::new(
+                seq,
+                parent,
+                &Notified::Nothing,
+                sessions,
+                depth,
+                Handlers::Run,
+            )
+        }
+    }
+
+    /// The scope of a case around it, whose handlers and sessions are none.
+    pub fn case(&'p self) -> Scope<'p> {
+        Scope {
+            handlers: &[],
+            notified: Mutex::new(Vec::new()),
+            possible: Mutex::new(Vec::new()),
+            parent: Some(self),
+            sessions: Vec::new(),
+            depth: self.depth,
+            case: true,
+            held: Mutex::new(Vec::new()),
+            ended: None,
         }
     }
 
@@ -624,37 +747,103 @@ impl<'p> Scope<'p> {
         scope
     }
 
-    fn add(&self, index: usize, possible: bool) {
+    fn list(&self, possible: bool) -> MutexGuard<'_, Vec<Entry>> {
         let list = if possible {
             &self.possible
         } else {
             &self.notified
         };
-        let mut list = list.lock().unwrap_or_else(PoisonError::into_inner);
-        if !list.contains(&index) {
-            list.push(index);
+        list.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, index: usize, possible: bool) {
+        if let Some(ended) = self.ended {
+            let known = if possible {
+                &ended.possible
+            } else {
+                &ended.notified
+            };
+            if !add_once(known, index) {
+                return;
+            }
+        }
+        let mut list = self.list(possible);
+        if !list
+            .iter()
+            .any(|e| matches!(e, Entry::Own(i) if *i == index))
+        {
+            list.push(Entry::Own(index));
         }
     }
 
+    /// The scope around a step of this one that runs what the step gives: a
+    /// case of a `match` step is none.
+    fn runner(&self) -> &Scope<'p> {
+        let mut scope = self;
+        while let Some(parent) = scope.parent.filter(|_| scope.case) {
+            scope = parent;
+        }
+        scope
+    }
+
+    /// Adds the handlers that a step gives to the end of the lists.
+    pub fn give(&self, given: Given) {
+        if given.is_empty() {
+            return;
+        }
+        let scope = self.runner();
+        scope.hold(given.held);
+        for (handlers, possible) in [(given.notified, false), (given.possible, true)] {
+            let mut list = scope.list(possible);
+            for handler in handlers {
+                let there = |e: &Entry| matches!(e, Entry::Deferred(d) if d.same(&handler));
+                if !list.iter().any(there) {
+                    list.push(Entry::Deferred(handler));
+                }
+            }
+        }
+    }
+
+    /// Closes the sessions of `tables` at the end of this scope.
+    fn hold(&self, tables: Vec<Table>) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.extend(tables);
+    }
+
+    fn held(&self) -> Vec<Table> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *held)
+    }
+
+    /// The indexes of its own handlers that were notified, or may run.
+    pub fn own(&self, possible: bool) -> Vec<usize> {
+        let own = |e: &Entry| match e {
+            Entry::Own(index) => Some(*index),
+            Entry::Deferred(_) => None,
+        };
+        self.list(possible).iter().filter_map(own).collect()
+    }
+
     /// The handlers that may run and were not notified, in their order.
-    fn only_possible(&self) -> Vec<usize> {
-        let notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
-        let possible = self.possible.lock().unwrap_or_else(PoisonError::into_inner);
-        possible
-            .iter()
-            .copied()
-            .filter(|i| !notified.contains(i))
-            .collect()
+    fn only_possible(&self) -> Vec<Entry> {
+        let notified = self.list(false);
+        let there = |entry: &Entry| {
+            notified.iter().any(|n| match (n, entry) {
+                (Entry::Own(a), Entry::Own(b)) => a == b,
+                (Entry::Deferred(a), Entry::Deferred(b)) => a.same(b),
+                _ => false,
+            })
+        };
+        let possible = self.list(true);
+        possible.iter().filter(|e| !there(e)).cloned().collect()
     }
 
-    fn get(&self, at: usize) -> Option<usize> {
-        let list = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
-        list.get(at).copied()
+    fn get(&self, at: usize) -> Option<Entry> {
+        self.list(false).get(at).cloned()
     }
 
-    fn rest(&self, from: usize) -> Vec<usize> {
-        let list = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
-        list.get(from..).unwrap_or_default().to_vec()
+    fn rest(&self, from: usize) -> Vec<Entry> {
+        self.list(false).get(from..).unwrap_or_default().to_vec()
     }
 }
 
@@ -814,6 +1003,18 @@ impl Engine<'_, '_> {
         parent: Option<&Scope<'_>>,
         control: &Control,
     ) -> SeqEnd {
+        self.sequence_as(seq, frame, parent, control, AtEnd::PLAIN)
+    }
+
+    /// The same, with `at_end` at its end.
+    fn sequence_as(
+        &mut self,
+        seq: &Sequence,
+        frame: &mut Frame<'_>,
+        parent: Option<&Scope<'_>>,
+        control: &Control,
+        at_end: AtEnd<'_>,
+    ) -> SeqEnd {
         let target = control.target();
         let sessions = self.make_sessions(
             &seq.sessions,
@@ -822,21 +1023,13 @@ impl Engine<'_, '_> {
             &Steps::Session(Arc::clone(target)),
             &[],
         );
-        self.sequence_in(
-            seq,
-            frame,
-            parent,
-            control,
-            Limits::ONE,
-            sessions,
-            Which::All,
-        )
+        self.sequence_in(seq, frame, parent, control, Limits::ONE, sessions, at_end)
     }
 
     /// Runs a sequence whose steps run by `limits`, with the sessions of
-    /// its rows, and closes those that `close` names at its end: the
-    /// sequence of a group, whose managed sessions are closed after its
-    /// hooks, and of a module, whose required rows are bound.
+    /// its rows, and does `at_end` at its end: the sequence of a group, whose
+    /// managed sessions are closed after its hooks, and of a module, whose
+    /// required rows are bound.
     #[allow(clippy::too_many_arguments)] // What a run of a sequence needs.
     pub(super) fn sequence_in(
         &mut self,
@@ -846,9 +1039,9 @@ impl Engine<'_, '_> {
         control: &Control,
         limits: Limits,
         sessions: Vec<Arc<Session>>,
-        close: Which,
+        at_end: AtEnd<'_>,
     ) -> SeqEnd {
-        self.sequence_from(seq, 0, frame, parent, control, limits, sessions, close)
+        self.sequence_from(seq, 0, frame, parent, control, limits, sessions, at_end)
     }
 
     /// Runs a sequence from its step `from`: the steps before it belong to
@@ -863,19 +1056,30 @@ impl Engine<'_, '_> {
         control: &Control,
         limits: Limits,
         sessions: Vec<Arc<Session>>,
-        close: Which,
+        at_end: AtEnd<'_>,
     ) -> SeqEnd {
-        let scope = Scope::new(seq, parent, &self.env.settings.run_handlers, sessions);
-        let mut tally = Tally::new();
+        let scope = Scope::new(
+            seq,
+            parent,
+            &self.env.settings.run_handlers,
+            sessions,
+            frame.depth(),
+            at_end.handlers,
+        );
+        let mut tally = Tally::collecting(matches!(at_end.handlers, Handlers::Case(true)));
         let steps = &seq.steps[from..];
         let mut result = self.steps(steps, frame, &scope, control, &mut tally, limits);
         // The number of handlers of the list that ran or run.
         let mut next = 0;
-        if result.is_ok() {
+        let defers = matches!(at_end.handlers, Handlers::Defer(_));
+        if result.is_ok() && !defers {
             // The handlers stand after the steps of their scope.
             let mut control = control.clone();
-            while let Some(index) = scope.get(next) {
-                let handler = &seq.handlers[index];
+            while let Some(entry) = scope.get(next) {
+                let handler = match &entry {
+                    Entry::Own(index) => &seq.handlers[*index],
+                    Entry::Deferred(deferred) => deferred.handler(),
+                };
                 // A handler that cannot start stays pending. It fails at its
                 // first step, as the next step of a sequence does.
                 let first = handler
@@ -896,8 +1100,21 @@ impl Engine<'_, '_> {
                 if tally.left_out {
                     control.after_left_out = true;
                 }
-                let mut inner = Frame::child(frame, handler.seq.slots);
-                let end = self.sequence(&handler.seq, &mut inner, Some(&scope), &control);
+                let end = match &entry {
+                    Entry::Own(_) => {
+                        let mut inner = Frame::child(frame, handler.seq.slots);
+                        self.sequence(&handler.seq, &mut inner, Some(&scope), &control)
+                    }
+                    Entry::Deferred(deferred) => {
+                        let control = control.for_kept(deferred.control());
+                        let (mut end, given) = self.deferred(deferred, frame, &scope, &control);
+                        scope.give(given);
+                        if let Err(fault) = &mut end.result {
+                            fault.frames.extend(deferred.frames.iter().cloned());
+                        }
+                        end
+                    }
+                };
                 tally.merge(end.tally);
                 if let Err(fault) = end.result {
                     result = Err(fault);
@@ -907,16 +1124,17 @@ impl Engine<'_, '_> {
         }
         // A handler that may run in a dry run, and that no notification
         // made run, is a step in the state unknown (dry-run.md, section 7).
-        if result.is_ok() {
-            for index in scope.only_possible() {
-                self.unknown_handler(&seq.handlers[index], control);
+        if result.is_ok() && !defers {
+            for entry in scope.only_possible() {
+                match entry {
+                    Entry::Own(index) => self.unknown_handler(&seq.handlers[index], control),
+                    Entry::Deferred(d) => self.unknown_handler(d.handler(), d.control()),
+                }
                 tally.add(&Value::UNKNOWN, Some(StepState::Unknown));
             }
         }
-        if result.is_err() {
-            for index in scope.rest(next) {
-                self.pending_handler(&seq.handlers[index], control);
-            }
+        if result.is_err() && !defers {
+            self.pending(seq, scope.rest(next), control);
         }
         let result = result.and_then(|()| match &seq.output {
             None => Ok(Value::MISSING),
@@ -924,8 +1142,106 @@ impl Engine<'_, '_> {
                 .eval(expr, frame)
                 .map_err(|e| self.fault(e, Progress::Completed)),
         });
-        self.close_sessions(&seq.sessions, &scope.sessions, close);
-        SeqEnd { tally, result }
+        let mut given = Given::default();
+        let open = match at_end.handlers {
+            // A case has no sessions of its own.
+            Handlers::Run | Handlers::Case(_) => false,
+            Handlers::Defer(own) => {
+                given = self.give(own, frame, &scope, control);
+                !given.is_empty()
+            }
+        };
+        if !open {
+            self.close_held(&scope.held());
+            self.close_sessions(&seq.sessions, &scope.sessions, at_end.close);
+        }
+        SeqEnd {
+            tally,
+            result,
+            given,
+        }
+    }
+
+    /// What the scope `scope` of `seq`, which ended, gives to the scope
+    /// around it.
+    fn give(
+        &self,
+        seq: &Arc<Sequence>,
+        frame: &Frame<'_>,
+        scope: &Scope<'_>,
+        control: &Control,
+    ) -> Given {
+        let notified = scope.rest(0);
+        let possible = scope.only_possible();
+        if notified.is_empty() && possible.is_empty() {
+            return Given::default();
+        }
+        let own = Table {
+            seq: Arc::clone(seq),
+            sessions: scope.sessions.clone(),
+        };
+        // The frames and the scopes up to the scope that gets them.
+        let around = scope.parent.map(|p| frame.depth() - p.runner().depth - 1);
+        let mut cases = 0;
+        let mut outer = scope.parent;
+        while let Some(case) = outer.filter(|s| s.case) {
+            cases += 1;
+            outer = case.parent;
+        }
+        let ended = Arc::new(Ended {
+            table: own.clone(),
+            cases,
+            frames: frame.layers(around.unwrap_or(0)),
+            module: scope.parent.is_none(),
+            notified: Mutex::new(scope.own(false)),
+            possible: Mutex::new(scope.own(true)),
+            control: control.clone(),
+            around: self.around,
+        });
+        let of = |entry: Entry| match entry {
+            Entry::Own(index) => Deferred {
+                scopes: vec![Arc::clone(&ended)],
+                index,
+                frames: Vec::new(),
+            },
+            Entry::Deferred(mut deferred) => {
+                // The handler of a module needs no frame around it.
+                if !deferred.rooted() {
+                    deferred.scopes.push(Arc::clone(&ended));
+                }
+                deferred
+            }
+        };
+        let mut held = vec![own];
+        held.extend(scope.held());
+        Given {
+            notified: notified.into_iter().map(of).collect(),
+            possible: possible.into_iter().map(of).collect(),
+            held,
+        }
+    }
+
+    /// Reports the handlers of the list of `seq` that did not run.
+    fn pending(&mut self, seq: &Sequence, entries: Vec<Entry>, control: &Control) {
+        for entry in entries {
+            match entry {
+                Entry::Own(index) => self.pending_handler(&seq.handlers[index], control),
+                Entry::Deferred(d) => self.pending_handler(d.handler(), d.control()),
+            }
+        }
+    }
+
+    /// Reports the handlers that the step which failed declares itself. They
+    /// can read results that it does not have, so nobody runs them. It gives
+    /// away those that it got from steps that succeeded.
+    pub(super) fn keep_own(&mut self, given: &mut Given) {
+        given.possible.retain(|handler| !handler.own());
+        given.notified.retain(|handler| {
+            if handler.own() {
+                self.pending_handler(handler.handler(), handler.control());
+            }
+            !handler.own()
+        });
     }
 
     /// Reports a handler that may run in a dry run: the end of a step in
@@ -1155,7 +1471,11 @@ impl Engine<'_, '_> {
             }
         };
         let mut inner = Frame::child(&step, seq.slots);
-        let end = self.sequence(seq, &mut inner, Some(scope), control);
+        let case = AtEnd {
+            close: Which::All,
+            handlers: Handlers::Case(tally.collects),
+        };
+        let end = self.sequence_as(seq, &mut inner, Some(scope), control, case);
         let state = end.tally.left_out.then_some(StepState::Planned);
         let (output, fault) = match end.result {
             Ok(output) => (output, None),
@@ -1177,6 +1497,7 @@ impl Engine<'_, '_> {
             tally.fail(&r);
         }
         tally.inside.merge(end.tally.inside);
+        tally.given.merge(end.tally.given);
         (r, fault.map_or(Ok(()), Err))
     }
 

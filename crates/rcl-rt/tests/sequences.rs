@@ -1158,3 +1158,218 @@ fn a_handler_that_cannot_start_stays_pending() {
         ]
     );
 }
+
+/// A module that writes and notifies a handler, which reads the result of the
+/// step and the parameter of the module. `more` are its other steps.
+fn writer(name: &str, more: Vec<Invocation>) -> Invocation {
+    let shown = |pos, slot, get: Expr| {
+        Invocation::new(&NOTE, pos)
+            .arg("text", get)
+            .map(|i| i.slot(slot))
+    };
+    let reload = Invocation::new(&NOTE, at(31))
+        .arg("text", field(at(31), 2, 1, "text"))
+        .unwrap();
+    let write = shown(at(33), 1, var(at(33), 1, 0))
+        .unwrap()
+        .arg("changed", lit(at(33), Value::TRUE))
+        .unwrap()
+        .notify(0, 0);
+    let steps = std::iter::once(write).chain(more).collect();
+    let body = seq(2, steps).handler("reload", at(30), Arc::new(seq(0, vec![reload])));
+    let module = Module {
+        name: "writer".into(),
+        file: "writer.rcl".into(),
+        params: vec![Param::new("name", 0)],
+        seq: Arc::new(body),
+        operation: false,
+        timeout: None,
+        once: false,
+        manages: None,
+    };
+    Invocation::module(Arc::new(module), at(1))
+        .arg("name", lit(at(1), Value::str(name)))
+        .unwrap()
+}
+
+/// The handlers of a module run where its caller ends, with the values that
+/// the module had. Without the property they run at the end of the module.
+#[test]
+fn the_caller_runs_the_handlers_that_a_module_defers() {
+    let steps = |defer: bool| {
+        let of = |name| match defer {
+            true => writer(name, vec![]).defer_handlers(),
+            false => writer(name, vec![]),
+        };
+        vec![of("a"), of("b"), note(at(5), "after")]
+    };
+    let (result, events) = execute(&program(vec![], seq(0, steps(true))));
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(notes(&events), ["a", "b", "after", "a", "b"]);
+    let (_, events) = execute(&program(vec![], seq(0, steps(false))));
+    assert_eq!(notes(&events), ["a", "a", "b", "b", "after"]);
+}
+
+/// A handler of the caller and one of a module are in one list.
+#[test]
+fn deferred_handlers_stand_in_the_list_of_the_caller() {
+    let s = with_handlers(vec![
+        changing(at(1), "first").notify(0, 1),
+        writer("module", vec![]).defer_handlers(),
+        changing(at(3), "last").notify(0, 0).notify(0, 1),
+    ]);
+    let (_, events) = execute(&program(vec![], s));
+    assert_eq!(
+        notes(&events),
+        ["first", "module", "last", "reload", "module", "restart"]
+    );
+}
+
+/// A group gives on what it got and its own handlers, whose frame stands in
+/// that of its step. A case of a `match` step gives everything on.
+#[test]
+fn groups_and_cases_give_the_handlers_on() {
+    let own = Invocation::new(&NOTE, at(41))
+        .arg("text", field(at(41), 2, 0, "text"))
+        .unwrap();
+    let group = |defer: bool| {
+        let body = seq(
+            1,
+            vec![
+                writer("module", vec![]).defer_handlers(),
+                changing(at(43), "group").notify(0, 0).slot(0),
+            ],
+        )
+        .handler("own", at(40), Arc::new(seq(0, vec![own.clone()])));
+        let group = Invocation::group(Arc::new(body), at(2));
+        if defer { group.defer_handlers() } else { group }
+    };
+    let (_, events) = execute(&program(
+        vec![],
+        seq(0, vec![group(false), note(at(5), "after")]),
+    ));
+    assert_eq!(
+        notes(&events),
+        ["module", "group", "module", "group", "after"]
+    );
+    let (_, events) = execute(&program(
+        vec![],
+        seq(0, vec![group(true), note(at(5), "after")]),
+    ));
+    assert_eq!(
+        notes(&events),
+        ["module", "group", "after", "module", "group"]
+    );
+    let case = Match {
+        pos: at(3),
+        subject: lit(at(4), Value::int(1)),
+        cases: vec![(
+            lit(at(4), Value::int(1)),
+            Arc::new(seq(0, vec![group(true), note(at(5), "in the case")])),
+        )],
+        otherwise: None,
+        slot: None,
+    };
+    let steps = Sequence::new(
+        0,
+        vec![Step::Match(case), Step::Invoke(note(at(6), "after"))],
+    );
+    let (result, events) = execute(&program(vec![], steps));
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(
+        notes(&events),
+        ["module", "group", "in the case", "after", "module", "group"]
+    );
+}
+
+/// A handler of a module that failed is pending, also if the failure is
+/// tolerated. One of a module that succeeded waits for its caller, and is
+/// pending if the caller fails.
+#[test]
+fn deferred_handlers_are_pending_after_a_failure() {
+    let fails = |i: Invocation| i.policy(Policy::AllowFail, lit(at(1), Value::TRUE));
+    let broken = writer("broken", vec![Invocation::new(&BREAK, at(35))]).defer_handlers();
+    let (result, events) = execute(&program(
+        vec![],
+        seq(0, vec![fails(broken), note(at(5), "after")]),
+    ));
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(notes(&events), ["broken", "after"]);
+    let pending = |events: &[String]| {
+        let handlers = events.iter().filter(|e| e.starts_with("handler "));
+        handlers.cloned().collect::<Vec<_>>()
+    };
+    let want = ["handler reload main.rcl:30:1 pending web"];
+    assert_eq!(pending(&events), want);
+    let (result, events) = execute(&program(
+        vec![],
+        seq(
+            0,
+            vec![
+                writer("module", vec![]).defer_handlers(),
+                Invocation::new(&BREAK, at(2)),
+            ],
+        ),
+    ));
+    assert_eq!(result.status, RunStatus::Failed);
+    assert_eq!(notes(&events), ["module"]);
+    assert_eq!(pending(&events), want);
+}
+
+/// A group that fails keeps its own handler, which could read a result that is
+/// missing. It gives away the one of a module that succeeded inside it.
+#[test]
+fn a_failed_group_gives_the_handlers_of_its_modules() {
+    let own = Arc::new(seq(0, vec![note(at(27), "own")]));
+    let body = seq(
+        0,
+        vec![
+            writer("module", vec![]).defer_handlers(),
+            changing(at(3), "group").notify(0, 0),
+            Invocation::new(&BREAK, at(4)),
+        ],
+    );
+    let group = Invocation::group(Arc::new(body.handler("own", at(26), own)), at(1))
+        .policy(Policy::AllowFail, lit(at(1), Value::TRUE))
+        .defer_handlers();
+    let (result, events) = execute(&program(vec![], seq(0, vec![group, note(at(5), "after")])));
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(notes(&events), ["module", "group", "after", "module"]);
+    let handlers: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("handler "))
+        .collect();
+    assert_eq!(handlers, ["handler own main.rcl:26:1 pending web"]);
+}
+
+/// A handler that a deferred handler notifies runs after those that wait.
+#[test]
+fn a_deferred_handler_can_notify_another_of_its_scope() {
+    let handler = |line, text: &str| changing(at(line), text);
+    let body = seq(0, vec![changing(at(53), "write").notify(0, 0)])
+        .handler(
+            "first",
+            at(50),
+            Arc::new(seq(0, vec![handler(51, "first").notify(1, 1)])),
+        )
+        .handler(
+            "second",
+            at(52),
+            Arc::new(seq(0, vec![handler(54, "second").notify(1, 0)])),
+        );
+    let module = Module {
+        name: "chain".into(),
+        params: vec![],
+        seq: Arc::new(body),
+        ..Module::clone(&module(0, false))
+    };
+    let s = with_handlers(vec![
+        Invocation::module(Arc::new(module), at(1)).defer_handlers(),
+        changing(at(3), "last").notify(0, 1),
+    ]);
+    let (_, events) = execute(&program(vec![], s));
+    assert_eq!(
+        notes(&events),
+        ["write", "last", "first", "reload", "second"]
+    );
+}

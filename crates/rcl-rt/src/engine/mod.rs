@@ -26,6 +26,7 @@
 //! step receives the frame of the step.
 
 mod control;
+mod deferred;
 mod exec;
 mod frame;
 pub mod mode;
@@ -623,6 +624,9 @@ pub struct Invocation {
     pub always: Option<Arc<Sequence>>,
     /// The handlers that the step notifies.
     pub notify: Vec<Notify>,
+    /// `deferHandlers`: the sequence around a module invocation or a group
+    /// runs its handlers (language.md, section 27.8).
+    pub defer: bool,
     /// The collection of `each`: the step is repeated for every element.
     pub each: Option<Expr>,
     /// `concurrency`: how many iterations, or steps of a group without
@@ -779,6 +783,7 @@ impl Invocation {
             on_failure: None,
             always: None,
             notify: Vec::new(),
+            defer: false,
             each: None,
             concurrency: None,
             max_failures: None,
@@ -908,6 +913,14 @@ impl Invocation {
     #[must_use]
     pub fn notify(mut self, outward: usize, index: usize) -> Invocation {
         self.notify.push(Notify { outward, index });
+        self
+    }
+
+    /// Lets the sequence around the step run the handlers of the module or of
+    /// the group: `deferHandlers: true` (language.md, section 27.8).
+    #[must_use]
+    pub fn defer_handlers(mut self) -> Invocation {
+        self.defer = true;
         self
     }
 

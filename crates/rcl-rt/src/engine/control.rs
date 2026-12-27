@@ -98,6 +98,19 @@ impl Control {
         self.target.as_ref().expect("a control has a target")
     }
 
+    /// This control for a handler of a scope that ended, whose control was
+    /// `kept`: the path, the target and the operation around are those of
+    /// that scope, and the deadlines are those of this one.
+    pub fn for_kept(&self, kept: &Control) -> Control {
+        Control {
+            path: Arc::clone(&kept.path),
+            quiet: kept.quiet,
+            target: kept.target.clone(),
+            operation: kept.operation.clone(),
+            ..self.clone()
+        }
+    }
+
     /// The same control with one more deadline.
     pub fn with_deadline(&self, deadline: Option<i64>) -> Control {
         let mut control = self.clone();
