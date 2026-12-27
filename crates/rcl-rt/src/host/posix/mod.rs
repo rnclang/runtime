@@ -55,7 +55,7 @@ use super::{
 };
 use crate::clock::Watch;
 use crate::diag::Code;
-use crate::message::{Message, public};
+use crate::message::{Message, public, subject};
 use crate::say;
 
 /// The bootstrap: the script that every call starts with. It holds no line
@@ -652,8 +652,8 @@ impl Machine for Posix {
                     Progress::Completed,
                     say!(
                         "{} holds a name that is not valid UTF-8: {}",
-                        public(path),
-                        public(String::from_utf8_lossy(name))
+                        subject(path),
+                        subject(String::from_utf8_lossy(name))
                     ),
                 ));
             };
@@ -726,7 +726,7 @@ impl Machine for Posix {
                 "label" => unlabeled(path, &reason),
                 _ => say!(
                     "a directory on the way to {} did not get the SELinux label of its path: {}",
-                    public(path),
+                    subject(path),
                     reason
                 ),
             })
@@ -917,7 +917,7 @@ fn write(
             return Err(Failure::new(
                 Code::FILE_NOT_FOUND,
                 Progress::Completed,
-                say!("the directory of {} does not exist", public(target)),
+                say!("the directory of {} does not exist", subject(target)),
             ));
         }
         Some(old) if old.kind != FileKind::File => {
@@ -980,7 +980,7 @@ fn replace(
             return Err(Failure::new(
                 Code::FILE_NOT_FOUND,
                 Progress::Completed,
-                say!("nothing has the path {}", public(path)),
+                say!("nothing has the path {}", subject(path)),
             ));
         };
         if request.compare {
@@ -1492,7 +1492,7 @@ fn about(failure: Failure, path: &str) -> Failure {
         return failure;
     }
     Failure {
-        message: say!("{} {}", public(path), failure.message),
+        message: say!("{} {}", subject(path), failure.message),
         ..failure
     }
 }
@@ -1520,7 +1520,12 @@ fn wrong_kind(path: &str, kind: FileKind, wanted: &str) -> Failure {
     Failure::new(
         Code::WRONG_FILE_KIND,
         Progress::Completed,
-        say!("{} is {}, not {}", public(path), public(is), public(wanted)),
+        say!(
+            "{} is {}, not {}",
+            subject(path),
+            public(is),
+            public(wanted)
+        ),
     )
 }
 
@@ -1530,7 +1535,7 @@ fn unreadable(path: &str) -> Failure {
         Progress::Completed,
         say!(
             "the machine described {} in a form that the runtime does not know",
-            public(path)
+            subject(path)
         ),
     )
 }
@@ -1557,8 +1562,8 @@ fn how(exit: Option<Exit>) -> Message {
 fn unflushed(dir: &str, path: &str, reason: &str) -> Message {
     say!(
         "the directory {} of {} was not flushed: {}",
-        public(dir),
-        public(path),
+        subject(dir),
+        subject(path),
         reason
     )
 }
@@ -1567,7 +1572,7 @@ fn unflushed(dir: &str, path: &str, reason: &str) -> Message {
 fn unlabeled(path: &str, reason: &str) -> Message {
     say!(
         "{} did not get the SELinux label of its path: {}",
-        public(path),
+        subject(path),
         reason
     )
 }

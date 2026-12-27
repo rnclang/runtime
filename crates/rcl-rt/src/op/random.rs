@@ -12,7 +12,7 @@ use crate::diag::Code;
 use crate::engine::op::{ArgError, Diff};
 use crate::engine::{Args, OpCx, OpInfo, Operation, Outcome};
 use crate::host::{CreateRequest, Created, Failure, Progress};
-use crate::message::{Message, public};
+use crate::message::{Message, public, subject};
 use crate::op::contract::{self, random_string};
 use crate::op::file::invalid;
 use crate::op::fs::{check_path, check_range, failed};
@@ -160,7 +160,7 @@ fn kept(path: &str, mut content: Vec<u8>) -> Result<String, Failure> {
             Progress::Completed,
             say!(
                 "{} holds no value: the file is empty or holds only a line feed",
-                public(path)
+                subject(path)
             ),
         ));
     }
@@ -168,7 +168,7 @@ fn kept(path: &str, mut content: Vec<u8>) -> Result<String, Failure> {
         Failure::new(
             Code::NOT_TEXT,
             Progress::Completed,
-            say!("{} holds a value that is not valid UTF-8", public(path)),
+            say!("{} holds a value that is not valid UTF-8", subject(path)),
         )
     })
 }

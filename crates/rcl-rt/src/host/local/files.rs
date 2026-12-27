@@ -37,7 +37,7 @@ use crate::host::{
     CreateRequest, Created, DirectoryRequest, ExecRequest, Exit, Failure, FileInfo, FileKind,
     Machine, Progress, Removal, WriteRequest, Written,
 };
-use crate::message::{Message, public};
+use crate::message::{Message, public, subject};
 use crate::say;
 
 /// The most symbolic links that `write` follows, as `SYMLOOP_MAX` of Linux.
@@ -232,7 +232,7 @@ fn system_with(code: Code, e: &io::Error, what: impl Into<Message>, path: &Path)
     let what = what.into();
     fail(
         code,
-        say!("cannot {} {}: {}", what, public(path.display()), e),
+        say!("cannot {} {}: {}", what, subject(path.display()), e),
     )
 }
 
@@ -249,7 +249,7 @@ fn label_new(sys: &dyn System, path: &Path, warnings: &mut Vec<Message>) {
     if let Err(e) = labeled {
         warnings.push(say!(
             "{} did not get the SELinux label of its path: {}",
-            public(path.display()),
+            subject(path.display()),
             e
         ));
     }
@@ -259,8 +259,8 @@ fn label_new(sys: &dyn System, path: &Path, warnings: &mut Vec<Message>) {
 fn unflushed(dir: &Path, path: &Path, e: &io::Error) -> Message {
     say!(
         "the directory {} of {} was not flushed: {}",
-        public(dir.display()),
-        public(path.display()),
+        subject(dir.display()),
+        subject(path.display()),
         e
     )
 }
@@ -275,14 +275,17 @@ fn missing(e: &io::Error) -> bool {
 fn not_found(path: &Path) -> Failure {
     fail(
         Code::FILE_NOT_FOUND,
-        say!("nothing has the path {}", public(path.display())),
+        say!("nothing has the path {}", subject(path.display())),
     )
 }
 
 fn no_directory(path: &Path) -> Failure {
     fail(
         Code::FILE_NOT_FOUND,
-        say!("the directory of {} does not exist", public(path.display())),
+        say!(
+            "the directory of {} does not exist",
+            subject(path.display())
+        ),
     )
 }
 
@@ -321,7 +324,7 @@ fn wrong_kind(path: &Path, metadata: &Metadata, wanted: &str) -> Failure {
         Code::WRONG_FILE_KIND,
         say!(
             "{} is {}, not {}",
-            public(path.display()),
+            subject(path.display()),
             public(kind_name(metadata)),
             public(wanted)
         ),
@@ -387,8 +390,8 @@ pub(super) fn list(path: &str, caller: &Caller) -> Result<Vec<FileInfo>, Failure
                 Code::NOT_TEXT,
                 say!(
                     "{} holds a name that is not valid UTF-8: {}",
-                    public(path),
-                    public(name.to_string_lossy())
+                    subject(path),
+                    subject(name.to_string_lossy())
                 ),
             ));
         };
@@ -475,7 +478,7 @@ fn follow(path: &str) -> Result<(PathBuf, bool), Failure> {
         Code::FILE_ERROR,
         say!(
             "{} passes through more than {} symbolic links",
-            public(path),
+            subject(path),
             LINKS
         ),
     ))
@@ -858,7 +861,7 @@ impl New<'_> {
                     &e,
                     say!(
                         "give the ACL and the extended attributes of {} to",
-                        public(target.display())
+                        subject(target.display())
                     ),
                     &temp.path,
                 ));
@@ -908,7 +911,7 @@ impl New<'_> {
                     system_with(
                         Code::PERMISSION_DENIED,
                         &e,
-                        say!("give the label of {} to", public(target.display())),
+                        say!("give the label of {} to", subject(target.display())),
                         &temp.path,
                     )
                 })?;
@@ -1001,8 +1004,8 @@ fn copy(
             Progress::NotStarted,
             say!(
                 "the backup {} is the file {} itself",
-                public(path.display()),
-                public(target.display())
+                subject(path.display()),
+                subject(target.display())
             ),
         ));
     }
@@ -1023,7 +1026,7 @@ fn copy(
     if copied.len() != metadata.len() {
         return Err(fail(
             Code::FILE_ERROR,
-            say!("{} changed while it was copied", public(target.display())),
+            say!("{} changed while it was copied", subject(target.display())),
         ));
     }
     let new = New {
@@ -1062,7 +1065,7 @@ pub(super) fn validate(
             Code::FILE_ERROR,
             say!(
                 "the path {} cannot be given to validate: it is not valid UTF-8",
-                public(path.display())
+                subject(path.display())
             ),
         ));
     };
@@ -1304,7 +1307,7 @@ pub(super) fn create(
                     Code::FILE_ERROR,
                     say!(
                         "{} was removed while it was created",
-                        public(path.display())
+                        subject(path.display())
                     ),
                 )),
             };
@@ -1429,7 +1432,7 @@ fn file_on_the_way(path: &Path) -> Failure {
         Code::WRONG_FILE_KIND,
         say!(
             "something on the way to {} is not a directory",
-            public(path.display())
+            subject(path.display())
         ),
     )
 }
@@ -1507,7 +1510,7 @@ pub(super) fn remove(path: &str, removal: Removal, caller: &Caller) -> Result<bo
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Err(fail(
             Code::FILE_ERROR,
-            say!("the directory {} is not empty", public(path)),
+            say!("the directory {} is not empty", subject(path)),
         )),
         Err(e) => Err(system(&e, "remove", p)),
     }

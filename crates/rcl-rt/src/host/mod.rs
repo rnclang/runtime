@@ -48,7 +48,7 @@ use std::time::Duration;
 use crate::clock::Watch;
 use crate::diag::Code;
 use crate::engine::Level;
-use crate::message::{Message, Shown, public};
+use crate::message::{Message, Shown, public, subject};
 use crate::say;
 use crate::value::Value;
 
@@ -143,8 +143,13 @@ impl Failure {
     /// The failure for a step. `level` is the highest level of what the step
     /// gave.
     pub fn judged(self, level: Level) -> Failure<Shown> {
+        self.for_step(level, false)
+    }
+
+    /// Applies both the value level and the privacy of the enclosing step.
+    pub(crate) fn for_step(self, level: Level, private: bool) -> Failure<Shown> {
         Failure {
-            message: self.message.shown(level),
+            message: self.message.for_step(level, private),
             code: self.code,
             progress: self.progress,
             explicit: self.explicit,
@@ -198,14 +203,14 @@ impl Failure {
     pub(crate) fn of_read(error: std::io::Error, path: &str) -> Failure {
         match Failure::from_io(error) {
             Ok(f) if f.code == Code::FILE_ERROR => Failure {
-                message: say!("{} {}", public(path), f.message),
+                message: say!("{} {}", subject(path), f.message),
                 ..f
             },
             Ok(f) => f,
             Err(e) => Failure::new(
                 Code::FILE_ERROR,
                 Progress::Completed,
-                say!("cannot read {}: {}", public(path), e),
+                say!("cannot read {}: {}", subject(path), e),
             ),
         }
     }
