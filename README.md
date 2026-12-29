@@ -9,7 +9,7 @@
 <p align="center">The Rust engine that runs each step of a compiled Runcil scenario.</p>
 
 <p align="center">
-  <img alt="Runi watches over a server with three gold lights." width="304" src=".github/assets/runi-server-enamel.png">
+  <img alt="Runi checks two stacked servers, each with three gold lights." width="256" src=".github/assets/runi-verify.png">
 </p>
 
 <p align="center">
@@ -18,9 +18,10 @@
   <a href="#abi-1"><strong>ABI</strong></a>
 </p>
 
-Did the last run rewrite the file or leave it alone? With `--events json`,
-a compiled scenario reports each step as it runs. Look for `result.changed`
-in the file operation’s `finished` event.
+Which steps reported a change? Run a compiled scenario with `--events json`
+and look for `result.changed` in each step’s `finished` event. A file step
+can report a change just because its permissions changed. A scenario can
+also override that result with `policy.changedWhen`.
 
 ## How the compiler uses the runtime
 
