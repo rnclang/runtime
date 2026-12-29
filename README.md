@@ -1,20 +1,46 @@
-# Runcil runtime
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/runcil-reverse.png">
+    <img alt="Runcil" width="216" src=".github/assets/runcil.png">
+  </picture>
+</p>
 
-The runtime executes the program that [runcil](https://github.com/rnclang/runcil)
-builds from a [Runcil scenario](https://github.com/rnclang/rnclang). It binds
-arguments, evaluates steps on the local machine, reports progress and writes
-the scenario output. A [runtime pack](docs/pack.md) contains LLVM bitcode
-and native objects for one target.
+<h1 align="center">Runcil runtime</h1>
+<p align="center">The Rust engine that runs each step of a compiled Runcil scenario.</p>
 
-The contract below covers the symbols available to generated code. The
-[standard functions](crates/rcl-value/src/func) also contain internal Rust
-implementations. A program can call them directly only once they have an ABI
-entry. The interface is under development.
+<p align="center">
+  <img alt="Runi watches over a server with three gold lights." width="304" src=".github/assets/runi-server-enamel.png">
+</p>
+
+<p align="center">
+  <a href="docs/pack.md"><strong>Packs</strong></a>&nbsp;·
+  <a href="docs/abi.md#rules"><strong>Calling&nbsp;convention</strong></a>&nbsp;·
+  <a href="#abi-1"><strong>ABI</strong></a>
+</p>
+
+Did the last run rewrite the file or leave it alone? With `--events json`,
+a compiled scenario reports each step as it runs. Look for `result.changed`
+in the file operation’s `finished` event.
+
+## How the compiler uses the runtime
+
+When [`runcil`](https://github.com/rnclang/runcil) builds a
+[Runcil scenario](https://github.com/rnclang/rnclang), it links the runtime
+into the program. The runtime binds the arguments, executes the steps,
+reports progress, and writes the scenario’s output.
+
+A [runtime pack](docs/pack.md) contains LLVM bitcode and native objects for
+one target. The [binary interface (ABI)](#abi-1) lists the symbols that
+generated code can call. Some [standard functions](crates/rcl-value/src/func)
+are internal to Rust until they have an ABI entry. The interface is under
+development.
 
 The runtime and the checker share [`rcl-value`](crates/rcl-value).
 It supplies values, operators, conversions, standard functions and template
 text without a dependency on the execution engine. Pin it to the same
 revision as the packs when building a compiler.
+
+## Inspect a run
 
 Run a compiled scenario with `--version` to print its program name and
 runtime version. Like `--help`, this skips argument binding and all steps.
@@ -34,6 +60,8 @@ record of a run").
 With `--otlp` the program also sends the run to a collector of
 OpenTelemetry, as spans and log records over HTTP. The variables
 `OTEL_EXPORTER_OTLP_...` name the collector (`spec/otlp.md`).
+
+## Templates and arguments
 
 The [template text module](crates/rcl-value/src/text.rs) evaluates guarded
 sections and inserts their fragments. The caller supplies literal spans
