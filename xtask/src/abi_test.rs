@@ -24,25 +24,25 @@ const CASES: [(&[&str], i32, &str, &str); 13] = [
     (
         &[],
         0,
-        "[\"Hello, world one two three\",0,3,true,true,{}]\n",
+        "[\"Hello, world one two three\",0,3,true,true,false,{}]\n",
         "Hello, world\n",
     ),
     (
         &["Ann", "--count=5"],
         0,
-        "[\"Hello, Ann one two three\",0,6,true,true,{\"name\":\"Ann\",\"count\":5}]\n",
+        "[\"Hello, Ann one two three\",0,6,true,true,false,{\"name\":\"Ann\",\"count\":5}]\n",
         "ok       Print Ann",
     ),
     (
         &["--label=env=prod", "--label", "a=x=y"],
         0,
-        "[\"Hello, world one two three\",0,3,true,true,{\"label\":{\"a\":\"x=y\",\"env\":\"prod\"}}]\n",
+        "[\"Hello, world one two three\",0,3,true,true,false,{\"label\":{\"a\":\"x=y\",\"env\":\"prod\"}}]\n",
         "Hello, world\n",
     ),
     (
         &["--verbose", "Ann"],
         0,
-        "[\"Hello, Ann one two three\",0,3,true,true,{\"name\":\"Ann\"}]\n",
+        "[\"Hello, Ann one two three\",0,3,true,true,false,{\"name\":\"Ann\"}]\n",
         "Hello, Ann one two three\nok       Print Ann",
     ),
     (
@@ -73,7 +73,7 @@ const CASES: [(&[&str], i32, &str, &str); 13] = [
     (
         &["--tags=show"],
         0,
-        "[\"Hello, world one two three\",0,3,true,true,{}]\n",
+        "[\"Hello, world one two three\",0,3,true,true,false,{}]\n",
         "ok       Print world",
     ),
     (
