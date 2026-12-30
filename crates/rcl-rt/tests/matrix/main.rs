@@ -120,6 +120,7 @@ rules! {
         s4_5_a_dry_run_changes_nothing
         s4_6_fs_bytes_reads_up_to_its_limit
         s4_7_a_new_directory_and_those_on_the_way
+        s4_7_explicit_special_bits_of_a_directory
         s4_7_a_directory_that_exists
         s4_7_a_directory_that_another_writer_makes
         s4_7_a_failure_after_a_directory_on_the_way

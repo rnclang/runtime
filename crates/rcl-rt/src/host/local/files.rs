@@ -1371,9 +1371,10 @@ pub(super) fn directory(
         request.group.as_deref(),
         request.mode,
     )?;
-    match existing_directory(path, &wanted, caller)? {
+    let bits = request.mode_bits();
+    match existing_directory(path, &wanted, bits, caller)? {
         Some(changed) => Ok(changed.into()),
-        None => create_directory(sys, path, &wanted, caller),
+        None => create_directory(sys, path, &wanted, bits, caller),
     }
 }
 
@@ -1382,11 +1383,12 @@ pub(super) fn directory(
 fn existing_directory(
     path: &Path,
     wanted: &Wanted,
+    bits: u32,
     caller: &Caller,
 ) -> Result<Option<bool>, Failure> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
-            set_attributes(path, &metadata, wanted, 0o777, false, caller).map(Some)
+            set_attributes(path, &metadata, wanted, bits, false, caller).map(Some)
         }
         Ok(metadata) => Err(wrong_kind(path, &metadata, "a directory")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1446,6 +1448,7 @@ fn create_directory(
     sys: &dyn System,
     path: &Path,
     wanted: &Wanted,
+    bits: u32,
     caller: &Caller,
 ) -> Result<Written, Failure> {
     let dir = parent(path);
@@ -1461,7 +1464,7 @@ fn create_directory(
     if let Err(e) = DirBuilder::new().mode(0o700).create(path) {
         // Another writer made something at the path since the look.
         if e.kind() == io::ErrorKind::AlreadyExists {
-            let found = existing_directory(path, wanted, caller)
+            let found = existing_directory(path, wanted, bits, caller)
                 .map_err(|f| f.after_change(done.changed))?;
             if let Some(set) = found {
                 done.changed |= set;
@@ -1482,7 +1485,7 @@ fn create_directory(
         mode: Some(wanted.mode.unwrap_or(0o755)),
         ..*wanted
     };
-    set_attributes(path, &metadata, &wanted, 0o777, false, caller)
+    set_attributes(path, &metadata, &wanted, bits, false, caller)
         .map_err(|f| f.after_change(true))?;
     Ok(done)
 }

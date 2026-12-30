@@ -33,6 +33,29 @@ pub struct Directory;
 /// The operation `directory`.
 pub static DIRECTORY: Directory = Directory;
 
+/// Validate the same combination before either a preview or a change.
+fn request(args: &Args) -> Result<DirectoryRequest, &'static str> {
+    let ordinary = args.get(directory::MODE).as_int();
+    let full = args.get(directory::FULL_MODE).as_int();
+    if ordinary.is_some() && full.is_some() {
+        return Err("directory takes either mode or fullMode");
+    }
+    let text = |index: usize| args.get(index).as_str().map(str::to_owned);
+    let request = DirectoryRequest {
+        path: text(directory::PATH).unwrap_or_default(),
+        owner: text(directory::OWNER),
+        group: text(directory::GROUP),
+        mode: full.or(ordinary).and_then(|m| u32::try_from(m).ok()),
+        full_mode: full.is_some(),
+    };
+    if absent(args, directory::STATE)
+        && (request.owner.is_some() || request.group.is_some() || request.mode.is_some())
+    {
+        return Err("directory with state \"absent\" takes no owner, group or mode");
+    }
+    Ok(request)
+}
+
 impl Operation for Directory {
     fn info(&self) -> &'static OpInfo {
         &contract::DIRECTORY
@@ -42,30 +65,20 @@ impl Operation for Directory {
         let info = self.info();
         check_path(info, args, directory::PATH)?;
         check_range(info, args, directory::MODE, 0..=0o777)?;
+        check_range(info, args, directory::FULL_MODE, 0..=0o7777)?;
         check_enum(info, args, directory::STATE, &STATES)
     }
 
     fn perform(&self, cx: &mut OpCx<'_>, args: &Args) -> Outcome {
-        let path = args.get(directory::PATH).as_str().unwrap_or_default();
-        let text = |index: usize| args.get(index).as_str().map(str::to_owned);
-        let mode = args.get(directory::MODE);
+        let request = match request(args) {
+            Ok(request) => request,
+            Err(reason) => return invalid(reason),
+        };
         let done = if absent(args, directory::STATE) {
-            if [directory::OWNER, directory::GROUP, directory::MODE]
-                .iter()
-                .any(|&i| !args.get(i).is_missing())
-            {
-                return invalid("directory with state \"absent\" takes no owner, group or mode");
-            }
             cx.machine
-                .remove(path, Removal::Directory, &cx.watch())
+                .remove(&request.path, Removal::Directory, &cx.watch())
                 .map(Written::from)
         } else {
-            let request = DirectoryRequest {
-                path: path.to_owned(),
-                owner: text(directory::OWNER),
-                group: text(directory::GROUP),
-                mode: mode.as_int().and_then(|m| u32::try_from(m).ok()),
-            };
             cx.machine.directory(&request, &cx.watch())
         };
         match done {
@@ -77,18 +90,12 @@ impl Operation for Directory {
     /// Compares with one `fs.stat` (operations.md, section 4.7). The first
     /// row of its table that fits decides.
     fn compare(&self, cx: &mut OpCx<'_>, args: &Args) -> (Outcome, Option<Diff>) {
-        let path = args.get(directory::PATH).as_str().unwrap_or_default();
+        let request = match request(args) {
+            Ok(request) => request,
+            Err(reason) => return (invalid(reason), None),
+        };
+        let path = request.path.as_str();
         let removing = absent(args, directory::STATE);
-        if removing
-            && [directory::OWNER, directory::GROUP, directory::MODE]
-                .iter()
-                .any(|&i| !args.get(i).is_missing())
-        {
-            return (
-                invalid("directory with state \"absent\" takes no owner, group or mode"),
-                None,
-            );
-        }
         let found = match cx.machine.stat(path, &cx.watch()) {
             Ok(found) => found,
             Err(f) => return (failed(f), None),
@@ -102,11 +109,13 @@ impl Operation for Directory {
         if removing {
             return changed(Some(true));
         }
-        let mode = args.get(directory::MODE).as_int();
-        if mode.is_some_and(|m| m != i64::from(found.mode & 0o777)) {
+        if request
+            .mode
+            .is_some_and(|m| m != found.mode & request.mode_bits())
+        {
             return changed(Some(true));
         }
-        if !args.get(directory::OWNER).is_missing() || !args.get(directory::GROUP).is_missing() {
+        if request.owner.is_some() || request.group.is_some() {
             return changed(None);
         }
         changed(Some(false))

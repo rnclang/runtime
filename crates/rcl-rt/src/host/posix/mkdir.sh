@@ -49,7 +49,7 @@ rcl_label "$rcl_p" label
 if [ -n "$rcl_user$rcl_group" ]; then
 	rcl_chown "$rcl_p" || rcl_fail 5202 'cannot get the owner or the group'
 fi
-# On Linux a directory gets the set-group-ID bit of its parent. Not every
-# chmod keeps it.
-if [ -g "$rcl_p" ]; then rcl_mode=2${rcl_mode#0}; fi
+# Four digits preserve an inherited set-group-ID bit, also on systems
+# whose chmod would clear it. Five digits specify all permission bits.
+if [ "${#rcl_mode}" = 4 ] && [ -g "$rcl_p" ]; then rcl_mode=2${rcl_mode#0}; fi
 chmod "$rcl_mode" "$rcl_p" || rcl_fail 5202 'cannot get its mode'

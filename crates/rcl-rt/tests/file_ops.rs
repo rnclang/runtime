@@ -1065,6 +1065,47 @@ fn directory_and_link() {
             ..Row::default()
         },
         Row {
+            name: "mode and fullMode cannot both be given",
+            op: &DIRECTORY,
+            args: &[
+                ("path", r#""/opt/app""#),
+                ("mode", "493"),
+                ("fullMode", "493"),
+            ],
+            error: Some((Code::INVALID_ARGUMENT, 1)),
+            result: r#"status="failed" outcome="notStarted" changed=false attempts=1"#,
+            ..Row::default()
+        },
+        Row {
+            name: "an absent directory takes no fullMode",
+            op: &DIRECTORY,
+            args: &[
+                ("path", r#""/opt/app""#),
+                ("state", r#""absent""#),
+                ("fullMode", "493"),
+            ],
+            error: Some((Code::INVALID_ARGUMENT, 1)),
+            result: r#"status="failed" outcome="notStarted" changed=false attempts=1"#,
+            ..Row::default()
+        },
+        Row {
+            name: "the directory operation forwards all twelve bits",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("fullMode", "4095")],
+            script: vec![("directory /opt/app mode=7777", Answer::Changed(true))],
+            calls: &["directory /opt/app mode=7777"],
+            result: r#"status="success" outcome="completed" changed=true attempts=1"#,
+            ..Row::default()
+        },
+        Row {
+            name: "a mode of a directory above 0o7777 fails at the value",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("fullMode", "4096")],
+            error: Some((Code::INVALID_ARGUMENT, 3)),
+            result: r#"status="failed" outcome="notStarted" changed=false attempts=0"#,
+            ..Row::default()
+        },
+        Row {
             name: "a failure after a change keeps the change",
             op: &DIRECTORY,
             args: &[("path", r#""/srv/a/b""#), ("owner", r#""nobody-here""#)],
@@ -1429,6 +1470,50 @@ fn directory_and_link_compare_with_one_stat() {
                 "stat /opt/app",
                 Answer::Stat(Some(entry("/opt/app", FileKind::Directory, 0o2755))),
             )],
+            ..CompareRow::default()
+        },
+        CompareRow {
+            name: "plan set-group-ID with matching low bits",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("fullMode", "1528")],
+            script: vec![(
+                "stat /opt/app",
+                Answer::Stat(Some(entry("/opt/app", FileKind::Directory, 0o770))),
+            )],
+            changed: Some(true),
+            ..CompareRow::default()
+        },
+        CompareRow {
+            name: "keep an exact special mode",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("fullMode", "1528")],
+            script: vec![(
+                "stat /opt/app",
+                Answer::Stat(Some(entry("/opt/app", FileKind::Directory, 0o2770))),
+            )],
+            changed: Some(false),
+            ..CompareRow::default()
+        },
+        CompareRow {
+            name: "replacing set-group-ID with sticky changes the mode",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("fullMode", "1016")],
+            script: vec![(
+                "stat /opt/app",
+                Answer::Stat(Some(entry("/opt/app", FileKind::Directory, 0o2770))),
+            )],
+            changed: Some(true),
+            ..CompareRow::default()
+        },
+        CompareRow {
+            name: "keep sticky when only the low bits count",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("mode", "504")],
+            script: vec![(
+                "stat /opt/app",
+                Answer::Stat(Some(entry("/opt/app", FileKind::Directory, 0o1770))),
+            )],
+            changed: Some(false),
             ..CompareRow::default()
         },
         CompareRow {
