@@ -1609,7 +1609,7 @@ pub fn s4_7_a_new_directory_and_those_on_the_way(on: &On) {
         ],
     );
     // A directory gets the set-group-ID bit from its parent on Linux. The
-    // bits above 0o777 are not set, so they are not cleared either.
+    // ordinary mode of the child does not clear inherited special bits.
     on.sh(
         "mkdir shared && chmod 2755 shared && mkdir shared/plain",
         &[],
@@ -1621,6 +1621,32 @@ pub fn s4_7_a_new_directory_and_those_on_the_way(on: &On) {
         &[path("shared/x"), mode(0o750)],
     );
     assert_eq!(on.get("shared/x").mode, inherited | 0o750);
+}
+
+/// Checks explicit special bits, preservation by ordinary modes and
+/// unchanged repeat requests, without changing the parent.
+pub fn s4_7_explicit_special_bits_of_a_directory(on: &On) {
+    on.sh("mkdir shared && chmod 2755 shared", &[]);
+    let path = ("path", on.at("shared/team"));
+    for (name, requested, expected) in [
+        ("create with sticky bit only", 0o1770, 0o1770),
+        ("replace sticky with set-group-ID", 0o2770, 0o2770),
+        ("preserve set-group-ID with an ordinary mode", 0o750, 0o2750),
+        ("add sticky to set-group-ID", 0o3750, 0o3750),
+        ("clear set-group-ID and keep sticky", 0o1750, 0o1750),
+        ("clear all special bits", 0o700, 0o700),
+    ] {
+        let argument = if requested == 0o750 {
+            mode(requested)
+        } else {
+            ("fullMode", n(requested.into()))
+        };
+        let args = [path.clone(), argument];
+        on.changes(name, &DIRECTORY, &args);
+        assert_eq!(on.get("shared/team").mode, expected, "{name}");
+        on.keeps(name, &DIRECTORY, &args);
+        assert_eq!(on.get("shared").mode, 0o2755, "the parent stays");
+    }
 }
 
 pub fn s4_7_a_directory_that_exists(on: &On) {

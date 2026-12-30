@@ -989,7 +989,7 @@ fn the_operations_name_their_arguments_and_results() {
         (
             "rcl_op_directory",
             "core/directory",
-            &["path", "owner", "group", "mode", "state"],
+            &["path", "owner", "group", "mode", "state", "fullMode"],
             &[],
         ),
         ("rcl_op_link", "core/link", &["path", "to"], &[]),

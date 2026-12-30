@@ -573,9 +573,18 @@ pub struct DirectoryRequest {
     pub owner: Option<String>,
     /// The group, in the same way.
     pub group: Option<String>,
-    /// The lowest nine permission bits, if they are set. A new directory
-    /// gets `0o755`.
+    /// The requested permission bits. A new directory defaults to `0o755`.
     pub mode: Option<u32>,
+    /// Compare and set all twelve bits, including special bits, for `fullMode`.
+    /// An ordinary `mode` manages only the lowest nine bits.
+    pub full_mode: bool,
+}
+
+impl DirectoryRequest {
+    /// The permission bits managed by this request.
+    pub(crate) fn mode_bits(&self) -> u32 {
+        if self.full_mode { 0o7777 } else { 0o777 }
+    }
 }
 
 /// What `create` makes (operations.md, section 5.2): a file that nothing

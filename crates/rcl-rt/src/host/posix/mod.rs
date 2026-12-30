@@ -708,9 +708,10 @@ impl Machine for Posix {
         let mut script = Script::new();
         script.var("rcl_p", &operand(entry_path(path)));
         script.owner(request.owner.as_deref(), request.group.as_deref())?;
+        let width = if request.full_mode { 5 } else { 4 };
         script.var(
             "rcl_mode",
-            &format!("{:04o}", request.mode.unwrap_or(0o755)),
+            &format!("{:0width$o}", request.mode.unwrap_or(0o755)),
         );
         let done = self
             .run(MKDIR, script, empty(), watch)
@@ -871,7 +872,7 @@ impl Posix {
             request.owner.as_deref(),
             request.group.as_deref(),
             request.mode,
-            0o777,
+            request.mode_bits(),
         );
         if change.is_none() {
             return Ok(false);
@@ -1286,8 +1287,16 @@ impl Change {
         Change {
             owner: owner.map(str::to_owned),
             group: group.map(str::to_owned),
-            mode: (chown || want != old)
-                .then(|| format!("{:04o}", (entry.mode & 0o7777 & !bits) | want)),
+            mode: (chown || want != old).then(|| {
+                // GNU chmod preserves a directory's set-ID bits with four
+                // digits. A fifth digit makes clearing them explicit.
+                let width = if entry.kind == FileKind::Directory && bits == 0o7777 {
+                    5
+                } else {
+                    4
+                };
+                format!("{:0width$o}", (entry.mode & 0o7777 & !bits) | want)
+            }),
         }
     }
 
