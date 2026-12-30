@@ -413,7 +413,7 @@ entry:
 ; `true` says that the unknown value of a dry run is not null.
 define internal i32 @output(ptr %ctx, ptr %frame, ptr %out) {
 entry:
-  %items = alloca [6 x %v]
+  %items = alloca [7 x %v]
   %args = alloca [3 x %v]
   store [3 x %v] zeroinitializer, ptr %args
   %a0 = getelementptr [3 x %v], ptr %args, i64 0, i64 0
@@ -423,17 +423,18 @@ entry:
   %run = alloca %v
   %id = alloca %v
   %none = alloca %v
-  store [6 x %v] zeroinitializer, ptr %items
+  store [7 x %v] zeroinitializer, ptr %items
   store %v zeroinitializer, ptr %one
   store %v zeroinitializer, ptr %run
   store %v zeroinitializer, ptr %id
   store %v zeroinitializer, ptr %none
-  %i0 = getelementptr [6 x %v], ptr %items, i64 0, i64 0
-  %i1 = getelementptr [6 x %v], ptr %items, i64 0, i64 1
-  %i2 = getelementptr [6 x %v], ptr %items, i64 0, i64 2
-  %i3 = getelementptr [6 x %v], ptr %items, i64 0, i64 3
-  %i4 = getelementptr [6 x %v], ptr %items, i64 0, i64 4
-  %i5 = getelementptr [6 x %v], ptr %items, i64 0, i64 5
+  %i0 = getelementptr [7 x %v], ptr %items, i64 0, i64 0
+  %i1 = getelementptr [7 x %v], ptr %items, i64 0, i64 1
+  %i2 = getelementptr [7 x %v], ptr %items, i64 0, i64 2
+  %i3 = getelementptr [7 x %v], ptr %items, i64 0, i64 3
+  %i4 = getelementptr [7 x %v], ptr %items, i64 0, i64 4
+  %i5 = getelementptr [7 x %v], ptr %items, i64 0, i64 5
+  %i6 = getelementptr [7 x %v], ptr %items, i64 0, i64 6
   %shown = call ptr @rcl_frame_get(ptr %frame, i64 0, i64 4)
   %base = call i32 @rcl_v_known(ptr %ctx, ptr %shown, i32 0)
   %unknown = icmp ne i32 %base, 0
@@ -459,8 +460,9 @@ rest:
   call void @rcl_frame_arg(ptr %frame, i64 0, i64 0, ptr %a0)
   call void @rcl_frame_arg(ptr %frame, i64 0, i64 1, ptr %a1)
   call void @rcl_frame_arg(ptr %frame, i64 0, i64 5, ptr %a2)
-  call void @rcl_rec_new(ptr @args.ty, ptr %args, ptr %i5)
-  call void @rcl_list_new(ptr %items, i64 6, ptr %out)
+  call void @rcl_rec_get(ptr %run, i64 2, ptr %i5)
+  call void @rcl_rec_new(ptr @args.ty, ptr %args, ptr %i6)
+  call void @rcl_list_new(ptr %items, i64 7, ptr %out)
   br label %exit
 
 exit:
@@ -475,6 +477,7 @@ exit:
   call void @rcl_v_drop(ptr %i3)
   call void @rcl_v_drop(ptr %i4)
   call void @rcl_v_drop(ptr %i5)
+  call void @rcl_v_drop(ptr %i6)
   call void @rcl_v_drop(ptr %a0)
   call void @rcl_v_drop(ptr %a1)
   call void @rcl_v_drop(ptr %a2)

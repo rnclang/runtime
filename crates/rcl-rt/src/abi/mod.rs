@@ -637,8 +637,8 @@ pub unsafe extern "C" fn rcl_frame_get(
 }
 
 /// Copies the predeclared record `run` (language.md, section 6.4): the
-/// fields `started` and `id`, in this order. It is the same everywhere in
-/// one run.
+/// fields `started`, `id` and `dryRun`, in this order. It is the same
+/// everywhere in one run.
 ///
 /// # Safety
 ///

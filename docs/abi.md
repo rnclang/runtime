@@ -234,7 +234,7 @@ and no fallback the runtime reports `RCL4010` at the subject position.
 |---|---|
 | `ptr rcl_frame_get(ptr frame, i64 depth, i64 slot)` | Borrow a slot for reading. Depth 0 selects this frame, depth 1 its parent. |
 | `void rcl_frame_arg(ptr frame, i64 depth, i64 slot, ptr out)` | Copy the argument the caller supplied for a parameter. An omitted argument stays Missing even after binding a default. Explicit null stays null. |
-| `void rcl_run_record(ptr ctx, ptr out)` | Copy the predeclared record `run` of the run: `started`, a `datetime`, and `id`, a `string`, in this order. It is the same everywhere in one run, and a module sees the record of the run that invokes it. |
+| `void rcl_run_record(ptr ctx, ptr out)` | Copy the predeclared record `run` of the run: `started`, a `datetime`, `id`, a `string`, and `dryRun`, a `bool`, in this order. It is the same everywhere in one run, and a module sees the record of the run that invokes it. |
 | `i32 rcl_v_known(ptr ctx, ptr value, i32 whole)` | Return 2 if a dry run reads an unknown value, and 0 otherwise. The generated function returns the 2 at once. With `whole` 1 it reads all of the value, so an unknown field, element or entry counts. With `whole` 0 it reads the value alone, as before the selection of one field or element. A run that is not dry has no unknown values and does not look. |
 | `void rcl_rec_new(ptr ty, ptr fields, ptr out)` | Borrow a constant `rcl_record` type and copy its field values in declaration order. Missing marks an absent field. The pointer to the values can be null for an empty record. |
 | `void rcl_rec_get(ptr rec, i64 index, ptr out)` | Read a record field by index. An absent field gives Missing. |

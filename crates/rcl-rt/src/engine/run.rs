@@ -84,9 +84,8 @@ pub struct Env<'a> {
     pub run: RunInfo,
 }
 
-/// The values of the predeclared record `run` (language.md, section 6.4):
-/// when the run started, and the id of the run. The record of the run has
-/// both (tool.md, "The record of a run").
+/// The start time and id of a run. The engine adds the mode of the
+/// invocation to form the predeclared record `run` (language.md, section 6.4).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct RunInfo {
     /// The moment at which the run started.
@@ -98,7 +97,11 @@ pub struct RunInfo {
 
 /// The fields of the record `run`, in their order (docs/abi.md,
 /// `rcl_run_record`).
-static RUN_FIELDS: [StrRef; 2] = [StrRef::new("started"), StrRef::new("id")];
+static RUN_FIELDS: [StrRef; 3] = [
+    StrRef::new("started"),
+    StrRef::new("id"),
+    StrRef::new("dryRun"),
+];
 
 static RUN_TYPE: RecordType = RecordType::new("run", &RUN_FIELDS);
 
@@ -128,13 +131,18 @@ impl RunInfo {
         }
     }
 
-    /// The record `run` as a value.
+    /// The record `run` for an ordinary run.
     pub fn value(&self) -> Value {
+        self.value_for_mode(false)
+    }
+
+    fn value_for_mode(&self, dry_run: bool) -> Value {
         Value::record(
             &RUN_TYPE,
             vec![
                 Value::datetime(self.started.secs, self.started.nanos).unwrap_or(Value::NULL),
                 Value::str(&self.id),
+                Value::bool(dry_run),
             ],
         )
     }
@@ -176,7 +184,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         provider: env.provider,
         settings: env.settings.clone(),
         terminal: env.terminal,
-        run: env.run.value(),
+        run: env.run.value_for_mode(env.mode.dry_run()),
         sink: Mutex::new((&mut *env.sink, Left::default())),
         unknown_position: Position::new("", 0, 0),
     };

@@ -500,7 +500,7 @@ fn an_unknown_argument_name_is_refused() {
 }
 
 /// Every expression reads the same record `run` (language.md, section
-/// 6.4): `started` and `id`, as the caller gave them.
+/// 6.4): the time and id the caller gave and the mode of execution.
 #[test]
 fn expressions_read_the_record_run() {
     let read = |cx: &mut rcl_rt::engine::Cx, _: &rcl_rt::engine::Frame<'_>| Ok(cx.run().clone());
@@ -545,11 +545,49 @@ fn expressions_read_the_record_run() {
         },
         vec![],
     );
-    let record = r#"{"started":{"$datetime":"2025-12-22T09:14:03.005Z"},"id":"63602871-b334-45a5-8984-62b452e2f92a"}"#;
+    let record = r#"{"started":{"$datetime":"2025-12-22T09:14:03.005Z"},"id":"63602871-b334-45a5-8984-62b452e2f92a","dryRun":false}"#;
     assert_eq!(
         notation::write(&result.output.unwrap()),
         format!("[{record},{record}]")
     );
+}
+
+/// The engine supplies the mode even when two runs have identical metadata.
+#[test]
+fn the_run_mode_belongs_to_the_invocation() {
+    use rcl_rt::engine::mode::{DryRun, Mode};
+
+    let read = |cx: &mut rcl_rt::engine::Cx, _: &rcl_rt::engine::Frame<'_>| Ok(cx.run().clone());
+    let program = Program {
+        positions: vec![Position::new("main.rcl", 1, 1)],
+        scenario: Scenario {
+            params: vec![],
+            seq: Sequence::new(0, vec![]).output(Expr::new(Pos(1), read)),
+        },
+    };
+    let clock = ManualClock::new(Timestamp::default());
+    let target = Scripted::new("local", vec![]);
+    let info = rcl_rt::engine::RunInfo::with_id(&clock, "example".into());
+    for (mode, dry) in [(&DryRun as &dyn Mode, true), (&Run, false)] {
+        let result = run(
+            &program,
+            &mut Env {
+                clock: &clock,
+                sink: &mut Recorder::default(),
+                mode,
+                target: &target,
+                provider: &rcl_rt::session::Direct::default(),
+                settings: Settings::default(),
+                terminal: &rcl_rt::terminal::NoTerminal,
+                run: info.clone(),
+            },
+            vec![],
+        );
+        let value = result.output.unwrap();
+        let record = value.as_record().unwrap();
+        assert_eq!(record.field("dryRun"), Some(&Value::bool(dry)));
+        assert_eq!(record.field("id"), Some(&Value::str("example")));
+    }
 }
 
 /// A new run starts at the time of its clock, with a random UUID of version
