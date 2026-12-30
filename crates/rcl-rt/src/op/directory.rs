@@ -56,6 +56,34 @@ fn request(args: &Args) -> Result<DirectoryRequest, &'static str> {
     Ok(request)
 }
 
+/// Some kernels silently drop set-group-ID when the caller does not belong
+/// to the directory's group. Check the result of an explicit fullMode write.
+fn verify_mode(cx: &OpCx<'_>, request: &DirectoryRequest) -> Result<(), Failure> {
+    let path = &request.path;
+    let found = cx.machine.stat(path, &cx.watch())?;
+    let Some(found) = found.filter(|entry| entry.kind == FileKind::Directory) else {
+        return Err(Failure::new(
+            Code::FILE_ERROR,
+            Progress::Completed,
+            say!(
+                "{} is no longer a directory after the change",
+                subject(path)
+            ),
+        ));
+    };
+    if Some(found.mode & request.mode_bits()) != request.mode {
+        return Err(Failure::new(
+            Code::PERMISSION_DENIED,
+            Progress::Completed,
+            say!(
+                "{} did not retain the requested permission bits",
+                subject(path)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl Operation for Directory {
     fn info(&self) -> &'static OpInfo {
         &contract::DIRECTORY
@@ -82,7 +110,18 @@ impl Operation for Directory {
             cx.machine.directory(&request, &cx.watch())
         };
         match done {
-            Ok(done) => made(done),
+            Ok(done) => {
+                if request.full_mode
+                    && done.changed
+                    && let Err(f) = verify_mode(cx, &request)
+                {
+                    return Outcome {
+                        warnings: done.warnings,
+                        ..failed(f.after_change(true))
+                    };
+                }
+                made(done)
+            }
             Err(f) => failed(f),
         }
     }

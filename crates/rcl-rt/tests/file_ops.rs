@@ -1089,11 +1089,55 @@ fn directory_and_link() {
             ..Row::default()
         },
         Row {
+            name: "a machine that drops set-group-ID does not report success",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("fullMode", "1528")],
+            script: vec![
+                ("directory /opt/app mode=2770", Answer::Changed(true)),
+                (
+                    "stat /opt/app",
+                    Answer::Stat(Some(entry("/opt/app", FileKind::Directory, 0o770))),
+                ),
+            ],
+            calls: &["directory /opt/app mode=2770", "stat /opt/app"],
+            error: Some((Code::PERMISSION_DENIED, 1)),
+            result: r#"status="failed" outcome="completed" changed=true attempts=1"#,
+            ..Row::default()
+        },
+        Row {
+            name: "a failed mode check keeps the earlier change",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("fullMode", "1528")],
+            script: vec![
+                ("directory /opt/app mode=2770", Answer::Changed(true)),
+                ("stat /opt/app", Answer::Fail(Code::FILE_ERROR)),
+            ],
+            calls: &["directory /opt/app mode=2770", "stat /opt/app"],
+            error: Some((Code::FILE_ERROR, 1)),
+            result: r#"status="failed" outcome="completed" changed=true attempts=1"#,
+            ..Row::default()
+        },
+        Row {
+            name: "a full mode with no change needs no second check",
+            op: &DIRECTORY,
+            args: &[("path", r#""/opt/app""#), ("fullMode", "1528")],
+            script: vec![("directory /opt/app mode=2770", Answer::Changed(false))],
+            calls: &["directory /opt/app mode=2770"],
+            result: r#"status="success" outcome="completed" changed=false attempts=1"#,
+            ..Row::default()
+        },
+        Row {
             name: "the directory operation forwards all twelve bits",
             op: &DIRECTORY,
             args: &[("path", r#""/opt/app""#), ("fullMode", "4095")],
-            script: vec![("directory /opt/app mode=7777", Answer::Changed(true))],
-            calls: &["directory /opt/app mode=7777"],
+            script: vec![
+                ("directory /opt/app mode=7777", Answer::Changed(true)),
+                (
+                    "stat /opt/app",
+                    Answer::Stat(Some(entry("/opt/app", FileKind::Directory, 0o7777))),
+                ),
+            ],
+            calls: &["directory /opt/app mode=7777", "stat /opt/app"],
             result: r#"status="success" outcome="completed" changed=true attempts=1"#,
             ..Row::default()
         },

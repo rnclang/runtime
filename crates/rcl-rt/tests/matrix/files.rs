@@ -1623,6 +1623,8 @@ pub fn s4_7_a_new_directory_and_those_on_the_way(on: &On) {
     assert_eq!(on.get("shared/x").mode, inherited | 0o750);
 }
 
+/// Checks explicit special bits, preservation by ordinary modes and
+/// unchanged repeat requests, without changing the parent.
 pub fn s4_7_explicit_special_bits_of_a_directory(on: &On) {
     on.sh("mkdir shared && chmod 2755 shared", &[]);
     let path = ("path", on.at("shared/team"));
