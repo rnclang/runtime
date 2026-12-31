@@ -271,9 +271,11 @@ struct TryEnd {
     /// The handlers that the sequence of the body gives to the scope of the
     /// step.
     given: Given,
-    /// [`Tally::fixed`] and [`Tally::running`] of the sequence.
+    /// [`Tally::fixed`], [`Tally::running`] and [`Tally::canceled`] of the
+    /// sequence.
     fixed: bool,
     running: bool,
+    canceled: bool,
 }
 
 impl TryEnd {
@@ -313,6 +315,7 @@ impl TryEnd {
             given: Given::default(),
             fixed: false,
             running: false,
+            canceled: false,
         }
     }
 
@@ -339,6 +342,7 @@ impl TryEnd {
             state,
             fixed: end.tally.fixed,
             running: end.tally.running,
+            canceled: end.tally.canceled,
             inside: end.tally.inside,
             given: end.given,
             ..t
@@ -684,6 +688,7 @@ impl Engine<'_, '_> {
                     );
                     tally.add(&r, None);
                     tally.fixed = true;
+                    tally.canceled |= self.canceled(code);
                     return (r, Err(fault));
                 }
             }
@@ -1235,6 +1240,9 @@ impl Engine<'_, '_> {
                 .failure
                 .as_ref()
                 .is_some_and(|f| !retried(f.code) || f.explicit);
+        // The cancellation of the run ended this step, or one inside it.
+        let canceled =
+            last.canceled || last.failure.as_ref().is_some_and(|f| self.canceled(f.code));
         // The result as it will be published.
         let own = cause.is_none() && last.inner.is_none();
         let mut fault = match (cause, &last.failure) {
@@ -1380,6 +1388,7 @@ impl Engine<'_, '_> {
             Some(f)
                 if !bound.allow_fail
                     || binding
+                    || canceled
                     || f.code == Code::CANCELED
                     || (f.code == Code::TIMEOUT && stopped) =>
             {
@@ -1395,6 +1404,7 @@ impl Engine<'_, '_> {
             f
         });
         tally.running |= running;
+        tally.canceled |= canceled;
         if end.is_err() {
             tally.fail(&r);
             tally.fixed |= fixed;
@@ -2241,6 +2251,7 @@ impl Engine<'_, '_> {
                 given: end.given,
                 fixed: end.tally.fixed,
                 running: end.tally.running,
+                canceled: end.tally.canceled,
                 ..TryEnd::failed(
                     stated(Code::TIMEOUT, progress, "the deadline passed"),
                     end.tally.changed,

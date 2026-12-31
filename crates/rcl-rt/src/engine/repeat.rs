@@ -292,6 +292,8 @@ impl Engine<'_, '_> {
             tally.give(std::mem::take(&mut own.given), scope);
             tally.merge(own);
         }
+        // Iterations that the cancellation kept from starting.
+        tally.canceled |= stop.as_ref().is_some_and(|f| self.canceled(f.code));
         let fault = ending(
             done.iter().filter_map(|d| d.end.as_ref().err()),
             stop.as_ref(),
@@ -450,6 +452,8 @@ impl Engine<'_, '_> {
             tally.merge(d.tally);
             faults.extend(d.end.err());
         }
+        // Steps that the cancellation kept from starting.
+        tally.canceled |= stop.as_ref().is_some_and(|f| self.canceled(f.code));
         match ending(faults.iter(), stop.as_ref()) {
             Some(f) => Err(f.clone()),
             None => Ok(()),
