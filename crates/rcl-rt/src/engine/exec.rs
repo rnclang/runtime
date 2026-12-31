@@ -30,6 +30,7 @@ use crate::engine::run::{
 };
 use crate::engine::session::{Kept, Need, Ready, Session, Steps, Which};
 use crate::engine::stream::TryStreams;
+use crate::engine::tries::Tries;
 use crate::engine::{
     Body, Frame, Invocation, Level, Param, Policy, RESULT_SLOT, STEP_SLOTS, SessionAddr, Step,
     sequence_result,
@@ -150,13 +151,12 @@ pub(super) struct Shape<'p> {
     composed: bool,
     /// Whether its events name a machine.
     host: bool,
-    /// Whether the policies decide its tries. A group and a module that is
-    /// not an operation are tried once.
-    tries: bool,
     /// For an iteration: its index in the collection.
     index: Option<usize>,
     /// For an iteration of a map: its key.
     key: Option<&'p Value>,
+    /// The same key as it is, for the tries around.
+    own_key: Option<&'p Value>,
 }
 
 pub(super) fn shape(body: &Body) -> Shape<'_> {
@@ -170,9 +170,9 @@ pub(super) fn shape(body: &Body) -> Shape<'_> {
                 group: false,
                 composed: false,
                 host: info.host,
-                tries: true,
                 index: None,
                 key: None,
+                own_key: None,
             }
         }
         Body::Module(m) => Shape {
@@ -182,9 +182,9 @@ pub(super) fn shape(body: &Body) -> Shape<'_> {
             group: false,
             composed: m.operation,
             host: false,
-            tries: m.operation,
             index: None,
             key: None,
+            own_key: None,
         },
         Body::Group(_) => Shape {
             ty: sequence_result(),
@@ -193,9 +193,9 @@ pub(super) fn shape(body: &Body) -> Shape<'_> {
             group: true,
             composed: false,
             host: false,
-            tries: false,
             index: None,
             key: None,
+            own_key: None,
         },
     }
 }
@@ -271,6 +271,9 @@ struct TryEnd {
     /// The handlers that the sequence of the body gives to the scope of the
     /// step.
     given: Given,
+    /// [`Tally::fixed`] and [`Tally::running`] of the sequence.
+    fixed: bool,
+    running: bool,
 }
 
 impl TryEnd {
@@ -308,6 +311,8 @@ impl TryEnd {
             stream_lost: false,
             waited: None,
             given: Given::default(),
+            fixed: false,
+            running: false,
         }
     }
 
@@ -332,6 +337,8 @@ impl TryEnd {
         };
         TryEnd {
             state,
+            fixed: end.tally.fixed,
+            running: end.tally.running,
             inside: end.tally.inside,
             given: end.given,
             ..t
@@ -568,6 +575,7 @@ impl Engine<'_, '_> {
         let mut shape = shape(&inv.body);
         shape.index = place.index;
         shape.key = place.key;
+        shape.own_key = place.own_key;
 
         // 1. The guard. A false guard and a guard that cannot be evaluated
         // run no hook. Their events name the machine of the session of an
@@ -617,6 +625,7 @@ impl Engine<'_, '_> {
                         DryEnd::default(),
                     );
                     tally.add(&r, None);
+                    tally.fixed = true;
                     return (r, Err(fault));
                 }
             }
@@ -679,6 +688,7 @@ impl Engine<'_, '_> {
                     DryEnd::default(),
                 );
                 tally.add(&r, None);
+                tally.fixed = true;
                 return (r, Err(fault));
             }
         };
@@ -710,7 +720,22 @@ impl Engine<'_, '_> {
             shape.host &= *known && op.checks_machine(args);
         }
         let title = title.as_deref();
-        let attempts = if shape.tries { bound.attempts } else { 1 };
+        // A dry run tries a sequence once: its steps change nothing that a
+        // second try would find.
+        let sequence = !matches!(inv.body, Body::Op(_));
+        let attempts = match sequence && self.env.mode.dry_run() {
+            true => 1,
+            false => bound.attempts,
+        };
+        let several = (sequence && attempts > 1).then(|| Tries::new(control.tries()));
+        let mut places = places;
+        let mut hook_control = hook_control;
+        // An operation in a try that can still run, and a failure of the last
+        // try after which no other one follows.
+        let mut running = false;
+        let mut fixed = false;
+        // What a try that another one can follow gives to the scope around.
+        let mut given: Option<Given> = None;
 
         // 5. The tries. A try runs until the earliest of the deadline of
         // the execution and the moments of its control.
@@ -746,6 +771,25 @@ impl Engine<'_, '_> {
             if watch.passed() || self.stop_of(control).is_some() {
                 last = Some(expired(last, stop_code(self)));
                 break;
+            }
+            // The next try starts. Until here, its execution could still end
+            // with the hooks and the handlers of the try before.
+            if let (Some(several), Some(given)) = (&several, given.take()) {
+                // The handlers that the try would give away run after the
+                // next one, and its sessions are not used again.
+                let inside = control.with_tries(Arc::clone(several));
+                for handler in &given.notified {
+                    self.leave_handler(handler.handler(), handler.control(), &inside, false);
+                }
+                self.close_held(&given.held);
+                several.next();
+                if let Body::Group(_) = &inv.body {
+                    self.close_group(inv, &places);
+                    places = self.places(inv, scope, control);
+                    if let Some(on) = &places.on {
+                        hook_control = control.with_target(Arc::clone(on));
+                    }
+                }
             }
             // The session of an operation is made ready before each try,
             // after its arguments are bound (design/runtime.md, section
@@ -884,6 +928,7 @@ impl Engine<'_, '_> {
                         &named,
                         title,
                         tries,
+                        several.as_ref(),
                         &bound,
                         limit,
                         &step,
@@ -990,17 +1035,30 @@ impl Engine<'_, '_> {
                     .target
                     .as_ref()
                     .is_some_and(|session| self.patience(session) > 0);
+            running |= end.running;
+            if let (Body::Op(_), Some(f)) = (&inv.body, &end.failure) {
+                running |= f.progress == Progress::Unknown && !self.safe_to_repeat(inv, &bind);
+            }
+            fixed = end.fixed
+                || cause.is_some()
+                || binding
+                || end
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| !retried(f.code) || f.explicit);
             let again = match &end.failure {
                 None => false,
-                Some(_) if cause.is_some() || binding => false,
+                Some(_) if fixed => false,
+                // Every operation in the try counts, and not only the one
+                // that ended it.
+                Some(_) if sequence => i64::from(tries) < attempts && !running,
                 Some(f) => {
                     (lost || i64::from(tries - lost_tries) < attempts)
-                        && retried(f.code)
-                        && !f.explicit
                         && (f.progress != Progress::Unknown || self.safe_to_repeat(inv, &bind))
                 }
             };
             let away = end.waited.unwrap_or(0);
+            given = again.then(|| std::mem::take(&mut end.given));
             last = Some(end);
             if !again {
                 break;
@@ -1048,6 +1106,14 @@ impl Engine<'_, '_> {
             }
         }
         let mut last = last.expect("a try was made or the deadline passed");
+        if let Some(given) = given {
+            last.given = given;
+        }
+        if let Some(several) = &several {
+            for left in several.end(control.tries().is_some()) {
+                self.leave_to(control, left);
+            }
+        }
 
         // 6. `changedWhen` and the output, after a success. Both read the
         // result of the try, and the step publishes a new record with the
@@ -1099,6 +1165,11 @@ impl Engine<'_, '_> {
         // or a module makes this execution fail as with a failure of its
         // binding: `allowFail` does not cover it (sessions.md, section 2.1).
         let binding = last.inner.as_ref().is_some_and(|f| f.binding);
+        fixed |= cause.is_some()
+            || last
+                .failure
+                .as_ref()
+                .is_some_and(|f| !retried(f.code) || f.explicit);
         // The result as it will be published.
         let own = cause.is_none() && last.inner.is_none();
         let mut fault = match (cause, &last.failure) {
@@ -1156,7 +1227,7 @@ impl Engine<'_, '_> {
         // The handlers of a module or a group with `deferHandlers`.
         let mut given = std::mem::take(&mut last.given);
         if fault.is_some() {
-            self.keep_own(&mut given);
+            self.keep_own(&mut given, control);
         }
         let mut held = Vec::new();
         let waits = !given.is_empty();
@@ -1250,7 +1321,7 @@ impl Engine<'_, '_> {
                 Err(f)
             }
             fault => {
-                tally.tolerated = fault;
+                tally.tolerated = fault.map(|fault| (fault, fixed));
                 hook.map_or(Ok(()), Err)
             }
         }
@@ -1258,8 +1329,10 @@ impl Engine<'_, '_> {
             f.cleanup = cleanup;
             f
         });
+        tally.running |= running;
         if end.is_err() {
             tally.fail(&r);
+            tally.fixed |= fixed;
         }
         (r, end)
     }
@@ -1347,11 +1420,13 @@ impl Engine<'_, '_> {
     }
 
     /// The execution of `inv` as an entry of the path of the steps inside it.
-    fn around(&self, inv: &Invocation, shape: &Shape<'_>) -> Around {
+    /// `attempt` is the number of the try.
+    fn around(&self, inv: &Invocation, shape: &Shape<'_>, attempt: u32) -> Around {
         Around {
             at: self.position(inv.pos).clone(),
             index: shape.index,
             key: shape.key.cloned(),
+            attempt: Some(attempt).filter(|&n| n > 1),
         }
     }
 
@@ -1738,6 +1813,7 @@ impl Engine<'_, '_> {
         named: &[(&str, Value)],
         title: Option<&str>,
         attempt: u32,
+        tries: Option<&Arc<Tries>>,
         bound: &Bound,
         limit: Option<i64>,
         step: &Frame<'_>,
@@ -1916,15 +1992,20 @@ impl Engine<'_, '_> {
                     .target
                     .clone()
                     .unwrap_or_else(|| Arc::clone(control.target()));
-                let around = self.around(inv, shape);
+                let around = self.around(inv, shape, attempt);
+                let inside = tries.map(|tries| control.with_tries(Arc::clone(tries)));
+                let outer = inside.as_ref().unwrap_or(control);
                 let inner = if m.operation {
-                    control.quiet(Composed {
-                        step: around,
-                        name: shape.operation.to_owned(),
-                        title: title.map(str::to_owned),
-                    })
+                    outer.quiet(
+                        Composed {
+                            step: around,
+                            name: shape.operation.to_owned(),
+                            title: title.map(str::to_owned),
+                        },
+                        shape.own_key,
+                    )
                 } else {
-                    control.deeper(around)
+                    outer.deeper(around, shape.own_key)
                 };
                 let inner = inner
                     .with_deadline(bound.deadline)
@@ -2006,8 +2087,11 @@ impl Engine<'_, '_> {
             }
             (Body::Group(seq), Bind::Group(limits)) => {
                 let mut frame = Frame::child(step, seq.slots);
-                let mut inner = control
-                    .deeper(self.around(inv, shape))
+                let inside = tries.map(|tries| control.with_tries(Arc::clone(tries)));
+                let mut inner = inside
+                    .as_ref()
+                    .unwrap_or(control)
+                    .deeper(self.around(inv, shape, attempt), shape.own_key)
                     .with_deadline(bound.deadline);
                 if let Some(on) = &places.on {
                     inner = inner.with_target(Arc::clone(on));
@@ -2090,6 +2174,8 @@ impl Engine<'_, '_> {
             };
             return TryEnd {
                 given: end.given,
+                fixed: end.tally.fixed,
+                running: end.tally.running,
                 ..TryEnd::failed(
                     stated(Code::TIMEOUT, progress, "the deadline passed"),
                     end.tally.changed,
@@ -2164,7 +2250,7 @@ impl Engine<'_, '_> {
                 ),
                 None => control.clone(),
             }
-            .deeper(self.around(inv, shape));
+            .deeper(self.around(inv, shape, 1), shape.own_key);
             ran = earliest(ran, hook.cleanup());
             let mut frame = Frame::child(step, seq.slots);
             let end = self.sequence(seq, &mut frame, Some(scope), &hook);

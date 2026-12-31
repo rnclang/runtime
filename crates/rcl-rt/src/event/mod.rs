@@ -61,6 +61,8 @@ pub struct Around {
     pub index: Option<usize>,
     /// For an iteration over a map: its key, as in [`StepInfo::key`].
     pub key: Option<Value>,
+    /// For a try after the first of a group or a module: its number.
+    pub attempt: Option<u32>,
 }
 
 /// What the events of one step have in common (events.md, section 3).

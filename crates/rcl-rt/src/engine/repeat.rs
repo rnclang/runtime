@@ -46,6 +46,8 @@ impl Limits {
 pub(super) struct Place<'a> {
     pub index: Option<usize>,
     pub key: Option<&'a Value>,
+    /// The same key as it is, for the tries around.
+    pub own_key: Option<&'a Value>,
 }
 
 /// An element of a collection: the values of the two names of `each`, and
@@ -62,14 +64,16 @@ pub(super) struct Done {
     pub result: Value,
     pub end: Result<(), Fault>,
     pub tally: Tally,
-    /// A failure that was tolerated and that counts for the limit.
-    pub tolerated: Option<Fault>,
+    /// A failure that was tolerated and that counts for the limit, as in
+    /// [`Tally::tolerated`].
+    pub tolerated: Option<(Fault, bool)>,
 }
 
 impl Done {
     /// The failure that counts for the limit.
     fn failure(&self) -> Option<&Fault> {
-        self.end.as_ref().err().or(self.tolerated.as_ref())
+        let tolerated = self.tolerated.as_ref().map(|(fault, _)| fault);
+        self.end.as_ref().err().or(tolerated)
     }
 }
 
@@ -225,6 +229,8 @@ impl Engine<'_, '_> {
             Err(fault) => {
                 let r = self.repeated(&[], Some(&fault), started, has_output, false);
                 tally.add(&r, None);
+                // A failure of the binding allows no other try around.
+                tally.fixed = true;
                 return (r, Err(fault));
             }
         };
@@ -244,6 +250,7 @@ impl Engine<'_, '_> {
                 let place = Place {
                     index: Some(i),
                     key: e.key.as_ref(),
+                    own_key: e.key.as_ref().map(|_| &e.first),
                 };
                 let mut tally = Tally::collecting(collects);
                 let (result, end) = engine.once(inv, step, place, scope, control, &mut tally);
@@ -258,8 +265,9 @@ impl Engine<'_, '_> {
         // With as many failures as the limit says, none of them is tolerated.
         if done.iter().filter(|d| d.failure().is_some()).count() >= limits.max_failures {
             for d in &mut done {
-                if let Some(fault) = d.tolerated.take() {
+                if let Some((fault, fixed)) = d.tolerated.take() {
                     d.tally.fail(&d.result);
+                    d.tally.fixed |= fixed;
                     d.end = Err(fault);
                 }
             }

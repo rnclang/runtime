@@ -139,8 +139,8 @@ fn a_sequence_remembers_a_failure_with_an_unknown_outcome() {
         let group = Invocation::group(Arc::clone(&body), at(1));
         assert_eq!(outcome(&result_of(group)), want, "a group: {name}");
 
-        // The engine tries a module of an operation again only if its
-        // outcome is known.
+        // The engine tries a sequence again only if no operation in it can
+        // still run, also after a tolerated failure.
         let module = |operation| {
             Invocation::module(
                 Arc::new(Module {
@@ -158,11 +158,20 @@ fn a_sequence_remembers_a_failure_with_an_unknown_outcome() {
         };
         let result = result_of(module(false));
         assert_eq!(outcome(&result), want, "a module: {name}");
-        let tries = module(true).policy(Policy::Attempts, lit(at(2), Value::int(3)));
-        let result = result_of(tries);
-        assert_eq!(outcome(&result), want, "an operation: {name}");
-        let attempts = if want == "\"unknown\"" { "1" } else { "3" };
-        assert_eq!(text(get(&result, "attempts")), attempts, "{name}");
+        let attempts = match want == "\"unknown\"" || name == "a tolerated failure before" {
+            true => "1",
+            false => "3",
+        };
+        for tried in [
+            Invocation::group(Arc::clone(&body), at(1)),
+            module(false),
+            module(true),
+        ] {
+            let tried = tried.policy(Policy::Attempts, lit(at(2), Value::int(3)));
+            let result = result_of(tried);
+            assert_eq!(outcome(&result), want, "with tries: {name}");
+            assert_eq!(text(get(&result, "attempts")), attempts, "{name}");
+        }
     }
 }
 

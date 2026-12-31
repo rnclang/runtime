@@ -15,9 +15,11 @@
 use std::sync::Arc;
 
 use super::session::Session;
+use super::tries::{Key, Place, Tries};
 use crate::clock::Cancellation;
 use crate::diag::Code;
 use crate::event::{Around, StepInfo};
+use crate::value::Value;
 
 /// The control of a run of a sequence.
 #[derive(Clone, Debug, Default)]
@@ -47,6 +49,11 @@ pub(super) struct Control {
     /// this control, in their sequence or in one around it (dry-run.md,
     /// section 6).
     pub after_left_out: bool,
+    /// The innermost step with several tries around the sequence.
+    tries: Option<Arc<Tries>>,
+    /// The steps between the outermost step with several tries and the
+    /// sequence, also those inside an operation that is a module.
+    place: Option<Place>,
 }
 
 /// An execution of an operation that is a module, as its events name it.
@@ -63,7 +70,10 @@ pub(super) struct Composed {
 impl Control {
     /// The control of the steps of the group, the module or the hook
     /// `around`. A quiet control stays as it is: its steps have no events.
-    pub fn deeper(&self, around: Around) -> Control {
+    /// `key` is the key of an iteration over a map as it is, also where
+    /// `around` does not show it.
+    pub fn deeper(&self, around: Around, key: Option<&Value>) -> Control {
+        let place = self.placed(&around, key);
         let path = if self.quiet {
             Arc::clone(&self.path)
         } else {
@@ -71,8 +81,46 @@ impl Control {
         };
         Control {
             path,
+            place,
             ..self.clone()
         }
+    }
+
+    /// The place of the steps inside `around`. Only tries need it.
+    fn placed(&self, around: &Around, key: Option<&Value>) -> Option<Place> {
+        self.tries.as_ref()?;
+        let entry = (around.at.clone(), around.index, key.cloned().map(Key));
+        let place = self.place.iter().flat_map(|place| place.iter().cloned());
+        Some(place.chain([entry]).collect())
+    }
+
+    /// The same control for the steps inside the tries `tries`.
+    pub fn with_tries(&self, tries: Arc<Tries>) -> Control {
+        Control {
+            tries: Some(tries),
+            ..self.clone()
+        }
+    }
+
+    /// The innermost tries around the sequence, and its place in them.
+    pub fn tries(&self) -> Option<&Arc<Tries>> {
+        self.tries.as_ref()
+    }
+
+    /// The same, or an empty place outside of all tries.
+    pub fn known_place(&self) -> Place {
+        self.place.clone().unwrap_or_else(|| Arc::from([]))
+    }
+
+    /// The place of the sequence in the tries around it.
+    ///
+    /// # Panics
+    ///
+    /// If the sequence is in no tries.
+    pub fn place(&self) -> &Place {
+        self.place
+            .as_ref()
+            .expect("a sequence in tries has a place")
     }
 
     /// The groups, module invocations and hooks around a step.
@@ -107,6 +155,7 @@ impl Control {
             quiet: kept.quiet,
             target: kept.target.clone(),
             operation: kept.operation.clone(),
+            place: kept.place.clone(),
             ..self.clone()
         }
     }
@@ -127,9 +176,10 @@ impl Control {
     }
 
     /// The same control, quiet, inside `operation`.
-    pub fn quiet(&self, operation: Composed) -> Control {
+    pub fn quiet(&self, operation: Composed, key: Option<&Value>) -> Control {
         Control {
             quiet: true,
+            place: self.placed(&operation.step, key),
             operation: self.operation.clone().or(Some(Arc::new(operation))),
             ..self.clone()
         }
@@ -223,6 +273,8 @@ impl Control {
             cleanup: Some(self.cleanup.map_or(end, |c| c.min(end))),
             after_cancel: self.after_cancel || run != Cancellation::Running,
             after_left_out: self.after_left_out,
+            tries: self.tries.clone(),
+            place: self.place.clone(),
         }
     }
 }

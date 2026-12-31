@@ -228,6 +228,7 @@ fn many(sink: &mut dyn Sink, count: usize) {
             at: place.clone(),
             index: Some(number),
             key: None,
+            attempt: None,
         }];
         let step = StepInfo::new(&place, "exec", &index);
         started(sink, 1, step, 1);
@@ -312,6 +313,7 @@ fn a_run_is_a_tree_of_spans() {
             at: group.clone(),
             index: Some(index),
             key: None,
+            attempt: None,
         }]
     };
     let failure = Value::record(
@@ -364,6 +366,7 @@ fn a_run_is_a_tree_of_spans() {
                     at: exec.clone(),
                     index: None,
                     key: None,
+                    attempt: None,
                 });
                 let step = StepInfo::new(&hook, "sleep", &in_hook);
                 started(sink, secs + 5, step, 1);

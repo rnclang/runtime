@@ -260,6 +260,7 @@ fn the_fields_of_groups_iterations_modules_and_sessions() {
         at: at.clone(),
         index,
         key,
+        attempt: None,
     };
     // A group, an iteration over a map, and one over a map that is not
     // public.
