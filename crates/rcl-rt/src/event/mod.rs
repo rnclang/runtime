@@ -361,6 +361,15 @@ pub enum Event<'a> {
         /// lost its connection, in nanoseconds.
         remaining: Option<i64>,
     },
+    /// A step has to wait for its place under `sharedLimit`.
+    Queued {
+        /// When it happened.
+        time: Timestamp,
+        /// The step. Its title is not known yet.
+        step: StepInfo<'a>,
+        /// The value of `sharedLimit`.
+        limit: usize,
+    },
     /// A step ended, or was skipped. A skipped step has no `Started`.
     Finished {
         /// When it happened.

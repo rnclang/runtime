@@ -232,6 +232,7 @@ impl<'a> Hosts<'a> {
         if let Event::Started { step, .. }
         | Event::Output { step, .. }
         | Event::Waiting { step, .. }
+        | Event::Queued { step, .. }
         | Event::Finished { step, .. } = &mut event
         {
             step.wrapper = self.inside(step.at);
@@ -505,7 +506,8 @@ impl Sink for Hosts<'_> {
             }
             Event::Started { step, .. }
             | Event::Output { step, .. }
-            | Event::Waiting { step, .. } => {
+            | Event::Waiting { step, .. }
+            | Event::Queued { step, .. } => {
                 if self.inside(step.at) && step.operation == "fail" {
                     return;
                 }

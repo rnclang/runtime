@@ -65,7 +65,7 @@ pub(super) fn wait_before(attempt: u32) -> i64 {
 
 /// How often a thread that waits for another one, for an opening or for a
 /// [`Turn`], looks at its limits.
-const POLL: Duration = Duration::from_millis(10);
+pub(super) const POLL: Duration = Duration::from_millis(10);
 
 /// A result that the connection of a session keeps for `once: session`.
 #[derive(Clone, Debug)]

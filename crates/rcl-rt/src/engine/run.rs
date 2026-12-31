@@ -12,6 +12,7 @@ use crate::engine::notified::Notified;
 use crate::engine::op::{self, Diff, Progress};
 use crate::engine::repeat::Limits;
 use crate::engine::session::{Session, Steps, Which};
+use crate::engine::shared::Lines;
 use crate::engine::tries::Waiting;
 use crate::engine::{
     Binding, Cx, Expr, Frame, Handler, Invocation, Level, Match, Notify, Param, Program,
@@ -188,6 +189,7 @@ pub fn run(program: &Program, env: &mut Env<'_>, args: Vec<Option<Value>>) -> Ru
         run: env.run.value_for_mode(env.mode.dry_run()),
         sink: Mutex::new((&mut *env.sink, Left::default())),
         unknown_position: Position::new("", 0, 0),
+        lines: Lines::default(),
     };
     let mut engine = Engine::new(&shared);
     let scenario = &program.scenario;
@@ -252,6 +254,8 @@ pub(super) struct Shared<'r> {
     /// The sink, and what a dry run left up to now.
     sink: Mutex<(&'r mut dyn Sink, Left)>,
     pub unknown_position: Position,
+    /// The executions of the steps with `sharedLimit`.
+    pub lines: Lines,
 }
 
 impl<'r> Shared<'r> {

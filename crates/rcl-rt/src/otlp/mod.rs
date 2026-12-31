@@ -394,6 +394,14 @@ impl Sink for Export<'_> {
                     attrs,
                 });
             }
+            Event::Queued { time, step, limit } => {
+                let attrs = vec![("runcil.limit".into(), number(*limit))];
+                self.of(step).events.push(Moment {
+                    time: nanos(*time),
+                    name: "runcil.queued",
+                    attrs,
+                });
+            }
             // An event of a handler that may run belongs to no operation.
             Event::Finished { step, .. } if step.operation.is_empty() => {}
             Event::Finished {

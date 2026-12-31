@@ -58,7 +58,8 @@ struct State {
 #[derive(Debug)]
 struct Sleeper {
     id: u64,
-    end: i64,
+    /// The end of the sleep, or the deadline of a wait for another thread.
+    end: Option<i64>,
     /// A sleep of the cleanup, which the cancellation does not end.
     cleanup: bool,
     /// The result, once the sleep is over.
@@ -112,7 +113,7 @@ impl Clock {
         let end = state.now.saturating_add(nanos);
         state.sleepers.push(Sleeper {
             id,
-            end,
+            end: Some(end),
             cleanup,
             done: None,
         });
@@ -147,7 +148,8 @@ impl Clock {
                 .sleepers
                 .iter()
                 .filter(|s| s.done.is_none())
-                .map(|s| s.end)
+                // A wait without a deadline does not move the clock.
+                .filter_map(|s| s.end)
                 .min()
             else {
                 return;
@@ -177,7 +179,7 @@ impl Clock {
             let (now, cancel) = (state.now, state.cancel);
             let mut woken = 0;
             for s in state.sleepers.iter_mut().filter(|s| s.done.is_none()) {
-                if s.end <= now {
+                if s.end.is_some_and(|end| end <= now) {
                     s.done = Some(true);
                 } else if cancel.is_some() && !s.cleanup {
                     s.done = Some(false);
@@ -258,6 +260,37 @@ impl crate::clock::Clock for Clock {
             state.running = state.running.saturating_sub(1);
             self.settle(&mut state);
         } else {
+            state.running += 1;
+        }
+    }
+
+    fn waits(&self, end: Option<i64>, cleanup: bool) -> u64 {
+        let mut state = self.lock();
+        let id = state.next;
+        state.next += 1;
+        // A wait whose deadline has passed does not begin.
+        let over = end.is_some_and(|end| end <= state.now);
+        state.sleepers.push(Sleeper {
+            id,
+            end,
+            cleanup,
+            done: over.then_some(true),
+        });
+        if !over {
+            state.running = state.running.saturating_sub(1);
+            self.settle(&mut state);
+        }
+        id
+    }
+
+    fn resumes(&self, wait: u64) {
+        let mut state = self.lock();
+        let Some(at) = state.sleepers.iter().position(|s| s.id == wait) else {
+            return;
+        };
+        // The clock counted a thread whose wait ended with a deadline or with
+        // the cancellation.
+        if state.sleepers.remove(at).done.is_none() {
             state.running += 1;
         }
     }

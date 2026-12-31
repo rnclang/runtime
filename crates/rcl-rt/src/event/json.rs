@@ -415,6 +415,15 @@ fn line(event: &Event<'_>, tags: &TagOptions) -> String {
             }
             o.end()
         }
+        Event::Queued {
+            time,
+            step: s,
+            limit,
+        } => {
+            let mut o = of_step("queued", *time, s, 0);
+            o.raw("limit", &limit.to_string());
+            o.end()
+        }
         Event::Output {
             time,
             step: s,

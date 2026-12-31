@@ -642,6 +642,7 @@ at all: the generator writes it for `true` only.
 | `each` | The collection, a list or a map | | First, with the frame of the step whose three slots are Missing. The step is repeated for every element |
 | `concurrency` | `int` of at least 1 | | After `each`. Of the iterations; for a group without `each`, of its steps, after its policies |
 | `maxFailures` | `int` of at least 1 | | With `concurrency`. After so many failures no further iteration or step starts. With `each`, an iteration whose failure `policy.allowFail` tolerates counts too |
+| `sharedLimit` | `int` of at least 1 | | With `concurrency` for a step with `each`, otherwise after the guard. The execution then waits until fewer executions of this step run in the whole run (execution.md, section 5.4) |
 | `on` | | | A group. The target of its steps, its handlers and its hooks: a row around the group, or a managed row of the `steps` of the group itself. At most once |
 | `target` | | | An invocation. The session before the head: an operation works on it, and a module has it as the target of its sequence. At most once |
 | `using` | | | A module invocation. One row for each required row of the module, in the order of those rows. A null `session` is the target of the step |
@@ -671,8 +672,8 @@ Evaluate a value, invoke an operation or a module, run a group or select a case,
 The entries in the `kind` row come from `kinds` in `abi.json`. An
 invocation names exactly one of an operation and a module. A group takes
 the keys `when`, `title`, `policy.timeout`, `policy.attempts`,
-`policy.delay`, `policy.allowFail`, `each`, `concurrency`, `maxFailures`, `steps`, `on failure`, `always`, `on` and
-`deferHandlers`;
+`policy.delay`, `policy.allowFail`, `each`, `concurrency`, `maxFailures`,
+`sharedLimit`, `steps`, `on failure`, `always`, `on` and `deferHandlers`;
 a `match` step takes `subject`, `case` and `else`; an invocation also takes
 `target` and `using`. A module invocation takes `deferHandlers`, and all
 policies but `changedWhen` and `failedWhen`. A module that is an operation takes

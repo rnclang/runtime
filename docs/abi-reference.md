@@ -339,7 +339,7 @@ Each field takes one pointer-sized word. The first word has index 0. A `?` marks
 
 Step kinds in `rcl_step.kind` are `group = 2`, `invocation = 1`, `match = 3`, `session = 4`, `value = 0`.
 
-Property keys in `rcl_prop.key` are `always = 11`, `case = 13`, `concurrency = 17`, `deferHandlers = 22`, `each = 16`, `else = 14`, `maxFailures = 18`, `notify = 15`, `on = 19`, `on failure = 10`, `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `steps = 9`, `subject = 12`, `target = 20`, `title = 1`, `using = 21`, `when = 0`.
+Property keys in `rcl_prop.key` are `always = 11`, `case = 13`, `concurrency = 17`, `deferHandlers = 22`, `each = 16`, `else = 14`, `maxFailures = 18`, `notify = 15`, `on = 19`, `on failure = 10`, `output = 2`, `policy.allowFail = 6`, `policy.attempts = 4`, `policy.changedWhen = 7`, `policy.delay = 5`, `policy.failedWhen = 8`, `policy.timeout = 3`, `sharedLimit = 23`, `steps = 9`, `subject = 12`, `target = 20`, `title = 1`, `using = 21`, `when = 0`.
 
 Type kinds in `rcl_type.kind` are `any = 0`, `bool = 2`, `bytes = 8`, `datetime = 6`, `duration = 5`, `float = 4`, `int = 3`, `list = 9`, `map = 10`, `nullable = 1`, `record = 11`, `string = 7`.
 
