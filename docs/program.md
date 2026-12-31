@@ -30,15 +30,20 @@ line each minute for a step that still runs.
 With `--events json` the program writes the event stream in place of the
 progress, one JSON object on each line. The event `finished` of a step has its
 result. To see which steps reported a change, look for `result.changed`. A
-file step can report a change only because its permissions changed, and a
-scenario can decide with `policy.changedWhen`. See
+file step reports a change when it creates or removes the file, writes other
+content, or sets another owner or mode. A scenario can decide it with
+`policy.changedWhen`. See
 [events.md](https://github.com/rnclang/rnclang/blob/master/spec/events.md).
 
 ## The record of a run
 
-Every run writes a file of JSON lines that says who ran the program with which
+A run writes a file of JSON lines that says who ran the program with which
 arguments, what it changed and how it ended. It goes into
-`~/.local/state/runcil/history`, or into a directory of the system for root.
+`~/.local/state/runcil/history`. For root it is `/var/lib/runcil/history` on
+Linux and `/var/db/runcil/history` on macOS.
+
+A dry run writes no record. If the program cannot write the record, it prints
+a warning and goes on.
 
 | To | Use |
 |---|---|

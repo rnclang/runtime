@@ -84,26 +84,28 @@ the runtime.
 
 ### A dry run
 
-`--dry-run` goes through the scenario and changes nothing. It shows the
-difference for each file:
+`--dry-run` goes through the scenario and leaves the changes out. Here it
+looks at the next release while 1.4.0 is online:
 
 ```console
-$ ./publish --release 1.4.0 --dry-run
-The site now serves 1.4.0
+$ ./publish --release 1.5.0 --dry-run
 planned release.rcl:12:1 directory on local (changed: true)
 planned release.rcl:14:1 file on local (changed: true)
   --- /dev/null
-  +++ site/releases/1.4.0/index.html
+  +++ site/releases/1.5.0/index.html
   @@ -0,0 +1 @@
-  +<h1>Release 1.4.0</h1>
-planned release.rcl:17:1 link on local (changed: true)
-Dry run: 3 operations planned, 0 steps unknown
-Success: 1 ok, 0 changed, 0 skipped, 0 failed, 3 planned, 0 unknown in 0.0s
+  +<h1>Release 1.5.0</h1>
+planned release.rcl:17:1 link on local (changed: unknown)
+unknown release.rcl:9:9 handler announce: may run
+Dry run: 3 operations planned, 1 step unknown
+Success: 0 ok, 0 changed, 0 skipped, 0 failed, 3 planned, 1 unknown in 0.0s
 ```
 
-Some results exist only after a real run, such as the output of a command
-that the dry run left out. The runtime marks them as unknown and follows them
-through the later steps. The report does not guess.
+The dry run sees that the link exists, but not where it points. So it says
+that the change is unknown and that the handler may run. The output of a
+command that was left out is unknown in the same way, and so is every value
+that depends on it. A command with `readOnly: true` runs in a dry run too,
+because its author says that it only reads.
 
 ### Files
 
@@ -275,10 +277,11 @@ Nested values come from a YAML or JSON file. A secret is never an option,
 because every user of the machine could read it there. It comes from the
 environment, a file or a question on the terminal.
 
-### A record of every run
+### Records and events
 
-Each run leaves a record: who started the program, with which arguments, what
-it changed and how it ended. `--events json` reports the steps as JSON lines
+A run writes a record: who started the program, with which arguments, what it
+changed and how it ended. A dry run writes none, and `--no-history` turns the
+record off. `--events json` reports the steps as JSON lines
 while they run. `--otlp` sends the run to an OpenTelemetry collector as spans
 and log records. [Options and records](docs/program.md) has the details.
 
