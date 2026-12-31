@@ -1,6 +1,6 @@
-//! Generate the contract in the README from a fresh pack. The signatures,
-//! operation layouts and table offsets must agree with the reference before
-//! the README can use its parameter names and descriptions.
+//! Generate docs/abi-reference.md from a fresh pack. The signatures, operation
+//! layouts and table offsets must agree with docs/abi.md before the page can
+//! use its parameter names and descriptions.
 
 #[cfg(test)]
 mod tests;
@@ -14,6 +14,8 @@ use crate::{Result, host_target, root};
 
 const BEGIN: &str = "<!-- BEGIN GENERATED ABI -->";
 const END: &str = "<!-- END GENERATED ABI -->";
+/// The generated page. Its links are relative to `docs/`.
+const PAGE: &str = "docs/abi-reference.md";
 
 /// Build a new host pack so the command never uses a stale manifest.
 pub fn generate(check: bool) -> Result<()> {
@@ -28,31 +30,31 @@ pub fn generate(check: bool) -> Result<()> {
 pub fn update(abi: &Value, check: bool) -> Result<()> {
     let source = root().join("docs/abi.md");
     let doc = fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let path = root().join("README.md");
+    let path = root().join(PAGE);
     let old = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let new = replace(&old, &contract(abi, &doc)?)?;
     if old == new {
-        println!("ok   README.md matches the pack and docs/abi.md");
+        println!("ok   {PAGE} matches the pack and docs/abi.md");
         return Ok(());
     }
     if check {
-        return Err("README.md has an outdated ABI contract. Run `cargo xtask abi-doc`.".into());
+        return Err(format!("{PAGE} is outdated. Run `cargo xtask abi-doc`."));
     }
     fs::write(&path, new).map_err(|e| format!("{}: {e}", path.display()))?;
-    println!("updated the ABI contract in README.md");
+    println!("updated {PAGE}");
     Ok(())
 }
 
-fn replace(readme: &str, body: &str) -> Result<String> {
-    let error = "README.md needs exactly one ordered pair of ABI markers";
-    if readme.matches(BEGIN).count() != 1
-        || readme.matches(END).count() != 1
+fn replace(page: &str, body: &str) -> Result<String> {
+    let error = "docs/abi-reference.md needs exactly one ordered pair of ABI markers";
+    if page.matches(BEGIN).count() != 1
+        || page.matches(END).count() != 1
         || body.contains(BEGIN)
         || body.contains(END)
     {
         return Err(error.into());
     }
-    let (before, tail) = readme.split_once(BEGIN).ok_or(error)?;
+    let (before, tail) = page.split_once(BEGIN).ok_or(error)?;
     let (_, after) = tail.split_once(END).ok_or(error)?;
     Ok(format!(
         "{before}{BEGIN}\n\n{}\n\n{END}{after}",
@@ -104,7 +106,7 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
         "## ABI {version}\n\n{} functions, {} operation symbols, {} session type symbols and {} tables. \
          All functions use C linkage. `ptr` denotes a pointer. A value occupies 16 bytes. \
          Initialize output slots to Missing (all zeroes) and release them with `rcl_v_drop`. \
-         See the [calling convention](docs/abi.md#rules) for ownership and error handling.\n\n\
+         See the [calling convention](abi.md#rules) for ownership and error handling.\n\n\
          {groups}\n\n### Operations\n\n\
          Pass the address of the operation symbol in a step. Each result starts with {}. \
          Operation-specific fields follow in the order shown.\n\n| Symbol |{}\n\n\
@@ -117,7 +119,7 @@ fn contract(abi: &Value, doc: &str) -> Result<String> {
          ### Tables\n\n\
          Each field takes one pointer-sized word. The first word has index 0. \
          A `?` marks an optional word that can be zero. \
-         See [field definitions](docs/abi.md#tables) for their types and meanings.\n\n\
+         See [field definitions](abi.md#tables) for their types and meanings.\n\n\
          | Table | Purpose | Fields in word order |\n|---|---|---|\n",
         fns.len(),
         ops.len(),

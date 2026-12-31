@@ -38,7 +38,8 @@ crate::table! {
     }
 }
 
-// The same names and numbers drive the decoder, abi.json and the README.
+// The same names and numbers drive the decoder, abi.json and
+// docs/abi-reference.md.
 macro_rules! kinds {
     ($($tag:ident = $n:literal as $key:literal),+ $(,)?) => {
         $(const $tag: usize = $n;)+

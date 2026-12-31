@@ -91,7 +91,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Check the ABI contract in the README and run the linked modules
+      - name: Check the ABI reference and run the linked modules
         run: cargo xtask abi-test --target ${{ matrix.target }}
 
       # RHEL 9 and AlmaLinux 9 have glibc 2.34, the oldest one that a library
