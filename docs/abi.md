@@ -670,12 +670,12 @@ Evaluate a value, invoke an operation or a module, run a group or select a case,
 
 The entries in the `kind` row come from `kinds` in `abi.json`. An
 invocation names exactly one of an operation and a module. A group takes
-the keys `when`, `title`, `policy.timeout`, `policy.allowFail`, `each`,
-`concurrency`, `maxFailures`, `steps`, `on failure`, `always`, `on` and
+the keys `when`, `title`, `policy.timeout`, `policy.attempts`,
+`policy.delay`, `policy.allowFail`, `each`, `concurrency`, `maxFailures`, `steps`, `on failure`, `always`, `on` and
 `deferHandlers`;
 a `match` step takes `subject`, `case` and `else`; an invocation also takes
-`target` and `using`. A module invocation takes `deferHandlers`, and the
-policies `timeout` and `allowFail` only. A module that is an operation takes
+`target` and `using`. A module invocation takes `deferHandlers`, and all
+policies but `changedWhen` and `failedWhen`. A module that is an operation takes
 the policies of an operation and no `deferHandlers`. Its arguments are
 named by the parameters of the module.
 

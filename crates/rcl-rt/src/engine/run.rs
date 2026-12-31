@@ -12,6 +12,7 @@ use crate::engine::notified::Notified;
 use crate::engine::op::{self, Diff, Progress};
 use crate::engine::repeat::Limits;
 use crate::engine::session::{Session, Steps, Which};
+use crate::engine::tries::Waiting;
 use crate::engine::{
     Binding, Cx, Expr, Frame, Handler, Invocation, Level, Match, Notify, Param, Program,
     STEP_SLOTS, Sequence, Step, Stop, sequence_result,
@@ -467,6 +468,12 @@ pub(super) struct Tally {
     /// more than one can fail, and only the first failure is the error of
     /// the sequence.
     pub unknown: bool,
+    /// Whether a failure that nothing tolerated allows no other try of the
+    /// sequence (execution.md, section 3.2).
+    pub fixed: bool,
+    /// Whether an operation that is not safe to repeat ended with the outcome
+    /// unknown, also if its failure was tolerated: its process may still run.
+    pub running: bool,
     /// What the steps inside an operation that is a module have for its
     /// event: they report none of their own.
     pub inside: Inside,
@@ -475,8 +482,9 @@ pub(super) struct Tally {
     /// the collection.
     pub collects: bool,
     pub given: Given,
-    /// The failure of the last execution, if `allowFail` covered it.
-    pub tolerated: Option<Fault>,
+    /// The failure of the last execution, if `allowFail` covered it, and
+    /// whether it would allow no other try of the sequence.
+    pub tolerated: Option<(Fault, bool)>,
 }
 
 /// What a dry run found in the steps inside an operation that is a module,
@@ -507,6 +515,8 @@ impl Tally {
             started: false,
             left_out: false,
             unknown: false,
+            fixed: false,
+            running: false,
             inside: Inside::default(),
             collects: false,
             given: Given::default(),
@@ -563,6 +573,8 @@ impl Tally {
         self.started |= other.started;
         self.left_out |= other.left_out;
         self.unknown |= other.unknown;
+        self.fixed |= other.fixed;
+        self.running |= other.running;
         self.inside.merge(other.inside);
     }
 
@@ -924,6 +936,15 @@ impl<'p> Scope<'p> {
         only.map(|row| row.entry.clone()).collect()
     }
 
+    /// Leaves out the handlers of a scope that starts for which `wanted` is
+    /// false.
+    fn keep_wanted(&self, wanted: impl Fn(&Handler) -> bool) {
+        self.list(false).retain(|row| match &row.entry {
+            Entry::Own(index) => wanted(&self.handlers[*index]),
+            Entry::Deferred(_) => true,
+        });
+    }
+
     /// The first handler of the list that did not run.
     fn next(&self) -> Option<Entry> {
         let list = self.list(false);
@@ -1166,6 +1187,14 @@ impl Engine<'_, '_> {
             frame.depth(),
             at_end.handlers,
         );
+        // The handlers that a failed try around left for this scope. The
+        // option `--run-handlers` counts once for all tries.
+        if let Some(tries) = control.tries().filter(|_| !seq.handlers.is_empty()) {
+            scope.keep_wanted(|h| !tries.has_run(control.place(), h.pos));
+            for index in tries.take(control.place(), &seq.handlers) {
+                scope.push(Entry::Own(index), false);
+            }
+        }
         let mut tally = Tally::collecting(matches!(at_end.handlers, Handlers::Case(true)));
         let steps = &seq.steps[from..];
         let mut result = self.steps(steps, frame, &scope, control, &mut tally, limits);
@@ -1213,7 +1242,25 @@ impl Engine<'_, '_> {
                     }
                 };
                 tally.merge(end.tally);
+                if end.result.is_ok()
+                    && let Some(tries) = control.tries()
+                    && self.env.settings.run_handlers.has(handler)
+                {
+                    let kept = match &entry {
+                        Entry::Own(_) => &control,
+                        Entry::Deferred(deferred) => deferred.control(),
+                    };
+                    tries.ran(&kept.known_place(), handler.pos);
+                }
                 if let Err(fault) = end.result {
+                    // The next try around has to run it again.
+                    if control.tries().is_some() {
+                        let kept = match &entry {
+                            Entry::Own(_) => &control,
+                            Entry::Deferred(deferred) => deferred.control(),
+                        };
+                        self.leave_handler(handler, kept, &control, true);
+                    }
                     result = Err(fault);
                     break;
                 }
@@ -1235,9 +1282,11 @@ impl Engine<'_, '_> {
         }
         let result = result.and_then(|()| match &seq.output {
             None => Ok(Value::MISSING),
-            Some(expr) => self
-                .eval(expr, frame)
-                .map_err(|e| self.fault(e, Progress::Completed)),
+            Some(expr) => self.eval(expr, frame).map_err(|e| {
+                // It stands after the try.
+                tally.fixed = true;
+                self.fault(e, Progress::Completed)
+            }),
         });
         let mut given = Given::default();
         let open = match at_end.handlers {
@@ -1325,20 +1374,25 @@ impl Engine<'_, '_> {
     fn pending(&mut self, seq: &Sequence, entries: Vec<Entry>, control: &Control) {
         for entry in entries {
             match entry {
-                Entry::Own(index) => self.pending_handler(&seq.handlers[index], control),
-                Entry::Deferred(d) => self.pending_handler(d.handler(), d.control()),
+                Entry::Own(index) => {
+                    self.leave_handler(&seq.handlers[index], control, control, false);
+                }
+                Entry::Deferred(d) => {
+                    self.leave_handler(d.handler(), d.control(), control, false);
+                }
             }
         }
     }
 
     /// Reports the handlers that the step which failed declares itself. They
     /// can read results that it does not have, so nobody runs them. It gives
-    /// away those that it got from steps that succeeded.
-    pub(super) fn keep_own(&mut self, given: &mut Given) {
+    /// away those that it got from steps that succeeded. `control` is that of
+    /// the step.
+    pub(super) fn keep_own(&mut self, given: &mut Given, control: &Control) {
         given.possible.retain(|handler| !handler.own());
         given.notified.retain(|handler| {
             if handler.own() {
-                self.pending_handler(handler.handler(), handler.control());
+                self.leave_handler(handler.handler(), handler.control(), control, false);
             }
             !handler.own()
         });
@@ -1367,24 +1421,41 @@ impl Engine<'_, '_> {
         });
     }
 
-    /// Reports a handler that was notified and did not run, because its
-    /// scope failed.
-    fn pending_handler(&mut self, handler: &Handler, control: &Control) {
-        let time = self.env.clock.now();
+    /// Keeps a handler of the scope with the control `kept`, which was
+    /// notified and did not run, or which `ran` and failed, for the next try
+    /// around `control`. Without tries around, the handler is pending.
+    pub(super) fn leave_handler(
+        &mut self,
+        handler: &Handler,
+        kept: &Control,
+        control: &Control,
+        ran: bool,
+    ) {
         let at = self.position(handler.pos).clone();
         // The machine of the target of the scope of the handler, if it is
         // ready; otherwise the name of that session.
-        let target = control.target();
+        let target = kept.target();
         let machine = target
             .machine_name(self.env.target)
             .unwrap_or_else(|| target.name.clone());
+        let left = Waiting::new(handler, at, kept, machine, ran);
+        self.leave_to(control, left);
+    }
+
+    /// Gives a handler that is left to the tries around `control`, or reports
+    /// it as pending if there are none.
+    pub(super) fn leave_to(&mut self, control: &Control, left: Waiting) {
+        if let Some(tries) = control.tries() {
+            tries.leave(left);
+            return;
+        }
         self.env.event(&Event::Handler {
-            time,
-            at: &at,
-            path: control.path(),
-            name: &handler.name,
+            time: self.env.clock.now(),
+            at: &left.at,
+            path: &left.path,
+            name: &left.name,
             state: "pending",
-            machine: &machine,
+            machine: &left.machine,
         });
     }
 
@@ -1593,8 +1664,10 @@ impl Engine<'_, '_> {
             output,
         );
         tally.add(&r, state);
+        tally.running |= end.tally.running;
         if fault.is_some() {
             tally.fail(&r);
+            tally.fixed |= end.tally.fixed;
         }
         tally.inside.merge(end.tally.inside);
         tally.given.merge(end.tally.given);

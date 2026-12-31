@@ -182,6 +182,9 @@ fn entry(around: &Around) -> String {
     let mut o = Object::new();
     o.str("at", &around.at.to_string());
     iteration(&mut o, around.index, around.key.as_ref());
+    if let Some(attempt) = around.attempt {
+        o.raw("attempt", &attempt.to_string());
+    }
     o.end()
 }
 

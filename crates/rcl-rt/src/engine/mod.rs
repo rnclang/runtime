@@ -39,6 +39,7 @@ mod run;
 mod session;
 mod stream;
 pub mod tags;
+mod tries;
 
 use std::fmt;
 use std::sync::Arc;

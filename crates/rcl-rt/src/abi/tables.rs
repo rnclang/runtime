@@ -182,6 +182,8 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_WHEN,
             PROP_TITLE,
             PROP_TIMEOUT,
+            PROP_ATTEMPTS,
+            PROP_DELAY,
             PROP_ALLOW_FAIL,
             PROP_STEPS,
             PROP_ON_FAILURE,
@@ -1381,11 +1383,10 @@ impl Loader {
                 );
                 if !module.operation {
                     assert!(
-                        props.iter().all(|p| !matches!(
-                            p.key,
-                            PROP_ATTEMPTS | PROP_DELAY | PROP_CHANGED_WHEN | PROP_FAILED_WHEN
-                        )),
-                        "a module invocation has only the policies timeout and allowFail"
+                        props
+                            .iter()
+                            .all(|p| !matches!(p.key, PROP_CHANGED_WHEN | PROP_FAILED_WHEN)),
+                        "a module invocation has no policy that judges its result"
                     );
                 }
                 let required = module
