@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "rcl-rt"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "data-encoding",
  "httparse",
@@ -1200,21 +1200,21 @@ dependencies = [
 
 [[package]]
 name = "rcl-rt-pack"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rcl-rt",
 ]
 
 [[package]]
 name = "rcl-spec"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "rcl-value"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "regex-lite",
  "saphyr-parser",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "rcl-rt",
