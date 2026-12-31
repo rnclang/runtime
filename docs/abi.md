@@ -1157,14 +1157,14 @@ to the block. The arrays may be null when their counts are zero.
 
 Run `cargo xtask abi-doc` after changing this reference or an export.
 The command builds a fresh pack and checks the signatures, operation
-arguments, result fields and table layouts before it updates the
-[README](../README.md). Keep a description in each function and operation
+arguments, result fields and table layouts before it updates
+[abi-reference.md](abi-reference.md). Keep a description in each function and operation
 row and a short paragraph under each table heading. The generator preserves
 the order of the groups and uses the field order, step kinds, type tags,
 results and slots of the frame of a step in the pack.
 
 Use `cargo xtask abi-doc --check` to report drift without editing the
-README. `cargo xtask abi-test` does the same check for its target.
+page. `cargo xtask abi-test` does the same check for its target.
 
 ## Tests
 

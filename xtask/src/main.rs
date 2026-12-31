@@ -30,8 +30,8 @@ Tasks:
                              --tag, the pack is for the release of that tag,
                              which is v and the version in Cargo.toml
   abi-doc [--check]          Build a host pack and update the ABI contract in
-                             README.md. With --check, fail on drift without
-                             changing the README
+                             docs/abi-reference.md. With --check, fail on
+                             drift without changing the page
   abi-test [--target <triple>] [--variant test]
                              Build the pack of a target, the one of this
                              machine by default, link the modules of
