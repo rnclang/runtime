@@ -17,7 +17,7 @@ use rcl_rt::engine::{
 };
 use rcl_rt::event::{Discard, Event, Position, RunStatus, Sink};
 use rcl_rt::host::local::Local;
-use rcl_rt::op::{EXEC, MESSAGE, SLEEP};
+use rcl_rt::op::{EXEC, FAIL, MESSAGE, SLEEP};
 use rcl_rt::value::Value;
 use rcl_rt::{Code, Pos};
 
@@ -125,6 +125,63 @@ fn a_cancellation_during_a_wait() {
     assert_eq!(error(&result), "RCL5004 main.rcl:1:1 []");
     assert_eq!(ops(&events), [r#"ping name="flaky" time=0s fail=true"#]);
     assert_eq!(result.duration, 3 * SECOND);
+}
+
+/// A failure before the cancellation is the error of the run, and `allowFail`
+/// does not cover it if the cancellation ended a step beside it: a canceled
+/// run never succeeds.
+#[test]
+fn a_cancellation_beside_a_failure_is_not_tolerated() {
+    let failing = || {
+        Invocation::new(&FAIL, at(2))
+            .arg("text", lit(at(2), Value::str("no")))
+            .unwrap()
+    };
+    // The first step fails at once, and the second one is ended at 5s.
+    let both = || seq(0, vec![failing(), sleep(at(3), 10)]);
+    let batch = |n: u32| {
+        Invocation::group(Arc::new(both()), at(n))
+            .concurrency(lit(at(n), Value::int(2)))
+            .max_failures(lit(at(n), Value::int(2)))
+    };
+    let allow = |inv: Invocation| inv.policy(Policy::AllowFail, lit(at(9), Value::TRUE));
+    let around = Invocation::group(Arc::new(seq(0, vec![batch(1)])), at(4));
+    for (name, step) in [
+        ("the group", allow(batch(1))),
+        ("one around", allow(around)),
+    ] {
+        let p = program(seq(0, vec![step]));
+        let (result, _) = execute_on(&p, &canceled_at(5));
+        assert_eq!(result.status, RunStatus::Failed, "{name}");
+        assert!(
+            error(&result).starts_with("RCL5001 "),
+            "{name}: {}",
+            error(&result)
+        );
+    }
+    // The first iteration fails at 5s, and the cancellation comes then: the
+    // other ones never start.
+    let step = ping_each(at(1), 0, |_| 5, |_| true)
+        .each(lit(at(1), strs(&["a", "b", "c"])))
+        .max_failures(lit(at(1), Value::int(3)));
+    let around = allow(Invocation::group(Arc::new(seq(0, vec![step])), at(4)));
+    let (result, events) = execute_on(&program(seq(0, vec![around])), &canceled_at(5));
+    assert_eq!(result.status, RunStatus::Failed);
+    assert_eq!(ops(&events).len(), 1);
+}
+
+/// The end of the time for a cleanup has the code of a cancellation too. It
+/// changes nothing about a deadline that `allowFail` covers.
+#[test]
+fn a_cleanup_that_takes_too_long_cancels_no_run() {
+    let slow = sleep(at(3), 100).always(hook(vec![sleep(at(5), 100)]));
+    let group = Invocation::group(Arc::new(seq(0, vec![slow])), at(1))
+        .policy(Policy::Timeout, lit(at(2), Value::duration(5 * SECOND)))
+        .policy(Policy::AllowFail, lit(at(2), Value::TRUE));
+    let p = program(seq(0, vec![group, message(at(7), "after")]));
+    let (result, events) = execute_on(&p, &Virtual::new());
+    assert_eq!(result.status, RunStatus::Success);
+    assert_eq!(ops(&events).last().unwrap(), r#"message text="after""#);
 }
 
 #[test]

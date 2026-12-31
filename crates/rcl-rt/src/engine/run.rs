@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::clock::{Clock, Timestamp};
+use crate::clock::{Cancellation, Clock, Timestamp};
 use crate::diag::{Code, EvalError, Pos};
 use crate::engine::control::Control;
 use crate::engine::deferred::{Deferred, Ended, Given, Table, add_once};
@@ -478,6 +478,10 @@ pub(super) struct Tally {
     /// Whether an operation that is not safe to repeat ended with the outcome
     /// unknown, also if its failure was tolerated: its process may still run.
     pub running: bool,
+    /// Whether the cancellation of the run ended a step. Another failure can
+    /// be the error of the sequence, but nothing tolerates it then
+    /// (execution.md, section 8).
+    pub canceled: bool,
     /// What the steps inside an operation that is a module have for its
     /// event: they report none of their own.
     pub inside: Inside,
@@ -521,6 +525,7 @@ impl Tally {
             unknown: false,
             fixed: false,
             running: false,
+            canceled: false,
             inside: Inside::default(),
             collects: false,
             given: Given::default(),
@@ -579,6 +584,7 @@ impl Tally {
         self.unknown |= other.unknown;
         self.fixed |= other.fixed;
         self.running |= other.running;
+        self.canceled |= other.canceled;
         self.inside.merge(other.inside);
     }
 
@@ -989,6 +995,13 @@ impl Engine<'_, '_> {
         self.env.clock.elapsed()
     }
 
+    /// Whether `code`, that of a failure or of a stop now, comes from the
+    /// cancellation of the run. The end of the time for a cleanup gives the
+    /// same code.
+    pub(super) fn canceled(&self, code: Code) -> bool {
+        code == Code::CANCELED && self.env.clock.cancellation() != Cancellation::Running
+    }
+
     /// The code of the stop of `control` now, if it is stopped.
     pub(super) fn stop_of(&self, control: &Control) -> Option<Code> {
         control.stopped(self.now(), self.env.clock.cancellation())
@@ -1283,6 +1296,10 @@ impl Engine<'_, '_> {
         }
         if result.is_err() && !defers {
             self.pending(seq, scope.rest(), control);
+        }
+        // Also a step that could not start any more.
+        if let Err(fault) = &result {
+            tally.canceled |= self.canceled(fault.code);
         }
         let result = result.and_then(|()| match &seq.output {
             None => Ok(Value::MISSING),
@@ -1669,6 +1686,7 @@ impl Engine<'_, '_> {
         );
         tally.add(&r, state);
         tally.running |= end.tally.running;
+        tally.canceled |= end.tally.canceled;
         if fault.is_some() {
             tally.fail(&r);
             tally.fixed |= end.tally.fixed;
