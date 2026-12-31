@@ -37,6 +37,7 @@ mod repeat;
 mod restart;
 mod run;
 mod session;
+mod shared;
 mod stream;
 pub mod tags;
 mod tries;
@@ -636,6 +637,9 @@ pub struct Invocation {
     /// `maxFailures`: after how many failures no further iteration or step
     /// starts.
     pub max_failures: Option<Expr>,
+    /// `sharedLimit`: how many executions of the step run at the same time
+    /// in the whole run (execution.md, section 5.4).
+    pub shared_limit: Option<Expr>,
     /// The fields of the result that are sensitive (secrets.md, section
     /// 3): no piece of the output of a process is reported for such a
     /// field, and the event `finished` redacts it.
@@ -788,6 +792,7 @@ impl Invocation {
             each: None,
             concurrency: None,
             max_failures: None,
+            shared_limit: None,
             sensitive: Vec::new(),
             private: false,
             target: None,
@@ -944,6 +949,13 @@ impl Invocation {
     #[must_use]
     pub fn max_failures(mut self, expr: Expr) -> Invocation {
         self.max_failures = Some(expr);
+        self
+    }
+
+    /// Sets `sharedLimit`.
+    #[must_use]
+    pub fn shared_limit(mut self, expr: Expr) -> Invocation {
+        self.shared_limit = Some(expr);
         self
     }
 

@@ -105,7 +105,7 @@ pub const SESSION_UNDECLARED: usize = 2;
 /// The keys of [`RclProp::key`] by name: the optional parts of a step, as
 /// the source spells them, and the sequences that a step holds
 /// (design/runtime.md, section 13.2).
-pub const PROPERTIES: [(&str, usize); 23] = [
+pub const PROPERTIES: [(&str, usize); 24] = [
     ("when", PROP_WHEN),
     ("title", PROP_TITLE),
     ("output", PROP_OUTPUT),
@@ -129,6 +129,7 @@ pub const PROPERTIES: [(&str, usize); 23] = [
     ("target", PROP_TARGET),
     ("using", PROP_USING),
     ("deferHandlers", PROP_DEFER_HANDLERS),
+    ("sharedLimit", PROP_SHARED_LIMIT),
 ];
 
 const PROP_WHEN: usize = 0;
@@ -154,6 +155,7 @@ const PROP_ON: usize = 19;
 const PROP_TARGET: usize = 20;
 const PROP_USING: usize = 21;
 const PROP_DEFER_HANDLERS: usize = 22;
+const PROP_SHARED_LIMIT: usize = 23;
 
 /// The keys that a step of each kind can have.
 fn allowed(kind: usize) -> &'static [usize] {
@@ -177,6 +179,7 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_TARGET,
             PROP_USING,
             PROP_DEFER_HANDLERS,
+            PROP_SHARED_LIMIT,
         ],
         KIND_GROUP => &[
             PROP_WHEN,
@@ -193,6 +196,7 @@ fn allowed(kind: usize) -> &'static [usize] {
             PROP_MAX_FAILURES,
             PROP_ON,
             PROP_DEFER_HANDLERS,
+            PROP_SHARED_LIMIT,
         ],
         KIND_MATCH => &[PROP_SUBJECT, PROP_CASE, PROP_ELSE],
         KIND_SESSION => &[],
@@ -1457,6 +1461,7 @@ impl Loader {
                 PROP_EACH => inv.each(expr()),
                 PROP_CONCURRENCY => inv.concurrency(expr()),
                 PROP_MAX_FAILURES => inv.max_failures(expr()),
+                PROP_SHARED_LIMIT => inv.shared_limit(expr()),
                 // SAFETY: by the contract of the function.
                 PROP_ON_FAILURE => inv.on_failure(unsafe { self.seq(p.seq, Role::Hook, around) }),
                 // SAFETY: by the contract of the function.

@@ -48,6 +48,8 @@ pub(super) struct Place<'a> {
     pub key: Option<&'a Value>,
     /// The same key as it is, for the tries around.
     pub own_key: Option<&'a Value>,
+    /// The value of `sharedLimit`, which all iterations have.
+    pub shared: Option<usize>,
 }
 
 /// An element of a collection: the values of the two names of `each`, and
@@ -134,7 +136,7 @@ impl Engine<'_, '_> {
         Ok(Some(limits))
     }
 
-    fn positive(
+    pub(super) fn positive(
         &mut self,
         expr: &Expr,
         name: &str,
@@ -218,10 +220,22 @@ impl Engine<'_, '_> {
         let step = Frame::child(frame, STEP_SLOTS);
         let prepared = self.within(inv, |engine| match engine.elements(each, &step)? {
             None => Ok(None),
-            Some(elements) => Ok(engine.limits(inv, &step)?.map(|l| (elements, l))),
+            Some(elements) => {
+                let Some(limits) = engine.limits(inv, &step)? else {
+                    return Ok(None);
+                };
+                let shared = match &inv.shared_limit {
+                    None => None,
+                    Some(expr) => match engine.positive(expr, "sharedLimit", &step)? {
+                        None => return Ok(None),
+                        limit => limit,
+                    },
+                };
+                Ok(Some((elements, limits, shared)))
+            }
         });
         let has_output = has_output(inv);
-        let (elements, limits) = match prepared {
+        let (elements, limits, shared) = match prepared {
             Ok(Some(prepared)) => prepared,
             // A collection or a limit that is unknown makes the step unknown
             // (dry-run.md, section 3.3).
@@ -251,6 +265,7 @@ impl Engine<'_, '_> {
                     index: Some(i),
                     key: e.key.as_ref(),
                     own_key: e.key.as_ref().map(|_| &e.first),
+                    shared,
                 };
                 let mut tally = Tally::collecting(collects);
                 let (result, end) = engine.once(inv, step, place, scope, control, &mut tally);

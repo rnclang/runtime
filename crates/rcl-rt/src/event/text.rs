@@ -189,6 +189,9 @@ pub struct Text<W: Write + Send> {
     open_line: bool,
     /// The handlers that did not run: name, position and machine.
     handlers: Vec<(String, Position, String)>,
+    /// The steps with `sharedLimit` for which a line said that executions
+    /// wait.
+    queued: Vec<Position>,
     /// The tries that run: what a line of each minute shows.
     running: Vec<Running>,
     /// A block showed the failure of a host of an inventory.
@@ -285,6 +288,7 @@ impl<W: Write + Send> Text<W> {
             verbose: false,
             open_line: false,
             handlers: Vec::new(),
+            queued: Vec::new(),
             running: Vec::new(),
             host_failed: false,
         }
@@ -725,7 +729,20 @@ impl<W: Write + Send> Text<W> {
                 }
                 Ok(())
             }
-            Event::Closed { .. } => Ok(()),
+            // One line for a step, however many of its executions wait.
+            Event::Queued { step, limit, .. } if !self.queued.contains(step.at) => {
+                self.queued.push(step.at.clone());
+                self.clear()?;
+                let indent = "  ".repeat(step.depth());
+                let word = self.paint("33", "waiting");
+                writeln!(
+                    self.out,
+                    "{indent}{word} for a place: {} at {} runs at most {limit} at the same time",
+                    step.operation, step.at
+                )?;
+                self.out.flush()
+            }
+            Event::Closed { .. } | Event::Queued { .. } => Ok(()),
         }
     }
 

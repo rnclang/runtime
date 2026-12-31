@@ -131,6 +131,22 @@ pub trait Clock: Send + Sync {
     fn waiting(&self, waiting: bool) {
         let _ = waiting;
     }
+
+    /// A thread of the run waits for another one, at most until the moment
+    /// `end`: a scripted clock does not move past it. The cancellation of the
+    /// run ends the wait too, unless it is one of the `cleanup`. The thread
+    /// that ends the wait calls [`Clock::resumes`] with the number.
+    fn waits(&self, end: Option<i64>, cleanup: bool) -> u64 {
+        let _ = (end, cleanup);
+        self.waiting(true);
+        0
+    }
+
+    /// The thread with this number of [`Clock::waits`] goes on.
+    fn resumes(&self, wait: u64) {
+        let _ = wait;
+        self.waiting(false);
+    }
 }
 
 /// The requests to cancel a run on the clock of the system: the first
@@ -443,6 +459,14 @@ impl Clock for InCleanup<'_> {
 
     fn waiting(&self, waiting: bool) {
         self.0.waiting(waiting);
+    }
+
+    fn waits(&self, end: Option<i64>, _cleanup: bool) -> u64 {
+        self.0.waits(end, true)
+    }
+
+    fn resumes(&self, wait: u64) {
+        self.0.resumes(wait);
     }
 }
 

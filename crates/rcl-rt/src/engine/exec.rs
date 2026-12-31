@@ -630,7 +630,71 @@ impl Engine<'_, '_> {
                 }
             }
         }
+        // `sharedLimit`, in the scope around the step: for an iteration, the
+        // repetition evaluated it. The execution waits for its place before
+        // anything else, and holds it until the end.
+        let limit = match (&inv.shared_limit, place.shared) {
+            (Some(expr), None) => match self.positive(expr, "sharedLimit", &step) {
+                Ok(None) => return self.unknown_step(inv, &shape, control, scope, tally),
+                limit => limit,
+            },
+            (_, shared) => Ok(shared),
+        };
+        let mut held = None;
+        if let Ok(Some(limit)) = limit {
+            let env = self.env;
+            let wait = (env.clock, control.limit(), control.after_cancel());
+            let queued = || {
+                if !control.quiet {
+                    let at = self.position(inv.pos).clone();
+                    env.event(&Event::Queued {
+                        time: env.clock.now(),
+                        step: step_info(&shape, &at, control, None, None),
+                        limit,
+                    });
+                }
+            };
+            match env
+                .lines
+                .hold(inv, limit, wait, queued, &|| self.stop_of(control))
+            {
+                Ok(place) => held = Some(place),
+                Err(code) => {
+                    let message = match code == Code::TIMEOUT {
+                        true => "the deadline passed before the step got its place",
+                        false => "the run was canceled before the step got its place",
+                    };
+                    let fault = self.fault_at(code, inv.pos, message, Progress::NotStarted);
+                    let r = record(
+                        shape.ty,
+                        Common::not_started(&fault, self.now() - started),
+                        Value::MISSING,
+                        Vec::new(),
+                    );
+                    self.finished(
+                        inv,
+                        &shape,
+                        control,
+                        None,
+                        None,
+                        0,
+                        &r,
+                        Some(&fault),
+                        DryEnd::default(),
+                    );
+                    tally.add(&r, None);
+                    tally.fixed = true;
+                    return (r, Err(fault));
+                }
+            }
+        }
+        let _held = held;
         let found = self.now();
+        // The wait for the place is no part of the duration.
+        let started = match limit {
+            Ok(Some(_)) => found,
+            _ => started,
+        };
 
         // The sessions of the execution. Those of the steps of a group are
         // made now, before its title and its policies, so that its hooks
@@ -649,7 +713,8 @@ impl Engine<'_, '_> {
         // 2 to 4. The title, the policies and the arguments. A failure of
         // the binding runs the hooks, and `allowFail` does not cover it.
         let mut title = None;
-        let (bound, mut bind, named) = match self.binding(inv, &step, found, control, &mut title) {
+        let bound = limit.and_then(|_| self.binding(inv, &step, found, control, &mut title));
+        let (bound, mut bind, named) = match bound {
             Ok(bound) => bound,
             Err(fault) => {
                 let r = record(
