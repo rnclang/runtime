@@ -1951,9 +1951,10 @@ impl Engine<'_, '_> {
                 };
                 // A session whose type performs one operation at a time is
                 // held for the try (sessions.md, section 2.3).
+                let wait = (clock, limit, control.after_cancel());
                 let _held = match places.target.as_ref().filter(|_| op.needs_session()) {
                     None => None,
-                    Some(s) => match s.exclusive(clock, &|| self.wait_ended(limit, control)) {
+                    Some(s) => match s.exclusive(wait, &|| self.wait_ended(limit, control)) {
                         Ok(held) => held,
                         Err(code) => return waited(code, &s.name),
                     },
@@ -2090,9 +2091,9 @@ impl Engine<'_, '_> {
                 // (design/runtime.md, section 13.18). Two of them on one
                 // session run one after the other.
                 let key = Arc::as_ptr(&m.seq) as usize;
-                let clock = self.env.clock;
                 let _once = if m.once {
-                    match target.once(key, clock, &|| self.wait_ended(limit, control)) {
+                    let wait = (self.env.clock, limit, control.after_cancel());
+                    match target.once(key, wait, &|| self.wait_ended(limit, control)) {
                         Ok(held) => Some(held),
                         Err(code) => return waited(code, &target.name),
                     }

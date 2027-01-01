@@ -11,6 +11,7 @@ mod common;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use common::{Recorder, SECOND, at, lit, program, seq, strs, var};
@@ -19,7 +20,8 @@ use rcl_rt::cli::{Parameter, secrets};
 use rcl_rt::clock::{Cancellation, Clock, Watch};
 use rcl_rt::engine::mode::{DryRun, Mode, Run};
 use rcl_rt::engine::{
-    Binding, Operation, Sensitive, Sequence, SessionAddr, SessionKind, SessionRow, Settings, Step,
+    Binding, Module, Operation, Sensitive, Sequence, SessionAddr, SessionKind, SessionRow,
+    Settings, Step,
 };
 use rcl_rt::engine::{
     ELEMENT_SLOT, Env, Expr, Invocation, Level, Policy, Program, RunInfo, RunResult,
@@ -815,6 +817,88 @@ fn workers_share_one_clock() {
     assert_eq!(result.duration, 3 * SECOND);
 }
 
+/// One operation occupies the session for five seconds. At one second a
+/// second worker asks for the same turn, with two seconds left. The clock
+/// must let it report the timeout and run the next step at three seconds.
+/// That step takes three seconds, so the run ends at six seconds.
+fn check_turn_deadline(once: bool) {
+    let facts = Arc::new(Module {
+        name: "facts".into(),
+        file: "facts.rcl".into(),
+        params: vec![],
+        seq: Arc::new(seq(0, vec![exec(1, &["hold"])])),
+        operation: true,
+        timeout: None,
+        once: true,
+        manages: None,
+    });
+    let take = |line, outward| {
+        if once {
+            Invocation::module(Arc::clone(&facts), at(line))
+        } else {
+            exec(line, &["hold"]).target(SessionAddr::Row { outward, index: 0 })
+        }
+    };
+    let second = take(6, 2)
+        .policy(Policy::Timeout, lit(at(6), Value::duration(2 * SECOND)))
+        .policy(Policy::AllowFail, lit(at(6), Value::TRUE));
+    let later = seq(0, vec![exec(5, &["delay"]), second, exec(7, &["after"])]);
+    let work = seq(
+        0,
+        vec![take(3, 1), Invocation::group(Arc::new(later), at(4))],
+    );
+    let work = Invocation::group(Arc::new(work), at(2)).concurrency(lit(at(2), Value::int(2)));
+    let (p, machine) = if once {
+        (program(seq(0, vec![work])), "local")
+    } else {
+        let session = SessionRow::new(SessionKind::Managed, "build", Some(&SERIAL));
+        let settings = bind(0, 1, &SERIAL, &[("host", Value::str("build01"))]);
+        (
+            with_sessions(vec![session], vec![settings, Step::Invoke(work)]),
+            "build01",
+        )
+    };
+
+    let hold = r#"{"result":{"exitCode":0,"stdout":"","stderr":""},"duration":{"$duration":"5s"}}"#;
+    let delay =
+        r#"{"result":{"exitCode":0,"stdout":"","stderr":""},"duration":{"$duration":"1s"}}"#;
+    let after =
+        r#"{"result":{"exitCode":0,"stdout":"","stderr":""},"duration":{"$duration":"3s"}}"#;
+    let case = Case {
+        world: vec![
+            entry("exec", r#"{"cmd":["hold"]}"#, hold).on(machine),
+            entry("exec", r#"{"cmd":["delay"]}"#, delay),
+            entry("exec", r#"{"cmd":["after"]}"#, after),
+        ],
+        opens: vec![r#"{"machine":"build01"}"#],
+        ..Case::default()
+    };
+    let (world, harness) = start(case);
+    let mut events = Vec::new();
+    let result = run_into(&p, &world, &Run, &mut JsonSink::new(&mut events));
+    let elapsed = world.clock().elapsed();
+    drop(world);
+    let t = harness.join().unwrap();
+    assert_eq!(t.error, None, "{:?}", t.requests);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert_eq!(t.unused, 0);
+    assert_eq!(elapsed, 6 * SECOND, "{:?}", t.requests);
+    let events = String::from_utf8(events).unwrap();
+    assert!(events.contains(r#""code":"RCL5003""#), "{events}");
+    // Only a wait for sharedLimit reports a queued event.
+    assert!(!events.contains(r#""event":"queued""#), "{events}");
+}
+
+#[test]
+fn the_clock_observes_a_deadline_waiting_for_once() {
+    check_turn_deadline(true);
+}
+
+#[test]
+fn the_clock_observes_a_deadline_waiting_for_an_exclusive_session() {
+    check_turn_deadline(false);
+}
+
 /// A call that ends at the moment of the deadline keeps its result; a call
 /// that would end later is ended at the deadline with RCL5003.
 #[test]
@@ -1062,9 +1146,14 @@ fn a_prompt_reads_the_lines_of_the_harness() {
 
 /// A type that reaches its machine by the setting `host`.
 #[derive(Debug)]
-struct Remote;
+struct Remote(&'static SessionInfo);
 
-static REMOTE: Remote = Remote;
+static REMOTE: Remote = Remote(&REMOTE_INFO);
+static SERIAL: Remote = Remote(&SessionInfo {
+    name: "serial",
+    concurrent: false,
+    ..REMOTE_INFO
+});
 
 static REMOTE_INFO: SessionInfo = SessionInfo {
     contract: "test",
@@ -1086,7 +1175,7 @@ static REMOTE_INFO: SessionInfo = SessionInfo {
 
 impl SessionType for Remote {
     fn info(&self) -> &'static SessionInfo {
-        &REMOTE_INFO
+        self.0
     }
 
     fn open(&self, _: &Bound, _: Below<'_>, _: &Watch<'_>, _: &Means) -> Opened {
