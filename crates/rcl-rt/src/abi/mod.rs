@@ -289,8 +289,7 @@ pub unsafe extern "C" fn rcl_run(
 }
 
 /// [`rcl_run`] for a program whose entry scenario has a parameter of the
-/// type `Inventory`: `--inventory` names the file of its hosts. Only a
-/// program that calls this function holds the reader of these files.
+/// type `Inventory`: `--inventory` names the file of its hosts.
 ///
 /// # Safety
 ///
@@ -339,13 +338,16 @@ unsafe fn run(
 ///
 /// `argv` holds `argc` C strings, as `main` receives them. `programs`
 /// points to `count` pointers to program tables, one for each case in the
-/// order of the cases, whose constants live for the whole run.
+/// order of the cases, whose constants live for the whole run. `hosts` is
+/// `Some(rcl_library_hosts)` if any case takes an `Inventory` parameter
+/// and `None` otherwise.
 #[cfg_attr(feature = "pack-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn rcl_run_case(
     argc: i32,
     argv: *const *const c_char,
     programs: *const *const RclProgram,
     count: i64,
+    hosts: Option<RclHosts>,
 ) -> i32 {
     // SAFETY: the caller passes `argc` valid C strings.
     let (name, args) = unsafe { command_line(argc, argv) };
@@ -356,10 +358,14 @@ pub unsafe extern "C" fn rcl_run_case(
         unsafe {
             let table = &**programs.add(case);
             let (program, params) = tables::load(table);
-            (tables::sources(table), program, params)
+            (
+                tables::sources(table),
+                program,
+                library::completed(params, hosts),
+            )
         }
     };
-    cli::case::main(&name, count, &load, &args)
+    cli::case::run(&name, count, &load, &args)
 }
 
 /// The name of a program and its arguments after the first one.

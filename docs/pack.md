@@ -271,10 +271,11 @@ section Tests). A change that makes a program larger than its limit in
 gives the reason in its pull request.
 
 The task checks the linked programs for the code that runs over inventory
-hosts and the code that selects steps by tag. Only `inventory.ll` calls
-`rcl_run_inventory`. Only `abi.ll` refers to `rcl_selection`. Every other
-executable example must omit both paths, including the test suites, the
-library example and the program with SSH.
+hosts and the code that selects steps by tag. The scenario in `inventory.ll`
+and the mixed bundle in `inventory-cases.ll` need the inventory reader.
+Only `abi.ll` needs tag selection. Every other executable example must
+omit both paths, including the programs of cases without an inventory
+parameter, the library example and the program with SSH.
 
 For a new optional component, pick a symbol that survives both link modes
 in a program that needs it. Check its absence in the other programs too.

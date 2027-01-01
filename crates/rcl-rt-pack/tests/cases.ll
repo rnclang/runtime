@@ -94,7 +94,7 @@
 define i32 @main(i32 %argc, ptr %argv) {
 entry:
   call void @rcl_abi_1()
-  %status = call i32 @rcl_run_case(i32 %argc, ptr %argv, ptr @cases, i64 2)
+  %status = call i32 @rcl_run_case(i32 %argc, ptr %argv, ptr @cases, i64 2, ptr null)
   ret i32 %status
 }
 

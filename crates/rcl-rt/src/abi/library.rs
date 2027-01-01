@@ -148,7 +148,7 @@ unsafe fn array<'a, T>(first: *const T, count: usize) -> &'a [T] {
 
 /// The parameters `rows` of a program, with the reader of inventories if the
 /// module names it.
-fn completed(mut rows: Vec<Parameter>, hosts: Option<RclHosts>) -> Vec<Parameter> {
+pub(super) fn completed(mut rows: Vec<Parameter>, hosts: Option<RclHosts>) -> Vec<Parameter> {
     if let Some(hosts) = hosts {
         // SAFETY: `hosts` is `rcl_library_hosts`, which takes this vector.
         unsafe { hosts((&raw mut rows).cast()) };
@@ -156,9 +156,9 @@ fn completed(mut rows: Vec<Parameter>, hosts: Option<RclHosts>) -> Vec<Parameter
     rows
 }
 
-/// Gives a program the reader of inventory files. It is no function for a
-/// host: a module names it as `hosts` if its entry scenario has a parameter
-/// of the type `Inventory`, so that only such a library holds the reader.
+/// Gives a program the reader of inventory files. A library or a program
+/// of cases names it as `hosts` if any entry takes an `Inventory` parameter.
+/// The function only changes parameters of that type in the selected entry.
 ///
 /// # Safety
 ///

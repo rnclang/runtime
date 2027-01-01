@@ -205,6 +205,18 @@ pub type Load<'a> = dyn Fn(usize) -> (Sources, Program, Vec<Parameter>) + 'a;
 /// A signal cancels the run, and no process inherits a variable of a
 /// secret, as in [`super::main`].
 pub fn main(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]) -> i32 {
+    run(program_name, count, &|i| load_with_hosts(load, i), argv)
+}
+
+/// A Rust caller can supply any case. A compiled module knows whether it
+/// needs this reader and completes the parameters in its own loader.
+fn load_with_hosts(load: &Load<'_>, index: usize) -> (Sources, Program, Vec<Parameter>) {
+    let (sources, program, params) = load(index);
+    (sources, program, with_inventory(params))
+}
+
+/// Runs a case whose loader supplies the complete command line parameters.
+pub(crate) fn run(program_name: &str, count: usize, load: &Load<'_>, argv: &[OsString]) -> i32 {
     let closed = descriptors::fill();
     // A program of the test variant of a pack that the conformance harness
     // starts for a run case works on no real machine (conformance/README.md,
@@ -287,7 +299,7 @@ pub fn run_with(
         &|_| {},
         program_name,
         count,
-        load,
+        &|i| load_with_hosts(load, i),
         argv,
         stdin,
         outside,
@@ -374,7 +386,6 @@ fn run_on(
         return usage(out.stderr, &[e]);
     }
     let (sources, program, params) = load(request.case);
-    let params = with_inventory(params);
     let shown = over_hosts(&params).and_then(|over| over.shown(&params));
     let shown = shown.as_deref().unwrap_or(&params);
     let given = match bind_args(shown, &request.args) {

@@ -147,6 +147,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
     let record = assemble(&bin, &pack, &manifest, &dir, "record")?;
     let functions = assemble(&bin, &pack, &manifest, &dir, "functions")?;
     let cases = assemble(&bin, &pack, &manifest, &dir, "cases")?;
+    let mixed = assemble(&bin, &pack, &manifest, &dir, "inventory-cases")?;
     let net = assemble(&bin, &pack, &manifest, &dir, "net")?;
     let ssh = assemble(&bin, &pack, &manifest, &dir, "ssh")?;
     let world = match variant {
@@ -168,6 +169,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         let inventory = link(&bin, &pack, &manifest, mode, &inventory, &dir)?;
         let functions = link(&bin, &pack, &manifest, mode, &functions, &dir)?;
         let cases = link(&bin, &pack, &manifest, mode, &cases, &dir)?;
+        let mixed = link(&bin, &pack, &manifest, mode, &mixed, &dir)?;
         let net = link(&bin, &pack, &manifest, mode, &net, &dir)?;
         let remote = link(&bin, &pack, &manifest, mode, &ssh, &dir)?;
         let world = match &world {
@@ -182,6 +184,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         unused.extend(exec_symbols(&bin, &record)?);
         unused.extend(exec_symbols(&bin, &functions)?);
         unused.extend(exec_symbols(&bin, &cases)?);
+        unused.extend(exec_symbols(&bin, &mixed)?);
         unused.extend(exec_symbols(&bin, &net)?);
         if used.is_empty() {
             return Err(format!(
@@ -234,30 +237,36 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 lean.display()
             ));
         }
-        // Only inventory.ll calls rcl_run_inventory. Only abi.ll refers to
-        // rcl_selection. Check both directions on the same links as ssh.
+        // An inventory can also enter through a case. Only abi.ll has tags.
+        // Check presence and absence on the same links as ssh.
         let all = [
             &program, &lean, &suite, &record, &inventory, &library, &functions, &cases, &net,
-            &remote,
+            &remote, &mixed,
         ];
         for path in all.into_iter().chain(&world) {
             let symbols = run(Command::new(bin.join("llvm-nm"))
                 .args(["--demangle", "--defined-only", "--numeric-sort"])
                 .arg(path))?;
-            for (name, marker, user) in [
-                ("inventory hosts", "rcl_rt::cli::hosts::", &inventory),
-                ("tag selection", "rcl_rt::engine::tags::Walk", &program),
+            for (name, marker, needed) in [
+                (
+                    "inventory hosts",
+                    "rcl_rt::cli::hosts::",
+                    path == &inventory || path == &mixed,
+                ),
+                (
+                    "tag selection",
+                    "rcl_rt::engine::tags::Walk",
+                    path == &program,
+                ),
             ] {
                 let found = symbols.lines().find(|line| line.contains(marker));
-                if path == user && found.is_none() {
+                if needed && found.is_none() {
                     return Err(format!(
                         "{mode}: {} lacks {name} ({marker})",
                         path.display()
                     ));
                 }
-                if path != user
-                    && let Some(symbol) = found
-                {
+                if !needed && let Some(symbol) = found {
                     return Err(format!(
                         "{mode}: {} holds unused {name}: {symbol}",
                         path.display()
@@ -282,7 +291,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         check_ssh_size(&bin, &pack, &manifest, mode, &ssh, &dir)?;
         programs.push((
             mode, program, lean, suite, record, inventory, library, functions, cases, net, world,
-            remote,
+            remote, mixed,
         ));
     }
 
@@ -304,6 +313,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         net,
         world,
         remote,
+        mixed,
     ) in &programs
     {
         let Some(out) = run_cases(mode, triple, program)? else {
@@ -326,7 +336,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         run_closed(mode, program, cases, &dir)?;
         run_suite(mode, suite)?;
         run_record(mode, record, &dir)?;
-        run_inventory(mode, inventory, &dir)?;
+        run_inventory(mode, inventory, mixed, &dir)?;
         run_library(mode, library)?;
         run_functions(mode, functions)?;
         run_program_of_cases(mode, cases)?;
@@ -442,7 +452,7 @@ fn run_record(mode: &str, program: &Path, dir: &Path) -> Result<()> {
 
 /// `--inventory` gives a parameter its hosts, and `--limit` selects them. An
 /// error of the file has its place.
-fn run_inventory(mode: &str, program: &Path, dir: &Path) -> Result<()> {
+fn run_inventory(mode: &str, program: &Path, mixed: &Path, dir: &Path) -> Result<()> {
     let path = dir.join("hosts.yaml");
     let run = |text: &str| {
         fs::write(&path, text).map_err(|e| e.to_string())?;
@@ -461,6 +471,36 @@ fn run_inventory(mode: &str, program: &Path, dir: &Path) -> Result<()> {
     let out = run(hosts)?;
     if !out.status.success() || serde_json::from_slice::<Value>(&out.stdout).ok() != Some(want) {
         return Err(format!("{mode}: the hosts of an inventory: {out:?}"));
+    }
+    let case = |input| {
+        run_case(
+            start(mixed)
+                .arg("--inventory")
+                .arg(&path)
+                .arg("--limit=web"),
+            input,
+        )
+    };
+    let out = case(r#"{"case":1,"args":{}}"#)?;
+    let typed = json!({"hosts": [
+        {"name": "www", "port": 22, "groups": ["web"], "vars": {"$map": {"weight": 2}}},
+    ]});
+    if !out.status.success() || serde_json::from_slice::<Value>(&out.stdout).ok() != Some(typed) {
+        return Err(format!(
+            "{mode}: the inventory case of a mixed program: {out:?}"
+        ));
+    }
+    let plain = r#"{"case":0,"args":{}}"#;
+    let out = run_case(&mut start(mixed), plain)?;
+    if !out.status.success() || !out.stdout.is_empty() {
+        return Err(format!(
+            "{mode}: the empty case of a mixed program: {out:?}"
+        ));
+    }
+    let out = case(plain)?;
+    if out.status.code() != Some(2) || !String::from_utf8_lossy(&out.stderr).contains("--inventory")
+    {
+        return Err(format!("{mode}: the case without an inventory: {out:?}"));
     }
     let out = run("hosts:\n  www: {port: x, groups: [web]}\n")?;
     let place = "hosts.yaml:2:15: RCL6103";
@@ -650,28 +690,35 @@ const CASE_RUNS: [(&str, i32, &str, &str); 6] = [
     ),
 ];
 
+/// Sends the request to a program of cases and closes standard input.
+fn run_case(command: &mut Command, input: &str) -> Result<std::process::Output> {
+    let program = PathBuf::from(command.get_program());
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    child
+        .stdin
+        .take()
+        .ok_or("the standard input of the program of cases is not a pipe")?
+        .write_all(input.as_bytes())
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    child
+        .wait_with_output()
+        .map_err(|e| format!("{}: {e}", program.display()))
+}
+
 /// Runs the program of cases with each row of [`CASE_RUNS`], with the
 /// option `--events json` as the harness passes it.
 fn run_program_of_cases(mode: &str, program: &Path) -> Result<()> {
     let mut failed = Vec::new();
     for (input, status, stdout, stderr) in CASE_RUNS {
-        let mut child = start(program)
-            .arg0("cases")
-            .args(["--events", "json"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", program.display()))?;
-        child
-            .stdin
-            .take()
-            .ok_or("the standard input of the program of cases is not a pipe")?
-            .write_all(input.as_bytes())
-            .map_err(|e| format!("{}: {e}", program.display()))?;
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("{}: {e}", program.display()))?;
+        let out = run_case(
+            start(program).arg0("cases").args(["--events", "json"]),
+            input,
+        )?;
         let got_out = String::from_utf8_lossy(&out.stdout);
         let got_err = String::from_utf8_lossy(&out.stderr);
         if out.status.code() != Some(status) || got_out != stdout || !got_err.contains(stderr) {
@@ -753,12 +800,13 @@ fn run_net(mode: &str, program: &Path, dir: &Path) -> Result<()> {
 
 /// The modules of the test, without the extension, in
 /// `crates/rcl-rt-pack/tests`.
-const MODULES: [&str; 11] = [
+const MODULES: [&str; 12] = [
     "abi",
     "message",
     "suite",
     "record",
     "inventory",
+    "inventory-cases",
     "library",
     "functions",
     "cases",
@@ -782,8 +830,7 @@ const SSH_LIMIT: u64 = 4_200_000;
 fn check_coverage(abi: &Value) -> Result<()> {
     let mut texts = Vec::new();
     for name in MODULES {
-        let path = root().join(format!("crates/rcl-rt-pack/tests/{name}.ll"));
-        texts.push(fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+        texts.push(module_text(name)?);
     }
     let functions = abi["functions"]
         .as_array()
@@ -918,6 +965,17 @@ fn text(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The two entry points use the same inventory type and scenario.
+fn module_text(name: &str) -> Result<String> {
+    let tests = root().join("crates/rcl-rt-pack/tests");
+    let mut source = String::new();
+    if matches!(name, "inventory" | "inventory-cases") {
+        source = text(&tests.join("inventory-program.ll"))?;
+    }
+    source.push_str(&text(&tests.join(format!("{name}.ll")))?);
+    Ok(source)
+}
+
 /// Writes the module `crates/rcl-rt-pack/tests/<name>.ll` as a generated one
 /// starts, with the triple, the data layout and `abi.ll` of the pack, and
 /// assembles it into `<name>.bc` in `dir`.
@@ -939,7 +997,7 @@ fn assemble_with(
         manifest["datalayout"].as_str().unwrap_or_default(),
         manifest["triple"].as_str().unwrap_or_default(),
         abi,
-        text(&root().join(format!("crates/rcl-rt-pack/tests/{name}.ll")))?,
+        module_text(name)?,
     );
     let source = dir.join(format!("{to}.ll"));
     let out = dir.join(format!("{to}.bc"));
