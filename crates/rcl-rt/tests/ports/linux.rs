@@ -8,11 +8,14 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 
 use socket2::{Domain, Socket, Type};
 
+/// A loopback socket that reserves its port until dropped or made a listener.
 pub struct ClosedPort {
     socket: Socket,
+    /// The reserved port on 127.0.0.1.
     pub port: u16,
 }
 
+/// Bind an unused port that refuses connections until `ClosedPort::listen`.
 pub fn closed_port() -> ClosedPort {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     socket
@@ -28,6 +31,7 @@ pub fn closed_port() -> ClosedPort {
 }
 
 impl ClosedPort {
+    /// Consume the reservation and listen on the same socket without rebinding.
     pub fn listen(self) -> TcpListener {
         self.socket.listen(16).unwrap();
         self.socket.into()
