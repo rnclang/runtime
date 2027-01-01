@@ -270,6 +270,19 @@ section Tests). A change that makes a program larger than its limit in
 `xtask/src/abi_test.rs` makes the runtime smaller, or raises the limit and
 gives the reason in its pull request.
 
+The task checks the linked programs for the code that runs over inventory
+hosts and the code that selects steps by tag. The scenario in `inventory.ll`
+and the mixed bundle in `inventory-cases.ll` need the inventory reader.
+Only `abi.ll` needs tag selection. Every other executable example must
+omit both paths, including the programs of cases without an inventory
+parameter, the library example and the program with SSH.
+
+For a new optional component, pick a symbol that survives both link modes
+in a program that needs it. Check its absence in the other programs too.
+Run the examples to check their behavior. A size limit cannot detect a
+small unwanted dependency, and a missing symbol alone can mean that the
+linker inlined the function.
+
 `cargo xtask abi-test --target <triple> --variant test` does the same with
 the test pack, except that it does not check the size of the program with
 one `message`: a test pack also holds the scripted host. It runs every

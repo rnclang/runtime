@@ -30,8 +30,8 @@ target.
 |---|---|
 | `void rcl_abi_1()` | Require ABI version 1 at link time. |
 | `i32 rcl_run(i32 argc, ptr argv, ptr program)` | Bind arguments and run the entry scenario. Write progress to stderr and JSON output to stdout. Return 0 for success, 1 for failure or 2 for invalid arguments. |
-| `i32 rcl_run_inventory(i32 argc, ptr argv, ptr program)` | As `rcl_run`, for an entry scenario with a parameter of the type `Inventory`: `--inventory` and `--limit` give it the hosts of a file. Only a program that calls this function holds the reader of the file. |
-| `i32 rcl_run_case(i32 argc, ptr argv, ptr programs, i64 count)` | Read the case number and typed arguments from stdin and run that program of the `count` programs. Write progress to stderr and the output in the typed notation to stdout. Return 0 for success, 1 for failure or 2 for an invalid request, case or argument. |
+| `i32 rcl_run_inventory(i32 argc, ptr argv, ptr program)` | As `rcl_run`, for an entry scenario with a parameter of the type `Inventory`. The options `--inventory` and `--limit` give it the hosts of a file. |
+| `i32 rcl_run_case(i32 argc, ptr argv, ptr programs, i64 count, ptr hosts)` | Read the case number and typed arguments from stdin and run that program of the `count` programs. Pass `rcl_library_hosts` if any case takes an inventory, null otherwise. Write progress to stderr and the output in the typed notation to stdout. Return 0 for success, 1 for failure or 2 for an invalid request, case or argument. |
 | `i32 rcl_run_tests(ptr positions, i64 position_count, ptr tests, i64 test_count)` | Run every compiled check in a fresh context and frame. Report failed tests and evaluation errors on stderr. Return 0 if all pass or the table is empty, 1 otherwise. |
 
 ### Scenario in a library
