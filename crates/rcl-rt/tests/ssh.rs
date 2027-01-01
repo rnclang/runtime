@@ -16,6 +16,7 @@
 //! program with a session row of the type `ssh`.
 
 mod common;
+#[cfg_attr(target_os = "linux", path = "ports/linux.rs")]
 mod ports;
 
 use std::fs;
