@@ -463,20 +463,29 @@ fn a_program_that_waits_for_the_lost_connection_goes_on() {
 fn the_copies_cannot_open_a_pipe() {
     for shell in shells("tee") {
         let (machine, _) = shell.machine(&[Plan::Pass, Plan::Cut("on".into())]);
-        let go = shell.file("go");
+        // Dropping the shell also releases the command if the wait fails.
+        let pause = shell.file("pause");
+        fs::write(&pause, "").unwrap();
         let script = format!(
-            "echo on; while [ ! -e '{}' ]; do sleep 0.1; done; echo off",
-            go.display()
+            "echo ready >&2; echo on; while [ -e '{}' ]; do sleep 0.1; done; echo off",
+            pause.display()
         );
         let lost = kept(exec(&machine, &request(&script)).unwrap());
         let place = dir(&lost);
-        for file in ["1", "2"] {
-            let room = room_of_tee(&place.join(file));
-            assert_eq!(room, Some(1), "{} {file}", shell.name);
-        }
-        fs::write(&go, "").unwrap();
+        // The cut tells us that the copy of stdout has started. The files
+        // already exist before either tee starts, so wait for data in both.
+        let files = [place.join("1"), place.join("2")];
+        until("both copies have written", || {
+            files
+                .iter()
+                .all(|f| f.metadata().is_ok_and(|m| m.len() > 0))
+        });
+        let room = files.each_ref().map(|file| room_of_tee(file));
+        fs::remove_file(pause).unwrap();
         let result = resume(&machine, lost).unwrap();
+        assert_eq!(room, [Some(1), Some(1)], "{}", shell.name);
         assert_eq!(result.stdout, b"on\noff\n", "{}", shell.name);
+        assert_eq!(result.stderr, b"ready\n", "{}", shell.name);
     }
 }
 
