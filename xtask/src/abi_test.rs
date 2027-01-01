@@ -169,6 +169,7 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
         let functions = link(&bin, &pack, &manifest, mode, &functions, &dir)?;
         let cases = link(&bin, &pack, &manifest, mode, &cases, &dir)?;
         let net = link(&bin, &pack, &manifest, mode, &net, &dir)?;
+        let remote = link(&bin, &pack, &manifest, mode, &ssh, &dir)?;
         let world = match &world {
             Some(world) => Some(link(&bin, &pack, &manifest, mode, world, &dir)?),
             None => None,
@@ -233,41 +234,52 @@ pub fn abi_test(triple: &str, variant: Variant) -> Result<()> {
                 lean.display()
             ));
         }
-        // Only a program that takes an inventory holds the code of a run
-        // over hosts, which reaches the reader of the file.
-        let hosts = |s: &str| s.contains("rcl_rt::cli::hosts::");
-        let unused = symbols_matching(&bin, &lean, hosts)?;
-        if !unused.is_empty() || symbols_matching(&bin, &inventory, hosts)?.is_empty() {
-            return Err(format!(
-                "{mode}: only a program that calls rcl_run_inventory holds the code of a run over hosts: {} holds {unused:?}",
-                lean.display()
-            ));
-        }
-        // Only a program with tags holds the pass that selects its steps.
-        let pass = |s: &str| s.contains("rcl_rt::engine::tags::Walk");
-        let unused = symbols_matching(&bin, &lean, pass)?;
-        if !unused.is_empty() || symbols_matching(&bin, &program, pass)?.is_empty() {
-            return Err(format!(
-                "{mode}: only a program with tags holds the pass of the selection: {} holds {unused:?}",
-                lean.display()
-            ));
-        }
-        // None of these programs opens an ssh session, so none may hold the
-        // client. The https client is in every program, for `--otlp`.
+        // Only inventory.ll calls rcl_run_inventory. Only abi.ll refers to
+        // rcl_selection. Check both directions on the same links as ssh.
         let all = [
             &program, &lean, &suite, &record, &inventory, &library, &functions, &cases, &net,
+            &remote,
         ];
         for path in all.into_iter().chain(&world) {
-            let (bytes, client) = client_code(&bin, path)?;
-            if bytes >= CLIENT_CODE {
+            let symbols = run(Command::new(bin.join("llvm-nm"))
+                .args(["--demangle", "--defined-only", "--numeric-sort"])
+                .arg(path))?;
+            for (name, marker, user) in [
+                ("inventory hosts", "rcl_rt::cli::hosts::", &inventory),
+                ("tag selection", "rcl_rt::engine::tags::Walk", &program),
+            ] {
+                let found = symbols.lines().find(|line| line.contains(marker));
+                if path == user && found.is_none() {
+                    return Err(format!(
+                        "{mode}: {} lacks {name} ({marker})",
+                        path.display()
+                    ));
+                }
+                if path != user
+                    && let Some(symbol) = found
+                {
+                    return Err(format!(
+                        "{mode}: {} holds unused {name}: {symbol}",
+                        path.display()
+                    ));
+                }
+            }
+            let (bytes, client) = client_code(&symbols);
+            if path == &remote && bytes < CLIENT_CODE {
+                return Err(format!(
+                    "{mode}: {} opens an ssh session and holds only {bytes} bytes of the ssh client",
+                    path.display()
+                ));
+            }
+            if path != &remote && bytes >= CLIENT_CODE {
                 return Err(format!(
                     "{mode}: {} holds {bytes} bytes of the ssh client {client:?}",
                     path.display()
                 ));
             }
         }
-        println!("ok   {mode}: linked; only the programs that use exec and ssh hold their code");
-        let remote = check_ssh(&bin, &pack, &manifest, mode, &ssh, &dir)?;
+        println!("ok   {mode}: checked exec, inventory hosts, tag selection and ssh");
+        check_ssh_size(&bin, &pack, &manifest, mode, &ssh, &dir)?;
         programs.push((
             mode, program, lean, suite, record, inventory, library, functions, cases, net, world,
             remote,
@@ -980,25 +992,15 @@ fn stripped_size(
     Ok(meta.len())
 }
 
-/// Links the program of `ssh.ll` in a link mode, checks that it holds the
-/// ssh client, and checks the size that it has as runcil links it. Gives
-/// the program with its symbols.
-fn check_ssh(
+/// Checks the size of `ssh.ll` as runcil links it.
+fn check_ssh_size(
     bin: &Path,
     pack: &Path,
     manifest: &Value,
     mode: &str,
     input: &Path,
     dir: &Path,
-) -> Result<PathBuf> {
-    let program = link(bin, pack, manifest, mode, input, dir)?;
-    let (bytes, _) = client_code(bin, &program)?;
-    if bytes < CLIENT_CODE {
-        return Err(format!(
-            "{mode}: {} opens an ssh session and holds only {bytes} bytes of the ssh client",
-            program.display()
-        ));
-    }
+) -> Result<()> {
     let size = stripped_size(bin, pack, manifest, mode, input, dir)?;
     if size > SSH_LIMIT {
         return Err(format!(
@@ -1009,7 +1011,7 @@ fn check_ssh(
         "ok   {mode}: the program with ssh and sudo holds the client and has {:.2} MB",
         size as f64 / 1e6
     );
-    Ok(program)
+    Ok(())
 }
 
 /// Links `input` with `rust-lld` and the arguments of `pack.json` for a link
@@ -1107,13 +1109,9 @@ fn exec_symbols(bin: &Path, program: &Path) -> Result<Vec<String>> {
 /// without ssh.
 const CLIENT_CODE: u64 = 16 * 1024;
 
-/// The bytes and the names of the functions of `program` that belong to the
-/// ssh client by their names. The size of a function is the distance to the
-/// next one, which every object format gives.
-fn client_code(bin: &Path, program: &Path) -> Result<(u64, Vec<String>)> {
-    let text = run(Command::new(bin.join("llvm-nm"))
-        .args(["--demangle", "--defined-only", "--numeric-sort"])
-        .arg(program))?;
+/// The bytes and names of ssh client functions in a list of symbols sorted
+/// by address. The size is the distance to the next function.
+fn client_code(text: &str) -> (u64, Vec<String>) {
     let functions: Vec<(u64, &str)> = text
         .lines()
         .filter_map(|line| {
@@ -1133,7 +1131,7 @@ fn client_code(bin: &Path, program: &Path) -> Result<(u64, Vec<String>)> {
             names.push((*name).to_owned());
         }
     }
-    Ok((bytes, names))
+    (bytes, names)
 }
 
 /// Whether a demangled symbol belongs to the ssh client. Its cryptography

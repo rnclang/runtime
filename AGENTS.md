@@ -12,6 +12,12 @@ several changes are in progress. Do not touch changes that are not yours.
 
 ## Before the change
 
+Apply the [rule for compiled programs](https://github.com/rnclang/rnclang/blob/master/design/architecture.md#44-what-belongs-in-a-compiled-program)
+to every runtime subsystem. Omit code and data a program cannot use under
+any supported invocation. For each optional component, check a program
+that needs it and one that cannot use it, in both link modes. Inspect the
+linked artifacts and exercise the behavior (see [pack tests](docs/pack.md#tests-and-releases)).
+
 1. Find the nearest implementation, its caller, and its tests.
 2. Every pull request closes at least one existing issue. Open an issue before
    a change that alters behavior.
