@@ -11,6 +11,11 @@
 //! sleep that ends then, and counts those threads again before any of them
 //! runs. So steps that run at the same time share one `sleep`.
 //!
+//! A thread waiting for a place under `sharedLimit`, an exclusive
+//! session or an operation with `once: session` gives the clock its
+//! deadline. The clock stops there even if the holder needs more time.
+//! A wait without a deadline cannot move the clock on its own.
+//!
 //! The thread that moves the clock keeps its lock while it waits for the
 //! answer. No thread of the run can go on then, and a thread that holds
 //! the lock of the channel is one that can go on, so the two locks are

@@ -3,7 +3,8 @@
 //!
 //! The step is the invocation in the program. A module that several steps
 //! invoke is one in the program, so its steps are the same ones for all of
-//! them.
+//! them. A session that runs one operation at a time has a line of its
+//! own with one place, as does each operation with `once: session`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -17,11 +18,11 @@ use crate::diag::Code;
 #[derive(Default)]
 pub(super) struct Lines(Mutex<HashMap<usize, Arc<Line>>>);
 
-/// The executions of one step. A thread that waits tells the clock that it
-/// waits. The thread that frees a place tells the clock that the next one
-/// goes on, before it wakes it, as in [`super::session`].
+/// A line for one step or session. A thread that waits gives the clock its
+/// deadline. The thread that frees a place tells the clock that the next
+/// one goes on before it wakes it.
 #[derive(Default)]
-struct Line {
+pub(super) struct Line {
     row: Mutex<Row>,
     next: Condvar,
 }
@@ -29,7 +30,7 @@ struct Line {
 /// An execution of the step.
 struct Entry {
     number: u64,
-    /// Its value of `sharedLimit`.
+    /// Its value of `sharedLimit`, or one for a session.
     limit: usize,
     /// The number of its wait on the clock, once it waits.
     wait: Option<u64>,
@@ -80,13 +81,35 @@ impl Lines {
         &self,
         inv: &Invocation,
         limit: usize,
-        (clock, end, cleanup): (&'a dyn Clock, Option<i64>, bool),
-        queued: impl FnOnce(),
+        wait: (&'a dyn Clock, Option<i64>, bool),
+        queued: impl Fn(),
         stop: &dyn Fn() -> Option<Code>,
     ) -> Result<Held<'a>, Code> {
         let key = std::ptr::from_ref(inv) as usize;
         let line = Arc::clone(lock(&self.0).entry(key).or_default());
-        let mut row = lock(&line.row);
+        line.hold(limit, wait, Some(&queued), stop)
+    }
+}
+
+impl Line {
+    /// Waits for the only place on a session's line. Only a step with
+    /// `sharedLimit` reports a `queued` event.
+    pub(super) fn turn<'a>(
+        self: Arc<Self>,
+        wait: (&'a dyn Clock, Option<i64>, bool),
+        stop: &dyn Fn() -> Option<Code>,
+    ) -> Result<Held<'a>, Code> {
+        self.hold(1, wait, None, stop)
+    }
+
+    fn hold<'a>(
+        self: Arc<Self>,
+        limit: usize,
+        (clock, end, cleanup): (&'a dyn Clock, Option<i64>, bool),
+        queued: Option<&dyn Fn()>,
+        stop: &dyn Fn() -> Option<Code>,
+    ) -> Result<Held<'a>, Code> {
+        let mut row = lock(&self.row);
         let number = row.taken;
         row.taken += 1;
         row.waiting.push_back(Entry {
@@ -103,16 +126,18 @@ impl Lines {
         };
         if row.runs(number) {
             drop(row);
-            return Ok(held(line));
+            return Ok(held(self));
         }
-        // The clock does not move before the event is reported.
-        drop(row);
-        queued();
-        let mut row = lock(&line.row);
+        if let Some(queued) = queued {
+            // The clock does not move before the event is reported.
+            drop(row);
+            queued();
+            row = lock(&self.row);
+        }
         loop {
             if row.runs(number) {
                 drop(row);
-                let held = held(line);
+                let held = held(self);
                 // The limits can have passed in the meantime.
                 return stop().map_or(Ok(held), Err);
             }
@@ -123,7 +148,7 @@ impl Lines {
                     clock.resumes(wait);
                 }
                 // The one behind it can have a higher limit.
-                line.start(&mut row, clock);
+                self.start(&mut row, clock);
                 return Err(code);
             }
             if let Some(entry) = row.waiting.iter_mut().find(|e| e.number == number)
@@ -133,16 +158,14 @@ impl Lines {
                 // The clock can have moved to the end of the wait.
                 continue;
             }
-            row = line
+            row = self
                 .next
                 .wait_timeout(row, POLL)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
     }
-}
 
-impl Line {
     fn start(&self, row: &mut Row, clock: &dyn Clock) {
         for wait in row.admit() {
             clock.resumes(wait);
